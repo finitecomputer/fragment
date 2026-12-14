@@ -49,7 +49,7 @@ async fn said(socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite:
 async fn activity_is_authenticated_and_every_working_socket_holds() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
     let (listen, bridge) = start(&fake, "activity-sockets");
-    fake.until(10_000, "the bridge to start", |w| w.live_sockets() >= 1).await;
+    fake.until(10_000, "the bridge to start", |w| w.follows() >= 1).await;
     let mut refused = dial(listen, "wrong").await;
     assert!(refused.next().await.unwrap().unwrap().is_close());
     let mut first = dial(listen, SECRET).await;
@@ -83,7 +83,7 @@ async fn an_observed_end_is_a_step_and_a_disconnect_invents_none() {
     let (listen, bridge) = start(&fake, "structured-disconnect");
     let hermes = Hermes::spawn(listen, "activity-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(10_000, "chat followed", |w| w.live_sockets() >= 2).await;
+    fake.until(10_000, "chat followed", |w| w.follows() >= 2).await;
     let mut children = dial(listen, SECRET).await;
     children.next().await.unwrap().unwrap();
     assert_eq!(said(&mut children, r#"{"working":true}"#).await, "working");
@@ -118,7 +118,7 @@ async fn a_call_asked_for_is_recorded_before_its_end() {
     let (listen, bridge) = start(&fake, "asked-calls");
     let hermes = Hermes::spawn(listen, "activity-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(10_000, "chat followed", |w| w.live_sockets() >= 2).await;
+    fake.until(10_000, "chat followed", |w| w.follows() >= 2).await;
     let mut observer = dial(listen, SECRET).await;
     observer.next().await.unwrap().unwrap();
     let asked = fake.say(&chat, &person("paul"), json!({ "text": "use a tool slow without observations" }));
@@ -165,7 +165,7 @@ async fn a_reused_call_id_is_another_call_across_a_crash() {
     let cfg = support::config(&fake.url(), &dir, support::settings());
     let bridge = support::start_killable(cfg.clone(), relay(&port, &dir));
     let hermes = Hermes::spawn(listen, "activity-test", SECRET);
-    fake.until(10_000, "chat followed", |w| w.live_sockets() >= 2).await;
+    fake.until(10_000, "chat followed", |w| w.follows() >= 2).await;
     let mut observer = dial(listen, SECRET).await;
     observer.next().await.unwrap().unwrap();
     // a turn that runs until its card is answered, so a crash cuts it
@@ -185,7 +185,7 @@ async fn a_reused_call_id_is_another_call_across_a_crash() {
     fake.until(10_000, "its card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
     bridge.kill().await;
     drop(observer);
-    fake.until(10_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(10_000, "its sockets closed", |w| w.follows() == 0).await;
     let bridge = support::start_killable(cfg, relay(&port, &dir));
     let woken = hermes.after_boot(listen, "activity-test", SECRET);
     let next = fake.say(&chat, &person("paul"), json!({ "text": "good morning" }));
@@ -220,7 +220,7 @@ async fn a_chats_helpers_are_said_whole_and_a_crash_says_none() {
     let cfg = support::config(&fake.url(), &dir, support::settings());
     let bridge = support::start_killable(cfg.clone(), relay(&port, &dir));
     let hermes = Hermes::spawn(listen, "activity-test", SECRET);
-    fake.until(10_000, "chat followed", |w| w.live_sockets() >= 2).await;
+    fake.until(10_000, "chat followed", |w| w.follows() >= 2).await;
     let mut plugin = dial(listen, SECRET).await;
     plugin.next().await.unwrap().unwrap();
     // a turn that runs until its card is answered, so a crash cuts it
@@ -252,7 +252,7 @@ async fn a_chats_helpers_are_said_whole_and_a_crash_says_none() {
     fake.until(10_000, "its card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
     bridge.kill().await;
     drop(plugin);
-    fake.until(10_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(10_000, "its sockets closed", |w| w.follows() == 0).await;
     let bridge = support::start_killable(cfg, relay(&port, &dir));
     let _woken = hermes.after_boot(listen, "activity-test", SECRET);
     fake.until(10_000, "the next life says none run", |w| sets(w).len() == 4 && sets(w)[3].is_empty()).await;

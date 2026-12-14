@@ -27,9 +27,11 @@
   "assets": { "directory": "build/assets", "binding": "ASSETS", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
   "worker_loaders": [{ "binding": "LOADER" }],
   // The operators' admin Worker (src/admin.rs; cell/wrangler.admin.jsonc):
-  // the cell hands it the admin's routes. A deploy names it for its
-  // deployment, as it names this one (xtask/src/deploy.rs).
-  "services": [{ "binding": "ADMIN", "service": "fragment--admin" }],
+  // the cell hands it the admin's routes. The disks' cleaner Worker
+  // (src/cleaner.rs; cell/wrangler.cleaner.jsonc): a sleeping computer's
+  // pass. A deploy names each for its deployment, as it names this one
+  // (xtask/src/deploy.rs).
+  "services": [{ "binding": "ADMIN", "service": "fragment--admin" }, { "binding": "CLEANER", "service": "fragment--cleaner" }],
   // One Workflow instance per run of a job or triggered operation (jobs.rs).
   "workflows": [{ "name": "fragment-jobs", "binding": "JOBS", "class_name": "Job" }],
   // Blobs: the bytes of files of 1 MiB or more (blobs.rs).
@@ -116,7 +118,10 @@
       // The finite.computer move: one object, removable with it (migrations.rs).
       { "name": "MIGRATIONS", "class_name": "Migrations" },
       // A SimpleX door: one object per door, by its name (door.mjs).
-      { "name": "SIMPLEX_DOOR", "class_name": "SimplexDoor" }
+      { "name": "SIMPLEX_DOOR", "class_name": "SimplexDoor" },
+      // An agent's runtime on the platform: one object per agent life, by
+      // its identity (finite_agent.rs).
+      { "name": "FINITE_AGENT", "class_name": "FiniteAgent" }
     ]
   },
   // Restarted at the move to Cloudflare: nothing on celld migrates
@@ -129,6 +134,7 @@
     { "tag": "v2", "new_sqlite_classes": ["SearchIndex"] },
     { "tag": "v3", "new_sqlite_classes": ["Vault"] },
     { "tag": "v4", "new_sqlite_classes": ["Migrations"] },
-    { "tag": "v5", "new_sqlite_classes": ["SimplexDoor"] }
+    { "tag": "v5", "new_sqlite_classes": ["SimplexDoor"] },
+    { "tag": "v6", "new_sqlite_classes": ["FiniteAgent"] }
   ]
 }

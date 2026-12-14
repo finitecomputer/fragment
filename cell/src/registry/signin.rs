@@ -28,13 +28,16 @@
 //! ("Continue to X as you?") is remembered (`consents`) until they sign
 //! out of it there.
 //!
-//! Site sessions, their redemptions and yeses are keyed by the fragment's
-//! name, and are its life's alone (`fragment_core::site_signin`): its
-//! create forgets every one the name keys before the life is written and
-//! counts the name's next life (`forget_site`), a member is minted only
-//! for the life the fragment knew them in (`mint`), and its delete forgets
-//! its own life's rows, never a newer one's. No one is signed in to, or
-//! said yes to, a name's new life by an earlier one.
+//! Site sessions, their redemptions and yeses are kept by the fragment's
+//! name and the life they are its (its npub: `fragment_core::site_signin`),
+//! which the fragment names: a member's mint names the life that knew
+//! them, a yes the life it was given to (`mint`), and a redemption carries
+//! its life to the session it makes (`redeem`). A row acts only for its
+//! own life, so no one is signed in to, or said yes to, a name's new life
+//! by an earlier one. A create forgets the rows of the name's earlier
+//! lives, and a delete its own life's (`forget_site`). Rows from before
+//! lives were kept are bound to the life holding their name once, on the
+//! alarm (`bind_lives`).
 //!
 //! A person's approved key (an iPhone's) has no browser, so no platform
 //! session: it signs `POST /api/f/{name}/session` for a top-level

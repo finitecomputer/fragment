@@ -1,0 +1,54 @@
+{
+  "name": "kestrel-v3",
+  "as_of_date": "2026-10-30",
+  "organization": "Kestrel Field Systems",
+  "description": "Longitudinal Kestrel Field Systems v3 world: 5 Brains (2 editable + 2 viewer + 1 restricted), mixed-freshness Meta-Brain (ops current, sales/eng stale, restricted child in sources.json), 26 native session-archive/1 conversations, entity-overlapping hard negatives, un-routed/paraphrased queries, and 4 state-graded longitudinal episodes (write-back, multi-run inventory dedup, digest playbook persistence, and Meta-Brain refresh).",
+  "editable_brains": [
+    "ops-brain",
+    "exec-meta-brain"
+  ],
+  "meta_brain_pins": {
+    "ops-brain": "commit3",
+    "sales-brain": "commit1",
+    "eng-brain": "commit1"
+  },
+  "commit_dates": {
+    "ops-brain:commit2": "2026-10-27T09:00:00Z",
+    "eng-brain:commit2": "2026-10-28T15:00:00Z",
+    "eng-brain:commit3": "2026-10-29T10:00:00Z",
+    "sales-brain:commit2": "2026-10-29T10:00:00Z",
+    "ops-brain:commit3": "2026-10-29T16:00:00Z"
+  },
+  "principals": [
+    {
+      "id": "owner",
+      "name": "Morgan Ellis",
+      "role": "VP Operations / Eval Owner"
+    },
+    {
+      "id": "board-owner",
+      "name": "Claire Sterling",
+      "role": "Board Chair (Separate Owner \u2014 Restricted Brain)"
+    },
+    {
+      "id": "sales-rep",
+      "name": "Jordan Reyes",
+      "role": "Enterprise Account Executive"
+    },
+    {
+      "id": "eng-lead",
+      "name": "Devon Park",
+      "role": "Staff Infrastructure Engineer"
+    },
+    {
+      "id": "ops-dir",
+      "name": "Rachel Kim",
+      "role": "Operations Director"
+    },
+    {
+      "id": "junior-intern",
+      "name": "Alex Rivera",
+      "role": "Junior Operations Intern"
+    }
+  ]
+}

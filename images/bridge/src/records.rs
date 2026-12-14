@@ -44,6 +44,10 @@ pub struct Record {
     /// relayed message is its owner's. None on any other record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<i64>,
     /// Proof of whose ask it is, for the agent that read it (docs/api.md,
     /// "Who asked: mandates"): its turn's, told to its agent's fragment as
     /// the turn starts (`TurnTold`). None from a platform before it, and

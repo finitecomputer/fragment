@@ -1033,7 +1033,10 @@ async fn a_computers_link_moves_into_a_door_and_back() {
     }
 
     // handed over: once its posts are acknowledged (busy until then)
-    fake.with(|w| w.computer["simplexMoved"] = json!(["juniper--k3x9"]));
+    fake.with(|w| {
+        w.computer["simplexMoved"] = json!(["juniper--k3x9"]);
+        w.view_changed();
+    });
     let ticket = fake.ticket("juniper", "handover");
     let first = lab.dir.join("handover.sxd");
     let t0 = Instant::now();
@@ -1091,7 +1094,10 @@ async fn a_computers_link_moves_into_a_door_and_back() {
     assert!(door.with(|s| s.saves.len()) > saves, "its last save taken");
     let newest_at = lab.dir.join("newest.sxd");
     std::fs::write(&newest_at, &newest).expect("written");
-    fake.with(|w| w.computer["simplexMoved"] = json!([]));
+    fake.with(|w| {
+        w.computer["simplexMoved"] = json!([]);
+        w.view_changed();
+    });
     let (code, v) = hand_back(&c, &fake.ticket("juniper", "back"), &newest_at, behind);
     assert_eq!(code, 200, "{v}");
     assert!(fake.with(|w| w.doors.contains_key("juniper--k3x9")), "its door key taken back");
@@ -1161,7 +1167,10 @@ async fn a_staged_chat_moves_into_a_door_and_is_kept() {
     c.state_until(Duration::from_secs(60), "staged", |v| v["staged"] == true).await;
 
     // handed over as staged: its read in its save, its link unbound
-    fake.with(|w| w.computer["simplexMoved"] = json!(["juniper--k3x9"]));
+    fake.with(|w| {
+        w.computer["simplexMoved"] = json!(["juniper--k3x9"]);
+        w.view_changed();
+    });
     let (code, bytes, sha) = hand_over(&c, &fake.ticket("juniper", "handover"), &lab.dir.join("staged.sxd"));
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&bytes));
     assert_eq!(sha256_hex(&bytes), sha);

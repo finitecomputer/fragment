@@ -32,7 +32,18 @@ impl Api {
     /// answer at all.
     pub(crate) fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
         assert!(path.starts_with('/'), "an account's path, not {path:?}");
-        let url = format!("{API}/accounts/{}{path}", self.account);
+        self.request(method, &format!("/accounts/{}{path}", self.account), body)
+    }
+
+    pub(crate) fn zone_read(&self, path: &str) -> Result<Value> {
+        anyhow::ensure!(path.starts_with("/zones?") || path.starts_with("/zones/"), "expected zone query");
+        let (status, body) = self.request(reqwest::Method::GET, path, None).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(status == 200 && body["success"] == true, "reading the preview routes: {}", errors(status, &body));
+        Ok(body["result"].clone())
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<(u16, Value), String> {
+        let url = format!("{API}{path}");
         let mut req = self.http.request(method, url).bearer_auth(&self.token);
         if let Some(body) = body {
             req = req.json(body);

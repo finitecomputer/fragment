@@ -46,6 +46,7 @@ pub(crate) mod invites;
 pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
+pub(crate) mod announcements;
 pub(crate) mod trials;
 mod signin;
 pub(crate) mod wipe;

@@ -9,6 +9,7 @@
 //!   POST /api/test/keys     {fragment, op, …}: seal or open as that fragment
 //!   POST /api/test/fragment {fragment, op, …}: a lever on that fragment
 //!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head, fpac-saves, fpac-move-fail, clock)
+//!   POST /api/test/vault    {person, op}: a lever on that person's Vault (as-before-lives, bind)
 //!   POST /api/test/registry {…}: a lever on the registry (the whole deployment's)
 //!   POST /api/test/mail     {to, subject, text}: one message, as the platform sends it
 //!
@@ -130,6 +131,31 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             }
             json_answer(&ledger::ask(env, &identity, &hook).await?)
         }
+        (Method::Post, ["vault"]) => {
+            /// `{person, op}`: a lever on that person's Vault: `as-before-lives`
+            /// leaves every grant of its naming no life, as a release before
+            /// lives were kept set them, and `bind` binds them as the
+            /// registry's sweep asks it to (vault.rs `bind_all`), each
+            /// answering how many secrets it changed.
+            #[derive(Deserialize)]
+            struct VaultLever {
+                person: String,
+                op: String,
+            }
+            let lever: VaultLever = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if !npub::is_identity(&lever.person) {
+                return Err(CellError::invalid("name a person by their npub"));
+            }
+            if cfg.levers_scoped && !is_e2e(env, &lever.person).await? {
+                return Err(CellError::new(ErrorCode::Forbidden, "on a preview, the Vault levers reach e2e people alone"));
+            }
+            let changed: u64 = match lever.op.as_str() {
+                "as-before-lives" => crate::routed::ask_object(env, "VAULT", &lever.person, "vault/as-before-lives", &()).await?,
+                "bind" => crate::vault::bind_all(env, &lever.person).await?,
+                op => return Err(CellError::invalid(format!("no Vault lever {op:?}: as-before-lives, bind"))),
+            };
+            json_answer(&serde_json::json!({ "changed": changed }))
+        }
         (Method::Post, ["list"]) => {
             /// `{identity, op}`: a lever on that identity's list (principal.rs `test_lever`).
             #[derive(Deserialize)]
@@ -198,8 +224,9 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
         (Method::Post, ["computer"]) => {
             /// `{computer, op, times?, on?, ms?, freeze?,
             /// generation?, agent?, row?, provider?, key?, month?, total?, free?, data?, save?}`: a lever on that computer (computer.rs, `lever`):
-            /// `times` is `fail-saves`', `fail-starts`' and
-            /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
+            /// `times` is `fail-saves`', `fail-starts`', `fail-unhold`'s and
+            /// `fail-takeover-destroys`', `on` is `always-on`'s, `hold-saves`'
+            /// and `hold-work`'s, `ms` is
             /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
             /// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
             /// `generation` is `exit`'s, `agent`
@@ -270,7 +297,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 // the runtime's own report that start `generation`'s
                 // container exited (`computer/exited`), sent as it sends it
                 let generation = t.generation.ok_or_else(|| CellError::invalid("exit names its generation"))?;
-                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation }).await?);
+                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation, why: None }).await?);
             }
             let lever = computer_calls::Lever { op: t.op, times: t.times, on: t.on, ms: t.ms, freeze: t.freeze, agent: t.agent, row: t.row, provider: t.provider, key: t.key, month: t.month, path: t.path, total: t.total, free: t.free, data: t.data, save: t.save, head: t.head, epoch: t.epoch, step: t.step };
             crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &lever).await?)

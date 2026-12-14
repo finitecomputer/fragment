@@ -279,6 +279,12 @@ fn image_refs(listing: &str) -> (Vec<String>, u32) {
     (refs, u32::try_from(ids.len()).expect("a project's few images"))
 }
 
+/// The address local workerd's networking sidecar (proxy-everything)
+/// answers every intercepted name with, where its intercepts take a
+/// request by its Host or TLS server name: a computer's guest pins the
+/// platform's names to it (`Fleet::computer_pin`).
+pub const WORKERD_PIN: &str = "11.0.0.1";
+
 /// The rule a computer's networking sidecar drops public DNS by, in the
 /// network namespace it shares with its container (its NET_ADMIN lets it):
 /// proxy-everything (image 3cb1195) marks each query it forwards to public
@@ -299,6 +305,75 @@ pub fn drop_public_dns(project: &Path) -> Result<Vec<String>> {
         docker(&args)?;
     }
     Ok(sidecars)
+}
+
+/// A watch on the project's computers' starts: each one's sidecar drops
+/// public DNS (`drop_public_dns`'s rule) from its start, its container
+/// paused while the rule goes in, so all but its first moments run
+/// without it, a restore and the guest's first calls included (a fresh
+/// start where public DNS does not answer: FIN-1065's 16:02 wake).
+/// `stop` ends it, answering the sidecars it set dropping.
+pub struct DroppingAtStart {
+    events: std::process::Child,
+    watch: Option<std::thread::JoinHandle<Vec<String>>>,
+}
+
+/// Starts a `DroppingAtStart` on `project`'s computers: Docker's events of
+/// each start of a container carrying the project's label, each its id
+/// (`.Actor.ID`: Docker 29's events have no `.ID`) and name.
+pub fn drop_public_dns_at_start(project: &Path) -> Result<DroppingAtStart> {
+    use std::io::BufRead;
+    let label = project_label(project)?;
+    let filter = format!("label={PROJECT_LABEL}={label}");
+    let mut events = Command::new("docker")
+        .args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", &filter, "--format", "{{.Actor.ID}} {{.Actor.Attributes.name}}"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("run docker events (is Docker running?)")?;
+    let out = events.stdout.take().context("docker events' output")?;
+    let watch = std::thread::spawn(move || {
+        let mut sidecars = vec![];
+        // bounded by the events' end: `stop` kills them
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let Some((id, name)) = line.trim().split_once(' ') else { continue };
+            // the event's own container, by its id: a name another stack
+            // took since is never paused; gone, its sidecar is left alone
+            if let Err(e) = docker(&["pause", id]) {
+                eprintln!("      ({name} not paused: {e:#})");
+                continue;
+            }
+            let sidecar = format!("{name}-proxy");
+            let mut args = vec!["exec", sidecar.as_str(), "iptables", "-I"];
+            args.extend(PUBLIC_DNS_DROP);
+            let dropped = docker(&args);
+            if let Err(e) = docker(&["unpause", id]) {
+                eprintln!("      ({name} not unpaused: {e:#})");
+            }
+            match dropped {
+                Ok(_) => sidecars.push(sidecar),
+                Err(e) => eprintln!("      ({name}'s sidecar not dropping: {e:#})"),
+            }
+        }
+        sidecars
+    });
+    Ok(DroppingAtStart { events, watch: Some(watch) })
+}
+
+impl DroppingAtStart {
+    /// Ends the watch: the sidecars it set dropping, for `public_dns_asked`.
+    pub fn stop(mut self) -> Vec<String> {
+        let _ = self.events.kill();
+        let _ = self.events.wait();
+        self.watch.take().and_then(|w| w.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for DroppingAtStart {
+    fn drop(&mut self) {
+        let _ = self.events.kill();
+        let _ = self.events.wait();
+    }
 }
 
 /// The queries to public DNS `sidecars` (`drop_public_dns`'s) dropped

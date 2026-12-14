@@ -97,6 +97,6 @@ test("a section of them (Settings' Telegram) with none shown goes, and its link 
   assert.deepEqual([both.hidden, links["settings-both"].hidden], [false, false], "a Hermes agent's shown: both stay");
 });
 
-test("Claude Code offers a hosted door alone beyond its chats; Hermes its profile, its screen, its own skills and a hosted door", () => {
-  assert.deepEqual(RUNTIME_OFFERS, { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"] });
+test("Claude Code offers a hosted door alone beyond its chats; Hermes its profile, its screen, its own skills and a hosted door; the platform's own runtime nothing beyond its chats", () => {
+  assert.deepEqual(RUNTIME_OFFERS, { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"], finite: [] });
 });

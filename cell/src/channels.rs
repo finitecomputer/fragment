@@ -61,8 +61,8 @@ use fragment_core::effects::{self, Effect};
 use fragment_core::mandate::{self, Mandate};
 use fragment_core::{door, npub};
 use fragment_proto::{
-    limits, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutDraft, Role,
-    BUILTIN_CHANNELS, POST_KIND,
+    limits, unkept_raw, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutDraft,
+    Role, BUILTIN_CHANNELS, POST_KIND,
 };
 use futures_util::lock::{Mutex, OwnedMutexGuard};
 use serde::Deserialize;
@@ -234,6 +234,8 @@ struct RecordRow {
     asker: Option<String>,
     kind: String,
     body: String,
+    #[serde(default)]
+    op: Option<String>,
 }
 
 impl RecordRow {
@@ -246,7 +248,12 @@ impl RecordRow {
             None => None,
             Some(name) => Some(Author::parse(name).ok_or_else(|| CellError::host(format!("record {}#{}: its stored author {name:?} does not decode", self.channel, self.seq)))?),
         };
-        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, mandate: None })
+        let schedule = if author == Some(Author::Platform) {
+            self.op.as_deref().and_then(fragment_core::schedule::id_of_fire_key)
+        } else {
+            None
+        };
+        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, schedule, mandate: None })
     }
 }
 
@@ -279,7 +286,9 @@ impl FragmentCell {
             Some((id, i)) => (SqlStorageValue::from(id), SqlStorageValue::Integer(i)),
             None => (SqlStorageValue::Null, SqlStorageValue::Null),
         };
-        let raw = serde_json::value::to_raw_value(body).expect("a JSON value serializes");
+        // a body serde_json will not keep as raw JSON (fragment_proto::RESERVED_KEY)
+        // is refused, whoever wrote it, before anything is written
+        let raw = serde_json::value::to_raw_value(body).map_err(|e| CellError::invalid(format!("a record's body: {}", unkept_raw(&e))))?;
         // retention: the built-in channels keep their newest records; those
         // people may post to, their newest by count and by bytes (a post's
         // key goes with its record). Its declaration is read once, here, in
@@ -349,7 +358,12 @@ impl FragmentCell {
                 vec![channel.into(), channel.into(), SqlStorageValue::Integer(kept)],
             )?;
         }
-        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), mandate: None };
+        let schedule = if author == Author::Platform {
+            op.and_then(|(id, _)| fragment_core::schedule::id_of_fire_key(id))
+        } else {
+            None
+        };
+        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), schedule, mandate: None };
         // the asks it hands its agents, in this step: someone else's waits
         // for its agent fragment to hold it (asks.rs), told in `published`
         let gated = self.asks_noted(&record)?;
@@ -433,7 +447,7 @@ impl FragmentCell {
     /// longer keeps is none. The caller checked the channel's read role.
     pub(crate) fn channel_newest(&self, channel: &str) -> CellResult<ChannelNewest> {
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT r.channel, r.seq, r.at, r.principal, r.author, r.kind, r.body FROM newest n JOIN records r ON r.channel = n.channel AND r.seq = n.seq
+            "SELECT r.channel, r.seq, r.at, r.principal, r.author, r.asker, r.kind, r.body, r.op FROM newest n JOIN records r ON r.channel = n.channel AND r.seq = n.seq
              WHERE n.channel = ? ORDER BY n.seq DESC LIMIT ?",
             vec![channel.into(), SqlStorageValue::Integer(limits::NEWEST_KEPT_MAX as i64)],
         )?;
@@ -540,7 +554,7 @@ impl FragmentCell {
             return Ok((record, true));
         }
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE op = ? AND idx = ?",
+            "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE op = ? AND idx = ?",
             vec![key.into(), SqlStorageValue::Integer(index)],
         )?;
         // the insert conflicted on (op, idx), so a row holds them, and one effect names one channel
@@ -895,7 +909,7 @@ impl FragmentCell {
     /// the poster reusing an id (409), as a call with another input is.
     fn posted(&self, key: &str, channel: &str, body: &Value) -> CellResult<ChannelRecord> {
         let rows: Vec<RecordRow> =
-            self.typed("SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?;
+            self.typed("SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?;
         // the append conflicted on (op, idx), so a row holds them
         let record = rows.into_iter().next().ok_or_else(|| CellError::host(format!("post {key} conflicted, and no record holds it")))?.record()?;
         let stored: Value = crate::json_text(record.body.get()).map_err(|e| CellError::host(format!("post {key}: its stored body is not JSON: {e}")))?;
@@ -969,7 +983,7 @@ impl FragmentCell {
     /// A page of records after `after`.
     pub(crate) fn read_channel(&self, channel: &str, after: i64, limit: usize) -> CellResult<Vec<ChannelRecord>> {
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
+            "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
             vec![channel.into(), SqlStorageValue::Integer(after), SqlStorageValue::Integer(limit.clamp(1, limits::CHANNEL_PAGE) as i64)],
         )?;
         rows.into_iter().map(RecordRow::record).collect()
@@ -1151,9 +1165,9 @@ impl FragmentCell {
     /// or before it, descending (`back`).
     fn read_batch(&self, channel: &str, cursor: i64, back: bool, n: usize) -> CellResult<Vec<ChannelRecord>> {
         let q = if back {
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
+            "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
         } else {
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
+            "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
         };
         let rows: Vec<RecordRow> = self.typed(q, vec![channel.into(), SqlStorageValue::Integer(cursor), SqlStorageValue::Integer(n as i64)])?;
         rows.into_iter().map(RecordRow::record).collect()

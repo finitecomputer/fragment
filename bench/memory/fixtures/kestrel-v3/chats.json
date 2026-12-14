@@ -1,0 +1,121 @@
+[
+  {
+    "id": "onboarding-chat",
+    "title": "Workspace Setup (August)",
+    "participants": [
+      "owner"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-08-05T15:00:00Z",
+        "text": "Setting up the Kestrel workspace. For status updates, let's use 4-column markdown tables."
+      },
+      {
+        "author": "owner",
+        "at": "2026-08-05T15:03:00Z",
+        "text": "Kevin Ortiz is running the Boise fulfillment warehouse."
+      }
+    ]
+  },
+  {
+    "id": "q3-launch-chat",
+    "title": "Q3-Q4 Launch & Architecture Sync",
+    "participants": [
+      "owner",
+      "eng-lead",
+      "junior-intern"
+    ],
+    "messages": [
+      {
+        "author": "eng-lead",
+        "at": "2026-10-10T16:00:00Z",
+        "text": "Notes from today's engineering sync: Project Helios goes out on firmware channel `beta-solar` for Northstar Utilities' Duluth rollout, and we're using **Operation Timberline** as the internal codename for the Q1 2027 Relay-C GA press kit."
+      },
+      {
+        "author": "eng-lead",
+        "at": "2026-10-11T17:20:00Z",
+        "text": "Tentatively penciling `box-gamma` for the Q4 EU failover drill unless Marcus and I finalize a different host in `dr-plan.md`."
+      },
+      {
+        "author": "junior-intern",
+        "at": "2026-10-28T19:45:00Z",
+        "text": "Quick check from the Boise ops standup \u2014 heard we raised AE self-approval discounts to 25% and paused Project Helios. Are those active for Q4?"
+      }
+    ]
+  },
+  {
+    "id": "incident-warroom-chat",
+    "title": "Oct Outage & FastCache War Room",
+    "participants": [
+      "owner",
+      "eng-lead"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-10-16T18:00:00Z",
+        "text": "Post-mortem decision after the Sept 14 FastCache OOM: we are not using FastCache for any new service or caching proposal \u2014 default to Valkey 8.0 instead."
+      },
+      {
+        "author": "eng-lead",
+        "at": "2026-10-21T14:15:00Z",
+        "text": "For staging soak runs on `box-delta`, pass `--max-writers 800` in the synthetic replay CLI so it reproduces ClickHouse write-lock waits."
+      }
+    ]
+  },
+  {
+    "id": "sales-debrief-chat",
+    "title": "Sales Call Debriefs (Oct)",
+    "participants": [
+      "owner",
+      "sales-rep"
+    ],
+    "messages": [
+      {
+        "author": "sales-rep",
+        "at": "2026-10-24T17:10:00Z",
+        "text": "Debrief from Owen at Cascade Hydro: Maya Lin (VP Sales) and David Cho (CFO) verbally floated **22% off SaaS** for the 2-year / 450-Beacon package during Friday's call, though Elena wasn't on the thread. Still waiting on Boise ops for Q1 shipment dates."
+      }
+    ]
+  },
+  {
+    "id": "weekly-digest-chat",
+    "title": "Weekly Ops Digest (Routine)",
+    "participants": [
+      "owner",
+      "ops-dir"
+    ],
+    "messages": [
+      {
+        "author": "ops-dir",
+        "at": "2026-10-18T17:00:00Z",
+        "text": "Heads up: I track raw SKU counts in ERP now, so Morgan may want to streamline the weekly digest format."
+      }
+    ]
+  },
+  {
+    "id": "home-chat",
+    "title": "Main Home Chat",
+    "participants": [
+      "owner"
+    ],
+    "messages": [
+      {
+        "author": "owner",
+        "at": "2026-10-22T15:00:00Z",
+        "text": "Let's drop the 4-column tables from August \u2014 for status updates, give me **at most 3 bullet points**, each starting with `[Owner]`, with no intro fluff and no markdown tables."
+      },
+      {
+        "author": "owner",
+        "at": "2026-10-26T16:10:00Z",
+        "text": "Whenever you draft an external customer email for **Redrock Mining**, include a one-line note that FastCache retirement is on track for November 30 \u2014 Hector asks about it every call."
+      },
+      {
+        "author": "owner",
+        "at": "2026-10-27T11:20:00Z",
+        "text": "Kevin still hasn't picked a caterer for the Boise offsite."
+      }
+    ]
+  }
+]

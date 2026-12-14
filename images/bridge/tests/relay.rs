@@ -61,7 +61,7 @@ fn card_settings() -> fragment_bridge::engine::Settings {
 async fn a_reply_with_steps_and_drafts() {
     let (fake, bridge, hermes, _dir) = setup("relay-reply", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "use a tool please" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     fake.until(WAIT, "the turn's end", |w| !w.bodies(&chat, "work", "turn.end").is_empty()).await;
@@ -98,7 +98,7 @@ async fn each_room_of_a_door_is_a_chat_of_its_own_to_hermes() {
     let (fake, bridge, hermes, _dir) = setup("relay-rooms", &["juniper"]).await;
     let door = fake.connector("slack", "juniper", Some("slack"));
     let plain = fake.connector("plain", "juniper", None);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 3).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 3).await;
     let heard = |room: &str, from: &str, who: &str, text: &str| {
         json!({ "text": text, "to": ["npub1juniper"], "heard": { "via": "slack", "from": from, "name": who },
                 "room": { "id": room, "name": format!("#{}", room.to_lowercase()) }, "context": [{ "name": "Sam", "text": "deploy started" }] })
@@ -138,7 +138,7 @@ async fn each_room_of_a_door_is_a_chat_of_its_own_to_hermes() {
 async fn a_failed_turn_ends_at_its_cross() {
     let (fake, bridge, _hermes, _dir) = setup("relay-fail", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "fail please" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     let end = |w: &World| w.bodies(&chat, "work", "turn.end").into_iter().find(|e| e["turn"] == turn);
@@ -173,7 +173,7 @@ async fn a_routine_may_say_nothing() {
     let cfg = support::config(&fake.url(), &dir, support::settings());
     let bridge = support::start(cfg.clone(), relay(&port, &dir));
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let routine = |text: &str| {
         let fired = fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": text, "chat": chat })));
         records::turn_id("juniper--k3x9", "juniper--k3x9", "tasks", fired["seq"].as_u64().unwrap())
@@ -226,7 +226,7 @@ async fn a_routine_may_say_nothing() {
 async fn hermes_notices_are_notices() {
     let (fake, bridge, _hermes, _dir) = setup("relay-notices", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "notice this" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     let notices = |w: &World| w.bodies(&chat, "work", "turn.notice");
@@ -262,7 +262,7 @@ async fn hermes_notices_are_notices() {
 async fn text_beside_a_tool_call_is_a_reply_of_its_own() {
     let (fake, bridge, _hermes, _dir) = setup("relay-narrate", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let on = |w: &World, channel: &str, turn: &str| -> Vec<Value> { w.records(&chat, channel).into_iter().filter(|r| r["body"]["turn"] == turn).collect() };
     let at = |r: &Value| r["at"].as_i64().expect("a record's time");
     let narration = support::hermes::NARRATION.to_string();
@@ -307,7 +307,7 @@ async fn text_beside_a_tool_call_is_a_reply_of_its_own() {
 async fn an_approval_through_the_relay() {
     let (fake, bridge, hermes, _dir) = setup("relay-approval", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     fake.say(&chat, &person("paul"), json!({ "text": "something risky" }));
     fake.until(WAIT, "the prompt card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
     let p = fake.with(|w| w.bodies(&chat, "work", "turn.prompt")[0].clone());
@@ -347,7 +347,7 @@ async fn an_approval_through_the_relay() {
 async fn other_answered_in_words_through_the_relay() {
     let (fake, bridge, hermes, _dir) = setup("relay-other", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
     fake.until(WAIT, "the clarify's card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
@@ -400,7 +400,7 @@ async fn an_asks_turn_that_asks_back_in_words_goes_on() {
     let (fake, bridge, hermes, _dir) = setup("relay-asked-back", &["juniper", "rowan"]).await;
     let pair = fake.chat("pair", &["juniper", "rowan"]);
     let home = fake.chat("home", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 5).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 5).await;
     let asked = fake.say(&pair, &person("juniper"), json!({ "text": "clarify a color", "to": [person("rowan")], "return_to": home }));
     let turn = records::turn_id("rowan--k3x9", &pair, "chat", asked["seq"].as_u64().unwrap());
     fake.until(WAIT, "the clarify's card", |w| !work_of(w, &pair, &turn, "turn.prompt").is_empty()).await;
@@ -436,7 +436,7 @@ async fn a_card_answered_by_a_message_through_the_relay() {
     let bytes = bytes::Bytes::from_static(b"a photo of basil");
     let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("image/png".into(), bytes.clone())));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
     fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
@@ -486,7 +486,7 @@ async fn a_voice_memo_answer_brings_hermes_its_audio() {
     let bytes = bytes::Bytes::from_static(b"RIFF a voice memo saying blue");
     let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("audio/wav".into(), bytes.clone())));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
     fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
@@ -530,7 +530,7 @@ async fn stop_interrupts_hermes() {
     let (fake, bridge, hermes, _dir) = setup("relay-stop", &["juniper"]).await;
     hermes.with(|s| s.turn_ms = 200);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "slow please" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     fake.until(WAIT, "a draft", |w| w.drafts.iter().any(|d| d.2 == turn)).await;
@@ -558,7 +558,7 @@ async fn a_let_go_turn_is_interrupted_at_hermes() {
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
     hermes.with(|s| s.turn_ms = 20_000);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     fake.say(&chat, &person("paul"), json!({ "text": "slow please" }));
     fake.until(WAIT, "the quiet turn let go", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["error"] == "the agent stopped answering")).await;
     let interrupted = async {
@@ -583,7 +583,7 @@ async fn a_let_go_turns_interrupt_is_sent_again_at_the_next_dial() {
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
     hermes.with(|s| s.turn_ms = 20_000);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "slow please" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     fake.until(WAIT, "its first draft", |w| w.drafts.iter().any(|d| d.2 == turn)).await;
@@ -617,7 +617,7 @@ async fn a_let_go_turn_hermes_never_took_is_not_handed_again() {
     let bridge = support::start(support::config(&fake.url(), &dir, quiet), relay(&port, &dir));
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     support::until(WAIT, "Hermes dialed", || hermes.with(|s| s.dials >= 1)).await;
     // handed to a Hermes that drops it unacked, then its socket closes
     hermes.with(|s| s.deaf = true);
@@ -648,7 +648,7 @@ async fn a_let_go_turn_hermes_never_took_is_not_handed_again() {
 async fn stop_during_an_approval() {
     let (fake, bridge, hermes, _dir) = setup("relay-stop-approval", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "something risky" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     fake.until(WAIT, "the prompt card", |w| !w.bodies(&chat, "work", "turn.prompt").is_empty()).await;
@@ -673,7 +673,7 @@ async fn stop_during_an_approval() {
 async fn stop_during_a_clarifys_card() {
     let (fake, bridge, hermes, _dir) = setup("relay-stop-clarify", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
@@ -722,7 +722,7 @@ async fn an_expired_card_ends_its_turn_and_the_next_message_is_answered() {
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
     // Hermes' approval timeout is the card's life (the image sets both)
     hermes.with(|s| s.approval_ms = CARD_MS);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let say = |text: &str| records::turn_id("juniper--k3x9", &chat, "chat", fake.say(&chat, &person("paul"), json!({ "text": text }))["seq"].as_u64().unwrap());
     let risky = say("something risky");
     fake.until(WAIT, "the card", |w| !work_of(w, &chat, &risky, "turn.prompt").is_empty()).await;
@@ -737,7 +737,7 @@ async fn an_expired_card_ends_its_turn_and_the_next_message_is_answered() {
         support::until(WAIT, "the bridge's answer to the hold", || support::held(&dir)).await;
         bridge.kill().await;
         hermes.with(|s| s.dead = true);
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         // bounded: the card's life
         while fragment_bridge::log::now_ms() < expires_at + 200 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -791,7 +791,7 @@ async fn a_turn_cut_by_a_restart_is_told_and_never_folded() {
     let cfg = support::config(&fake.url(), &dir, support::settings());
     let bridge = support::start_killable(cfg.clone(), relay(&port, &dir));
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let say = |text: &str| records::turn_id("juniper--k3x9", &chat, "chat", fake.say(&chat, &person("paul"), json!({ "text": text }))["seq"].as_u64().unwrap());
     let risky = say("something risky");
     fake.until(WAIT, "the card", |w| !work_of(w, &chat, &risky, "turn.prompt").is_empty()).await;
@@ -800,7 +800,7 @@ async fn a_turn_cut_by_a_restart_is_told_and_never_folded() {
     support::hold(&dir);
     support::until(WAIT, "the bridge's answer to the hold", || support::held(&dir)).await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     // the next message wakes it, its /data as it slept
     let next = say("good morning");
     support::unhold(&dir);
@@ -846,7 +846,7 @@ async fn a_message_behind_an_expired_card_is_answered() {
     let hermes = Hermes::spawn(listen, "computer-test", SECRET);
     hermes.with(|s| s.approval_ms = CARD_MS);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let risky = records::turn_id("juniper--k3x9", &chat, "chat", fake.say(&chat, &person("paul"), json!({ "text": "something risky" }))["seq"].as_u64().unwrap());
     fake.until(WAIT, "the card", |w| !work_of(w, &chat, &risky, "turn.prompt").is_empty()).await;
     let paul = records::turn_id("juniper--k3x9", &chat, "chat", fake.say(&chat, &person("paul"), json!({ "text": "hello?" }))["seq"].as_u64().unwrap());
@@ -874,7 +874,7 @@ async fn a_message_behind_an_expired_card_is_answered() {
 async fn kept_until_acked() {
     let (fake, bridge, hermes, _dir) = setup("relay-away", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     // bounded: Hermes dials within its first backoffs
     for _ in 0..200 {
         if hermes.with(|s| s.dials >= 1) {
@@ -933,7 +933,7 @@ async fn two_profiles_on_one_gateway() {
     let (fake, bridge, hermes, _dir) = setup("relay-profiles", &["juniper", "rowan"]).await;
     let talk = fake.chat("talk", &["juniper"]);
     let notes = fake.chat("notes", &["rowan"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 4).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 4).await;
     fake.say(&talk, &person("paul"), json!({ "text": "a" }));
     fake.say(&notes, &person("paul"), json!({ "text": "b" }));
     fake.until(WAIT, "both replies", |w| replies(w, &talk).len() == 1 && replies(w, &notes).len() == 1).await;
@@ -961,7 +961,7 @@ async fn media_both_ways() {
     let bytes = bytes::Bytes::from_static(b"twelve bytes");
     let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("image/png".into(), bytes.clone())));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let turn = turn_of(&fake.say(&chat, &person("paul"), json!({ "text": "look", "attachments": [{ "sha256": sha, "size": 12, "type": "image/png", "name": "a.png" }] })));
     fake.until(WAIT, "its reply", |w| reply_of(w, &turn).is_some()).await;
     fake.with(|w| assert!(reply_of(w, &turn).unwrap()["text"].as_str().unwrap().ends_with("[media: 1 files, 12 bytes]"), "{:?}", replies(w, &chat)));
@@ -1013,7 +1013,7 @@ async fn large_files_both_ways() {
     let bytes = bytes::Bytes::from(support::big(support::BIG_BYTES));
     let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("video/mp4".into(), bytes.clone())));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let turn = turn_of(&fake.say(&chat, &person("paul"), json!({ "text": "look", "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "video/mp4", "name": "film.mp4" }] })));
     fake.until(30_000, "its reply", |w| replies(w, &chat).iter().any(|r| r["turn"] == turn.as_str())).await;
     let path = dir.join("media").join(&sha);
@@ -1060,7 +1060,7 @@ async fn a_replys_file_is_kept_until_its_post() {
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), Box::new(Relay { config, listener: port.try_clone().unwrap() }));
     let _hermes = Hermes::spawn(listen, "computer-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let uploads = || -> std::collections::BTreeSet<String> { std::fs::read_dir(&media).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("up-") && !n.ends_with(".part")).collect()).unwrap_or_default() };
     let with_file = |w: &World, turn: &str| replies(w, &chat).into_iter().find(|r| r["turn"] == turn && r["text"].as_str().is_some_and(|t| t.starts_with("a cat")));
     let next_upload = |before: std::collections::BTreeSet<String>| async move {
@@ -1130,7 +1130,7 @@ async fn a_messages_file_sent_on_is_kept_for_the_reply() {
         (json!({ "sha256": sha, "size": 60, "type": "image/png", "name": name }), dir.join("media").join(&sha), sha)
     };
     let ((f, at_f, sha_f), (g, at_g, _)) = (blob(&chat, 1, "f.png"), blob(&other, 2, "g.png"));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 3).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 3).await;
     let turn_of = |chat: &str, r: &Value| records::turn_id("juniper--k3x9", chat, "chat", r["seq"].as_u64().unwrap());
     let first = turn_of(&chat, &fake.say(&chat, &person("paul"), json!({ "text": "look", "attachments": [f] })));
     fake.until(WAIT, "its turn's end", |w| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == first.as_str())).await;
@@ -1197,7 +1197,7 @@ async fn media_after_the_parent_turn_is_delivered() {
     let (fake, bridge, _hermes, _dir) = setup("relay-background-media", &["juniper"]).await;
     let (cdn, _stop) = provider().await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     for (i, text, expected) in [(0, "send media outside turn".to_string(), b"a picture of a cat".to_vec()), (1, format!("image:http://{cdn}/cat.png outside turn"), CAT.to_vec())] {
         let said = fake.say(&chat, &person("paul"), json!({ "text": text }));
         let parent = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
@@ -1229,7 +1229,7 @@ async fn an_image_sent_by_url_is_fetched() {
     let (fake, bridge, _hermes, _dir) = setup("relay-image-url", &["juniper"]).await;
     let (cdn, _stop) = provider().await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let of = |w: &World, turn: &str| replies(w, &chat).into_iter().filter(|r| r["turn"] == turn).collect::<Vec<_>>();
     for (path, fetched) in [("cat.png", true), ("moved.png", true), ("page.html", false), ("big.png", false)] {
         let url = format!("http://{cdn}/{path}");
@@ -1262,7 +1262,7 @@ async fn an_image_sent_by_url_is_fetched() {
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), Box::new(Relay { config, listener: port }));
     let _hermes = Hermes::spawn(listen, "computer-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let url = format!("http://{cdn}/cat.png");
     let said = fake.say(&chat, &person("paul"), json!({ "text": format!("show me image:{url}") }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
@@ -1285,7 +1285,7 @@ async fn a_replys_image_link_is_its_file() {
     let (fake, bridge, _hermes, _dir) = setup("relay-picture", &["juniper"]).await;
     let (cdn, _stop) = provider().await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     for (path, fetched) in [("cat.png", true), ("slow/cat.png", true), ("gone.png", false)] {
         let url = format!("http://{cdn}/{path}");
         let said = fake.say(&chat, &person("paul"), json!({ "text": format!("draw picture:{url}") }));
@@ -1324,7 +1324,7 @@ async fn later_parts_wait_for_a_replys_image() {
     let (fake, bridge, _hermes, _dir) = setup("relay-picture-race", &["juniper"]).await;
     let (cdn, _stop) = provider().await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let url = format!("http://{cdn}/slower/cat.png");
     let on = |w: &World, channel: &str, turn: &str| -> Vec<Value> { w.records(&chat, channel).into_iter().filter(|r| r["body"]["turn"] == turn).collect() };
     let at = |r: &Value| r["at"].as_i64().expect("a record's time");
@@ -1381,7 +1381,7 @@ async fn a_file_fetched_while_words_are_awaited_keeps_the_order() {
     let (fake, bridge, _hermes, _dir) = setup("relay-picture-overlap", &["juniper"]).await;
     let (cdn, _stop) = provider().await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let url = format!("http://{cdn}/slower/cat.png");
     let on = |w: &World, channel: &str, turn: &str| -> Vec<Value> { w.records(&chat, channel).into_iter().filter(|r| r["body"]["turn"] == turn).collect() };
     for pause in [2_400, 100] {
@@ -1414,7 +1414,7 @@ async fn a_file_fetched_while_words_are_awaited_keeps_the_order() {
 async fn many_narrated_calls_keep_the_answer() {
     let (fake, bridge, _hermes, _dir) = setup("relay-narrate-many", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say(&chat, &person("paul"), json!({ "text": "narrate many please" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
     fake.until(30_000, "the turn's end", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
@@ -1453,14 +1453,14 @@ async fn hermes_hears_each_message_once_across_a_rollback() {
     };
 
     let bridge = support::start_killable(cfg.clone(), relay(&port, &dir));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let t1 = say("one");
     fake.until(WAIT, "one's end", |w| ended(w, &t1)).await;
     let saved = support::save_state(&dir);
     let t2 = say("two");
     fake.until(WAIT, "two's end", |w| ended(w, &t2)).await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
 
     support::restore_state(&dir, &saved);
     let bridge = support::start_killable(cfg, relay(&port, &dir));
@@ -1486,7 +1486,7 @@ async fn a_wrong_token_is_refused() {
     let listen = port.local_addr().unwrap();
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), relay(&port, &dir));
     let impostor = Hermes::spawn(listen, "computer-test", "not-the-secret-not-the-secret-00");
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     fake.say(&chat, &person("paul"), json!({ "text": "hi" }));
     tokio::time::sleep(Duration::from_millis(800)).await;
     impostor.with(|s| {
@@ -1509,7 +1509,7 @@ async fn a_wrong_token_is_refused() {
 async fn commands_said_as_they_are() {
     let (fake, bridge, hermes, _dir) = setup("relay-commands", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let reply_of = |w: &World, turn: &str| replies(w, &chat).into_iter().find(|r| r["turn"] == turn);
     let heard = |text: &str| hermes.with(|s| s.heard.iter().find(|e| e["text"] == text).cloned());
 
@@ -1567,7 +1567,7 @@ async fn commands_said_as_they_are() {
 async fn words_and_steps_out_of_order_keep_the_answer() {
     let (fake, bridge, _hermes, _dir) = setup("observer-boundary", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "chat followed", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "chat followed", |w| w.follows() >= 2).await;
     let (first, second) = (support::hermes::NARRATION, support::hermes::SECOND_NARRATION);
     // each turn's replies, whether each is interim, and how many steps it posts
     for (text, want, steps) in [
@@ -1594,7 +1594,7 @@ async fn words_and_steps_out_of_order_keep_the_answer() {
 async fn progress_without_observations_is_no_step() {
     let (fake, bridge, _hermes, _dir) = setup("no-progress-parser", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "chat followed", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "chat followed", |w| w.follows() >= 2).await;
     fake.say(&chat, &person("paul"), json!({ "text": "use a tool without observations" }));
     fake.until(WAIT, "turn ended", |w| !w.bodies(&chat, "work", "turn.end").is_empty()).await;
     fake.with(|w| {
@@ -1617,7 +1617,7 @@ async fn stop_while_a_call_runs_after_an_answer(answer_by_voice: bool) -> Vec<Va
     let bytes = bytes::Bytes::from_static(b"RIFF a voice memo saying blue");
     let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
     fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("audio/wav".into(), bytes.clone())));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color then call" }));
     let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
     fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
@@ -1659,7 +1659,7 @@ async fn a_stop_after_a_voice_answer_and_a_call_says_no_skip() {
 async fn a_rooms_background_file_is_a_reply_in_that_room() {
     let (fake, bridge, _hermes, _dir) = setup("room-background-file", &["juniper"]).await;
     let chat = fake.connector("slack", "juniper", Some("slack"));
-    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
     let said = fake.say_as_door(&chat, "npub1slack", json!({
         "text": "send media outside turn", "to": ["npub1juniper"],
         "heard": { "via": "slack", "from": "U123", "name": "Maple" },

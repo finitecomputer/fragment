@@ -13,6 +13,24 @@ const INPUTS: &[&str] = &[
     ".github/workflows/release.yml",
 ];
 
+/// Where Finite's production names the CLI release it ships
+/// (`x-fragment-cli`): one CI published and verified for its inputs.
+const SHIPPED_AT: &str = "https://finite.chat/healthz";
+
+/// The CLI release finite.chat names now: what a deployment names when CI
+/// released none for its own inputs (a preview, a branch, dev, or a
+/// production deploy whose release failed, which so keeps the one
+/// before), and what a box is packed with. Wire-compatible with any of
+/// them: production's inputs are never newer than master's, and an older
+/// client reads every newer answer (`cargo xtask wire`).
+pub(crate) fn shipped() -> Result<String> {
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?;
+    let res = http.head(SHIPPED_AT).send().with_context(|| format!("HEAD {SHIPPED_AT}"))?;
+    let named = res.headers().get("x-fragment-cli").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    anyhow::ensure!(cli_version(&named).is_some(), "{SHIPPED_AT} names no published CLI release (x-fragment-cli {named:?})");
+    Ok(named)
+}
+
 fn marker(key: &str) -> String { format!("<!-- fragment-cli-inputs:{key} -->") }
 
 fn missing_assets(release: &Value) -> Vec<String> {

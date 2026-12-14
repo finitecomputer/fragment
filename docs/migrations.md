@@ -415,11 +415,14 @@ the files open as they are.
 - **The manifest says it carries one** (`simplex: true`), so its
   person's comped seat is made always-on as it completes (The comp, "SimpleX
   needs always-on").
-- **Only the owner adopts it**, from their Settings ("Keep my SimpleX
-  chat"), by a door ticket the platform signs (`adopt`, docs/api.md, "An
-  agent's doors"). The bridge binds its link to that contact and lets the
-  old agent's other contacts, groups and address go (docs/bridge.md,
-  "SimpleX").
+- **Only the owner adopts it** ("Keep my SimpleX chat"), by a door
+  ticket the platform signs (`adopt`, docs/api.md, "An agent's doors").
+  The bridge binds its link to that contact and lets the old agent's
+  other contacts, groups and address go (docs/bridge.md, "SimpleX").
+  Settings open the computer's link page, which offers it, only for an
+  agent with a SimpleX link made there before (FIN-947); any other's is
+  offered on its connector's setup page once the operators' move carries
+  it into a door, staged (docs/bridge.md, "SimpleX").
 - **The old core must not run again** on its copy: the two would take
   turns at the same queues. A `restart-old` after an adoption breaks the
   new agent's conversation until its bridge restarts its core (FIN-483).
@@ -492,7 +495,11 @@ Its person reads it as done ("Upgraded.") and has their new agent. The `done`
 comes from an agent following a skill, so nothing irreversible follows
 it: staff check the import, then `retire` (the mover told to retire it
 and mark it moved, its day from then), `retry` (a new attempt into the
-same new agent, as after a held import), or `restart-old` (the old agent
+same new agent, as after a held import — its routine names the stage
+with `repair_routine_text`, telling the agent explicitly to re-read
+`import-agent-home` and run `fragment session import` first rather than
+relying on prior chat context, and stays so if that repair is held and
+retried again), or `restart-old` (the old agent
 runs again, the offer is open again). Until staff retire it, its old
 agent has no moved mark, so finite.computer does not redirect its person
 yet. Staff find them in `fragment operator moves --json`: `retiring`

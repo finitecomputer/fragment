@@ -12,22 +12,12 @@
 //! takes it from the fragment (the fragment's `InviteAnswer`). Signing in
 //! never makes a share, nor meets one. The mails a person has sent are
 //! capped by the day.
-//!
-//! An invite mailed before invites waited for a yes (its row names no
-//! role) said "sign in to open it": a sign-in as its email still meets it
-//! (`meet_invites`), each fragment making its person a member, until the
-//! last of them runs out (docs/technical-debt-ledger.md, "Invites from
-//! before their yes"). A claim of one that fails (the fragment
-//! unreachable, or full) keeps its invite's row, and its try is kept
-//! (`invite_claims`): the registry's alarm tries it again for whoever holds
-//! the email then, with the outboxes' backoff, at most `CLAIM_TRIES_MAX`
-//! tries in all (`fragment_core::backoff::claim_retry_ms`). Past them it
-//! waits on its person's next sign-in, which tries it afresh.
 
-use fragment_proto::Role;
+use fragment_proto::{Identity, Role};
 use serde::{Deserialize, Serialize};
 
 use super::calls::{By, Call};
+use crate::error::CellResult;
 
 /// `POST /invites/waiting`: the invites waiting on the emails the asker (a
 /// person, or their agent acting `for` them: `invitee_by`) signs in with.
@@ -42,24 +32,58 @@ impl Call for InvitesFor {
     type Answer = serde_json::Value;
 }
 
+/// `POST /invites/at-site`: the person a session on fragment `fragment`'s
+/// origin names (`token`, its cookie's), when an invite to that fragment
+/// waits on their emails (`waiting_to`); none when none does, the session
+/// is not live, or it is no person's. What that origin's refusal of them
+/// shows first instead (auth.rs `refused_by_fragment`, FIN-1092): one
+/// call, reading their own invite to this fragment alone, so its answer
+/// tells no one of anyone else's.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InviteAtSite {
+    pub token: String,
+    pub fragment: String,
+}
+
+impl Call for InviteAtSite {
+    const PATH: &'static str = "/invites/at-site";
+    type Answer = Option<Identity>;
+
+    fn checked(answer: Option<Identity>) -> CellResult<Option<Identity>> {
+        answer.map(super::calls::identity_checked).transpose()
+    }
+}
+
 /// `POST /invites/notices`: what the registry tells the person `person`
 /// (FIN-458, `GET /api/notices`; the router resolved them): each invite
 /// waiting on an email of theirs, in words (`fragment_core::registry::said`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NoticesOf {
     pub person: String,
+    #[serde(default)]
+    pub changelog: Option<String>,
+}
+
+/// Internal answer of `Registry::notices_of`: notices whose audience is already
+/// resolved (plus `unseated_announcements` when `mine.seat` is `None`, filtered
+/// in `notices::route` against the person's actual ledger standing to match `/api/seat`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RegistryNotices {
+    pub notices: fragment_proto::notice::NoticeList,
+    #[serde(default)]
+    pub unseated_announcements: Vec<fragment_proto::notice::Announcement>,
 }
 
 impl Call for NoticesOf {
     const PATH: &'static str = "/invites/notices";
-    type Answer = fragment_proto::notice::NoticeList;
+    type Answer = RegistryNotices;
 }
 
 /// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
 /// invite waiting on an email of theirs. Answers the role they hold there
-/// after a yes, none after a no, and the name's life as it read it before
-/// the fragment claimed it (`life`, which a member's mint after a yes
-/// names: calls.rs `Mint::life`); 404 when none waits (taken back,
+/// after a yes, and the life the fragment claimed it in (its npub, which a
+/// member's mint after it names: calls.rs `Mint::life`); none after a no;
+/// 404 when none waits (taken back,
 /// answered, run out). One call for both: the cell's Wasm carries one
 /// round trip, not two.
 #[derive(Serialize, Deserialize)]
@@ -74,7 +98,7 @@ pub(crate) struct AnswerInvite {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InviteAnswered {
     pub role: Option<Role>,
-    pub life: u64,
+    pub life: Option<String>,
 }
 
 impl Call for AnswerInvite {

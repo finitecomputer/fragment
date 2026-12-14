@@ -15,6 +15,7 @@
     <button data-tab="people">People</button>
     <button data-tab="orgs">Orgs</button>
     <button data-tab="trials">Trials</button>
+    <button data-tab="notifications">Notifications</button>
     <button data-tab="health">Health</button>
     <button data-tab="log">Log</button>
   </nav>
@@ -53,6 +54,68 @@
       <input name="code" placeholder="code (else one is made)">
       <button>Make a code</button></form>
     <table><thead><tr><th>Code</th><th>Name</th><th>Trial</th><th>Used</th><th>Open</th><th>On</th><th></th></tr></thead><tbody id="trial-rows"></tbody></table>
+  </section>
+  <section id="notifications" hidden>
+    <div class="notify-grid">
+      <form id="notify-new" class="notify-form">
+        <label class="notify-field"><span>Title</span><input name="title" placeholder="e.g. New connection: Linear" maxlength="120" required></label>
+        <label class="notify-field"><span>Summary (optional)</span><textarea name="text" rows="2" placeholder="One or two sentences shown below the title." maxlength="500"></textarea></label>
+        <div class="notify-row">
+          <label class="notify-field"><span>Audience</span>
+            <select name="audience" title="Audience">
+              <option value="all">Everyone</option>
+              <option value="seats">Active seats</option>
+              <option value="guests">Guests (no seat)</option>
+            </select>
+          </label>
+          <label class="notify-field"><span>Level</span>
+            <select name="level" title="Level">
+              <option value="info">Info</option>
+              <option value="warn">Warning</option>
+            </select>
+          </label>
+          <label class="notify-field"><span>Placement</span>
+            <select name="placement" title="Placement">
+              <option value="quiet">Inbox only</option>
+              <option value="banner">Banner + Inbox</option>
+            </select>
+          </label>
+          <label class="notify-field"><span>Expires</span>
+            <select name="expires" title="Expires">
+              <option value="0">Never</option>
+              <option value="1">In 24 hours</option>
+              <option value="3">In 3 days</option>
+              <option value="7">In 7 days</option>
+              <option value="30">In 30 days</option>
+            </select>
+          </label>
+        </div>
+        <div class="notify-row">
+          <label class="notify-field"><span>Action</span>
+            <select name="preset" title="Action">
+              <option value="none">No action</option>
+              <option value="changelog">Changelog (“What’s new”)</option>
+              <option value="connections">Settings › Connections</option>
+              <option value="billing">Settings › Billing</option>
+              <option value="custom">Custom link…</option>
+            </select>
+          </label>
+          <label class="notify-field" id="notify-anchor-wrap" hidden><span>Changelog anchor</span><input name="anchor" placeholder="e.g. 2026-12-04"></label>
+          <label class="notify-field" id="notify-label-wrap" hidden><span>Button label</span><input name="actionLabel" placeholder="e.g. Open guide" maxlength="48"></label>
+          <label class="notify-field" id="notify-open-wrap" hidden><span>Target URL or path</span><input name="actionOpen" placeholder="/settings#… or https://…" maxlength="512"></label>
+        </div>
+        <p id="notify-changelog-note" class="quiet" hidden></p>
+        <div class="notify-submit">
+          <button>Publish notification</button>
+        </div>
+      </form>
+      <div class="notify-preview" id="notify-preview" aria-live="polite">
+        <div class="notify-preview-head">Live preview</div>
+        <div id="notify-preview-banner" class="notify-prev-banner" hidden></div>
+        <div id="notify-preview-inbox" class="notify-prev-inbox"></div>
+      </div>
+    </div>
+    <table><thead><tr><th>Title</th><th>Audience</th><th>Where</th><th>Action</th><th>Published</th><th>Status</th><th></th></tr></thead><tbody id="notify-rows"></tbody></table>
   </section>
   <section id="health" hidden><dl id="health-facts"></dl><table><thead><tr><th>Queue</th><th>For</th><th>Tries</th><th>Due</th></tr></thead><tbody id="failing-rows"></tbody></table></section>
   <section id="log" hidden>

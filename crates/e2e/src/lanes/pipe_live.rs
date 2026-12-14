@@ -81,7 +81,7 @@ pub fn pipe_live(s: &mut Suite, api: &Api) -> Result<()> {
     println!("      ({email} as {owner_id}, lent {PAID_CALLS} paid calls)");
     let made = api.signed(&keys, "POST", "/api/computers", Some(&json!({})))?;
     let id = made.body["computer"].as_str().unwrap_or("").to_string();
-    let (agent, identity) = super::agent_ask::agent(api, &keys, &id, &s.name("pipe"), "Pip", &format!("You are Pip, {email}'s agent. When asked to use a tool, you use exactly that tool once, then answer briefly.\n"), "cheap")?;
+    let (agent, identity) = super::agent_ask::agent(api, &keys, &id, &s.name("pipe"), "Pip", &format!("You are Pip, {email}'s agent. When asked to use a tool, you use exactly that tool once, then answer briefly.\n"), Some("cheap"))?;
     let chat = api.create_with(&keys, json!({ "label": s.name("pipe-chat"), "template": "chat", "title": "Pip" }))?;
     let chat_name = chat.body["name"].as_str().context("its chat's name")?.to_string();
     let joined = api.signed(&keys, "PUT", &format!("/api/f/{chat_name}/members/{identity}"), Some(&json!({ "role": "editor" })))?;

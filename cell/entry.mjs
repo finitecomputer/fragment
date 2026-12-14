@@ -31,7 +31,7 @@ export class DoorEgress extends DoorCalls {
     if (request.method !== "GET" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return Response.json({ error: "invalid", message: "a relay is a WebSocket" }, { status: 400 });
     const target = rs.DoorRelay.target(this.env, url.searchParams.get("host") ?? "", url.searchParams.get("port") ?? "");
     if (target.error) {
-      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, message: target.message }));
+      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, error: target.error }));
       return Response.json(target, { status: 403 });
     }
     return relay(this.ctx, target, { door: this.ctx.props.door }, async () => {});
@@ -104,6 +104,26 @@ export class SearchIndex extends DurableObject {
     ctx.blockConcurrencyWhile(async () => {
       const wasm = await (searchIndexWasm ??= import("./build/search-index/index.js"));
       this.rs = new wasm.SearchIndexCell(ctx, env);
+    });
+  }
+  fetch(request) { return this.rs.fetch(request); }
+  alarm(info) { return this.rs.alarm(info); }
+}
+
+// An agent's runtime on the platform (finite_agent.rs): its agent fragment
+// calls it. Its Rust is a Wasm module of its own (cell/src/lib.rs, "One
+// Worker, several Wasm modules"), imported at the isolate's first one,
+// which holds every event until it is in place. Its requests go through
+// the cell's egress in this isolate (`PlatformEgress`), as its agent.
+let finiteAgentWasm;
+export class FiniteAgent extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    const egress = (request, route) => rs.PlatformEgress.handle(request, env, { waitUntil: (p) => ctx.waitUntil(p) }, route);
+    Object.defineProperty(ctx, "platform", { value: { egress } });
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (finiteAgentWasm ??= import("./build/finite-agent/index.js"));
+      this.rs = new wasm.FiniteAgentCell(ctx, env);
     });
   }
   fetch(request) { return this.rs.fetch(request); }
@@ -259,8 +279,17 @@ export class Job extends WorkflowEntrypoint {
           // its try outlasts a making (Workflows advise 30 minutes at most), so
           // it is not tried again meanwhile
           const tries = kind === "ai.video" ? { ...retrying, timeout: "15 minutes" } : retrying;
-          const done = await step.do(`${kind} ${i}`, tries, (ctx) => post("effect", { index: i, kind, args, try: ctx?.attempt }));
-          if (done.stop) return done;
+          let waitRun = null;
+          for (let waited = 0; ; waited++) {
+            const label = waited === 0 ? `${kind} ${i}` : `${kind} ${i} wait ${waited}`;
+            const payload = { index: i, kind, args, try: undefined, waited };
+            if (waitRun != null) payload.wait_run = waitRun;
+            const done = await step.do(label, tries, (ctx) => post("effect", { ...payload, try: ctx?.attempt }));
+            if (done.stop) return done;
+            if (!done.wait_ms) break;
+            if (done.wait_run != null) waitRun = done.wait_run;
+            await step.sleep(`${kind} ${i} sleep ${waited}`, done.wait_ms);
+          }
         } catch (e) {
           failed = { index: i, kind, error: String((e && e.message) || e) };
         }
@@ -342,6 +371,10 @@ class ContainerHost {
   #env;
   #report;
   #generation = 0;
+  // Until when its owner lets Finite diagnose it (FIN-1108, ms; 0: not):
+  // each egress intercept's props carry it (`#egress`), set by a start and
+  // by every arm, the owner's switch's included
+  #diagnose = 0;
   #backups;
   // A message from a tab's page is its person's use (an open tab holds
   // the computer only by its use, IDLE_MS after the last: fragment_core's
@@ -474,8 +507,9 @@ class ContainerHost {
   // overtaken meanwhile (a start after it, or a destroy begun: a sleep's
   // or a wipe's) starts nothing, answering false, and one overtaken by the
   // time its idle stop is set answers false too (that destroy ends it).
-  async start(generation, image, snapshot, env, instance, computer, swapHosts, codestorage, idleMs, disk) {
+  async start(generation, image, snapshot, env, instance, computer, swapHosts, codestorage, idleMs, disk, diagnose) {
     this.#generation = generation;
+    this.#diagnose = diagnose || 0;
     const destroys = this.#destroys;
     // `FRAGMENT_COMPUTER_INTERNET=off` (the e2e's fleet): a run must not
     // depend on public DNS, which local workerd's sidecar asks first for
@@ -518,14 +552,16 @@ class ContainerHost {
   }
 
   #egress(computer) {
-    return (route, disk) => this.#ctx.exports.ComputerEgress({ props: disk ? { computer, route, disk } : { computer, route } });
+    const diagnose = this.#diagnose;
+    return (route, disk) => this.#ctx.exports.ComputerEgress({ props: disk ? { computer, route, disk, diagnose } : { computer, route, diagnose } });
   }
 
   // Its running start `generation`'s intercepts again (a new isolate's),
   // and the runtime's idle stop, the safety net under the Computer DO's
   // own sleep.
-  async arm(generation, computer, idleMs, swapHosts, codestorage, disk) {
+  async arm(generation, computer, idleMs, swapHosts, codestorage, disk, diagnose) {
     if (generation !== this.#generation) return false;
+    this.#diagnose = diagnose || 0;
     await this.#intercept(computer, swapHosts, codestorage, disk);
     await settled(() => this.#c.setInactivityTimeout(idleMs));
     return generation === this.#generation;
@@ -632,7 +668,7 @@ class ContainerHost {
     try {
       return await restoreChecked({
         restore,
-        again: (tried, why) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir, why, key: this.#key(record) })),
+        again: (tried) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir, key: this.#key(record) })),
       });
     } catch (e) {
       if (SandboxBackupError.is(e) && e.code === "BACKUP_NOT_FOUND") {
@@ -878,7 +914,7 @@ class ContainerHost {
 
   #tellUsed() {
     this.#usedAt = Date.now();
-    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", error: String((e && e.message) || e) })));
+    this.#report("computer/tab", { open: true, used: true }).catch(() => console.error(JSON.stringify({ tab: "used", failed: true })));
   }
 }
 
@@ -930,7 +966,7 @@ export class ComputerEgress extends WorkerEntrypoint {
     // (Rust strips the relay's headers from every other answer besides)
     const asked = route === "api" && request.method === "GET" && new URL(request.url).pathname === "/api/computer/relay" && (request.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
     // a disk start's API names its life (`disk.epoch`): its guest's reads say whose
-    const answer = await rs.ComputerEgress.handle(request, this.env, this.ctx, computer, route, this.ctx.props.disk?.epoch ?? null);
+    const answer = await rs.ComputerEgress.handle(request, this.env, this.ctx, computer, route, this.ctx.props.disk?.epoch ?? null, this.ctx.props.diagnose || null);
     const lease = asked ? answer.headers.get("x-fragment-relay") : null;
     if (!lease) return answer;
     const h = answer.headers;

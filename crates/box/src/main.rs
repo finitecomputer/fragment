@@ -5,13 +5,10 @@
 //!   fragment-box run --config <file>
 //!                    the box's stack in the foreground, for the unit that
 //!                    runs it (stack.rs); it exits non-zero when its node
-//!                    stops unasked, so the unit restarts it
-//!   fragment-box stop --config <file>
-//!                    the unit's ExecStop, before its stop signal reaches
-//!                    celld: the cell saves and stops every running
-//!                    computer (its owner's restart), each starting again
-//!                    when the box does; a line each, non-zero when one
-//!                    was not saved
+//!                    stops unasked, so the unit restarts it. A stop
+//!                    (the unit's SIGINT) leaves the agents' computers
+//!                    running, each taken back by its own agent at the
+//!                    next start (stack.rs `KEEP_VAR`)
 //!   fragment-box check --config <file>
 //!                    reads the config, every file it names and this
 //!                    release's files, asks the engine, and says what would
@@ -37,7 +34,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
-const USAGE: &str = "usage: fragment-box run --config <file> | stop --config <file> | check --config <file> | activate [--trusted-images <file>] | rollback [--trusted-images <file>] | version";
+const USAGE: &str = "usage: fragment-box run --config <file> | check --config <file> | activate [--trusted-images <file>] | rollback [--trusted-images <file>] | version";
 
 fn config_arg(args: &[String]) -> Result<PathBuf> {
     match args {
@@ -71,16 +68,6 @@ fn cli(args: &[String]) -> Result<()> {
             let config = config::Config::read(&config_arg(rest)?)?;
             let release = release::Release::this()?;
             stack::run(&config, &release)
-        }
-        "stop" => {
-            let config = config::Config::read(&config_arg(rest)?)?;
-            let stopped = stack::stop(&config)?;
-            for line in &stopped.lines {
-                println!("fragment-box stop: {line}");
-            }
-            // the unit's stop goes on either way; its log says which was not saved
-            anyhow::ensure!(stopped.all_saved, "a running computer was not saved: its line above says why");
-            Ok(())
         }
         "check" => {
             let config = config::Config::read(&config_arg(rest)?)?;

@@ -17,11 +17,15 @@
 //! that runs out of retries lands on the dead-letter queue and in the
 //! fragment's event log.
 //!
-//! A computer's wake subscription (`computer:<id>`) is a wake, not a
-//! request: the drain asks the computer itself (its guest reads the record:
-//! runs_on.rs), never through the queue, and its row goes once the computer
-//! answers. The outbox is its retry: a wake that fails for now waits as a
-//! row the queue did not take waits.
+//! An agent's wake subscription (`agent:<its fragment>`) is a wake, not a
+//! request: the drain tells the agent's own fragment (`AgentWake`), which
+//! wakes the computer it runs on (its guest reads the record: runs_on.rs),
+//! never through the queue, and its row goes once the agent answers. The
+//! outbox is its retry: a wake that fails for now waits as a row the queue
+//! did not take waits. One made before wakes went to agents
+//! (`computer:<id>`) wakes its computer itself, until 2027-01-31
+//! (docs/technical-debt-ledger.md, "Wake subscriptions that name a
+//! computer").
 
 use std::time::Duration;
 
@@ -35,7 +39,7 @@ use worker::*;
 use crate::config::Config;
 use crate::cs::FetchFailed;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{Deliverable, Outcome, Report};
+use crate::fragment::calls::{AgentWake, Deliverable, Outcome, Report};
 use crate::fragment::{FragmentCell, MetaKey};
 use crate::js;
 
@@ -77,16 +81,40 @@ struct PendingPush {
     upto: i64,
 }
 
-/// What a computer's wake subscription names in place of a URL (runs_on.rs).
-const WAKE_PREFIX: &str = "computer:";
+/// Which chat has news, for whom: a wake's notice its computer's guest
+/// is sent on its notices socket (computer/calls.rs `WakeUp`), naming
+/// record `seq` of `channel` in `fragment` for the agent `agent`.
+pub(crate) fn posted(agent: &str, fragment: &str, channel: &str, seq: i64) -> String {
+    json!({ "type": "posted", "agent": fragment_core::npub::display(agent), "fragment": fragment, "channel": channel, "seq": seq }).to_string()
+}
 
-/// The wake of `computer` that outbox row `id` holds, for record `seq` of
-/// `channel`, posted at `at` (ms), by subscription `sub`.
+/// Whom a wake subscription wakes, by its URL (runs_on.rs `wake_url`).
+enum Waking {
+    /// An agent, by its fragment, which wakes the computer it runs on.
+    Agent(String),
+    /// A computer, by its id: a subscription made before wakes went to
+    /// agents, until 2027-01-31 (docs/technical-debt-ledger.md, "Wake
+    /// subscriptions that name a computer").
+    Computer(String),
+}
+
+impl Waking {
+    /// Whom `url` wakes; none for a receiver's URL.
+    fn of(url: &str) -> Option<Waking> {
+        match url.strip_prefix(crate::runs_on::WAKE_PREFIX) {
+            Some(agent) => Some(Waking::Agent(agent.to_string())),
+            None => url.starts_with(crate::runs_on::COMPUTER_WAKE_PREFIX).then(|| Waking::Computer(url.to_string())),
+        }
+    }
+}
+
+/// The wake that outbox row `id` holds, for record `seq` of `channel`,
+/// posted at `at` (ms), by subscription `sub`.
 struct Wake {
     id: i64,
     attempts: i64,
     sub: i64,
-    computer: String,
+    to: Waking,
     channel: String,
     seq: i64,
     at: Option<i64>,
@@ -97,6 +125,8 @@ enum Woken {
     Up,
     /// Not sent: its subscriber may not read the channel now.
     Withheld,
+    /// Nothing to wake: its agent runs on no computer.
+    Nowhere,
     /// For good: it won't wake, its owner cannot pay, or it is gone.
     Refused(String),
     /// For now: the outbox tries it again.
@@ -108,7 +138,8 @@ enum Woken {
 pub(crate) struct Drained {
     /// Deliveries the queue took.
     pub queued: usize,
-    /// Computers that answered their wake.
+    /// Agents (and computers, by a subscription from before) that
+    /// answered their wake.
     pub woken: usize,
 }
 
@@ -185,8 +216,8 @@ impl FragmentCell {
     }
 
     /// Sends the outbox's due rows: each delivery built whole and queued,
-    /// its row gone once the queue has it, and each computer's wake asked
-    /// of it, its row gone once the computer answers. A row the queue did
+    /// its row gone once the queue has it, and each agent's wake asked of
+    /// its fragment, its row gone once it answers. A row the queue did
     /// not take, or a wake that failed for now, waits, doubling, and is
     /// tried again from the alarm; after `OUTBOX_ATTEMPTS_MAX` tries it is
     /// dropped, with a `delivery.failed` event (never silently). Answers
@@ -208,26 +239,28 @@ impl FragmentCell {
         let (Ok(fragment), Ok(incarnation)) = (self.must(MetaKey::Name), self.must(MetaKey::CreatedAt)) else { return drained };
         let mut failed = false;
         // records go a queue batch at a time; each push goes on its own;
-        // each wake goes to its computer
+        // each wake goes to its agent
         let mut singles: Vec<(i64, i64, Delivery)> = vec![];
         let mut wakes: Vec<Wake> = vec![];
         for row in &rows {
             let (id, attempts) = (row["id"].as_i64().expect("delivery_outbox.id"), row["attempts"].as_i64().expect("delivery_outbox.attempts"));
             match decode(row) {
                 Pending::Record { sub, channel, seq } => match self.record_delivery(sub, &channel, seq, &fragment, &incarnation).await {
-                    Ok(Some(d)) if d.url.starts_with(WAKE_PREFIX) => {
-                        let at = self.record_at(&channel, seq);
-                        wakes.push(Wake { id, attempts, sub, computer: d.url, channel, seq, at })
-                    }
-                    Ok(Some(d)) => singles.push((id, attempts, d)),
+                    Ok(Some(d)) => match Waking::of(&d.url) {
+                        Some(to) => {
+                            let at = self.record_at(&channel, seq);
+                            wakes.push(Wake { id, attempts, sub, to, channel, seq, at })
+                        }
+                        None => singles.push((id, attempts, d)),
+                    },
                     Ok(None) => self.outbox_done(id),
                     Err(e) => self.outbox_failed(&mut failed, id, attempts, &e.message),
                 },
                 Pending::Push(push) => self.drain_push(&mut failed, id, attempts, push, &fragment, &incarnation).await,
             }
         }
-        // the wakes go out beside the queue's sends, each on its own: a
-        // computer that takes its time starting holds up nothing else
+        // the wakes go out beside the queue's sends, each on its own: an
+        // agent whose computer takes its time starting holds up nothing else
         let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &fragment, &incarnation)));
         let sent = async {
             let mut chunks = singles.chunks(QUEUE_BATCH);
@@ -256,10 +289,10 @@ impl FragmentCell {
                     self.outbox_done(w.id);
                     drained.woken += 1;
                 }
-                Woken::Withheld => self.outbox_done(w.id),
+                Woken::Withheld | Woken::Nowhere => self.outbox_done(w.id),
                 Woken::Refused(why) => {
                     self.outbox_done(w.id);
-                    self.event("delivery.failed", &format!("a computer's wake: {why}"), json!({ "kind": DeliveryKind::Record.as_str(), "status": 0 }));
+                    self.event("delivery.failed", &format!("an agent's wake: {why}"), json!({ "kind": DeliveryKind::Record.as_str(), "status": 0 }));
                 }
                 Woken::Later(why) => self.outbox_failed(&mut failed, w.id, w.attempts, &why),
             }
@@ -270,33 +303,67 @@ impl FragmentCell {
         drained
     }
 
-    /// Wakes the computer a wake subscription names, for record `seq` of
-    /// `channel` (its guest reads the record itself), with when the record
-    /// was posted (whether its guest has taken it up yet: docs/computers.md,
-    /// Lifecycle), and says how it went in one line.
+    /// Tells the agent a wake subscription names of record `seq` of
+    /// `channel` (its fragment wakes the computer it runs on, whose guest
+    /// reads the record itself), with when the record was posted (whether
+    /// its guest has taken it up yet: docs/computers.md, Lifecycle), and
+    /// says how it went in one line.
     async fn wake(&self, w: &Wake, fragment: &str, incarnation: &str) -> Woken {
         let laps = js::Laps::start();
         // asked again as it goes: the drain's other rows awaited since it
         // was decided, and a wake starts a computer its owner pays for
         // (FIN-656); a check that fails is tried again
-        let woken = match self.sub_may_read(w.sub, incarnation).await {
-            Ok(true) => match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at }).await {
-                Ok(_) => Woken::Up,
-                // one that won't wake, or whose owner cannot pay, is not worth retrying
-                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
-                Err(e) => Woken::Later(e.message),
+        let (woken, error) = match self.sub_may_read(w.sub, incarnation).await {
+            Ok(true) => match self.wake_up(w, fragment, incarnation).await {
+                Ok(true) => (Woken::Up, None),
+                Ok(false) => (Woken::Nowhere, None),
+                // one that won't wake, whose owner cannot pay, or that is
+                // gone, is not worth retrying
+                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => (Woken::Refused(e.message), Some(e.code)),
+                Err(e) => (Woken::Later(e.message), Some(e.code)),
             },
-            Ok(false) => Woken::Withheld,
-            Err(e) => Woken::Later(e.message),
+            Ok(false) => (Woken::Withheld, None),
+            Err(e) => (Woken::Later(e.message), Some(e.code)),
         };
-        let (outcome, why) = match &woken {
-            Woken::Up => ("up", None),
-            Woken::Withheld => ("withheld", None),
-            Woken::Refused(why) => ("refused", Some(why)),
-            Woken::Later(why) => ("later", Some(why)),
+        let outcome = match &woken {
+            Woken::Up => "up",
+            Woken::Withheld => "withheld",
+            Woken::Nowhere => "nowhere",
+            Woken::Refused(_) => "refused",
+            Woken::Later(_) => "later",
         };
-        laps.log("delivery.wake", json!({ "computer": w.computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "why": why }));
+        let (agent, computer) = match &w.to {
+            Waking::Agent(agent) => (Some(agent), None),
+            Waking::Computer(computer) => (None, Some(computer)),
+        };
+        // its outcome and its error's code, never its words: those its
+        // outbox row keeps (FIN-1108)
+        laps.log("delivery.wake", json!({ "agent": agent, "computer": computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "error": error }));
         woken
+    }
+
+    /// Wakes whom `w` names, in the turn that found its subscriber may read
+    /// its record: its agent's fragment (this one, an agent's own, at
+    /// once), or a computer by a subscription from before. Whether anything
+    /// was woken.
+    async fn wake_up(&self, w: &Wake, fragment: &str, incarnation: &str) -> CellResult<bool> {
+        // its subscriber, in the turn `sub_may_read` decided in (its guest
+        // reads the record as that agent)
+        let Some((identity, _)) = self.sub_of(w.sub, incarnation)? else { return Ok(false) };
+        match &w.to {
+            Waking::Agent(agent) => {
+                let asked = AgentWake { identity, fragment: fragment.to_string(), channel: w.channel.clone(), seq: w.seq, at: w.at };
+                match agent == fragment {
+                    true => self.agent_wake(asked).await,
+                    false => crate::fragment::call(&self.env, agent, &asked).await,
+                }
+            }
+            Waking::Computer(computer) => {
+                let notice = Some(posted(&identity, fragment, &w.channel, w.seq));
+                let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at, notice };
+                crate::computer::tell(&self.env, computer, &asked).await.map(|()| true)
+            }
+        }
     }
 
     /// One push row: its subscriptions a batch at a time, the cursor
@@ -447,11 +514,11 @@ async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
     let id = raw.id();
     let message = match Message::<Delivery>::try_from(raw) {
         Ok(m) => m,
-        Err(e) => {
+        Err(_) => {
             // one no cell of this release sends (an older one's, say): no
             // receiver can take it; neither retried nor marked, it is acked
             // with its batch, and the rest of the batch goes on
-            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id, "message": e.to_string() }));
+            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id }));
             return;
         }
     };
@@ -488,7 +555,7 @@ async fn asked(env: &Env, d: &Delivery) -> Option<Asked> {
         Ok(true) => Asked::Yes,
         Ok(false) => Asked::No,
         Err(e) => {
-            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "message": e.message }));
+            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "error": e.code }));
             Asked::Unanswered
         }
     })

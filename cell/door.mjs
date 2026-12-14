@@ -193,6 +193,8 @@ export class SimplexDoor extends DurableObject {
     return this.#door().marks;
   }
 
+  // One line of a door's, naming it (its health: FIN-1108), never an
+  // error's or its runner's words, nor a message's id (what its agent did)
   #log(event, fields = {}) {
     console.log(JSON.stringify({ event, door: this.#door()?.door, ...fields }));
   }
@@ -273,7 +275,7 @@ export class SimplexDoor extends DurableObject {
     try {
       await this.#ensure("alarm");
     } catch (e) {
-      this.#log("door.start_failed", { why: String((e && e.message) || e).slice(0, 300) });
+      this.#log("door.start_failed");
     }
     await this.#drain();
     await this.#staleFiles();
@@ -567,7 +569,7 @@ export class SimplexDoor extends DurableObject {
     this.#log("door.resumed", { ran });
     if (!ran) return;
     await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
-    await this.#ensure("resumed").catch((e) => this.#log("door.start_failed", { why: String((e && e.message) || e).slice(0, 300) }));
+    await this.#ensure("resumed").catch(() => this.#log("door.start_failed"));
   }
 
   // What it is: its row, its saves, its deliveries (and how many its
@@ -883,10 +885,10 @@ export class SimplexDoor extends DurableObject {
       try {
         r = await this.ctx.exports.default.fetch(to, { method: "POST", headers: { "content-type": "application/json", [INBOX_SIGNATURE_HEADER]: await inboxSignature(inbox.secret, body) }, body });
       } catch (e) {
-        return this.#log("door.inbox_failed", { id: next.id, why: String((e && e.message) || e).slice(0, 300) });
+        return this.#log("door.inbox_failed");
       }
       const said = (await r.text()).slice(0, 300);
-      if (!r.ok) return this.#log("door.inbox_refused", { id: next.id, status: r.status, why: said });
+      if (!r.ok) return this.#log("door.inbox_refused", { status: r.status });
       this.ctx.storage.sql.exec("UPDATE deliveries SET sent = 1 WHERE id = ?", next.id);
       // its file, a day from now: its connector keeps it next
       const file = JSON.parse(next.body).file;
@@ -935,9 +937,9 @@ export class SimplexDoor extends DurableObject {
     const exited = (why) => {
       if (this.#watching !== generation) return;
       this.#watching = 0;
-      this.#log("door.exited", { generation, why });
+      this.#log("door.exited", { generation, failed: why !== null });
       // started again, unless it was stopped (a lever, or no save left)
-      this.#ensure("exited").catch((e) => this.#log("door.start_failed", { why: String((e && e.message) || e).slice(0, 300) }));
+      this.#ensure("exited").catch(() => this.#log("door.start_failed"));
     };
     this.ctx.container.monitor().then(() => exited(null), (e) => exited(String((e && e.message) || e).slice(0, 300)));
   }
@@ -1095,7 +1097,7 @@ export class SimplexDoor extends DurableObject {
       // runner saves again): every save a restore or a way back gives is
       // the bytes its runner made
       const put = await store(this.env.BLOBS, key, this.#flip("save", request.body), length, sha, "damaged").catch((e) => {
-        this.#log("door.save_refused", { save: `${generation}-${seq}`, bytes: length, why: e.message.slice(0, 300) });
+        this.#log("door.save_refused", { save: `${generation}-${seq}`, bytes: length });
         throw e;
       });
       // the door ended during its upload: its file, which that end's
@@ -1166,7 +1168,7 @@ export class SimplexDoor extends DurableObject {
     const s = parseSaveId(body.save);
     if (!s) throw Object.assign(new Error("an unreadable save is named {save: <generation>-<seq>, why}"), { status: 400 });
     this.ctx.storage.sql.exec("UPDATE saves SET unreadable = 1 WHERE generation = ? AND seq = ?", s.generation, s.seq);
-    this.#log("door.save_unreadable", { save: body.save, why: String(body.why ?? "").slice(0, 300) });
+    this.#log("door.save_unreadable", { save: body.save });
     return json({});
   }
 
