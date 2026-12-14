@@ -97,7 +97,13 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+// Grouping chats and reading their status both look up each row by name.
+// Index one list at a time. The ordered rows and the index share the same
+// objects, including local changes such as clearing an unread count.
+function fragmentList(rows) {
+  return { rows, byName: new Map(rows.map((f) => [f.name, f])) };
+}
+const state = { me: null, guest: false, list: fragmentList([]), get fragments() { return this.list.rows; }, limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -140,7 +146,7 @@ async function api(method, path, body, type, signal) {
   }
 }
 
-const byName = (name) => state.fragments.find((f) => f.name === name);
+const byName = (name) => state.list.byName.get(name);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
 const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
 const own = (f) => f.role === "owner";
@@ -2962,7 +2968,7 @@ const unhosted = () => {
 const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
 async function readPlatformAgents() {
   if (!state.me?.platformAgents) return;
-  const listed = (name) => state.fragments.some((f) => f.name === name);
+  const listed = (name) => state.list.byName.has(name);
   for (const [id, a] of platform.agents) {
     if (!listed(a.fragment)) platform.agents.delete(id);
   }
@@ -3020,7 +3026,7 @@ async function load(changed = false) {
   }
   const list = listRead.value, computers = computerRead.value;
   const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
-  if (list) state.fragments = list.fragments ?? [];
+  if (list) state.list = fragmentList(list.fragments ?? []);
   if (list) relend();
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
