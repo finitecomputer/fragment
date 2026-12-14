@@ -310,7 +310,7 @@ const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/fra
     // someone asks the person for access to their app: in the embedder's
     // frame its notice has no Share (each grants access), but a link to
     // the home's own tab, where it is answered; Dismiss stays
-    let (kit, _) = api.e2e_session("kit@embed.e2e.test")?;
+    let (kit, _) = api.e2e_session("kit.embed@e2e.test")?;
     let ask_at = format!("/auth/fragment/ask?name={made}&return=/");
     let asking = super::signin::with_session(api, "GET", &ask_at, &kit)?;
     std::thread::sleep(Duration::from_millis(fragment_core::form::DELAY_MS as u64 + 100));
