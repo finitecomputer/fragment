@@ -1,18 +1,26 @@
 //! Passkeys at the identity door (crates/identity-door/src/passkeys.rs),
 //! the `passkeys` section, after `door`: a private home's door (TEE
 //! milestone 1) signs its people in by their passkeys alone. Its accounts
-//! are its own, each made from an invite that only the deployment's
-//! inviter asks for (NIP-98). The node is started again as a box bound to
-//! that door, as in `door`, and plain after.
+//! are its own, each made from an invite: the home's owner's (its first
+//! account's), or, before it has one, an invite the deployment's inviter
+//! asks for (NIP-98). The node is started again as a box bound to that
+//! door, as in `door`, and plain after.
 //!
 //! Goal: only the inviter's signed ask makes an invite, once; the invite
 //! has the person save their backup words, then makes their passkey on
-//! their device and sends them on to the platform; the person signs in to
-//! the platform with that passkey alone; their passkey adds another on
-//! their next device; with every device lost, their backup words make a
-//! new passkey from the sign-in's "Lost your passkey?", which replaces the
+//! their device and sends them on to the platform; the first account made
+//! is the home's owner, and withdraws every other open invite; the person
+//! signs in to the platform with that passkey alone; from then on the
+//! inviter's asks start no one else, and the owner invites from the door's
+//! passkey page with their passkey; their passkey adds another on their
+//! next device; with every device lost, their backup words make a new
+//! passkey from the sign-in's "Lost your passkey?", which replaces the
 //! others; new words, approved by a passkey, end the old ones; a door
-//! restarted keeps its accounts.
+//! restarted keeps its accounts; the owner's invitee joins on their own
+//! device, and the owner sees the home's people and removes them, after
+//! which they sign in no more; invited again, their own account comes
+//! back (no link, so no one else becomes them), and they sign in with the
+//! passkey still on their device as the same person to the platform.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
@@ -115,6 +123,30 @@ fn account_in(state: &Path, email: &str) -> Value {
     file["accounts"].as_array().and_then(|a| a.iter().find(|a| a["email"] == email).cloned()).unwrap_or(Value::Null)
 }
 
+/// The emails of the door's accounts, in the order made: a state file that
+/// can't be read, or holds no list of accounts, is an error.
+fn accounts_in(state: &Path) -> Result<Vec<String>> {
+    let file: Value = serde_json::from_slice(&std::fs::read(state.join("accounts.json"))?)?;
+    let accounts = file["accounts"].as_array().ok_or_else(|| anyhow::anyhow!("the door's state holds no list of accounts"))?;
+    Ok(accounts.iter().map(|a| a["email"].as_str().unwrap_or("").to_string()).collect())
+}
+
+/// Whether the door's state holds an open invite for `email`, in the
+/// accounts' file or in the owner's invites' own (`invites-owned.json`,
+/// none until the owner's first): a state file that can't be read, or
+/// holds no list of invites, is an error, never "none".
+fn invited_in(state: &Path, email: &str) -> Result<bool> {
+    let file: Value = serde_json::from_slice(&std::fs::read(state.join("accounts.json"))?)?;
+    let invites = file["invites"].as_array().ok_or_else(|| anyhow::anyhow!("the door's state holds no list of invites"))?;
+    let owned: Value = match std::fs::read(state.join("invites-owned.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!([]),
+        Err(e) => return Err(e.into()),
+    };
+    let owned = owned.as_array().ok_or_else(|| anyhow::anyhow!("the owner's invites' file holds no list of invites"))?;
+    Ok(invites.iter().chain(owned).any(|i| i["email"] == email))
+}
+
 /// The person recovers `email`'s account at the door's recovery page with
 /// `words`, on the browser's device: what the page said, and whether as a
 /// refusal.
@@ -207,6 +239,23 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let page = b.open("about:blank")?;
     let phone = b.authenticator(&page)?;
 
+    // a browser whose WebCrypto has no Ed25519 (Chrome before 137) is told
+    // so before any words are shown: none are written down for nothing
+    let (asked, _, _) = ask(port, inviter, "old@home.e2e.test", "old")?;
+    let old = asked.body["invite"].as_str().unwrap_or("").to_string();
+    let no_ed25519 = "(() => { const imp = crypto.subtle.importKey.bind(crypto.subtle); crypto.subtle.importKey = (f, k, a, ...r) => (a?.name ?? a) === 'Ed25519' ? Promise.reject(new DOMException('Unrecognized name', 'NotSupportedError')) : imp(f, k, a, ...r); })()";
+    let older = b.open_with_script(&old, no_ed25519)?;
+    anyhow::ensure!(ready(&mut b, &older), "the old browser's invite page is ready");
+    b.until(&older, "document.getElementById('said').textContent !== ''", WAIT);
+    let (told, told_bad) = said(&mut b, &older);
+    let shown_old = b.eval(&older, &format!("[{}, {}]", shows("words"), shows("enroll")))?;
+    b.close(older)?;
+    s.ok(
+        "a browser without WebCrypto's Ed25519 is told to update before any backup words or passkey button are shown",
+        told_bad && told.contains("update it") && shown_old == json!([false, false]),
+        json!({ "said": told, "words and button shown": shown_old }),
+    );
+
     // the invite shows the backup words first; a person who types them
     // back wrong goes no further
     b.navigate(&page, &invite)?;
@@ -242,23 +291,12 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     );
     b.navigate(&page, &invite)?;
     let used = b.eval(&page, "document.title")?;
-    s.ok("the invite is used: its page is gone", used == "No such invite", &used);
-
-    // a browser whose WebCrypto has no Ed25519 (Chrome before 137) is told
-    // so before any words are shown: none are written down for nothing
-    let (asked, _, _) = ask(port, inviter, "old@home.e2e.test", "old")?;
-    let old = asked.body["invite"].as_str().unwrap_or("").to_string();
-    let no_ed25519 = "(() => { const imp = crypto.subtle.importKey.bind(crypto.subtle); crypto.subtle.importKey = (f, k, a, ...r) => (a?.name ?? a) === 'Ed25519' ? Promise.reject(new DOMException('Unrecognized name', 'NotSupportedError')) : imp(f, k, a, ...r); })()";
-    let older = b.open_with_script(&old, no_ed25519)?;
-    anyhow::ensure!(ready(&mut b, &older), "the old browser's invite page is ready");
-    b.until(&older, "document.getElementById('said').textContent !== ''", WAIT);
-    let (told, told_bad) = said(&mut b, &older);
-    let shown_old = b.eval(&older, &format!("[{}, {}]", shows("words"), shows("enroll")))?;
-    b.close(older)?;
+    b.navigate(&page, &old)?;
+    let withdrawn = b.eval(&page, "document.title")?;
     s.ok(
-        "a browser without WebCrypto's Ed25519 is told to update before any backup words or passkey button are shown",
-        told_bad && told.contains("update it") && shown_old == json!([false, false]),
-        json!({ "said": told, "words and button shown": shown_old }),
+        "the invite is used: its page is gone; and the first account made is the home's owner, so the other invite asked before it is withdrawn",
+        used == "No such invite" && withdrawn == "No such invite",
+        json!({ "the used invite": used, "the other": withdrawn }),
     );
 
     // the passkey alone signs the person in to the platform
@@ -275,9 +313,35 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     );
     let (has, _, _) = ask(port, inviter, ada, "second")?;
     s.ok(
-        "the inviter's ask for an email that has an account makes no invite: it points to the sign-in",
+        "the inviter's ask for the owner's email makes no invite: it points to the sign-in",
         has.status == 200 && has.body["invite"].is_null() && has.body["signIn"].as_str().is_some_and(|u| u.starts_with(&door_url)),
         &has,
+    );
+    let bo = "bo@home.e2e.test";
+    let (other, _, _) = ask(port, inviter, bo, "after")?;
+    s.ok(
+        "once the home has its owner, the inviter's ask for anyone else is refused (400): it makes no invite",
+        other.status == 400 && other.body["invite"].is_null() && !invited_in(state, bo)?,
+        &other,
+    );
+
+    // the owner invites from the door's passkey page, approved by their
+    // passkey: the link shown opens the invite for that email
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    let link_before = b.eval(&page, &shows("link"))?;
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('invite'); f.email.value = {}; f.invitee.value = {}; f.requestSubmit(); }})()", json!(ada), json!(bo)))?;
+    b.until(&page, "document.getElementById('said').textContent !== ''", WAIT);
+    let (made, made_refused) = said(&mut b, &page);
+    let link_shown = b.eval(&page, &shows("link"))?;
+    let link = b.eval(&page, "document.getElementById('link').value")?.as_str().unwrap_or("").to_string();
+    b.navigate(&page, &link)?;
+    anyhow::ensure!(ready(&mut b, &page), "the owner's invite's page is ready");
+    let for_whom = b.eval(&page, "document.querySelector('main p')?.textContent")?;
+    s.ok(
+        "the home's owner invites someone from the door's passkey page, approved by their passkey: the link it shows opens that email's invite",
+        !made_refused && link_before == Value::Bool(false) && link_shown == Value::Bool(true) && link.starts_with(&format!("{door_url}/invite/")) && for_whom == json!(format!("For {bo}.")) && invited_in(state, bo)?,
+        json!({ "said": made, "the link shown": link_shown, "its page": for_whom }),
     );
 
     // another passkey, approved by the person's own, on their next device;
@@ -349,6 +413,106 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         None => Value::Null,
     };
     s.ok("a door restarted keeps its accounts: the person signs in again with their passkey", me["id"] == id.as_str(), &me);
+
+    // the owner's invitee joins on their own device (a tab of its own, its
+    // own authenticator), and signs in to the platform
+    let their = b.open(&link)?;
+    let their_device = b.authenticator(&their)?;
+    anyhow::ensure!(ready(&mut b, &their), "the invitee's invite page is ready");
+    let their_words = shown_words(&mut b, &their);
+    type_back(&mut b, &their, &their_words)?;
+    b.until(&their, &shows("enroll"), WAIT);
+    b.eval(&their, "document.querySelector('#enroll button').click()")?;
+    let made = b.until(&their, &shows("made"), WAIT);
+    let them = match sign_in(&mut b, &their, api, &door_url, bo)? {
+        Some(session) => super::signin::who(api, &session)?,
+        None => Value::Null,
+    };
+    let their_id = them["id"].as_str().unwrap_or("").to_string();
+    s.ok(
+        "the owner's invitee saves their backup words and makes their passkey on their own device, and signs in to the platform with it",
+        made && them["email"] == bo && !their_id.is_empty() && b.passkeys_on(&their, &their_device)? == 1 && accounts_in(state)? == [ada, bo],
+        json!({ "made": made, "me": them }),
+    );
+
+    // the owner sees the home's people, themselves first with no way to
+    // remove themselves, and removes the invitee, approved by their passkey
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    let list_before = b.eval(&page, &shows("listed"))?;
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('people'); f.email.value = {}; f.requestSubmit(); }})()", json!(ada)))?;
+    b.until(&page, &format!("{} || document.getElementById('said').className === 'bad'", shows("listed")), WAIT);
+    let listed = b.eval(&page, "Array.from(document.querySelectorAll('#listed li'), (li) => [li.dataset.email, li.querySelector('button') !== null])")?;
+    // the owner's page with the home's people, wide and narrow, light and
+    // dark, for review
+    let shots = s.dir("passkeys");
+    for scheme in ["light", "dark"] {
+        b.color_scheme(&page, scheme)?;
+        for (width, height, mobile) in [(1280, 1500, false), (390, 1900, true)] {
+            b.viewport(&page, width, height, mobile)?;
+            let _ = b.screenshot(&page, &shots.join(format!("people-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
+    b.eval(&page, &format!("document.querySelector({}).click()", json!(format!("#listed li[data-email=\"{bo}\"] button"))))?;
+    b.until(&page, "document.getElementById('said').textContent.includes('removed') || document.getElementById('said').className === 'bad'", WAIT);
+    let (removed, remove_refused) = said(&mut b, &page);
+    let after = b.eval(&page, "Array.from(document.querySelectorAll('#listed li'), (li) => li.dataset.email)")?;
+    for (width, height, mobile, scheme) in [(1280, 1500, false, "light"), (390, 1900, true, "dark")] {
+        b.color_scheme(&page, scheme)?;
+        b.viewport(&page, width, height, mobile)?;
+        let _ = b.screenshot(&page, &shots.join(format!("removed-{width}-{scheme}.png")));
+    }
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
+    let gone = accounts_in(state)? == [ada];
+    s.ok(
+        "the owner sees the home's people (themselves first, with no Remove of their own) and removes one with their passkey: that account and its passkeys go from the door, and the list shows the rest",
+        list_before == Value::Bool(false) && listed == json!([[ada, false], [bo, true]]) && !remove_refused && removed.contains("is removed") && after == json!([ada]) && gone,
+        json!({ "listed": listed, "said": removed, "after": after, "account gone": gone }),
+    );
+
+    // removed, they sign in no more: the door refuses their passkey's
+    // sign-in, the passkey still on their device
+    b.clear_cookies()?;
+    b.navigate(&their, &format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(bo)))?;
+    let at_door = b.until(&their, &format!("location.origin === '{door_url}' && document.querySelector('main')?.dataset.ready === '1'"), WAIT);
+    b.eval(&their, "document.querySelector('#signin button').click()")?;
+    b.until(&their, "document.getElementById('said').textContent !== ''", WAIT);
+    let (refusal, refused) = said(&mut b, &their);
+    let still_on_device = b.passkeys_on(&their, &their_device)?;
+    let session = b.cookies()?.into_iter().any(|c| c["name"] == "fragment_session" && c["domain"] == "127.0.0.1" && c["value"].as_str().is_some_and(|v| !v.is_empty()));
+    s.ok(
+        "someone removed signs in no more: the door refuses the passkey still on their device (no account has their email), and the platform sets no session",
+        at_door && refused && refusal.contains("no account here has that email") && still_on_device == 1 && !session,
+        json!({ "said": refusal, "passkeys on their device": still_on_device }),
+    );
+
+    // invited again by the owner, their own account comes back, no link
+    // given (whoever followed one would be them), and they sign in with
+    // the passkey still on their device: the same person to the platform
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('invite'); f.email.value = {}; f.invitee.value = {}; f.requestSubmit(); }})()", json!(ada), json!(bo)))?;
+    b.until(&page, "document.getElementById('said').textContent.includes('is back') || document.getElementById('said').className === 'bad'", WAIT);
+    let (brought, back_refused) = said(&mut b, &page);
+    let no_link = b.eval(&page, "document.getElementById('link').hidden")? == Value::Bool(true);
+    b.viewport(&page, 1280, 1500, false)?;
+    b.eval(&page, "document.getElementById('said').scrollIntoView({ block: 'center' })")?;
+    let _ = b.screenshot(&page, &shots.join("back-1280-light.png"));
+    b.viewport(&page, 1280, 900, false)?;
+    let back = match sign_in(&mut b, &their, api, &door_url, bo)? {
+        Some(session) => super::signin::who(api, &session)?,
+        None => Value::Null,
+    };
+    let still_one = b.passkeys_on(&their, &their_device)?;
+    b.close(their)?;
+    s.ok(
+        "invited again, someone removed is back as their own account, no link given, and signs in to the platform with the passkey still on their device as the same person they were",
+        !back_refused && brought.contains(&format!("{bo} is back")) && no_link && back["email"] == bo && back["id"] == their_id.as_str() && still_one == 1 && accounts_in(state)? == [ada, bo],
+        json!({ "said": brought, "link hidden": no_link, "me": back, "before": their_id }),
+    );
     drop(door);
     Ok(())
 }
