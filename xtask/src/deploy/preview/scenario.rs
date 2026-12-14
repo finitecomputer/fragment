@@ -753,6 +753,16 @@ printf '%s' '{"landing_path":"/apps","world":{"fixture":"demo"}}' > "$FRAGMENT_S
         assert_eq!(world["world"]["fixture"], "demo");
         let private: Value = serde_json::from_slice(&fs::read(run.join("paths.json"))?)?;
         assert_eq!(private, paths);
+
+        // Standalone routes such as /cli are also valid receipt landing paths.
+        write(&program, br#"#!/bin/sh
+set -eu
+printf '%s' '{"landing_path":"/cli","world":{"fixture":"cli-demo"}}' > "$FRAGMENT_SCENARIO_RECEIPT"
+"#)?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        env.consume(id, &mut world, &program)?;
+        assert_eq!(env.manifest(id)?["url"], format!("{platform}/cli"));
+        assert_eq!(world["world"]["fixture"], "cli-demo");
         fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -79,9 +79,54 @@ fn seed(api: &Api, keys: &fragment_nip98::Keys, name: &str, run: &str, start: u6
     Ok(())
 }
 
+fn world_ready_expr(base: &str) -> Result<String> {
+    // Shell pages (cell/shell/index.html) mount #layout / #first-run / #still-loading
+    // and reveal #layout or #first-run once signed in. Standalone platform pages
+    // (such as /cli via share::sheet_page) omit those shell containers; require a
+    // loaded same-origin page that did not bounce to sign-in.
+    Ok(format!(
+        r#"(() => {{
+            if (location.origin !== {base} || document.readyState !== 'complete') return false;
+            if (location.pathname.startsWith('/auth/')) return false;
+            const shell = !!(document.getElementById('layout') || document.getElementById('first-run') || document.getElementById('still-loading'));
+            if (shell) {{
+                return !document.getElementById('still-loading')
+                    && !document.querySelector('#first-run-card a[href^="/auth/login"]')
+                    && !!document.querySelector('#layout:not([hidden]), #first-run:not([hidden])');
+            }}
+            if (document.querySelector('meta[http-equiv="refresh" i]')) return false;
+            if (document.querySelector('a[href^="/auth/login"], form[action^="/auth/login"]')) return false;
+            if (document.title === 'Not signed in') return false;
+            return !!document.body && document.body.innerText.trim().length > 0;
+        }})()"#,
+        base = serde_json::to_string(base)?
+    ))
+}
+
+fn world_target_path(facts: &Value, base: &str, override_path: Option<&str>) -> Result<String> {
+    let landing = facts["url"].as_str().and_then(|url| url.strip_prefix(base)).context("wrong landing URL")?;
+    let path = override_path.unwrap_or(landing);
+    check_path(path)?;
+    Ok(path.to_owned())
+}
+
 fn open(dir: &Path, base: &str, session: &str, path: &str, calendar: Option<u64>, capture: bool) -> Result<()> {
     ensure!(std::env::var_os("CHROME_BIN").is_some(), "set CHROME_BIN to your isolated browser launcher");
     let mut browser = browser::Browser::launch_mode(dir, &[], None, capture)?.context("browser unavailable")?;
+    open_in(&mut browser, dir, base, session, path, calendar, capture, Duration::from_secs(30))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_in(
+    browser: &mut browser::Browser,
+    dir: &Path,
+    base: &str,
+    session: &str,
+    path: &str,
+    calendar: Option<u64>,
+    capture: bool,
+    timeout: Duration,
+) -> Result<()> {
     browser.set_cookie(&format!("{base}/"), "fragment_session", session)?;
     check_path(path)?;
     let page = browser.open(&format!("{base}{path}"))?;
@@ -89,13 +134,10 @@ fn open(dir: &Path, base: &str, session: &str, path: &str, calendar: Option<u64>
         browser.viewport(&page, 1280, 900, false)?;
     }
     if let Some(start) = calendar {
-        calendar_week(&mut browser, &page, start, capture)?;
+        calendar_week(browser, &page, start, capture)?;
     } else if capture {
-        let ready = format!(r#"location.origin === {} && document.readyState === 'complete'
-            && !document.getElementById('still-loading')
-            && !document.querySelector('#first-run-card a[href^="/auth/login"]')
-            && !!document.querySelector('#layout:not([hidden]), #first-run:not([hidden])')"#, serde_json::to_string(base)?);
-        ensure!(browser.until(&page, &ready, Duration::from_secs(30)), "signed-in shell did not open");
+        let ready = world_ready_expr(base)?;
+        ensure!(browser.until(&page, &ready, timeout), "signed-in page did not open");
         browser.eval(&page, "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))")?;
     }
     if capture {
@@ -449,8 +491,7 @@ fn world_action(s: &crate::Suite, api: &Api, dir: &Path, action: &str) -> Result
         ensure!(person["id"] == owner && record["owner"] == owner && record["run"] == s.run && record["email"] == email, "wrong identity for {name}");
         let session = browser_session(api, &home, &email, &owner)?;
         if action != "check" {
-            let landing = facts["url"].as_str().and_then(|url| url.strip_prefix(&api.base)).context("wrong landing URL")?;
-            let path = std::env::var("FRAGMENT_SCENARIO_PATH").unwrap_or_else(|_| landing.to_owned());
+            let path = world_target_path(&facts, &api.base, std::env::var("FRAGMENT_SCENARIO_PATH").ok().as_deref())?;
             return open(dir, &api.base, &session, &path, None, action == "capture");
         }
     }
@@ -805,6 +846,101 @@ case "$HOME" in
         fs::remove_dir_all(root)?;
         Ok(())
     }
+    #[test]
+    fn world_capture_handles_shell_standalone_receipt_and_rejects_unauth() -> Result<()> {
+        let dir = scratch()?;
+        let server = Server::start(0, Arc::new(move |req| {
+            let signed_in = req.header("cookie").is_some_and(|c| c.contains("fragment_session=good-session"));
+            let html = |status: u16, body: &str| Response::bytes(status, "text/html; charset=utf-8", body.as_bytes().to_vec());
+            match req.path.as_str() {
+                "/apps" if signed_in => html(
+                    200,
+                    r#"<!doctype html><html><head><title>Finite.Computer</title></head><body>
+                    <p id="still-loading">Still loading...</p>
+                    <div id="layout" hidden><main>Apps directory</main></div>
+                    <script>setTimeout(() => { document.getElementById('still-loading').remove(); document.getElementById('layout').hidden = false; }, 60);</script>
+                    </body></html>"#,
+                ),
+                "/apps" => html(
+                    200,
+                    r#"<!doctype html><html><head><title>Finite.Computer</title></head><body>
+                    <div id="first-run"><div id="first-run-card"><a href="/auth/login">Sign in</a></div></div>
+                    </body></html>"#,
+                ),
+                "/apps-stuck" => html(
+                    200,
+                    r#"<!doctype html><html><head><title>Finite.Computer</title></head><body>
+                    <p id="still-loading">Still loading...</p>
+                    <div id="layout" hidden><main>Apps directory</main></div>
+                    </body></html>"#,
+                ),
+                "/cli" if signed_in => {
+                    let mut resp = html(
+                        200,
+                        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Add a fragment CLI</title></head>
+                        <body><main><h1>Add a fragment CLI</h1><form method="post" action="/cli"><input name="code"><button>Continue</button></form></main></body></html>"#,
+                    );
+                    resp.headers.push(("content-security-policy".into(), "default-src 'none'; style-src 'self'; form-action 'self'".into()));
+                    resp
+                }
+                "/cli" => Response {
+                    status: 302,
+                    headers: vec![("location".into(), "/auth/login?return=%2Fcli".into())],
+                    body: vec![],
+                    unanswered: false,
+                    upgrade: None,
+                },
+                "/auth/login" => html(200, r#"<!doctype html><html><head><title>Sign in</title></head><body><main>Sign in required</main></body></html>"#),
+                "/not-signed-in" => html(400, r#"<!doctype html><html><head><title>Not signed in</title></head><body><main>This page is out of date.</main></body></html>"#),
+                _ => html(404, "not found"),
+            }
+        }))?;
+        let base = format!("http://127.0.0.1:{}", server.port);
+        let facts_cli = json!({"url": format!("{base}/cli")});
+        let facts_apps = json!({"url": format!("{base}/apps")});
+        assert_eq!(world_target_path(&facts_cli, &base, None)?, "/cli");
+        assert_eq!(world_target_path(&facts_apps, &base, None)?, "/apps");
+        assert_eq!(world_target_path(&facts_apps, &base, Some("/cli"))?, "/cli");
+        assert!(world_target_path(&json!({"url": "https://elsewhere.invalid/cli"}), &base, None).is_err());
+
+        let mut browser = browser::Browser::launch_mode(&dir, &[], None, true)?.context("browser unavailable")?;
+        let capture_file = dir.join("capture.png");
+
+        // Shell page (/apps) via explicit path and receipt landing_path.
+        for path in [world_target_path(&facts_apps, &base, Some("/apps"))?, world_target_path(&facts_apps, &base, None)?] {
+            let _ = fs::remove_file(&capture_file);
+            open_in(&mut browser, &dir, &base, "good-session", &path, None, true, Duration::from_secs(5))?;
+            assert!(fs::metadata(&capture_file)?.len() > 0, "expected PNG for {path}");
+        }
+
+        // Standalone page (/cli) via explicit path and receipt landing_path.
+        for path in [world_target_path(&facts_apps, &base, Some("/cli"))?, world_target_path(&facts_cli, &base, None)?] {
+            let _ = fs::remove_file(&capture_file);
+            open_in(&mut browser, &dir, &base, "good-session", &path, None, true, Duration::from_secs(5))?;
+            assert!(fs::metadata(&capture_file)?.len() > 0, "expected PNG for {path}");
+        }
+
+        // Unauthenticated /cli redirect, signed-out shell, stuck shell, and not-signed-in sheet fail closed.
+        let short = Duration::from_millis(700);
+        for (session, path) in [
+            ("bad-session", "/cli"),
+            ("bad-session", "/apps"),
+            ("good-session", "/apps-stuck"),
+            ("good-session", "/not-signed-in"),
+        ] {
+            let _ = fs::remove_file(&capture_file);
+            assert!(
+                open_in(&mut browser, &dir, &base, session, path, None, true, short).is_err(),
+                "expected capture failure for {path} ({session})"
+            );
+            assert!(!capture_file.exists(), "must not write capture.png on failed {path}");
+        }
+
+        drop(browser);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn storage_is_for_one_host_only() {
         let v = super::storage("https://sc-abc.example.org", "test-session").unwrap();
