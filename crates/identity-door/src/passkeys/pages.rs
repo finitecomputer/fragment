@@ -1,6 +1,6 @@
 //! The passkey door's pages: sign in, enroll from an invite, add a
-//! passkey, save new backup words or (the home's owner) invite someone,
-//! and recover a lost passkey by the backup key. Each is one small HTML page and the door's own script
+//! passkey, save new backup words or (the home's owner) invite, list and
+//! remove the home's people, and recover a lost passkey by the backup key. Each is one small HTML page and the door's own script
 //! (door.js, with BIP-39's list before it, backup.rs), from the door's own
 //! origin, nothing loaded from anywhere else; every value in them is
 //! escaped.
@@ -16,8 +16,10 @@ form{display:grid;gap:.6rem;margin:0 0 1.6rem}input{font:inherit;padding:.55rem 
 button{font:inherit;padding:.6rem;border:0;border-radius:8px;background:#1c1917;color:#fafaf9;cursor:pointer}\
 button:disabled{opacity:.5}.bad{color:#b91c1c}textarea{font:inherit;padding:.55rem .7rem;border:1px solid #d6d3d1;border-radius:8px}\
 ol.words{columns:2;font:600 1rem/1.8 ui-monospace,monospace;padding-left:2rem;margin:0 0 1rem}h2{font-size:1.1rem;margin:1.6rem 0 .5rem}\
+ul.people{list-style:none;padding:0;margin:0 0 1.6rem}ul.people li{display:flex;justify-content:space-between;align-items:center;gap:.6rem;padding:.45rem 0;border-bottom:1px solid #d6d3d1;overflow-wrap:anywhere}\
+ul.people button{padding:.3rem .8rem;flex:none}\
 @media (prefers-color-scheme:dark){body{background:#1c1917;color:#f5f5f4}input,textarea{background:#292524;color:inherit;border-color:#44403c}\
-button{background:#f5f5f4;color:#1c1917}}";
+button{background:#f5f5f4;color:#1c1917}ul.people li{border-color:#44403c}}";
 
 fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
@@ -98,7 +100,11 @@ pub fn manage(base: &str) -> String {
 The link makes one account, for that email, and works for a day.</p>\
 <form id=\"invite\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Your email\" required>\
 <input name=\"invitee\" type=\"email\" autocomplete=\"off\" placeholder=\"Their email\" required>\
-<button>Make an invite link</button></form><input id=\"link\" readonly hidden aria-label=\"The invite link\">"
+<button>Make an invite link</button></form><input id=\"link\" readonly hidden aria-label=\"The invite link\">\
+<h2>People in this home</h2><p>Only this home's owner sees who is here, and removes someone, each with one of the owner's passkeys. \
+Someone removed can no longer sign in here.</p>\
+<form id=\"people\"><input name=\"email\" type=\"email\" autocomplete=\"username webauthn\" placeholder=\"Your email\" required>\
+<button>Show the people here</button></form><ul id=\"listed\" class=\"people\" hidden></ul>"
         ),
     )
 }
@@ -121,6 +127,7 @@ mod tests {
         assert!(p.contains("href=\"/__door/passkeys/recover\""), "the sign-in says where a lost passkey goes");
         let m = manage("/__door");
         assert!(m.contains("<form id=\"invite\">") && m.contains("name=\"invitee\"") && m.contains("id=\"link\" readonly hidden"), "the owner's invite, its link hidden until made");
+        assert!(m.contains("<form id=\"people\">") && m.contains("<ul id=\"listed\" class=\"people\" hidden></ul>"), "the home's people, hidden until the owner's passkey shows them");
         assert!(SCRIPT.starts_with("\"use strict\";\nconst WORDS = `\nabandon\n") && SCRIPT.contains("zoo\n`.trim()"), "the list, before the script");
     }
 }

@@ -10,11 +10,14 @@
 //!   email, good for `INVITE_TTL_S`. It makes a new account and nothing
 //!   else: an invite for an email that already has an account is refused,
 //!   so no invite reaches into an existing one.
-//! - *The home's owner* is its first account (`owner`; accounts are never
-//!   taken away). The owner invites from the door's passkeys page, each
-//!   invite approved by one of the owner's own passkeys (`owner_invite_*`);
-//!   no other account can. The operator's `fragment-identity-door invite`
-//!   needs a shell on the door's machine, which a home gives no one.
+//! - *The home's owner* is its first account (`owner`). From the door's
+//!   passkeys page the owner invites someone, sees the home's people, and
+//!   removes one, each approved by one of the owner's own passkeys
+//!   (`owner_begin`, `owner_finish`); no other account can. A removed
+//!   account goes with its passkeys, so it signs in no more. The owner's
+//!   own is never removed, so the first account stays the owner. The
+//!   operator's `fragment-identity-door invite` needs a shell on the
+//!   door's machine, which a home gives no one.
 //! - *An invite asked for* by the door's inviter (`passkeys.inviter`: one
 //!   key, a platform's, that starts a home for one of its signed-in
 //!   people): its NIP-98 signed ask at `INVITES_PATH` names an email (and a
@@ -178,9 +181,40 @@ enum Flow {
     Recover { account: Uuid, reg: PasskeyRegistration },
     /// New backup words for an account, approved by its own passkey.
     Replace { account: Uuid, auth: PasskeyAuthentication },
-    /// An invite for `invitee`, approved by the account's own passkey:
-    /// made only if that account is the home's owner.
-    Invite { account: Uuid, auth: PasskeyAuthentication, invitee: String },
+    /// What the home's owner asked for, approved by the account's own
+    /// passkey: done only if that account is the owner.
+    Owner { account: Uuid, auth: PasskeyAuthentication, act: Act },
+}
+
+/// What the home's owner does, each approved by one of their passkeys.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum Act {
+    /// An invite for this email, good for `INVITE_TTL_S`.
+    Invite { invitee: String },
+    /// The home's people, listed.
+    People,
+    /// This email's account taken away, with its passkeys.
+    Remove { email: String },
+}
+
+/// What an owner's act gave.
+#[derive(Debug)]
+pub enum Done {
+    /// The invite's link's token.
+    Invited(String),
+    /// Every account, in the order made: the owner first.
+    People(Vec<Listed>),
+    /// The person removed, as their sign-ins named them.
+    Removed(Person),
+}
+
+/// One of the home's people, as its owner sees them.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Listed {
+    pub email: String,
+    /// When their account was made.
+    pub since_s: i64,
+    pub owner: bool,
 }
 
 /// A flow as its token holds it: its own id (what spending it keeps), and
@@ -636,45 +670,70 @@ impl Passkeys {
         Ok(())
     }
 
-    // ---- the owner's invites: each approved by one of the owner's passkeys
+    // ---- the owner's acts: each approved by one of the owner's passkeys
 
-    /// An invite for `invitee`, asked by `email`'s account: its passkey's
-    /// challenge. Whether that account is the owner is checked once its
-    /// passkey has answered, so the begin says nothing of who owns the home.
-    pub fn owner_invite_begin(&self, email: &str, invitee: &str, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
-        let invitee = email_ok(invitee).ok_or(PasskeyError::Refused("whom to invite is not an email"))?;
+    /// `act`, asked by `email`'s account: its passkey's challenge. Whether
+    /// that account is the owner is checked once its passkey has answered,
+    /// so the begin says nothing of who owns the home.
+    pub fn owner_begin(&self, email: &str, act: Act, now_s: i64) -> Result<(String, RequestChallengeResponse), PasskeyError> {
+        let act = match act {
+            Act::Invite { invitee } => Act::Invite { invitee: email_ok(&invitee).ok_or(PasskeyError::Refused("whom to invite is not an email"))? },
+            Act::People => Act::People,
+            Act::Remove { email } => Act::Remove { email: email_ok(&email).ok_or(PasskeyError::Refused("whom to remove is not an email"))? },
+        };
         let a = self.account(&self.store.read()?, email)?;
         if a.spent.iter().filter(|s| now_s.saturating_sub(s.at_s) < FLOW_TTL_S).count() >= SPENT_MAX {
             return Err(BUSY);
         }
         let (rcr, auth) = self.webauthn.start_passkey_authentication(&a.passkeys).map_err(webauthn_error)?;
-        Ok((self.seal(Flow::Invite { account: a.id, auth, invitee }, now_s)?, rcr))
+        Ok((self.seal(Flow::Owner { account: a.id, auth, act }, now_s)?, rcr))
     }
 
-    /// The account's own passkey answered: if it is the home's owner, the
-    /// invite (good for `INVITE_TTL_S`) made in the same change as the
-    /// passkey's (`proved`), its link's token given. An email with an
-    /// account gets none.
-    pub fn owner_invite_finish(&self, flow: &str, credential: &PublicKeyCredential, now_s: i64) -> Result<String, PasskeyError> {
-        let (spent, Flow::Invite { account, auth, invitee }) = self.open(flow, now_s)? else {
-            return Err(PasskeyError::Refused("this is not an invite's approval: start again"));
+    /// The account's own passkey answered: if it is the home's owner, its
+    /// act done in the same change as the passkey's (`proved`). An invite
+    /// for an email with an account is refused; the owner's own account is
+    /// never removed.
+    pub fn owner_finish(&self, flow: &str, credential: &PublicKeyCredential, now_s: i64) -> Result<Done, PasskeyError> {
+        let (spent, Flow::Owner { account, auth, act }) = self.open(flow, now_s)? else {
+            return Err(PasskeyError::Refused("this is not the home's owner's approval: start again"));
         };
-        let (_, _, token) = self.proved(spent, account, credential, &auth, now_s, |st| {
+        let (_, _, done) = self.proved(spent, account, credential, &auth, now_s, |st| {
             if owner(st).map(|o| o.id) != Some(account) {
-                return Err(PasskeyError::Refused("only this home's owner invites people to it: ask them"));
+                return Err(NOT_OWNER);
             }
-            invited(st, &invitee, INVITE_TTL_S, now_s)
+            Ok(match act {
+                Act::Invite { invitee } => Done::Invited(invited(st, &invitee, INVITE_TTL_S, now_s)?),
+                Act::People => Done::People(st.accounts.iter().map(|a| Listed { email: a.email.clone(), since_s: a.created_at_s, owner: a.id == account }).collect()),
+                Act::Remove { email } => {
+                    let gone = st.by_email(&email).ok_or(PasskeyError::Refused("no one here has that email"))?.id;
+                    if gone == account {
+                        return Err(PasskeyError::Refused("the home's owner is never removed"));
+                    }
+                    st.accounts.retain(|a| a.id != gone);
+                    Done::Removed(Person { subject: subject_of(&issuer_of(&self.config.rp_id), &gone.to_string()), email })
+                }
+            })
         })?;
-        eprintln!("identity-door: account {account}, the home's owner, made an invite (approved by its own passkey)");
-        Ok(token)
+        // ids, never emails: the door's log names no one
+        match &done {
+            Done::Invited(_) => eprintln!("identity-door: account {account}, the home's owner, made an invite (approved by its own passkey)"),
+            Done::People(_) => {}
+            Done::Removed(p) => eprintln!("identity-door: account {account}, the home's owner, removed {} and its passkeys (approved by its own passkey)", p.subject),
+        }
+        Ok(done)
     }
 }
+
+/// What anyone but the home's owner gets for an owner's act, once their
+/// passkey has answered.
+const NOT_OWNER: PasskeyError = PasskeyError::Refused("only this home's owner invites, lists or removes its people: ask them");
 
 /// What the inviter's ask gets once the home has its owner, for any email
 /// but the owner's.
 const OWNERS: PasskeyError = PasskeyError::Refused("this home's owner invites its people");
 
-/// The home's owner: its first account (accounts are never taken away).
+/// The home's owner: its first account (the owner removes others, never
+/// their own).
 fn owner(st: &State) -> Option<&Account> {
     st.accounts.first()
 }
@@ -811,26 +870,67 @@ mod tests {
         assert!(owner_invite(&p, &owner, "own@example.com", "bo@example.com", now).is_err(), "no invite into an account");
 
         // no one else invites: another account, by its own passkey or the owner's email
-        let (flow, options) = p.owner_invite_begin("bo@example.com", "cy@example.com", now).expect("the begin says nothing of who owns the home: any account is asked for its passkey");
-        let refused = p.owner_invite_finish(&flow, &bos.get(&options), now).unwrap_err();
-        assert_eq!(refused.to_string(), "only this home's owner invites people to it: ask them", "an account not the owner's, refused once its passkey answered");
+        let (flow, options) = p.owner_begin("bo@example.com", Act::Invite { invitee: "cy@example.com".into() }, now).expect("the begin says nothing of who owns the home: any account is asked for its passkey");
+        let refused = p.owner_finish(&flow, &bos.get(&options), now).unwrap_err();
+        assert_eq!(refused.to_string(), NOT_OWNER.to_string(), "an account not the owner's, refused once its passkey answered");
         assert!(owner_invite(&p, &bos, "own@example.com", "cy@example.com", now).is_err(), "the owner's email, another's passkey");
         assert!(owner_invite(&p, &owner, "nobody@example.com", "cy@example.com", now).is_err(), "no account");
         assert!(!p.store.read().unwrap().invites.iter().any(|i| i.email == "cy@example.com"), "none of those made one");
 
         // an approval answers once, and only for an invite
-        let (flow, options) = p.owner_invite_begin("own@example.com", "cy@example.com", now).unwrap();
+        let (flow, options) = p.owner_begin("own@example.com", Act::Invite { invitee: "cy@example.com".into() }, now).unwrap();
         let answer = owner.get(&options);
-        p.owner_invite_finish(&flow, &answer, now).unwrap();
-        assert!(p.owner_invite_finish(&flow, &answer, now).is_err(), "a replay");
+        p.owner_finish(&flow, &answer, now).unwrap();
+        assert!(p.owner_finish(&flow, &answer, now).is_err(), "a replay");
         let (other, options) = p.replace_begin("own@example.com", now).unwrap();
-        assert!(matches!(p.owner_invite_finish(&other, &owner.get(&options), now), Err(PasskeyError::Refused(_))), "another flow's approval");
-        assert!(p.owner_invite_begin("own@example.com", "not an email", now).is_err());
+        assert!(matches!(p.owner_finish(&other, &owner.get(&options), now), Err(PasskeyError::Refused(_))), "another flow's approval");
+        assert!(p.owner_begin("own@example.com", Act::Invite { invitee: "not an email".into() }, now).is_err());
 
         // a restart: the owner is the state's
         let again = restarted(&p);
         assert!(owner_invite(&again, &owner, "own@example.com", "dee@example.com", now).is_ok());
         assert!(owner_invite(&again, &bos, "bo@example.com", "eve@example.com", now).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_owner_removes_anyone_but_themselves() {
+        let (p, d) = door("removes");
+        let now = clock() + 1;
+        let (owner, bo, cy) = (Device::new(), Device::new(), Device::new());
+        enroll(&p, &owner, "own@example.com", now);
+        for (device, email) in [(&bo, "bo@example.com"), (&cy, "cy@example.com")] {
+            let t = owner_invite(&p, &owner, "own@example.com", email, now).unwrap();
+            joined(&p, device, &t, email, now).unwrap();
+        }
+        // the owner sees the home's people, themselves first; no one else does
+        let Done::People(listed) = owner_act(&p, &owner, "own@example.com", Act::People, now).unwrap() else { panic!("the home's people") };
+        assert_eq!(listed.iter().map(|l| (l.email.as_str(), l.owner)).collect::<Vec<_>>(), [("own@example.com", true), ("bo@example.com", false), ("cy@example.com", false)]);
+        assert_eq!(owner_act(&p, &bo, "bo@example.com", Act::People, now).unwrap_err().to_string(), NOT_OWNER.to_string());
+
+        // someone else removes no one, and the owner is never removed
+        assert_eq!(owner_act(&p, &bo, "bo@example.com", Act::Remove { email: "cy@example.com".into() }, now).unwrap_err().to_string(), NOT_OWNER.to_string());
+        assert!(matches!(owner_act(&p, &owner, "own@example.com", Act::Remove { email: "own@example.com".into() }, now), Err(PasskeyError::Refused(_))), "the owner's own account");
+        assert!(matches!(owner_act(&p, &owner, "own@example.com", Act::Remove { email: "nobody@example.com".into() }, now), Err(PasskeyError::Refused(_))), "no one with that email");
+        assert_eq!(p.store.read().unwrap().accounts.len(), 3, "none of those removed anyone");
+
+        // the owner removes bo: their passkeys go, and a flow of theirs begun before answers nothing
+        let signed = sign_in(&p, &bo, "bo@example.com", now).unwrap();
+        let (theirs, options) = p.signin_begin(begun(), "bo@example.com", now).unwrap();
+        let Done::Removed(gone) = owner_act(&p, &owner, "own@example.com", Act::Remove { email: "Bo@Example.com".into() }, now).unwrap() else { panic!("removed") };
+        assert_eq!((gone.subject.as_str(), gone.email.as_str()), (signed.subject.as_str(), "bo@example.com"), "the person their sign-ins named");
+        assert!(p.signin_finish(&theirs, &bo.get(&options), now).is_err(), "a sign-in begun before");
+        assert!(sign_in(&p, &bo, "bo@example.com", now).is_err(), "they sign in no more");
+        let Done::People(listed) = owner_act(&p, &owner, "own@example.com", Act::People, now).unwrap() else { panic!("the home's people") };
+        assert_eq!(listed.iter().map(|l| l.email.as_str()).collect::<Vec<_>>(), ["own@example.com", "cy@example.com"], "the others as they were, the owner first");
+        assert!(sign_in(&p, &cy, "cy@example.com", now).is_ok() && sign_in(&p, &owner, "own@example.com", now).is_ok());
+
+        // a way back in is the owner's invite again: a new account, not the old one
+        let t = owner_invite(&p, &owner, "own@example.com", "bo@example.com", now).unwrap();
+        joined(&p, &bo, &t, "bo@example.com", now).unwrap();
+        assert!(sign_in(&p, &bo, "bo@example.com", now).is_ok());
+        let again = restarted(&p);
+        assert_eq!(again.store.read().unwrap().accounts.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["own@example.com", "cy@example.com", "bo@example.com"], "kept across a restart");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1458,8 +1558,16 @@ mod tests {
     /// An invite for `invitee`, asked by `email`'s account, approved by
     /// `device`: its link's token.
     fn owner_invite(p: &Passkeys, device: &Device, email: &str, invitee: &str, now: i64) -> Result<String, PasskeyError> {
-        let (flow, options) = p.owner_invite_begin(email, invitee, now)?;
-        p.owner_invite_finish(&flow, &device.get(&options), now)
+        match owner_act(p, device, email, Act::Invite { invitee: invitee.into() }, now)? {
+            Done::Invited(t) => Ok(t),
+            other => panic!("an invite gives its token, not {other:?}"),
+        }
+    }
+
+    /// `act`, asked by `email`'s account, approved by `device`.
+    fn owner_act(p: &Passkeys, device: &Device, email: &str, act: Act, now: i64) -> Result<Done, PasskeyError> {
+        let (flow, options) = p.owner_begin(email, act, now)?;
+        p.owner_finish(&flow, &device.get(&options), now)
     }
 
     /// Backup words of the tests' own, one set an email.

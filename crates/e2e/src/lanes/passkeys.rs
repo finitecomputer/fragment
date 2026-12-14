@@ -16,7 +16,9 @@
 //! next device; with every device lost, their backup words make a new
 //! passkey from the sign-in's "Lost your passkey?", which replaces the
 //! others; new words, approved by a passkey, end the old ones; a door
-//! restarted keeps its accounts.
+//! restarted keeps its accounts; the owner's invitee joins on their own
+//! device, and the owner sees the home's people and removes them, after
+//! which they sign in no more.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
@@ -394,6 +396,59 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
         None => Value::Null,
     };
     s.ok("a door restarted keeps its accounts: the person signs in again with their passkey", me["id"] == id.as_str(), &me);
+
+    // the owner's invitee joins on their own device (a tab of its own, its
+    // own authenticator), and signs in to the platform
+    let their = b.open(&link)?;
+    let their_device = b.authenticator(&their)?;
+    anyhow::ensure!(ready(&mut b, &their), "the invitee's invite page is ready");
+    let their_words = shown_words(&mut b, &their);
+    type_back(&mut b, &their, &their_words)?;
+    b.until(&their, &shows("enroll"), WAIT);
+    b.eval(&their, "document.querySelector('#enroll button').click()")?;
+    let made = b.until(&their, &shows("made"), WAIT);
+    let in_before = sign_in(&mut b, &their, api, &door_url, bo)?.is_some();
+    s.ok(
+        "the owner's invitee saves their backup words and makes their passkey on their own device, and signs in to the platform with it",
+        made && in_before && b.passkeys_on(&their, &their_device)? == 1 && !account_in(state, bo).is_null(),
+        json!({ "made": made, "signed in": in_before }),
+    );
+
+    // the owner sees the home's people, themselves first with no way to
+    // remove themselves, and removes the invitee, approved by their passkey
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    let list_before = b.eval(&page, &shows("listed"))?;
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('people'); f.email.value = {}; f.requestSubmit(); }})()", json!(ada)))?;
+    b.until(&page, &format!("{} || document.getElementById('said').className === 'bad'", shows("listed")), WAIT);
+    let listed = b.eval(&page, "Array.from(document.querySelectorAll('#listed li'), (li) => [li.dataset.email, li.querySelector('button') !== null])")?;
+    b.eval(&page, &format!("document.querySelector({}).click()", json!(format!("#listed li[data-email=\"{bo}\"] button"))))?;
+    b.until(&page, "document.getElementById('said').textContent.includes('removed') || document.getElementById('said').className === 'bad'", WAIT);
+    let (removed, remove_refused) = said(&mut b, &page);
+    let after = b.eval(&page, "Array.from(document.querySelectorAll('#listed li'), (li) => li.dataset.email)")?;
+    let gone = account_in(state, bo).is_null();
+    s.ok(
+        "the owner sees the home's people (themselves first, with no Remove of their own) and removes one with their passkey: that account and its passkeys go from the door, and the list shows the rest",
+        list_before == Value::Bool(false) && listed == json!([[ada, false], [bo, true]]) && !remove_refused && removed.contains("is removed") && after == json!([ada]) && gone,
+        json!({ "listed": listed, "said": removed, "after": after, "account gone": gone }),
+    );
+
+    // removed, they sign in no more: the door refuses their passkey's
+    // sign-in, the passkey still on their device
+    b.clear_cookies()?;
+    b.navigate(&their, &format!("{}/auth/login?return=/x&login_hint={}", api.base, url_enc(bo)))?;
+    let at_door = b.until(&their, &format!("location.origin === '{door_url}' && document.querySelector('main')?.dataset.ready === '1'"), WAIT);
+    b.eval(&their, "document.querySelector('#signin button').click()")?;
+    b.until(&their, "document.getElementById('said').textContent !== ''", WAIT);
+    let (refusal, refused) = said(&mut b, &their);
+    let still_on_device = b.passkeys_on(&their, &their_device)?;
+    let session = b.cookies()?.into_iter().any(|c| c["name"] == "fragment_session" && c["domain"] == "127.0.0.1" && c["value"].as_str().is_some_and(|v| !v.is_empty()));
+    b.close(their)?;
+    s.ok(
+        "someone removed signs in no more: the door refuses the passkey still on their device, and the platform sets no session",
+        at_door && refused && still_on_device == 1 && !session,
+        json!({ "said": refusal, "passkeys on their device": still_on_device }),
+    );
     drop(door);
     Ok(())
 }

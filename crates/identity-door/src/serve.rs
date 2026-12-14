@@ -28,7 +28,7 @@ use url::Url;
 use crate::codes::{random_code, Codes};
 use crate::config::{Client, Config, SignIn, CALLBACK_PATH};
 use crate::passkeys::backup::Offered;
-use crate::passkeys::{pages, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
+use crate::passkeys::{pages, Act, Done, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
 use crate::oidc::{self, Authorize, OidcError, Refusal, SignInSecrets, CODE_MAX};
 use crate::person::{person_of, EMAIL_BYTES_MAX};
 use crate::provider::{ClientError, ProviderClient};
@@ -440,6 +440,9 @@ struct Step {
     /// Whom the home's owner invites.
     #[serde(default)]
     invitee: Option<String>,
+    /// Whom the home's owner removes: their email.
+    #[serde(default)]
+    person: Option<String>,
 }
 
 fn refused(e: PasskeyError) -> Response<Full<Bytes>> {
@@ -579,14 +582,24 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 passkeys.add_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "ok": true })
             }
-            "/passkeys/invite/begin" => {
-                let (flow, options) = passkeys.owner_invite_begin(need(&step.email, "your email")?, need(&step.invitee, "whom to invite")?, now)?;
+            "/passkeys/invite/begin" | "/passkeys/people/begin" | "/passkeys/remove/begin" => {
+                let act = match path {
+                    "/passkeys/invite/begin" => Act::Invite { invitee: need(&step.invitee, "whom to invite")?.to_string() },
+                    "/passkeys/people/begin" => Act::People,
+                    _ => Act::Remove { email: need(&step.person, "whom to remove")?.to_string() },
+                };
+                let (flow, options) = passkeys.owner_begin(need(&step.email, "your email")?, act, now)?;
                 json!({ "flow": flow, "options": options })
             }
-            "/passkeys/invite/finish" => {
-                let token = passkeys.owner_invite_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
-                json!({ "invite": invite_link(shared, &token) })
-            }
+            "/passkeys/owner/finish" => match passkeys.owner_finish(flow(&step.flow)?, &credential(&step.credential)?, now)? {
+                Done::Invited(token) => json!({ "invite": invite_link(shared, &token) }),
+                Done::People(people) => json!({ "people": people }),
+                Done::Removed(person) => {
+                    // a code issued to them before, not yet taken, signs no one in
+                    shared.codes.lock().expect("the codes' lock is never poisoned").forget(&person.subject);
+                    json!({ "removed": person.email })
+                }
+            },
             _ => return Err(PasskeyError::Refused("no such step")),
         })
     })();
