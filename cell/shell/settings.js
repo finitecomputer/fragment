@@ -1,3 +1,4 @@
+import { cloudBots } from "./cloud-bot.js";
 import { cardsFor } from "./agent-settings.js";
 import { billingSections, returnSaid, returning } from "./billing.js";
 import { dataSection } from "./exports.js";
@@ -45,7 +46,7 @@ function say(text) {
   return p;
 }
 
-export function createSettings({ api, $, asks, account, navigation, notices, sections, agents, releaseInfo, allFragments, own, freeLabel, load, named, openApp, openFiles, openSkills, markOffer, theme }) {
+export function createSettings({ api, $, asks, account, navigation, notices, sections, agents, releaseInfo, allFragments, own, freeLabel, slug, labelOf, openChat, load, named, openApp, openFiles, openSkills, markOffer, theme }) {
   const { person, setPerson, isGuest, setGuest, setSeat, support, seatIs, switchForm, noSeatSaid } = account;
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
@@ -365,21 +366,232 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     returnSaid(back);
     renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
+    externalCards(agents);
     // a home read that answered while these were built shown now they are in
     paintHomes();
     settle();
     tell();
   }
+  const bots = cloudBots({ api, el, line, actionLine, newExternal, load, openChat, isOpen, reopenSettings, allFragments, labelOf, own });
+  // A connected bot must remain revocable even after its files change.
+  // agent.json only determines which setup to offer while disconnected.
+  let externalRead = 0;
+  function candidates() {
+    const hosted = new Set([...getAgents().values()].map((a) => a.fragment));
+    return allFragments().filter((f) => own(f) && f.kind === "agent" && !hosted.has(f.name));
+  }
+  async function externalCards(section) {
+    const read = ++externalRead;
+    await Promise.all(candidates().map(async ({ name }) => {
+      const current = () => read === externalRead && section.isConnected && isOpen() && candidates().some((f) => f.name === name);
+      const path = "/api/f/" + encodeURIComponent(name);
+      try {
+        const info = await bots.read(name);
+        if (!current()) return;
+        let cloud = info.state === "connected";
+        if (!cloud) {
+          const spec = await api("GET", path + "/file?path=agent.json").catch((e) => {
+            if (e.status !== 404) throw e;
+          });
+          cloud = spec?.connection === "cloud";
+          if (!current() || spec?.runtime !== "external" || (!person()?.platformAgents && !cloud)) return;
+        }
+        const a = { fragment: name, identity: info.identity, cloud, info };
+        const [card, said] = cardOf(a, [], true);
+        section.querySelector("[data-no-agents]")?.remove();
+        section.insertBefore(card, section.querySelector(".agent-add-open, .cloud-add"));
+        card.after(said);
+        renderAgentFaces();
+      } catch {
+        if (current()) section.append(el("p", "muted", "Couldn’t load the external agent. Reload to try again."));
+      }
+    }));
+  }
+
+  // Both the local relay and cloud setup begin with a detached agent.
+  // Keep a completed create through a failed file, face or list request.
+  // Retrying the form resumes that agent, even if its file is still missing.
+  let creating;
+  async function newExternal({ name, role, cloud = false }) {
+    const owner = person().id;
+    if (creating?.owner !== owner || creating.title !== name || creating.cloud !== cloud) {
+      const label = freeLabel(slug(name));
+      const { name: fragment } = await api("POST", "/api/fragments", { label, template: "agent", title: name });
+      creating = { owner, fragment, title: name, cloud };
+    }
+    const { fragment } = creating;
+    const files = [{ path: "agent.json", text: JSON.stringify({ runtime: "external", connection: cloud ? "cloud" : undefined }) }];
+    await api("POST", "/api/f/" + fragment + "/files", { key: "external", message: "Run externally", files });
+    if (role) await api("PUT", "/api/f/" + fragment + "/face", { role });
+    await load();
+    creating = null;
+    return { fragment, title: name };
+  }
+
+  function pairExternal({ fragment, title }) {
+    const dialog = el("dialog", "rename-agent agent-dialog");
+    dialog.id = "pair-agent";
+    dialog.setAttribute("aria-labelledby", "pair-title");
+    const heading = el("h2", null, "Pair " + title);
+    heading.id = "pair-title";
+    const form = el("form");
+    const body = el("div");
+    const error = el("p", "form-error");
+    error.setAttribute("role", "alert");
+    const actions = el("div", "rename-actions");
+    const cancel = el("button", null, "Close");
+    cancel.type = "button";
+    cancel.onclick = () => dialog.close();
+    const submit = el("button", null, "Continue");
+    submit.type = "submit";
+    actions.append(cancel, submit);
+    form.append(heading, body, error, actions);
+    dialog.append(form);
+    document.body.append(dialog);
+    dialog.onclose = () => {
+      dialog.remove();
+      if (isOpen()) load().then(() => reopenSettings()).catch(() => {});
+    };
+    dialog.showModal();
+    let step;
+    const run = async () => {
+      if (submit.disabled) return;
+      submit.disabled = true;
+      error.hidden = true;
+      try { await step(); }
+      catch (e) { error.textContent = e.message; error.hidden = false; }
+      finally { submit.disabled = false; }
+    };
+    form.onsubmit = (event) => { event.preventDefault(); run(); };
+    body.append(el("p", null, "Preparing a private chat…"));
+    submit.textContent = "Try again";
+    step = async () => {
+      const { identity } = await api("PUT", "/api/platform/agents/" + fragment + "/identity", {});
+      if (!dialog.open) return;
+      const label = labelOf(fragment) + "-link";
+      const linked = allFragments().find((f) => f.kind === "chat" && own(f) && labelOf(f.name) === label && f.agents?.includes(identity));
+      const chat = linked?.name ?? (await api("POST", "/api/fragments", { label, title, template: "chat", agent: identity })).name;
+      if (!dialog.open) return;
+      const path = "/auth/agent/" + identity + "/";
+      const command = el("input");
+      command.readOnly = true;
+      command.value = ["fragment-relay", "pair", location.origin, fragment, identity, chat].join(" ");
+      command.setAttribute("aria-label", "Relay command");
+      const copy = el("button", "quiet pair-copy", "Copy command");
+      copy.type = "button";
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(command.value); copy.textContent = "Copied"; }
+        catch { command.select(); }
+      };
+      const code = el("input");
+      code.id = "pair-code";
+      code.placeholder = "XXXX-XXXX";
+      code.autocomplete = "off";
+      code.required = true;
+      const labelEl = el("label", null, "Code from the relay");
+      labelEl.htmlFor = code.id;
+      const enterCode = () => {
+        body.replaceChildren(el("p", null, "Run this command on the computer that will answer as " + title + "."), command, copy, labelEl, code,
+          el("p", null, "Use only a code from your own relay. It expires in 10 minutes."));
+        code.focus();
+        submit.textContent = "Check code";
+        step = async () => {
+          const typed = code.value.trim();
+          const { key } = await api("POST", path + "check", { code: typed });
+          const back = el("button", "quiet", "Change code");
+          back.type = "button";
+          back.onclick = () => { if (!submit.disabled) { error.hidden = true; enterCode(); } };
+          body.replaceChildren(el("p", null, "Compare this key with the one on your relay."), el("strong", null, "Key …" + key.slice(-12)),
+            el("p", null, "This computer can act as " + title + " wherever the agent has access. You can revoke its key in Settings."), back);
+          submit.textContent = "Pair agent";
+          step = async () => {
+            await api("POST", path + "approve", { code: typed, key });
+            if (!dialog.open) return;
+            body.replaceChildren(el("p", null, "Leave the relay running on its computer. To ask for a reply, @mention the agent in this chat."));
+            heading.textContent = title + " is paired";
+            submit.textContent = "Open chat";
+            step = async () => { await load(); if (dialog.open) { dialog.close(); openChat(chat); } };
+          };
+        };
+      };
+      enterCode();
+    };
+    run();
+  }
+
+  function externalCard(a, row) {
+    const box = el("div", "agent-setting");
+    box.dataset.agent = a.fragment;
+    const keys = el("div");
+    keys.setAttribute("aria-live", "polite");
+    const path = "/api/identities/" + encodeURIComponent(a.identity);
+    const button = (label, action, click) => {
+      const b = el("button", "quiet", label);
+      b.type = "button";
+      b.dataset[action] = "";
+      b.onclick = click;
+      return b;
+    };
+    // The fragment's own key is never a disconnect target. Show each
+    // additional key separately so a disconnect only revokes that key.
+    function show(view) {
+      if (view.kind !== "agent" || view.id !== a.identity || view.owner !== person().id) throw new Error();
+      const live = view.keys.filter((k) => k.revokedAt == null);
+      const active = live.filter((k) => k.npub !== a.identity);
+      keys.replaceChildren(line("External agent · Experimental", active.length ? "Authorized" : "Disconnected", button("Refresh", "refresh", () => refresh())));
+      for (const { npub } of active) {
+        const label = "Key …" + npub.slice(-8);
+        if (live.length === 1) {
+          keys.append(line(label, "Pair another key before revoking the last one."));
+          continue;
+        }
+        const entry = line("Runs on another computer", label, button("Disconnect", "disconnect", () => {
+          const cancel = button("Cancel", "cancel", () => show(view));
+          const confirm = button("Revoke key", "confirm", () => refresh(npub));
+          entry.replaceWith(actionLine("Revoke key …" + npub.slice(-8) + "? Existing chats stay here.", cancel, confirm));
+        }));
+        keys.append(entry);
+      }
+    }
+    async function refresh(revoke) {
+      keys.replaceChildren(el("p", "muted", "Checking authorization…"));
+      try {
+        const view = revoke
+          ? await api("DELETE", path + "/keys/" + encodeURIComponent(revoke))
+          : await api("GET", path);
+        show(view);
+      } catch {
+        keys.replaceChildren(line("External agent · Experimental", "Couldn’t verify access.", button("Try again", "refresh", () => refresh())));
+      }
+    }
+    const pair = button("Pair relay", "pair", () => pairExternal({ fragment: a.fragment, title: allFragments().find((f) => f.name === a.fragment)?.title || labelOf(a.fragment) }));
+    row.querySelector(".settings-control").append(pair);
+    box.append(row, keys);
+    refresh();
+    return box;
+  }
+
   // Settings' Agents, as drawn (`agentsDrawn`): its section, the connections
   // its model picks offer, the roster it drew and each agent's card, so a
   // roster that changes while settings are shown is drawn again in place
   // (`agentsChanged`)
   let drawnAgents = null;
-  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ");
+  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ") + "|" + candidates().map((f) => f.name).join(" ");
   // An agent's card in Settings' Agents (its summary a box of one size:
   // agent-settings.js `SETTINGS_READ_MS`), and the line its picture and
   // name say what came of a change on: [card, said].
-  function cardOf(a, modeled) {
+  function cardOf(a, modeled, external = false) {
+    const name = el("span", "settings-agent-name");
+    name.dataset.agentFace = a.fragment;
+    const [actions, said, renameIt, pictures, picture] = faceControls(a);
+    // its picture's pencil over its picture, and its pencil and Remove
+    // picture beside its name, all outside the name: renderAgentFaces
+    // redraws it (its picture and its title)
+    const face = el("span", "agent-face-edit");
+    face.append(name, picture);
+    const title = el("span", "settings-agent-title");
+    title.append(face, renameIt, pictures);
+    if (external) return [a.cloud ? bots.card(a, actionLine(title)) : externalCard(a, actionLine(title)), said];
     // its profile, where its runtime offers one (agent-runtimes.js)
     const row = markOffer(el("button", "row", "Open"), a.fragment, "profile");
     row.type = "button";
@@ -391,16 +603,6 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     skills.type = "button";
     skills.dataset.skillsFor = a.fragment;
     skills.onclick = () => openFiles(a.fragment, "skills/");
-    const name = el("span", "settings-agent-name");
-    name.dataset.agentFace = a.fragment;
-    const [actions, said, renameIt, pictures, picture] = faceControls(a);
-    // its picture's pencil over its picture, and its pencil and Remove
-    // picture beside its name, all outside the name: renderAgentFaces
-    // redraws it (its picture and its title)
-    const face = el("span", "agent-face-edit");
-    face.append(name, picture);
-    const title = el("span", "settings-agent-title");
-    title.append(face, renameIt, pictures);
     return [agentSettings(a, actionLine(title, actions, skills, row), modeled), said];
   }
   // What Settings' Agents holds under its heading (`out`): each agent's
@@ -413,7 +615,14 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const cards = cardsFor(mine, kept, (a) => cardOf(a, modeled));
     const out = [];
     if (mine.length && modeled.length) out.push(say("Each agent runs on the platform's own model, included in your credit, unless you pick one of a provider you connected, which your account there pays for."));
-    out.push(...(mine.length ? mine.flatMap((a) => cards.get(a.fragment)) : [el("p", "muted", "None yet.")]), ...(mine.length ? addAgentForm() : []));
+    if (mine.length) out.push(...mine.flatMap((a) => cards.get(a.fragment)), ...addAgentForm());
+    else {
+      const empty = el("p", "muted", "None yet.");
+      empty.dataset.noAgents = "";
+      out.push(empty);
+      if (person()?.platformAgents) out.push(...addAgentForm());
+    }
+    out.push(bots.add());
     return { out, cards };
   }
   // The roster changed (shell.js `load`): settings shown draw their Agents
@@ -434,6 +643,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     for (const [agent, [card]] of d.cards) if (!drawn.cards.has(agent)) card.retire();
     Object.assign(d, { roster, cards: drawn.cards });
     d.section.replaceChildren(d.section.querySelector(":scope > h2"), ...drawn.out);
+    externalCards(d.section);
     renderAgentFaces();
     paintHomes();
   }
@@ -601,5 +811,5 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     s.append(row);
     return s;
   }
-  return { openSettings, reopenSettings, agentsChanged, skillsFragment };
+  return { openSettings, reopenSettings, agentsChanged, skillsFragment, newExternal, pairExternal };
 }

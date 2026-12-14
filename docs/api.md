@@ -663,6 +663,9 @@ the registry keeps the SHA-256.
 | `GET /auth/frame?name=&return=` | a frame of the platform's own page signs in to the fragment (Frame sessions) |
 | `POST /api/f/{name}/session` | a person's approved key, NIP-98 signed (no session; an agent's key 403), for an app of its own with no browser (a phone's web view): `{returnTo?, consent?}` (at most 4096 bytes; another field, or a `returnTo` off the fragment's origin, 400) → `{consentRequired: false, url}`, `url` the fragment's `__signin?token=` as `/auth/fragment` mints it, at once for a fragment of theirs, shared with them, or one they said yes to; for any other `{consentRequired: true, canonical, email}`, no credential, until it asks again with `consent: true`, the yes remembered as the page's is. `no-store`. The key holds one parent session of its own (30 days, its token never kept, so no one can present it), which redemptions spend as a browser session's; each site session from it lives only while the key is its person's: revoking the key ends them and its unspent redemptions, and no other session |
 | `POST /cli/begin` | `fragment login`'s new key, signing this itself (unsigned or stale 401; a key someone holds, or a revoked one, 409) → `{code, url, expiresAt}`: eight letters of RFC 8628's base-20, shown `WDJB-MJHT`, for ten minutes and once, `url` the plain `<platform>/cli`. The registry keeps its SHA-256 with the request's time, city and country, and `User-Agent`; a key keeps its newest `cli_code::CODES_PER_KEY_MAX`. Past `FRAGMENT_CLI_BEGINS_PER_IP_MINUTE` for its `CF-Connecting-IP`, or `CLI_BEGINS_PER_MINUTE_MAX` fleet-wide, 429 |
+| `POST /auth/agent/{npub}/begin` | Experimental, where platform agents are on. Same signature, limits and lifetime as `/cli/begin`. The code is scoped to this agent, separate from personal login. Returns `{code, url, expiresAt}` with the Settings URL |
+| `POST /auth/agent/{npub}/check` | The agent owner's operator session in the same-origin shell. `{code}` returns `{key}` for review without granting access. A miss counts against the same limit as personal login |
+| `POST /auth/agent/{npub}/approve` | Same session requirements. `{code, key}` authorizes that exact key for the agent and spends all codes for the key. Returns `{key}`. A different key gives 409, a spent or expired code 400. Revoke through the existing identity key route |
 | `GET /cli` | signed in: a page with one field, for the code; it reads nothing from its address. Signed out: sign-in first |
 | `POST /cli` | that form (`form`, `code`, any case, its hyphen or spaces optional): a page naming the email it will act as, the key's last eight characters, where, when and by what the code was asked, "Never type a code someone sent you", and Add. A code no CLI waits on is the page again (400) and a miss: a person's tenth miss in ten minutes makes every code they type 429 until ten minutes after their first. Another origin, or a missing, stale or too-soon token, 403 |
 | `POST /cli/approve` | Add (`form`, `code`): the code spent (and its key's others), the key added to the signed-in person, who is mailed (Mail). A spent code 400; a key someone else holds, or a revoked one, 409; another origin or session's token 403 |
@@ -2829,6 +2832,31 @@ plainly: docs/computers.md, "Calls an operator key never goes on"), 403
 $5 of its agents' calls on them in an hour, then each doubling, its owner's
 ledger tells them so (`spending`, docs/ledger.md, "Usage").
 
+### Cloud bots (experiment)
+
+A person in the web shell can connect an unhosted agent of their own to
+one chat they own. `GET /api/cloud-bots` names the available provider.
+The following paths are relative to `/api/cloud-bots/{agent}/`. Management
+requires the owner's same-origin shell session. The callback is the only
+route the routine needs.
+
+| method & path | body → answer |
+| --- | --- |
+| `POST prepare` | `{}` → `{identity, provider, prompt}`. Registers the agent identity and returns setup instructions containing a public callback address |
+| `POST test` | `{webhook, bearer}` → `{state, attempt}`. Sends only a fixed test to an approved routine destination, without following redirects |
+| `GET status` | → `{identity, state, attempt?, chat?}`. A matching test answer changes testing to verified. It authorizes no chat traffic |
+| `POST connect` | `{attempt, chat}` → `{state, attempt, chat}`. Requires a current verified test and the agent's editor membership in that chat |
+| `POST disconnect` | `{attempt}` → `{state: "disconnected"}`. Revokes the credentials and all pending proofs. The chat remains |
+| `POST reply` | `{turn, text}` with a one-use `X-Fragment-Reply` proof → `{accepted: true}`. Missing, wrong, expired and spent proofs give 403 |
+
+Only new messages explicitly addressed to that agent by its owner or a
+member agent of the same owner on a turn can send text to the routine.
+The agent sends the message text and a fresh challenge. The routine
+receives no files, history, membership list, session or signing key.
+The agent fixes the reply's chat, chat life and turn. It never resends a
+request on an uncertain delivery. A reply has three minutes to arrive.
+Stop can suppress a pending reply. It cannot recall text already sent.
+
 ### An agent on the platform (decision 15)
 
 An agent's host is one of its owner's computers or the platform
@@ -2852,6 +2880,7 @@ turn is open).
 | --- | --- | --- |
 | `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
 | `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
+| `PUT /api/platform/agents/{fragment}/identity` | the same | Experimental. Creates or returns an unhosted agent's identity and editor membership, returning `{agent, host: null, identity}`. An existing host or a non-agent gives 409 |
 | `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
 
 ### An agent's awake hold (FIN-1198)

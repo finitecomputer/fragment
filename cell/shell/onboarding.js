@@ -327,6 +327,34 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   const nameOfLabel = (label) => NAMES.find((n) => new RegExp(`^${slug(n)}(-[0-9]+)?$`).test(label));
   // a chat an earlier try made before its agent: theirs, `<label>-chat`, no agent in it
   const unjoined = (f) => own(f) && !f.agents?.length && /-chat$/.test(labelOf(f.name));
+  // Whether an unhosted agent fragment belongs to an external or cloud bot
+  // rather than an unfinished hosted setup: either its agent.json names
+  // `runtime: "external"`, or the server holds a live cloud-bot connection
+  // (which survives edits to agent.json). Undefined on a transient read
+  // failure so onboarding defers instead of hijacking an agent it could not check.
+  async function externalAgent(name) {
+    const spec = await api("GET", `/api/f/${seg(name)}/file?path=agent.json`).then(
+      (json) => ({ json }),
+      (e) => (e?.status === 404 ? { json: null } : null),
+    );
+    if (!spec) return undefined;
+    if (spec.json?.runtime === "external") return true;
+    const status = await api("GET", `/api/cloud-bots/${seg(name)}/status`).catch((e) => (e?.status === 404 ? { state: "disconnected" } : null));
+    if (!status) return undefined;
+    return status.state !== "disconnected" && status.state !== "expired";
+  }
+  // Their main hosted agent, or an unfinished non-external agent fragment
+  // from an earlier first run. Undefined if an unhosted agent could not be read.
+  async function hostedPrimary() {
+    const first = primaryAgent();
+    if (first?.identity) return first;
+    for (const f of allFragments().filter((x) => x.kind === "agent" && own(x))) {
+      const ext = await externalAgent(f.name);
+      if (ext === undefined) return undefined;
+      if (!ext) return { fragment: f.name, identity: null };
+    }
+    return null;
+  }
   // Whether the first run is owed, from the platform alone: a seat's person
   // with no agent of theirs in a chat of their own. No chats at all; or only
   // the chat an earlier try made; or their agent not on their computer, or
@@ -346,7 +374,11 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       return false;
     }
     if (chats().some((f) => own(f) && (f.agents ?? []).some((id) => agents().has(id)))) return false;
-    const agent = primaryAgent();
+    const agent = await hostedPrimary();
+    if (agent === undefined) {
+      firstRunPutOff = true;
+      return false;
+    }
     if (!agent) return chats().every(unjoined);
     const { identity: id } = agent;
     const itsChat = agentsOwnChat(agent.fragment);
@@ -390,6 +422,14 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       const agent = allFragments().find((f) => f.kind === "agent" && own(f) && labelOf(f.name) === label);
       if (!agent) continue;
       const id = [...agents().values()].find((a) => a.fragment === agent.name)?.identity;
+      if (!id) {
+        const ext = await externalAgent(agent.name);
+        if (ext === undefined) {
+          firstRunPutOff = true;
+          continue;
+        }
+        if (ext) continue;
+      }
       // made, in another chat of this label (this one a create's whose answer was lost)
       if (id && chats().some((c) => c !== chat && own(c) && labelOf(c.name) === labelOf(chat.name) && (c.agents ?? []).includes(id))) continue;
       let joined = !!id && (chat.agents ?? []).includes(id);
@@ -446,8 +486,18 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   async function addAgent({ name, role, runtime = "hermes", quiet = false, from = null, agent = null }) {
     if (setup) throw new Error("Another agent is being made: finish it in its chat first.");
     const placed = new Set([...agents().values()].map((a) => a.fragment));
-    const left = agent ?? allFragments().find((f) => f.kind === "agent" && own(f) && titleOf(f.name) === name && !placed.has(f.name) && !agentsOwnChat(f.name))?.name;
-    setup = { label: left ? labelOf(left) : freeLabel(slug(name)), title: agent ? titleOf(agent) : name, role: role || null, runtime, job: addedJob, added: true, quiet, from, agent: left ?? null, written: false, chat: null, made: false, joined: false, ready: false, error: null };
+    let left = agent ?? null;
+    if (!left) {
+      for (const f of allFragments().filter((x) => x.kind === "agent" && own(x) && titleOf(x.name) === name && !placed.has(x.name) && !agentsOwnChat(x.name))) {
+        const ext = await externalAgent(f.name);
+        if (ext === undefined) throw new Error("Couldn't check your existing agents. Try again.");
+        if (!ext) {
+          left = f.name;
+          break;
+        }
+      }
+    }
+    setup = { label: left ? labelOf(left) : freeLabel(slug(name)), title: agent ? titleOf(agent) : name, role: role || null, runtime, job: addedJob, added: true, quiet, from, agent: left, written: false, chat: null, made: false, joined: false, ready: false, error: null };
     lastMade = null;
     const unsaid = await creatingAgent();
     if (unsaid) throw new Error(unsaid);
@@ -460,7 +510,8 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     if (!setup) {
       // an earlier try's names, by what it made: its agent, else its chat's
       // label (the chat's title is its own)
-      const agent = primaryAgent();
+      const agent = await hostedPrimary();
+      if (agent === undefined) throw new Error("Couldn't check your agent. Try again.");
       const chat = agent ? null : chats().find(unjoined);
       const earlier = agent ? labelOf(agent.fragment) : chat ? labelOf(chat.name).slice(0, -"-chat".length) : null;
       const title = agent ? titleOf(agent.fragment) : (earlier && nameOfLabel(earlier)) || pickName();
@@ -530,6 +581,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     // (any answer but 404 is written, whatever it holds)
     const read = await api("GET", `/api/f/${seg(agent)}/file?path=agent.json`).then((json) => ({ json }), (e) => { if (e.status === 404) return null; throw e; });
     if (read) {
+      if (read.json?.runtime === "external") throw new Error("Disconnect or remove the external agent before choosing a host.");
       if (read.json?.from && !setup.from) setupChanged({ from: read.json.from });
       // one made for the platform (an Add gone on with after a reload) is so still
       if (read.json?.runtime === "finite") setupChanged({ runtime: "finite" });

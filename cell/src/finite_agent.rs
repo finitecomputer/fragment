@@ -182,6 +182,7 @@ pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]
     let cfg = Config::from_env(env);
     let fragment = match rest {
         ["agents", fragment] if cfg.platform_agents => *fragment,
+        ["agents", fragment, "identity"] if cfg.platform_agents && method == Method::Put => *fragment,
         _ => return Err(CellError::new(ErrorCode::NotFound, "no such route")),
     };
     // an operator however they ask (decision 59): signed, or through the
@@ -197,8 +198,13 @@ pub(crate) async fn route(env: &Env, who: &Signed, method: Method, rest: &[&str]
     let asked = json!({ "host": host::PLATFORM, "owner": who.identity.id });
     match method {
         Method::Put => {
-            let took = crate::fragment::ask(env, fragment, "computer/assign", &asked).await?;
+            let detached = matches!(rest, ["agents", _, "identity"]);
+            let route = if detached { "computer/provision" } else { "computer/assign" };
+            let took = crate::fragment::ask(env, fragment, route, &asked).await?;
             let identity = took["identity"].as_str().ok_or_else(|| CellError::host("the agent fragment named no identity"))?;
+            if detached {
+                return crate::fragment::json_response(&json!({ "agent": fragment, "host": null, "identity": fragment_core::npub::display(identity) }));
+            }
             // it comes in where its person is (decision 64), as an agent
             // their computer takes does
             crate::members::agent_made(env, &who.identity.id, identity).await;

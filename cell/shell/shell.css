@@ -1133,6 +1133,13 @@ label.settings-line { cursor: pointer; }
 /* a dialog's fields: one column, each its label above it */
 .agent-dialog .agent-fields { grid-template-columns: 1fr; gap: 16px; margin-top: 20px; }
 .agent-dialog .quiet { font: var(--type-control); min-height: 36px; padding: 0 15px; background: var(--bg-active); }
+.settings-section > .cloud-add { align-self: flex-start; margin: 12px 2px 4px; }
+.cloud-dialog textarea { width: 100%; height: 8em; box-sizing: border-box; padding: 10px; background: var(--bg-window); color: inherit; border: 1px solid var(--border-strong); border-radius: 10px; font: var(--type-body-sm); }
+.cloud-dialog label { margin-top: 14px; }
+.cloud-dialog .cloud-copy { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.cloud-dialog .muted { font: var(--type-caption); }
+.cloud-dialog .rename-actions { flex-wrap: wrap; }
+.agent-dialog .pair-copy { margin-top: 8px; }
 .agent-dialog .quiet:hover { background: var(--bg-hover); }
 /* a picture's chooser is a label (its file input inside): a button like the
    dialog's others, not `.rename-agent label`'s field label, beside its avatar */

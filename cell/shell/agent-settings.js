@@ -13,7 +13,7 @@ export const NEW_AGENT_RUNTIMES = [["hermes", "Hermes"]];
 // (`GET /api/identities/me`'s `platformAgents`; docs/cloudflare-v1.md,
 // decision 15): Claude Code too, and the platform's own runtime, which
 // needs no computer.
-export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"]];
+export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"], ["external", "Local relay (experimental)"]];
 // A Claude agent's model and thinking (agent.json `claude`), as the bridge
 // reads them (images/bridge, Claude's `--model` and `--effort`): Claude
 // Code's own aliases and levels; none is Claude Code's default.
@@ -97,7 +97,7 @@ export function editTenancy(current) {
   };
 }
 
-export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
+export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, newExternal, pairExternal, primaryAgent, chats, own, me }) {
   // ---- an agent's name and picture (docs/api.md, "An agent's name and
   // picture"): its face's title (`retitle`) and its avatar.png, a commit to
   // main, which shows it with no deploy. Every page and the platform show
@@ -470,7 +470,13 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     add.type = "submit";
     const buttons = el("div", "rename-actions");
     buttons.append(cancel, add);
-    form.append(title, fields, error, buttons);
+    const hint = el("p", null, "Pair a relay on another computer. This creates a private chat and leaves your agent running there.");
+    hint.hidden = true;
+    if (runs) runs.onchange = () => {
+      hint.hidden = runs.value !== "external";
+      add.textContent = hint.hidden ? "Add agent" : "Create and pair";
+    };
+    form.append(title, fields, hint, error, buttons);
     // its confirmation, in the form's place
     const done = el("div", "agent-dialog-done");
     done.setAttribute("role", "status");
@@ -486,6 +492,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     };
     dialog.addEventListener("close", () => {
       form.reset();
+      runs?.onchange();
       error.hidden = true;
       asking();
     });
@@ -495,6 +502,20 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       if (!called) return name.focus();
       const asked = { name: called, role: role.value.trim(), runtime: runs?.value ?? offered[0][0] };
       error.hidden = true;
+      if (asked.runtime === "external") {
+        if (add.disabled) return;
+        add.disabled = true;
+        try {
+          const a = await newExternal(asked);
+          if (dialog.open) { dialog.close(); pairExternal(a); }
+        } catch (e) {
+          error.textContent = e.message;
+          error.hidden = false;
+        } finally {
+          add.disabled = false;
+        }
+        return;
+      }
       form.hidden = true;
       done.hidden = false;
       doneTitle.textContent = `${called} is on its way`;

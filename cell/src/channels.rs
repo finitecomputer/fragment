@@ -140,7 +140,7 @@ const _: () = assert!(retry_horizon_ms() < limits::RUN_RETENTION_MS);
 /// What keys a post: its poster and their id (`ops::callers_id`: with the
 /// asker an agent posts for), for as long as its record is kept. A
 /// mutation's effects are keyed `<ledger id>#<run>`, so the two never meet.
-fn post_key(principal: &str, other: Option<&str>, id: &str) -> String {
+pub(crate) fn post_key(principal: &str, other: Option<&str>, id: &str) -> String {
     format!("post:{}", crate::ops::callers_id(principal, other, id))
 }
 

@@ -1981,7 +1981,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         }
     })?;
     let project = devstack::stage_project(&cell)?;
-    if only.as_ref().is_some_and(|o| o.iter().any(|n| n == lanes::hermes::SECTION)) {
+    if only.as_ref().is_some_and(|o| o.iter().any(|n| n == lanes::hermes::SECTION || n == lanes::external_agent::HERMES)) {
         lanes::hermes::stage_images(&project)?;
     }
     let test_secret = devstack::random_hex(32);

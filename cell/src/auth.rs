@@ -486,15 +486,39 @@ pub async fn platform(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, 
             (Method::Get, ["auth", "frame"]) => frame(&req, env, cfg, url).await,
             // a CLI's new key asks for the code its person types: signed by
             // that key (which no one holds yet, so `signer` would refuse it)
-            (Method::Post, ["cli", "begin"]) => {
+            (Method::Post, ["cli", "begin"] | ["auth", "agent", _, "begin"]) => {
+                let agent = match segments {
+                    ["auth", "agent", id, _] if cfg.platform_agents && npub::is_identity(id) => Some(id.to_string()),
+                    ["cli", "begin"] => None,
+                    _ => return Err(CellError::new(ErrorCode::NotFound, "no such agent pairing")),
+                };
                 let body = crate::read_body(&mut req, CLI_BEGIN_MAX_BYTES).await?;
                 let key = crate::authenticate(&req, url, fragment_nip98::Payload::Read(&body))?;
                 // what the platform knows of who asked: shown to whoever types it
                 let cf = req.cf();
-                let agent = req.headers().get("user-agent")?;
-                let asked = cli_code::Asked::of(crate::js::now_ms(), cf.and_then(|c| c.city()).as_deref(), cf.and_then(|c| c.country()).as_deref(), agent.as_deref());
-                let begun = ask_registry(env, &calls::CliBegin { key, from: client_address(&req)?, asked }).await?;
-                crate::fragment::json_response(&fragment_proto::CliCode { code: cli_code::display(&begun.code), url: format!("{platform}/cli"), expires_at: begun.expires_at })
+                let user_agent = req.headers().get("user-agent")?;
+                let asked = cli_code::Asked::of(crate::js::now_ms(), cf.and_then(|c| c.city()).as_deref(), cf.and_then(|c| c.country()).as_deref(), user_agent.as_deref());
+                let page = if agent.is_some() { "settings" } else { "cli" };
+                let begun = ask_registry(env, &calls::CliBegin { agent, key, from: client_address(&req)?, asked }).await?;
+                crate::fragment::json_response(&fragment_proto::CliCode { code: cli_code::display(&begun.code), url: format!("{platform}/{page}"), expires_at: begun.expires_at })
+            }
+            (Method::Post, ["auth", "agent", id, action @ ("check" | "approve")]) if cfg.platform_agents && npub::is_identity(id) => {
+                let token = crate::shell_session(cfg, &req, url)?.ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "pair from Settings"))?;
+                let view = ask_registry(env, &calls::View { identity: None, by: calls::By::Session(token.clone()) }).await?;
+                if !crate::orgs::is_operator(cfg, &view)? {
+                    return Err(CellError::new(ErrorCode::Forbidden, "only an operator pairs an agent here"));
+                }
+                #[derive(serde::Deserialize)]
+                struct Pair {
+                    code: String,
+                    key: Option<String>,
+                }
+                let input: Pair = crate::json_body(&crate::read_body(&mut req, CLI_BEGIN_MAX_BYTES).await?)?;
+                if (*action == "approve") != input.key.is_some() {
+                    return Err(CellError::invalid("check the code first, then confirm the key"));
+                }
+                let key = ask_registry(env, &calls::PairAgent { token, agent: id.to_string(), code: input.code, confirm: input.key }).await?;
+                crate::fragment::json_response(&serde_json::json!({ "key": key }))
             }
             // the page reads nothing from its URL: no link fills in a code
             (Method::Get, ["cli"]) => match platform_session(&req, env, url).await? {

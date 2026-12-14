@@ -226,6 +226,8 @@ pub fn built(at: &str, path: &str) -> bool {
 
 #[cfg(feature = "platform")]
 pub mod blessed;
+#[cfg(feature = "platform")]
+pub mod cloud_bot;
 
 /// Every file the cell may read from its Static Assets, each once: the
 /// blessed and catalog templates', the shell's, browser files, agent docs

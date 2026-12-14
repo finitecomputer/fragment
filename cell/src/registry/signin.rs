@@ -98,6 +98,15 @@ pub(super) fn sha(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
+// Separate namespaces for personal sign-in and each agent. Older releases
+// can neither redeem an agent code nor mistake one for a personal login.
+fn code_hash(code: &str, agent: Option<&str>) -> String {
+    match agent {
+        Some(id) => sha(&format!("agent:{id}:{code}")),
+        None => sha(code),
+    }
+}
+
 pub(super) fn fresh_token() -> String {
     hex::encode(js::random_bytes::<32>())
 }
@@ -1021,7 +1030,7 @@ impl RegistryCell {
             let Some(code) = cli_code::from_random(&js::random_bytes::<{ cli_code::RANDOM_BYTES }>()) else { continue };
             let made = self.row::<RowidRow>(
                 "INSERT INTO cli_codes (code, key, created_at, asked_place, asked_agent) VALUES (?, ?, ?, ?, ?) ON CONFLICT (code) DO NOTHING RETURNING rowid AS n",
-                vec![sha(&code).into(), b.key.as_str().into(), SqlStorageValue::Integer(now), opt(b.asked.place.as_deref()), opt(b.asked.agent.as_deref())],
+                vec![code_hash(&code, b.agent.as_deref()).into(), b.key.as_str().into(), SqlStorageValue::Integer(now), opt(b.asked.place.as_deref()), opt(b.asked.agent.as_deref())],
             )?;
             // a code another key waits on: draw again
             let Some(made) = made else { continue };
@@ -1044,7 +1053,7 @@ impl RegistryCell {
     /// CLI waits on (a wrong one, used, or expired) is a miss, and past
     /// `cli_code::MISSES_MAX` in a window the person waits, whatever they
     /// type.
-    async fn typed_code(&self, token: &str, typed: &str) -> CellResult<Typed> {
+    async fn typed_code(&self, token: &str, typed: &str, agent: Option<&str>) -> CellResult<Typed> {
         let live = self.live_session(token, None, false)?.session;
         if live.identity.kind != IdentityKind::Person {
             return Err(CellError::new(ErrorCode::Forbidden, "only a person adds a CLI's key"));
@@ -1061,7 +1070,7 @@ impl RegistryCell {
             Some(code) => self
                 .row::<CliCodeRow>(
                     "SELECT key, created_at, asked_place, asked_agent FROM cli_codes WHERE code = ? AND created_at > ?",
-                    vec![sha(&code).into(), SqlStorageValue::Integer(now - cli_code::TTL_MS)],
+                    vec![code_hash(&code, agent).into(), SqlStorageValue::Integer(now - cli_code::TTL_MS)],
                 )?
                 .map(|row| (code, row)),
             None => None,
@@ -1073,6 +1082,9 @@ impl RegistryCell {
                 "INSERT INTO cli_misses (identity, misses, since) VALUES (?, ?, ?) ON CONFLICT (identity) DO UPDATE SET misses = excluded.misses, since = excluded.since",
                 vec![who.into(), SqlStorageValue::Integer(i64::from(next.count)), SqlStorageValue::Integer(next.since_ms)],
             )?;
+            if agent.is_some() {
+                return Err(CellError::invalid("Check this agent’s code. It expires after ten minutes and works once."));
+            }
             return Err(CellError::invalid("No `fragment login` is waiting on that code. Check it against your terminal: a code is good for ten minutes, once."));
         };
         if !npub::is_hex_key(&row.key) {
@@ -1083,17 +1095,36 @@ impl RegistryCell {
         Ok(Typed { live, code, key: row.key, asked })
     }
 
+    /// No await between resolving the code, checking ownership and
+    /// spending it. Approval pins the exact key the person just reviewed.
+    pub(super) async fn pair_agent(&self, b: calls::PairAgent) -> CellResult<String> {
+        let t = self.typed_code(&b.token, &b.code, Some(&b.agent)).await?;
+        let who = self.managed(Some(&b.agent), &t.live.identity)?;
+        if who.kind != IdentityKind::Agent {
+            return Err(CellError::invalid("only an agent can be paired"));
+        }
+        let key = npub::encode(&t.key);
+        if let Some(expected) = b.confirm {
+            if expected != key {
+                return Err(conflict("the key changed: check the code again"));
+            }
+            self.insert_key(&who.id, &t.key, &t.live.identity.id)?;
+            self.exec("DELETE FROM cli_codes WHERE key = ?", vec![t.key.as_str().into()])?;
+        }
+        Ok(key)
+    }
+
     /// The key a typed code names, for the person's page to show before
     /// they add it, with what asked for it.
     pub(super) async fn cli_code_of(&self, b: CliCodeOf) -> CellResult<CliCoded> {
-        let t = self.typed_code(&b.token, &b.code).await?;
+        let t = self.typed_code(&b.token, &b.code, None).await?;
         Ok(CliCoded { code: t.code, key: t.key, identity: t.live.identity.id, email: t.live.email, asked: t.asked })
     }
 
     /// A typed code spent: its key joins the signed-in person, and every
     /// code it had waiting goes (a code adds a key once).
     pub(super) async fn add_by_code(&self, b: ApproveKey) -> CellResult<KeyAdded> {
-        let t = self.typed_code(&b.token, &b.code).await?;
+        let t = self.typed_code(&b.token, &b.code, None).await?;
         let person = t.live.identity.id.as_str();
         self.insert_key(person, &t.key, person)?;
         self.exec("DELETE FROM cli_codes WHERE key = ?", vec![t.key.as_str().into()])?;
