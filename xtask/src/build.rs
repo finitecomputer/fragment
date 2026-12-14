@@ -346,13 +346,14 @@ pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
     let reuse = reuse_modules(&receipt, key.as_deref(), building.previous.as_ref());
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
     let size = wasm_built(&out, &local, profile, over, &Wasm::CELL)?;
-    // the admin Worker, SearchIndex's module, the Computer's, FiniteAgent's
-    // and the disks' cleaner Worker: the same crate and flags,
-    // each its own feature alone. Check again after worker-build wrote
-    // the cell in the parent directory, in case it cleared a child.
+    // the admin Worker, SearchIndex's module, the Computer's, the
+    // Registry's, FiniteAgent's and the disks' cleaner Worker: the same
+    // crate and flags, each its own feature alone. Check again after
+    // worker-build wrote the cell in the parent directory, in case it
+    // cleared a child.
     let other = |out_dir: &str, feature: &str| -> Result<()> {
         let module = dir.join(out_dir);
-        if reuse && matches!(out_dir, SEARCH_INDEX_BUILD | COMPUTER_BUILD | FINITE_AGENT_BUILD | CLEANER_BUILD)
+        if reuse && matches!(out_dir, SEARCH_INDEX_BUILD | COMPUTER_BUILD | REGISTRY_BUILD | FINITE_AGENT_BUILD | CLEANER_BUILD)
             && module.join("index.js").is_file() && module.join(devstack::built::WASM).is_file() {
             println!("reusing verified {feature} module");
             return Ok(());
