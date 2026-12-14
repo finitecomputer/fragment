@@ -577,6 +577,11 @@ pub struct Fleet {
     /// and margin (dev's and the e2e's); `List`, neither (a self-hosted
     /// box's, whose client pays its providers directly).
     pub prices: fragment_core::price::Prices,
+    /// How far its fragments are shared (`FRAGMENT_SHARING`,
+    /// `fragment_core::permit::Shareable`): `AsSet`, as each owner sets it
+    /// (dev's, the e2e's, a box's); `MembersOnly`, nothing beyond its
+    /// members (a private home's).
+    pub shareable: fragment_core::permit::Shareable,
     /// The wait before a delivery is retried, every time (`None`: the
     /// cell's, 10 s growing with the delivery's age to an hour).
     pub delivery_retry_s: Option<u32>,
@@ -886,6 +891,9 @@ impl Fleet {
         }
         if let Some(p) = self.prices.var() {
             vars.push(("FRAGMENT_PRICES", p));
+        }
+        if let Some(s) = self.shareable.var() {
+            vars.push(("FRAGMENT_SHARING", s));
         }
         let retry = self.delivery_retry_s.map(|r| r.to_string());
         if let Some(r) = &retry {

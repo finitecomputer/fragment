@@ -870,10 +870,14 @@ pub enum Reason {
     /// The org pays by invoice, and its prepaid seats are all held or
     /// offered: an operator raises them.
     PrepaidSeatsTaken,
+    /// The deployment shares nothing beyond its members (a private home,
+    /// `FRAGMENT_SHARING=members`; FragmentStatus `membersOnlyHere`): no
+    /// fragment here is given its link or made public.
+    MembersOnlyHere,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 29] = [
+    pub const ALL: [Reason; 30] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -903,6 +907,7 @@ impl Reason {
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
+        Reason::MembersOnlyHere,
     ];
 
     /// Its name on the wire.
@@ -937,6 +942,7 @@ impl Reason {
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
+            Reason::MembersOnlyHere => "members_only_here",
         }
     }
 
@@ -962,7 +968,7 @@ impl schemars::JsonSchema for Reason {
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.",
+            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
             "type": "string",
             "enum": Reason::ALL.map(Reason::as_str),
             "x-fragment-open": true,
@@ -1264,6 +1270,14 @@ pub struct FragmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub link_shut: Option<LinkShut>,
+    /// This deployment shares nothing beyond its members
+    /// (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its
+    /// `visibility` is `members` whatever its owner set before, and link
+    /// and public are refused (`Reason::MembersOnlyHere`), so a client
+    /// offers neither. Add-only: left out when false.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub members_only_here: bool,
     /// Editors and up see the inbox token.
     pub inbox_token: Option<String>,
     pub urls: Urls,
@@ -3602,6 +3616,7 @@ mod tests {
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
+            (MembersOnlyHere, "members_only_here"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

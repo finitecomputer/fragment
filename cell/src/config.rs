@@ -114,6 +114,13 @@ pub struct Config {
     /// `fragment_core::private_home`). Empty: no one has one, and nothing
     /// of it shows.
     pub private_homes: Vec<fragment_core::private_home::Home>,
+    /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
+    /// here is shared beyond its members. Every fragment is served as
+    /// members only, whatever its owner set before, a new app is made so,
+    /// and its link and public are refused (`fragment_core::permit::
+    /// Shareable`; reach.rs `beyond_members`). Unset, each is shared as its
+    /// owner sets it; any other value is a broken deploy.
+    pub shareable: fragment_core::permit::Shareable,
     /// `FRAGMENT_EGRESS_ALLOW` (the deploy config's `egress_allow`, comma
     /// separated): the local hosts an operator opens to jobs, push
     /// endpoints and subscriptions (a self-hosted org's intranet), never
@@ -717,6 +724,7 @@ impl Config {
             egress_local,
             platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
             private_homes: var(env, "FRAGMENT_PRIVATE_HOMES").map_or_else(Vec::new, |l| fragment_core::private_home::parse_homes(&l).unwrap_or_else(|e| panic!("FRAGMENT_PRIVATE_HOMES: {e}"))),
+            shareable: fragment_core::permit::Shareable::parse(var(env, "FRAGMENT_SHARING").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
             delivery_retry_max_s: pinned_retry_s.unwrap_or(3600),
