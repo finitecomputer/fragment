@@ -142,7 +142,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Those at work or always on start again by themselves, the rest when next used, each from its last save |
-| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. After up to 2 minutes, those that were at work or always on start again on another Mac, the rest when next used, each from its last save. A computer that was already asleep when the Mac went away starts on another Mac without waiting, the next time its agent is used |
+| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. After up to 2 minutes, those that were at work or always on start again on another Mac, the rest when next used, each from its last save. A computer that had been asleep for more than a few seconds when the Mac went away starts on another Mac without waiting, the next time its agent is used |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.

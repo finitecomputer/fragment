@@ -453,8 +453,8 @@ placer doesn't stop an awake computer.
 
 **Cause:** the placer was down for more than 10 minutes while Fragment
 ran. Fragment counted each awake computer as ended, but the old copies
-still run, so each new start is refused: at once for those at work, and
-for the rest when next used. A single computer can show it too, if the
+still run, so each new start is refused: at once for those at work or
+always on, and for the rest when next used. A single computer can show it too, if the
 placer restarted while that computer was starting.
 
 **Fix:** once the placer answers again, each person whose computer
@@ -503,8 +503,8 @@ from their last saves. Send the moved file to Finite.
 answer`. No computer starts there while it doesn't. After up to 2
 minutes, the computers that were at work there or always on start again
 on another Mac, the rest when next used, each from its last save. A
-computer that was already asleep when the Mac stopped answering starts
-on another Mac without waiting.
+computer that had been asleep for more than a few seconds when the Mac
+stopped answering starts on another Mac without waiting.
 
 **Cause and fix:** look, in this order:
 

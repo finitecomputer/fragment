@@ -1869,10 +1869,11 @@ their agents pause for a few seconds
 - within 10 minutes, Studio A has Studio B download the agents' system
   image, which can take up to half an hour. From then on, a computer
   starts again on the Mac it ran on last while that Mac has room, and
-  otherwise on the Mac with the most room. A new agent's computer has
-  never run, so it goes to the Mac with the most room. Make a new agent
-  and open its chat, then run `check` again: it counts the computers
-  placed on each Mac.
+  otherwise on the Mac with the most room. A person's agents share one
+  computer, and one that has never run goes to the Mac with the most
+  room. So have someone who has never used an agent make one and open
+  its chat, then run `check` again: it counts the computers placed on
+  each Mac.
 
 ### Taking a Mac out
 

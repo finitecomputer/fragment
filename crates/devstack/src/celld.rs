@@ -323,6 +323,17 @@ fn dev_node_of(canonical: &Path) -> String {
     format!("dev-{}", &format!("{digest:x}")[..12])
 }
 
+/// The name celld's node on `project` gives object `scope`'s container
+/// (the fork's container.rs `container_name`): `container_prefix`, then
+/// the SHA-256 of the node's name and the scope, 30 characters in all.
+/// Leans on celld's naming as `container_prefix` does.
+pub fn container_name(project: &Path, scope: &str) -> Result<String> {
+    use sha2::Digest as _;
+    let node = dev_node(project)?;
+    let digest = sha2::Sha256::digest(format!("{node}\n{scope}").as_bytes());
+    Ok(format!("{}{digest:x}", container_prefix(&node))[..30].to_string())
+}
+
 /// The start of the name of every container of celld's node `node` (the
 /// fork's container.rs `node_prefix`): `celld-`, the first 6 hex digits of
 /// the SHA-256 of the node's name, and `-`. Leans on celld's naming at the
