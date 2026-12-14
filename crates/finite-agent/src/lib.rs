@@ -13,6 +13,7 @@ pub mod memory;
 pub mod prompt;
 pub mod provider;
 pub mod sql;
+pub mod tools;
 pub mod turn;
 
 pub use anyhow;

@@ -299,6 +299,11 @@ fragment rollback my-thing [--to <sha>]   # live back to an earlier deploy
 A deploy whose `fragment.json` does not check keeps the last good code:
 `fragment status` says why under `code.error`.
 
+A deploy that finds main's files live already changes nothing, and says
+so: `Nothing changed: live is still <sha>` (`--json`: `"changed": false`).
+No commit is made and the app is as it was. A change you expected is not
+on main: look in the folder you deployed (`--dir`).
+
 Then check the page. Shortly after each deploy (not in its answer), the
 platform loads the page once in a browser for its preview card, as a
 visitor without an account sees it, and `fragment status` shows what
@@ -369,7 +374,26 @@ fragment sync my-thing --dir . --mode pull  # read-only copy (never deletes; --p
 fragment sync my-thing --dir . --mode push  # local → repo only
 fragment sync my-thing --dir . --live       # what is live, not main: repo → folder, deletions included
 fragment verify my-thing --dir .            # full-content audit
+fragment checkouts --dir ~/brains          # one offline check for changes since the last sync
+fragment verify my-brain --page garden/wiki/seed.md --from seed.md
 ```
+
+For an older workspace, run `fragment checkouts --dir D` once. It lists
+folders that differ from their last sync, including drafts and edits
+already published separately with `fragment write`. It never pushes.
+Review the files before deciding which changes belong on main. If a
+folder cannot be checked, the other results are kept and the command
+exits 1. JSON includes both `changed` and `skipped`.
+
+For an edited Brain page, `fragment verify <brain> --page <path>`
+compares the bytes in `--from FILE` (or the path under `--dir D`, by
+default the current folder) with main and checks the search revision.
+An editor gets `indexed` (exit 0) when both match, `different` (exit 3)
+when main differs, or `saved` (exit 6) when main matches but the index
+has no matching searchable version. Check `index_status` for pending
+or skipped work. Even an indexed page can be truncated. Search for the
+specific edit before saying it is searchable. A request failure leaves
+verification incomplete.
 
 - **One commit per pass**, against the branch head it read. If `main`
   moved underneath, sync rereads and retries (at most 3 times), then
@@ -1384,6 +1408,8 @@ fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
+fragment verify <brain> --page <path> [--from FILE | --dir D]
+fragment checkouts --dir D
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person); auto-enables default daily Gardener on first brain ingest chute
 fragment grant list <name>               fragment grant rm <name> <target> <op>

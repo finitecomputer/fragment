@@ -377,7 +377,8 @@ pub(crate) async fn registry_round_trip(env: &Env, path: &str, body: String) -> 
     // refusal of this release alone is asked again: that one acted on nothing.
     let mut resp = match routed::send_again(env, "REGISTRY", registry::NAME, make).await {
         Ok(resp) => resp,
-        Err(e) if e.code == ErrorCode::Deploying => return Err(e),
+        // a deploy under way, or a server too busy to run it: said as they are
+        Err(e) if matches!(e.code, ErrorCode::Deploying | ErrorCode::NodeFull) => return Err(e),
         Err(e) => return Err(registry_unavailable(e.message)),
     };
     let status = resp.status_code();
@@ -1185,7 +1186,9 @@ async fn served(req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, re
     let fetched = fetched(&req)?;
     let page = shows_page(&req, fetched)?;
     match site(req, env, cfg, url, name, rest, fetched, page, identity).await {
-        Err(e) if page && auth::is_refusal(e.code) => auth::refused(cfg, url, name, rest, fetched.framed, &e),
+        // the router's own refusals; the fragment's are answered in `site`,
+        // which looks for an invite waiting (`auth::refused_by_fragment`)
+        Err(e) if page && auth::is_refusal(e.code) => auth::refused(cfg, url, name, rest, fetched.framed, false, &e),
         answered => answered,
     }
 }
@@ -1278,7 +1281,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         resp = match page {
             true => {
                 let e: ErrorBody = resp.read_json().await?;
-                auth::refused(cfg, url, name, rest, fetched.framed, &CellError::new(e.error, e.message))?
+                auth::refused_by_fragment(&req, env, cfg, url, name, rest, fetched.framed, &CellError::new(e.error, e.message)).await?
             }
             false => unmarked(resp)?,
         };
@@ -1288,7 +1291,7 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // passes as it is (`error::PLATFORM_REFUSAL`)
     let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
     match fetched.navigation {
-        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &platform)).as_deref()),
+        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &cfg.shown())).as_deref()),
         false => Ok(resp),
     }
 }
@@ -1380,7 +1383,7 @@ fn framing_floor(resp: Response, cfg: &Config, host: &str) -> CellResult<Respons
     } else {
         Answered::Platform
     };
-    if let Some((ancestors, options)) = floor(answered, &cfg.platform()) {
+    if let Some((ancestors, options)) = floor(answered, &cfg.shown()) {
         if let Some(policy) = with_frame_floor(h.get("content-security-policy")?.as_deref(), &ancestors) {
             h.set("content-security-policy", &policy)?;
         }
@@ -1411,7 +1414,7 @@ async fn route_inner(req: Request, env: &Env, ctx: &Context) -> CellResult<Respo
             // a refused signature is still this origin's answer, framed as its others are
             Some(_) => match signer(env, &req, &url, &[]).await {
                 Ok(signed) => Some(signed.identity.id),
-                Err(e) => return computer::framed_by(e.response()?, &cfg.platform()),
+                Err(e) => return computer::framed_by(e.response()?, &cfg.shown()),
             },
             None => None,
         };

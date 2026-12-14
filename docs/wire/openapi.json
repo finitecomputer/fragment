@@ -718,7 +718,7 @@
           },
           {
             "const": "node_full",
-            "description": "503: the app is answering as many calls at once as the runtime lets\nit (a dynamic worker's concurrency limit); try again shortly.",
+            "description": "503: the runtime takes on no more work just now: the app is\nanswering as many calls at once as the runtime lets it (a dynamic\nworker's concurrency limit), or the server has no room to run one\nof the platform's objects (an overloaded Durable Object, a\nself-hosted box out of memory). Nothing ran; try again shortly.",
             "type": "string"
           },
           {
@@ -2467,6 +2467,11 @@
           "field": {
             "default": false,
             "description": "A post that sends its notice's field (`Notice::field`): what the\nperson typed, as `value` beside `body`'s own fields. Empty, the\nclient posts nothing and says so.",
+            "type": "boolean"
+          },
+          "grants": {
+            "default": false,
+            "description": "It grants access: a post that shares something or lets a secret go\nto an agent, or the page where that is pressed. A client in another\nsite's page, which could lay controls of its own over it and steer\nthe press (the platform embedded: docs/api.md, \"Embedded\"), takes\nit only in the platform's own tab.",
             "type": "boolean"
           },
           "label": {

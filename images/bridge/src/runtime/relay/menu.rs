@@ -19,6 +19,7 @@
 //! | `approve`, `deny` | a card answers an approval, and its record says how it closed |
 //! | `thread` | threads are off (the descriptor's `supports_threads`) |
 //! | `bg` | a background session the bridge cannot see, stop, or keep its computer awake for |
+//! | `voice` | `/voice on` requires `message_type: "voice"` (never set on Relay) and `/voice tts` runs outside the agent profile's config/secret scope under multiplexed profiles (FIN-1244; proper voice mode tracked in FIN-196) |
 //!
 //! `queue` is the bridge's own queue (its text a message, which waits its
 //! turn), never Hermes': a turn Hermes queued itself would run where the
@@ -51,7 +52,6 @@ pub const MENU: &[MenuItem] = &[
         how: How::Turn,
         refuse: &[("--global", GLOBAL), ("show", DISPLAY), ("hide", DISPLAY)],
     },
-    MenuItem { name: "voice", description: "Toggle voice reply mode", args: Some("on, off, tts, or status"), how: How::Turn, refuse: &[] },
     MenuItem { name: "usage", description: "Show token usage for this session", args: None, how: How::Turn, refuse: &[] },
     MenuItem { name: "status", description: "Show Hermes session status", args: None, how: How::Turn, refuse: &[] },
     MenuItem { name: "insights", description: "Show usage insights and analytics", args: None, how: How::Turn, refuse: &[] },
@@ -67,7 +67,7 @@ mod tests {
     const MANIFEST: [&str; 28] = [
         "new", "reset", "model", "reasoning", "personality", "retry", "undo", "status", "sethome", "stop", "steer", "compress", "title", "resume", "usage", "help", "insights", "reload-mcp", "reload-skills", "voice", "update", "restart", "approve", "deny", "thread", "queue", "bg", "btw",
     ];
-    const LEFT_OUT: [&str; 14] = ["update", "restart", "sethome", "reload-mcp", "reload-skills", "personality", "title", "resume", "reset", "help", "approve", "deny", "thread", "bg"];
+    const LEFT_OUT: [&str; 15] = ["update", "restart", "sethome", "reload-mcp", "reload-skills", "personality", "title", "resume", "reset", "help", "approve", "deny", "thread", "bg", "voice"];
 
     #[test]
     fn the_menu_is_the_manifest_less_what_is_left_out() {
@@ -79,7 +79,7 @@ mod tests {
         for name in MANIFEST {
             assert!(MENU.iter().any(|m| m.name == name) != LEFT_OUT.contains(&name), "{name} is on the menu or left out");
         }
-        for never in ["update", "restart", "sethome"] {
+        for never in ["update", "restart", "sethome", "voice"] {
             assert!(!MENU.iter().any(|m| m.name == never), "{never} never reaches Hermes");
         }
         let names: std::collections::BTreeSet<&str> = MENU.iter().map(|m| m.name).collect();

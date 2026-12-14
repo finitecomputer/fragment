@@ -572,6 +572,11 @@ pub struct Fleet {
     pub mail_from: Option<String>,
     /// A new person's plan (`FRAGMENT_DEFAULT_PLAN`; `None`: the cell's, guest).
     pub default_plan: Option<String>,
+    /// What it charges over list (`FRAGMENT_PRICES`,
+    /// `fragment_core::price::Prices`): `Marked`, the hosted platform's fee
+    /// and margin (dev's and the e2e's); `List`, neither (a self-hosted
+    /// box's, whose client pays its providers directly).
+    pub prices: fragment_core::price::Prices,
     /// The wait before a delivery is retried, every time (`None`: the
     /// cell's, 10 s growing with the delivery's age to an hour).
     pub delivery_retry_s: Option<u32>,
@@ -589,6 +594,10 @@ pub struct Fleet {
     /// (`FRAGMENT_INBOX_URL`): a self-hosted box's public inbox
     /// (public_inbox.rs). `None`: the platform's.
     pub inbox_url: Option<String>,
+    /// The other platform whose page may frame this one's
+    /// (`FRAGMENT_EMBEDDED_BY`, an origin): a private home's, framed by
+    /// finite.chat. `None`: no page frames the platform's.
+    pub embedded_by: Option<String>,
     /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
     /// `fragment_core::release::valid`): a self-hosted box's, its release's
     /// version; `None`, the cell's `dev`.
@@ -856,6 +865,9 @@ impl Fleet {
         if let Some(p) = &self.default_plan {
             vars.push(("FRAGMENT_DEFAULT_PLAN", p.as_str()));
         }
+        if let Some(p) = self.prices.var() {
+            vars.push(("FRAGMENT_PRICES", p));
+        }
         let retry = self.delivery_retry_s.map(|r| r.to_string());
         if let Some(r) = &retry {
             vars.push(("FRAGMENT_DELIVERY_RETRY_S", r.as_str()));
@@ -939,6 +951,9 @@ impl Fleet {
         }
         if let Some(c) = &self.connectors {
             vars.push(("FRAGMENT_CONNECTORS", c.as_str()));
+        }
+        if let Some(u) = &self.embedded_by {
+            vars.push(("FRAGMENT_EMBEDDED_BY", u.as_str()));
         }
         if let Some(u) = &self.inbox_url {
             vars.push(("FRAGMENT_INBOX_URL", u.as_str()));

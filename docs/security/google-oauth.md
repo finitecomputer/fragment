@@ -71,9 +71,10 @@ FIN-588 (deletion). Sessions are in docs/security/sessions.md (FIN-581).
   `authorize_url`) with `client_id`, `redirect_uri`, `response_type=code`,
   `scope`, `state`, `code_challenge` and `code_challenge_method=S256`.
   The catalog row may add only non-protocol parameters
-  (`access_type=offline`, `include_granted_scopes=true`,
-  `prompt=select_account consent`); a row that tries to set a protocol
-  parameter is refused when the catalog loads
+  (`access_type=offline`, `prompt=select_account consent`;
+  `include_granted_scopes` is omitted per FIN-1236 so read-only connects
+  never inherit earlier unrevoked write grants); a row that tries to set
+  a protocol parameter is refused when the catalog loads
   (`connection_signin.rs:71`, `check`).
 - The same answer sets the `state` cookie: `__Host-fragment_connection`,
   `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600`
@@ -164,11 +165,14 @@ The deployed list is in the private deploy config.)
 What Settings shows is read from the grant, never from what was asked
 (`connection_signin::access_of`). Two things to know:
 
-- `include_granted_scopes=true` makes Google keep earlier grants. A
-  person who connected with Read and write and then reconnects with Read
-  only still holds the write scopes, and Settings says Read and write.
-  Going back to Read only is a disconnect, then a connect
-  (docs/pipes-browser-binding.md, "Access").
+- Google's row omits `include_granted_scopes=true` (FIN-1236), so
+  connecting as Read only requests and receives only the read-only
+  scopes even if an earlier write grant was not revoked at Google.
+  Going back to Read only from an active Read and write connection is
+  still a disconnect, then a connect, so the earlier write grant is also
+  revoked (docs/pipes-browser-binding.md, "Access"). If a provider does
+  return write scopes anyway, Settings reports Read and write because it
+  reads the granted scopes directly.
 - An unticked scope is shown as missing. "Reconnect to add" asks Google
   again for the whole scope set of the access the person picked (Read
   only or Read and write), not only the missing scopes
@@ -396,7 +400,7 @@ step does not wait that out (FIN-659).
 | 4 | FIN-585 | Low | `FRAGMENT_SWAP_UPSTREAM` sends every swapped request, tokens included, to another URL; the cell does not refuse it outside a local fleet | `cell/src/config.rs:460`, `computer.rs:4912` | Filed, FIN-647 (defence in depth) |
 | 5 | FIN-585 | Info | Reachability of link-local and metadata addresses from a computer was not tested | Cloudflare Containers | Filed, FIN-648 (needs the real platform) |
 | 6 | FIN-580 | Info | The Google client in Cloud Console should list only the cell's callback, without the WorkOS redirect URI or `workos.com` domain | Google Cloud Console | Manual, on FIN-580 |
-| 7 | FIN-580 | Info | A reconnect as Read only keeps earlier write scopes (`include_granted_scopes`); Settings shows the true access, and going back is disconnect then connect | docs/pipes-browser-binding.md | By design, documented |
+| 7 | FIN-580 | Info | A reconnect or read-only connect kept earlier write scopes while `include_granted_scopes=true` was set | `deploy/providers/google.jsonc`, docs/pipes-browser-binding.md | Fixed (FIN-1236): omitted `include_granted_scopes=true` from Google's authorize URL; Settings still reports the granted scopes directly |
 | 8 | FIN-585 | Low | Google's answers to swapped requests, redirect headers included, reach the agent without the token being redacted; the cell relies on Google never echoing it | `computer.rs:4990-4998` | Filed, FIN-657 |
 
 Checked and found sound: `state` (random, one use, hashed at rest, bound

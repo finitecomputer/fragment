@@ -797,6 +797,23 @@ we have not scheduled, and a move still under way carry no date.
   FIN-1203's gateway-start and first-turn wins are settled and nothing
   reads these lines.
 
+## Hermes' dashboard waits for a request
+
+- **Shortcut:** pinned Hermes imports and mounts its dashboard
+  (`hermes_cli.web_server`) as soon as its gateway is READY, beside a
+  wake's first turn, and a computer serves no dashboard. The image's
+  `dashboard_lazy.py` (installed at preload) replaces Hermes'
+  `gateway.run_api.warm_gateway_dashboard` by name with one that does
+  nothing, so the dashboard mounts on its first request, as Hermes' own
+  `GatewayDashboardMount` already does for a request that comes first.
+- **Risk:** a Hermes that renames the warm-up warms it again (slower
+  wakes, nothing broken), and `hermes_dashboard_waits_for_a_request`
+  fails on it. A Hermes that comes to need its dashboard mounted before
+  the first request finds it unmounted.
+- **Delete when:** Hermes no longer warms its dashboard at READY, or lets
+  a gateway turn that off, proven by `hermes_dashboard_waits_for_a_request`
+  passing without the patch.
+
 ## Hermes keeps its providers' variable names from its terminal
 
 - **Shortcut:** Hermes withholds its providers' key names

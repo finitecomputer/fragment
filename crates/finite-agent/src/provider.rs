@@ -5,13 +5,14 @@
 //! One Pipe or a native test harness) implements `StreamTransport` to supply a
 //! stream of raw SSE lines (`data: {...}`).
 
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use oi_kit_provider_types::base::{MessageStream, Provider};
-use oi_kit_provider_types::conversation::message::Message;
+use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::errors::ProviderError;
 use oi_kit_provider_types::formats::openai;
 use oi_kit_provider_types::images::ImageFormat;
@@ -332,6 +333,40 @@ impl Provider for StreamingOpenAiProvider {
 
         let parsed = openai::response_to_streaming_message(Box::pin(inspected))
             .map(|res| res.map_err(|e| ProviderError::ExecutionError(e.to_string())));
-        Ok(Box::pin(parsed))
+        if tools.is_empty() {
+            return Ok(Box::pin(parsed));
+        }
+        // a call is told apart by its id, and some models name their calls
+        // the same in each answer (`functions.search:0`): one an earlier
+        // answer used is renamed, the same way each time it streams
+        let before: HashSet<String> = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(MessageContent::as_tool_request)
+            .map(|r| r.id.clone())
+            .collect();
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        let unique = parsed.map(move |res| {
+            res.map(|(message, usage)| {
+                let message = message.map(|mut m| {
+                    for content in &mut m.content {
+                        if let MessageContent::ToolRequest(request) = content {
+                            if before.contains(&request.id) {
+                                request.id = renamed.entry(request.id.clone()).or_insert_with_key(|id| fresh_id(id, &before)).clone();
+                            }
+                        }
+                    }
+                    m
+                });
+                (message, usage)
+            })
+        });
+        Ok(Box::pin(unique))
     }
+}
+
+/// `id` with the first suffix `~<n>` none of `taken` has.
+fn fresh_id(id: &str, taken: &HashSet<String>) -> String {
+    // bounded: `taken` holds finitely many ids
+    (1..).map(|n| format!("{id}~{n}")).find(|f| !taken.contains(f)).expect("an unused suffix")
 }

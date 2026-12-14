@@ -147,6 +147,8 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// Only the managed dev branch deployer supplies these provider URIs.
+    preview_callbacks: std::collections::BTreeMap<String, String>,
     /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
     /// changelog fragment, as a local fragment name or external `https://` URL.
     pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
@@ -156,6 +158,13 @@ pub struct Config {
     /// it opens to the internet (crates/devstack/src/public_inbox.rs).
     /// Absent, senders use the platform's.
     pub inbox_url: Option<String>,
+    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other site's origin whose
+    /// page may frame this platform's own (a private home's, framed by
+    /// finite.chat: docs/api.md, "Embedded"): the shell's page names it in
+    /// `frame-ancestors`, as do the frames inside it (`shown`), and a
+    /// sign-in in its frame keeps its cookies in its partition
+    /// (`auth::Jar`). Absent, no other site's page frames the platform's.
+    pub embedded_by: Option<String>,
     /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
     /// `guest`, the default and production's, or `seat` or
     /// `seat_always_on` (dev and the e2e: `seat`).
@@ -219,7 +228,8 @@ pub struct Config {
     /// of the two) is informational (#451).
     pub providers: fragment_core::catalog::Catalog,
     /// The price book this release charges with (`configured_book`): the
-    /// core's defaults, each OpenRouter slot's ceiling from `models`, the
+    /// core's defaults at `FRAGMENT_PRICES`' fee and margin (a self-hosted
+    /// box's none), each OpenRouter slot's ceiling from `models`, the
     /// operator keys' prices from `providers`, and the version. Built and checked once per isolate; every call into a
     /// ledger is its own release's, so a ledger keeps none of its own
     /// (decision 62).
@@ -384,7 +394,7 @@ impl Computer {
             deploy_id: deploy_id(env),
             test_hooks: test_secret.is_some(),
             levers_scoped: test_secret.is_some() && levers_fleet == fragment_core::levers::Fleet::Branch,
-            book: configured_book(&providers, &models, book_version(env)),
+            book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
             connectors: connectors(env),
@@ -518,6 +528,17 @@ fn inbox_url(env: &Env) -> Option<String> {
     Some(url)
 }
 
+/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, over https and
+/// another site than `platform`'s (`frames::embedder_refused`), or none.
+fn embedded_by(env: &Env, platform: &str) -> Option<String> {
+    let url = var(env, "FRAGMENT_EMBEDDED_BY")?.trim_end_matches('/').to_string();
+    assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_EMBEDDED_BY is an origin (scheme://host[:port], lower case, no path)");
+    if let Some(why) = fragment_core::frames::embedder_refused(&url, platform) {
+        panic!("FRAGMENT_EMBEDDED_BY: {why}");
+    }
+    Some(url)
+}
+
 /// `FRAGMENT_CONNECTORS`: the connectors an owner may link; absent, the default.
 fn connectors(env: &Env) -> fragment_core::connectors::Policy {
     var(env, "FRAGMENT_CONNECTORS").map_or_else(fragment_core::connectors::Policy::default, |v| fragment_core::connectors::Policy::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_CONNECTORS: {e}")))
@@ -526,6 +547,14 @@ fn connectors(env: &Env) -> fragment_core::connectors::Policy {
 /// `FRAGMENT_MODELS`, against the core's default book.
 fn models(env: &Env, egress_local: bool) -> fragment_core::models::Models {
     fragment_core::models::Models::parse(var(env, "FRAGMENT_MODELS").as_deref(), &fragment_core::price::PriceBook::defaults(), egress_local).unwrap_or_else(|e| panic!("FRAGMENT_MODELS: {e}"))
+}
+
+/// `FRAGMENT_PRICES`: what the deployment charges over list
+/// (`fragment_core::price::Prices`). Unset, the hosted platform's credits
+/// fee and margin; `list`, neither: a self-hosted box's, which crates/box
+/// sets and no deploy config names. Another value is a broken deploy.
+fn prices(env: &Env) -> fragment_core::price::Prices {
+    fragment_core::price::Prices::parse(var(env, "FRAGMENT_PRICES").as_deref()).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// `FRAGMENT_PRICE_BOOK_VERSION`, 1 when unset.
@@ -603,15 +632,16 @@ fn deployed_at(env: &Env) -> Option<u64> {
 /// `FRAGMENT_DEPLOY_ID`.
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
-/// The price book a release charges with: the core's defaults, each model
-/// slot's ceiling (an OpenRouter tier's: `Models::priced`), the
-/// configuration's operator keys' prices, and the higher of its version
-/// and the defaults' (decision 4: pricing lives there). One the core
-/// refuses (its checks are the deploy's too, so none should come) is said
-/// aloud, and the defaults charge instead: a billing problem never stops
-/// an agent (decision 62).
-fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32) -> fragment_core::price::PriceBook {
-    let mut book = models.priced(fragment_core::price::PriceBook::defaults());
+/// The price book a release charges with: the core's defaults, at the
+/// deployment's `prices` (a self-hosted box's at list), each model slot's
+/// ceiling (an OpenRouter tier's: `Models::priced`), the configuration's
+/// operator keys' prices, and the higher of its version and the defaults'
+/// (decision 4: pricing lives there). One the core refuses (its checks are
+/// the deploy's too, so none should come) is said aloud, and the defaults
+/// at the deployment's `prices` charge instead: a billing problem never
+/// stops an agent (decision 62).
+fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32, prices: fragment_core::price::Prices) -> fragment_core::price::PriceBook {
+    let mut book = models.priced(prices.book(fragment_core::price::PriceBook::defaults()));
     book.keys = providers.key_prices();
     book.keys.extend(models.cost_keys());
     // the platform's own (a computer's disk writes), whatever its keys
@@ -621,7 +651,7 @@ fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragmen
         Ok(()) => book,
         Err(fault) => {
             worker::console_error!("{}", serde_json::json!({ "event": "ledger.book-refused", "version": book.version, "fault": format!("{fault:?}") }));
-            fragment_core::price::PriceBook::defaults()
+            prices.book(fragment_core::price::PriceBook::defaults())
         }
     }
 }
@@ -662,6 +692,7 @@ impl Config {
         let models = models(env, egress_local);
         let levers_fleet = levers_fleet(egress_local, host_label_suffix.is_some());
         let test_secret = test_secret(env, levers_fleet);
+        let embedded_by = embedded_by(env, &platform_url);
         Config {
             connectors: connectors(env),
             codestorage: codestorage(env),
@@ -702,8 +733,12 @@ impl Config {
                 },
             }),
             platform_url,
+            preview_callbacks: var(env, "FRAGMENT_PREVIEW_CALLBACKS").map(|v| {
+                crate::json_text(&v).expect("FRAGMENT_PREVIEW_CALLBACKS maps connection names to shared callback URLs")
+            }).unwrap_or_default(),
             changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
+            embedded_by,
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
                 assert!(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)");
@@ -735,7 +770,7 @@ impl Config {
             deploy_id: deploy_id(env),
             cli_version: var(env, "FRAGMENT_CLI_VERSION").filter(|v| fragment_core::release::cli_version(v).is_some()),
             deployed_at: deployed_at(env),
-            book: configured_book(&providers, &models, book_version(env)),
+            book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
             swap_upstream: var(env, "FRAGMENT_SWAP_UPSTREAM").map(|u| u.trim_end_matches('/').to_string()),
@@ -774,9 +809,19 @@ impl Config {
         configured_workos(&self.workos)
     }
 
+    pub fn connection_callback(&self, provider: &str) -> fragment_core::connection_signin::Callback {
+        fragment_core::connection_signin::Callback::new(&self.platform_url, provider, self.preview_callbacks.get(provider).map(String::as_str))
+    }
+
     /// The platform's origin (`FRAGMENT_PLATFORM_URL`).
     pub fn platform(&self) -> String {
         self.platform_url.clone()
+    }
+
+    /// Where the platform's own pages show: its origin and its embedder's
+    /// page (`embedded_by`), the pages every framing policy names.
+    pub fn shown(&self) -> fragment_core::frames::Shown {
+        fragment_core::frames::Shown::new(&self.platform_url, self.embedded_by.as_deref())
     }
 
     /// Where outside senders reach apps' inboxes, when not the platform's

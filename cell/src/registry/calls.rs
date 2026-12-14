@@ -65,7 +65,7 @@ pub(crate) enum By {
     Identity(String),
 }
 
-fn identity_checked(identity: Identity) -> CellResult<Identity> {
+pub(crate) fn identity_checked(identity: Identity) -> CellResult<Identity> {
     if fragment_core::npub::is_identity(&identity.id) {
         Ok(identity)
     } else {

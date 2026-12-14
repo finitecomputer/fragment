@@ -4,13 +4,11 @@
 //! message a line each way. Stdout carries the protocol's messages and
 //! nothing else: a failure to start goes to stderr (main.rs).
 //!
-//! A tool is an operation whose `fragment.json` entry has a `description`,
-//! that the caller's role may call, and whose input is an object (a tool's
-//! arguments are one): a query always, and a mutation or a job only with
-//! `--write`, since they change state (`OpKind`: master's one mark of a
-//! read). Its name and description are the operation's, and its input
-//! schema the operation's (`{"type": "object"}` when it declares none).
-//! A call's arguments are the operation's input, flat: each call is
+//! Which operations are tools, and what each is, is `fragment_core::tools`
+//! (the one mapping, which the platform's agent offers from too): a
+//! described query the caller's role may call always, and a mutation or a
+//! job only with `--write`, since they change state. A call's arguments
+//! are the operation's input, flat: each call is
 //! `POST /api/f/<fragment>/ops/<op>` with a fresh id, through the CLI's
 //! own client, so this machine's key signs it, or inside a computer the
 //! computer's egress signs it as the agent (`FRAGMENT_AS_AGENT`). A call
@@ -18,17 +16,17 @@
 //! error (its `ErrorBody`: code, status and message).
 //!
 //! Beside its operations, a reader (a viewer up) has one tool more:
-//! `fragment-search` (search.rs), fragments' indexes searched as one, this
-//! fragment's unless its `in` names others. Its arguments are the search
-//! route's question (docs/api.md, "Search across fragments"), and its name
-//! is none an operation can have. Everyone has `fragment-quote` (quote.rs):
-//! what a planned job would cost the caller's payer, and what they have
-//! left (docs/api.md, Ledger), the quote route's question its arguments.
+//! `fragment-search`, fragments' indexes searched as one, this fragment's
+//! unless its `in` names others (docs/api.md, "Search across fragments").
+//! Everyone has `fragment-quote`: what a planned job would cost the
+//! caller's payer, and what they have left (docs/api.md, Ledger). Their
+//! arguments are those routes' questions.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 
 use anyhow::Result;
+use fragment_core::tools::{self as mapping, tool, tools, NotTool, SearchIn};
 use fragment_proto::{ErrorBody, FragmentStatus, OpCall, OpDecl, OpKind, OpResult, Role};
 use serde_json::{json, Map, Value};
 
@@ -65,72 +63,14 @@ impl RpcError {
     }
 }
 
-/// Why an operation the fragment declares is no tool of this server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotTool {
-    /// Its manifest entry says nothing of what it does.
-    Undescribed,
-    /// It changes state, and this server only reads (no `--write`).
-    Writes,
-    /// It needs a role the caller does not hold there.
-    Role(Role),
-    /// Its input is not an object, and a tool's arguments are one.
-    NotObject,
-}
-
-impl NotTool {
-    fn why(self, op: &str, role: Role) -> String {
-        match self {
-            NotTool::Undescribed => format!("{op} is no tool: an operation is one when its fragment.json entry has a description"),
-            NotTool::Writes => format!("{op} changes state, and this server only reads: start it with --write (`fragment mcp <fragment> --write`) to call it"),
-            NotTool::Role(needs) => format!("{op} needs the {} role, and you are a {} here", needs.as_str(), role.as_str()),
-            NotTool::NotObject => format!("{op} is no tool: its input is not an object, and a tool's arguments are one"),
-        }
+/// Why `op` is no tool of this server, in words the caller can act on.
+fn why(not: NotTool, op: &str, role: Role) -> String {
+    match not {
+        NotTool::Undescribed => format!("{op} is no tool: an operation is one when its fragment.json entry has a description"),
+        NotTool::Writes => format!("{op} changes state, and this server only reads: start it with --write (`fragment mcp <fragment> --write`) to call it"),
+        NotTool::Role(needs) => format!("{op} needs the {} role, and you are a {} here", needs.as_str(), role.as_str()),
+        NotTool::NotObject => format!("{op} is no tool: its input is not an object, and a tool's arguments are one"),
     }
-}
-
-/// An operation's input schema as a tool's: the operation's own when it
-/// is an object's (one naming no type is made to say so), `{"type":
-/// "object"}` when it declares none, and none when it is another type's.
-pub fn input_schema(decl: &OpDecl) -> Option<Value> {
-    let Some(input) = &decl.input else { return Some(json!({ "type": "object" })) };
-    let Value::Object(schema) = input else { return None };
-    match schema.get("type") {
-        None => {
-            let mut schema = schema.clone();
-            schema.insert("type".into(), json!("object"));
-            Some(Value::Object(schema))
-        }
-        Some(t) if t == "object" => Some(input.clone()),
-        Some(_) => None,
-    }
-}
-
-/// `op` as a tool for a caller holding `role`, served read-only or with
-/// `write`: its definition, or why it is none.
-pub fn tool(op: &str, decl: &OpDecl, role: Role, write: bool) -> Result<Value, NotTool> {
-    let Some(description) = &decl.description else { return Err(NotTool::Undescribed) };
-    if decl.kind != OpKind::Query && !write {
-        return Err(NotTool::Writes);
-    }
-    if decl.role > role {
-        return Err(NotTool::Role(decl.role));
-    }
-    let schema = input_schema(decl).ok_or(NotTool::NotObject)?;
-    assert!(schema["type"] == "object", "a tool's arguments are an object");
-    // a query reads; a mutation or a job changes state, each call once (a
-    // fresh id), and a job may reach the world (`job.fetch`, AI steps)
-    let annotations = match decl.kind {
-        OpKind::Query => json!({ "readOnlyHint": true, "openWorldHint": false }),
-        OpKind::Mutation => json!({ "readOnlyHint": false, "idempotentHint": false, "openWorldHint": false }),
-        OpKind::Job => json!({ "readOnlyHint": false, "idempotentHint": false, "openWorldHint": true }),
-    };
-    Ok(json!({ "name": op, "description": description, "inputSchema": schema, "annotations": annotations }))
-}
-
-/// The tools of a fragment's operations, in name order.
-pub fn tools(operations: &BTreeMap<String, OpDecl>, role: Role, write: bool) -> Vec<Value> {
-    operations.iter().filter_map(|(op, d)| tool(op, d, role, write).ok()).collect()
 }
 
 /// An operation's answer as a tool's result: its result as JSON text, and
@@ -325,9 +265,9 @@ impl Server<'_> {
                 self.read()?;
                 let mut tools = tools(&self.operations, self.role, self.write);
                 if self.role >= Role::Viewer {
-                    tools.push(crate::search::tool());
+                    tools.push(mapping::search(SearchIn::Served));
                 }
-                tools.push(crate::quote::tool());
+                tools.push(mapping::quote());
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => self.call(params),
@@ -356,7 +296,7 @@ impl Server<'_> {
             input["in"] = json!([full]);
         }
         let asked: fragment_proto::search::Across = serde_json::from_value(input)
-            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("{}'s arguments are its question ({{q, in?, limit?, mode?, fields?, after?, before?}}): {e}", crate::search::TOOL)))?;
+            .map_err(|e| RpcError::new(INVALID_PARAMS, format!("{}'s arguments are its question ({{q, in?, limit?, mode?, fields?, after?, before?}}): {e}", mapping::SEARCH)))?;
         let answer = answered(self.client.post_json("/api/search", &asked)).and_then(|body| {
             serde_json::from_slice::<Value>(&body).map_err(|e| Failed { code: Code::ServerError.as_str().into(), status: None, message: format!("the platform's answer is no search's: {e}") })
         });
@@ -370,7 +310,7 @@ impl Server<'_> {
     /// answered with the line a person reads first, then the quote.
     fn quote(&self, input: Value) -> Value {
         let asked = serde_json::from_value::<fragment_proto::ledger::QuoteAsk>(input)
-            .map_err(|e| Failed { code: Code::InvalidUsage.as_str().into(), status: None, message: format!("{}'s arguments are {{items}}, each {{key, units?, calls?}}, {{model, input?, cachedInput?, cacheWrite?, output?, calls?}} or {{usage, calls?}}: {e}", crate::quote::TOOL) });
+            .map_err(|e| Failed { code: Code::InvalidUsage.as_str().into(), status: None, message: format!("{}'s arguments are {{items}}, each {{key, units?, calls?}}, {{model, input?, cachedInput?, cacheWrite?, output?, calls?}} or {{usage, calls?}}: {e}", mapping::QUOTE) });
         let answer = asked.and_then(|asked| {
             let body = answered(self.client.post_json("/api/ledger/quote", &asked))?;
             let quote = serde_json::from_slice::<fragment_proto::ledger::Quote>(&body).map_err(|e| Failed { code: Code::ServerError.as_str().into(), status: None, message: format!("the platform's answer is no quote: {e}") })?;
@@ -393,10 +333,10 @@ impl Server<'_> {
             Some(args @ Value::Object(_)) => args.clone(),
             Some(_) => return Err(RpcError::new(INVALID_PARAMS, "a tool's arguments are an object: its operation's input")),
         };
-        if name == crate::search::TOOL {
+        if name == mapping::SEARCH {
             return self.search(input);
         }
-        if name == crate::quote::TOOL {
+        if name == mapping::QUOTE {
             return Ok(self.quote(input));
         }
         // a tool the client knows and this server does not: deployed since
@@ -407,7 +347,7 @@ impl Server<'_> {
             return Err(RpcError::new(INVALID_PARAMS, format!("no tool {name:?}: {} has no such operation (tools/list lists its tools)", self.fragment)));
         };
         if let Err(not) = tool(name, decl, self.role, self.write) {
-            return Err(RpcError::new(INVALID_PARAMS, not.why(name, self.role)));
+            return Err(RpcError::new(INVALID_PARAMS, why(not, name, self.role)));
         }
         assert!(decl.kind == OpKind::Query || self.write, "a tool that writes is served only with --write");
         // a fresh id: each call is an action of its own, and the client's
@@ -552,7 +492,7 @@ mod tests {
         assert_eq!((init["serverInfo"]["name"].as_str(), init["serverInfo"]["title"].as_str()), (Some("fragment"), Some(NAME)));
         assert!(init["instructions"].as_str().is_some_and(|i| i.contains(NAME) && i.contains("--write") && i.contains("(editor)")), "{init}");
         assert_eq!(answers[1], json!({ "jsonrpc": "2.0", "id": 2, "result": {} }), "ping");
-        assert_eq!(names(&answers[2]), ["find", "list", crate::search::TOOL, crate::quote::TOOL], "read-only: the described queries the caller may call, whose input is an object, a reader's search, and a quote");
+        assert_eq!(names(&answers[2]), ["find", "list", mapping::SEARCH, mapping::QUOTE], "read-only: the described queries the caller may call, whose input is an object, a reader's search, and a quote");
         let tools = answers[2]["result"]["tools"].as_array().unwrap();
         let list = json!({ "name": "list", "description": "Every todo.", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true, "openWorldHint": false } });
         assert_eq!(tools[1], list, "no input declared: any object");
@@ -586,7 +526,7 @@ mod tests {
         // with --write: the described mutations and jobs too
         let answers = session(&client, NAME, true, &[initialize(1, "2025-06-18"), request(2, "tools/list", json!({})), call(3, "add", json!({ "text": "eggs" })), call(4, "add", json!({}))]);
         assert!(answers[0]["result"]["instructions"].as_str().is_some_and(|i| i.contains("change it")), "{}", answers[0]);
-        assert_eq!(names(&answers[1]), ["add", "digest", "find", "list", crate::search::TOOL, crate::quote::TOOL]);
+        assert_eq!(names(&answers[1]), ["add", "digest", "find", "list", mapping::SEARCH, mapping::QUOTE]);
         let add = &answers[1]["result"]["tools"][0];
         assert_eq!(add["annotations"], json!({ "readOnlyHint": false, "idempotentHint": false, "openWorldHint": false }), "{add}");
         assert_eq!(answers[2]["result"]["structuredContent"], json!({ "id": 7 }));
@@ -600,11 +540,11 @@ mod tests {
     fn the_callers_role_bounds_the_tools() {
         let (owner, _) = host("owner");
         let client = Client::new(&owner.url, crate::auth::fixed(7));
-        assert_eq!(names(&session(&client, NAME, false, &[request(1, "tools/list", json!({}))])[0]), ["find", "list", "secret", crate::search::TOOL, crate::quote::TOOL]);
+        assert_eq!(names(&session(&client, NAME, false, &[request(1, "tools/list", json!({}))])[0]), ["find", "list", "secret", mapping::SEARCH, mapping::QUOTE]);
         let (viewer, seen) = host("viewer");
         let client = Client::new(&viewer.url, crate::auth::fixed(7));
         let answers = session(&client, NAME, true, &[request(1, "tools/list", json!({})), call(2, "add", json!({ "text": "x" })), call(3, "secret", json!({}))]);
-        assert_eq!(names(&answers[0]), ["find", "list", crate::search::TOOL, crate::quote::TOOL], "a viewer's --write adds nothing an editor calls");
+        assert_eq!(names(&answers[0]), ["find", "list", mapping::SEARCH, mapping::QUOTE], "a viewer's --write adds nothing an editor calls");
         assert!(answers[1]["error"]["message"].as_str().is_some_and(|m| m.contains("needs the editor role, and you are a viewer")), "{}", answers[1]);
         assert!(answers[2]["error"]["message"].as_str().is_some_and(|m| m.contains("needs the owner role")), "{}", answers[2]);
         assert!(seen.lock().unwrap().iter().all(|r| r.0 == "GET"), "nothing was called");
@@ -687,21 +627,6 @@ mod tests {
         assert!(tries.len() == 3 && tries.iter().all(|t| t == id), "the client's retries reuse the call's id: {tries:?}");
     }
 
-    #[test]
-    fn an_operations_input_schema_is_its_tools() {
-        let op = |input: Option<Value>| OpDecl { kind: OpKind::Query, role: Role::Viewer, input, ephemeral: false, description: Some("d".into()) };
-        assert_eq!(input_schema(&op(None)), Some(json!({ "type": "object" })));
-        assert_eq!(input_schema(&op(Some(json!({ "properties": {} })))), Some(json!({ "type": "object", "properties": {} })));
-        let closed = json!({ "type": "object", "additionalProperties": false });
-        assert_eq!(input_schema(&op(Some(closed.clone()))), Some(closed));
-        assert_eq!(input_schema(&op(Some(json!({ "type": "string" })))), None);
-        assert_eq!(input_schema(&op(Some(json!({ "type": ["object", "null"] })))), None, "only an object's");
-        let job = OpDecl { kind: OpKind::Job, ..op(None) };
-        assert_eq!(tool("j", &job, Role::Editor, false), Err(NotTool::Writes));
-        assert_eq!(tool("j", &job, Role::Editor, true).map(|t| t["annotations"]["openWorldHint"].clone()), Ok(json!(true)), "a job may reach the world");
-        assert_eq!(tool("q", &OpDecl { description: None, ..op(None) }, Role::Owner, true), Err(NotTool::Undescribed));
-    }
-
     /// Goal: a reader has the `fragment-search` tool beside the
     /// operations: this fragment's index searched unless its `in` names
     /// others, its answer as the route's, a refusal the tool's error with
@@ -732,10 +657,10 @@ mod tests {
             NAME,
             false,
             &[
-                call(1, crate::search::TOOL, json!({ "q": "harbour lantern" })),
-                call(2, crate::search::TOOL, json!({ "q": "lantern", "in": ["notes--m4p7", NAME] })),
-                call(3, crate::search::TOOL, json!({ "q": "boom" })),
-                call(4, crate::search::TOOL, json!({ "q": "x", "order": "newest" })),
+                call(1, mapping::SEARCH, json!({ "q": "harbour lantern" })),
+                call(2, mapping::SEARCH, json!({ "q": "lantern", "in": ["notes--m4p7", NAME] })),
+                call(3, mapping::SEARCH, json!({ "q": "boom" })),
+                call(4, mapping::SEARCH, json!({ "q": "x", "order": "newest" })),
             ],
         );
         assert_eq!(answers[0]["result"]["structuredContent"]["results"][0]["fragment"], NAME, "{}", answers[0]);
@@ -760,12 +685,12 @@ mod tests {
         )
         .expect("start the fake host");
         let agent = Client::new(&egress.url, crate::api::Signer::Agent(crate::api::AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:paul".into()) }));
-        let answered = session(&agent, NAME, false, &[call(1, crate::search::TOOL, json!({ "q": "lantern" }))]);
+        let answered = session(&agent, NAME, false, &[call(1, mapping::SEARCH, json!({ "q": "lantern" }))]);
         assert_eq!(answered[0]["result"]["structuredContent"]["fragments"][0]["state"], "denied", "{}", answered[0]);
         assert_eq!(*pairs.lock().unwrap(), [Some("id:paul".to_string())]);
         let (stranger, _) = host("public");
         let client = Client::new(&stranger.url, crate::auth::fixed(7));
-        assert!(!names(&session(&client, NAME, false, &[request(1, "tools/list", json!({}))])[0]).contains(&crate::search::TOOL), "no reader, no search");
+        assert!(!names(&session(&client, NAME, false, &[request(1, "tools/list", json!({}))])[0]).contains(&mapping::SEARCH), "no reader, no search");
     }
 
     /// Goal: anyone has the `fragment-quote` tool, whatever their role
@@ -804,13 +729,13 @@ mod tests {
             false,
             &[
                 request(1, "tools/list", json!({})),
-                call(2, crate::quote::TOOL, speech.clone()),
-                call(3, crate::quote::TOOL, json!({ "items": [{ "key": "boom" }] })),
-                call(4, crate::quote::TOOL, json!({ "items": [{ "key": "fal", "unit": 3 }] })),
-                call(5, crate::quote::TOOL, json!({})),
+                call(2, mapping::QUOTE, speech.clone()),
+                call(3, mapping::QUOTE, json!({ "items": [{ "key": "boom" }] })),
+                call(4, mapping::QUOTE, json!({ "items": [{ "key": "fal", "unit": 3 }] })),
+                call(5, mapping::QUOTE, json!({})),
             ],
         );
-        assert_eq!(names(&answers[0]), [crate::quote::TOOL], "a stranger here has the quote alone");
+        assert_eq!(names(&answers[0]), [mapping::QUOTE], "a stranger here has the quote alone");
         assert_eq!(answers[0]["result"]["tools"][0]["annotations"]["readOnlyHint"], true);
         let q = &answers[1]["result"];
         assert_eq!((q["isError"].clone(), q["structuredContent"]["totalMicros"].clone()), (json!(false), json!(4_800_000)), "{q}");

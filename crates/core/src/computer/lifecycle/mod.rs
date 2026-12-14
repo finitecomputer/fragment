@@ -20,7 +20,7 @@ mod simulation;
 mod tests;
 
 pub use awake_hold::{awake_ask_refused, awake_reminder, AwakeHold};
-pub use event::{Action, Ended, Event, Rules, SaveNote, Socket, Step, Wake};
+pub use event::{refused_for_room, Action, Ended, Event, Rules, SaveNote, Socket, Step, Wake, NO_ROOM};
 pub use saving::Saving;
 pub use starts::{alive, unplanned_start, Alive};
 pub use unsaved::{Failing, Unsaved};
@@ -775,7 +775,7 @@ impl Lifecycle {
             // its own destroy (`StartFailing`): the start's own report counts,
             // a restore's or a snapshot's fallback no strike (#1004: as a
             // crash, one transient error was three strikes in three seconds)
-            (Phase::Starting { generation, destroying: true, .. }, Event::Exited { generation: g }) if g == generation => {}
+            (Phase::Starting { generation, destroying: true, .. }, Event::Exited { generation: g, .. }) if g == generation => {}
             (Phase::Sleeping { generation, owes_start, .. }, Event::Asleep { generation: g }) if g == generation => {
                 // a sleep that owes no start let go of any wake it held: its
                 // hold ran out, or its owner put it to sleep
@@ -799,7 +799,7 @@ impl Lifecycle {
                 self.end_life(LifeEnd::Sleep, now_ms, &mut step);
                 self.gone(now_ms, &mut step);
             }
-            (Phase::Starting { generation, .. }, Event::Exited { generation: g }) if g == generation => {
+            (Phase::Starting { generation, .. }, Event::Exited { generation: g, no_room }) if g == generation => {
                 // it died before it was ready: a start that failed, one strike
                 // and its pause, as the start's own report is. The two race
                 // (a start that fails destroys what it started, and that
@@ -814,11 +814,15 @@ impl Lifecycle {
                 }
                 self.keepalives = 0;
                 self.tabs = 0;
-                self.failed(format!("its container kept stopping: start {generation} stopped before it was ready"), now_ms);
+                // a start the runtime refused for want of room says so, in
+                // our words (its own go to the logs): its owner's notice
+                // tells them (`said::wont_start`, FIN-1237)
+                let said = if no_room { format!(": {NO_ROOM}") } else { String::new() };
+                self.failed(format!("its container kept stopping: start {generation} stopped before it was ready{said}"), now_ms);
             }
             // stopped unasked while idle, all it did kept: a sleep
-            (Phase::Awake { generation, .. }, Event::Exited { generation: g }) if g == generation && self.idle_and_kept(now_ms) => self.slept_unasked(now_ms, &mut step),
-            (Phase::Awake { generation, .. }, Event::Exited { generation: g }) if g == generation => {
+            (Phase::Awake { generation, .. }, Event::Exited { generation: g, .. }) if g == generation && self.idle_and_kept(now_ms) => self.slept_unasked(now_ms, &mut step),
+            (Phase::Awake { generation, .. }, Event::Exited { generation: g, .. }) if g == generation => {
                 // a guest that died busy had turns open: its next life ends
                 // them, so it is held as a record holds it, and starts again
                 // however long the turn ran (docs/computers.md, Lifecycle).
@@ -847,8 +851,8 @@ impl Lifecycle {
             // the stop's end, made by whatever performed the stop (the
             // restart's own request) or the alarm it asks for, never by this
             // report, a request of its own
-            (Phase::Sleeping { generation, .. }, Event::Exited { generation: g }) if g == generation && matches!(self.saving, Some(Saving::Stop { .. })) => {}
-            (Phase::Sleeping { generation, .. }, Event::Exited { generation: g }) if g == generation => {
+            (Phase::Sleeping { generation, .. }, Event::Exited { generation: g, .. }) if g == generation && matches!(self.saving, Some(Saving::Stop { .. })) => {}
+            (Phase::Sleeping { generation, .. }, Event::Exited { generation: g, .. }) if g == generation => {
                 // it died as it was held or saved, before the sleep stopped it
                 self.end_life(LifeEnd::Exit, now_ms, &mut step);
                 self.gone(now_ms, &mut step);
