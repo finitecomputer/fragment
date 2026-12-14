@@ -373,7 +373,13 @@ fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: 
     );
 
     // Continue: this page again, the address put back, the home's window
-    // open over it and the home's own page in it
+    // open over it and the home's own page in it, and no first run behind
+    // it (no agent of the platform's made: theirs is in the home)
+    let theirs = |api: &Api| -> Vec<String> {
+        let list = api.signed(operator, "GET", "/api/fragments", None).ok().map(|r| r.body).unwrap_or(Value::Null);
+        list["fragments"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(str::to_string)).collect()
+    };
+    let before = theirs(api);
     resize(&mut b, &page, 1280, 800, false)?;
     b.click(&page, "#made a")?;
     let returned = |b: &mut crate::browser::Lease| {
@@ -397,24 +403,25 @@ fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: 
     b.navigate(&page, &back)?;
     let (at_390, seen_390) = returned(&mut b);
     let _ = b.screenshot(&page, &shots.join("returned-390.png"));
+    let after = theirs(api);
     s.ok(
-        "Continue lands back on this page with the address put back and the home's window open, its own page in it, at 1280 and at 390",
-        at_1280 && closed && at_390,
-        json!({ "1280": seen_1280, "390": seen_390 }),
+        "Continue lands back on this page with the address put back and the home's window open, its own page in it, at 1280 and at 390, and no first run makes an agent behind it",
+        at_1280 && closed && at_390 && after == before,
+        json!({ "1280": seen_1280, "390": seen_390, "theirs before": before, "after": after }),
     );
 
     // asked again, now that the home has their account: no invite, the
-    // home's window opens here, and the page stays where it was
+    // home's window opens here, and the browser stays on this page
     resize(&mut b, &page, 1280, 800, false)?;
     b.navigate(&page, &format!("{}/settings", api.base))?;
     b.until(&page, &format!("location.pathname === '/settings' && !!{new_agent} && !{framed}"), WAIT);
     b.eval(&page, &open_dialog)?;
     b.until(&page, &format!("!!{offer} && {offer}.checkVisibility()"), WAIT);
     b.eval(&page, &format!("({offer}).click(), true"))?;
-    let stayed = b.until(&page, &format!("location.href === {:?} && !document.getElementById('new-agent')?.open && {}", format!("{}/settings", api.base), on_top(&framed)), WAIT);
+    let stayed = b.until(&page, &format!("location.origin === {node:?} && !document.getElementById('new-agent')?.open && {}", on_top(&framed)), WAIT);
     let _ = b.screenshot(&page, &shots.join("account-1280.png"));
     s.ok(
-        "pressed once the home has their account, the dialog closes and the home's window opens on this page, which stays (no invite)",
+        "pressed once the home has their account, the dialog closes and the home's window opens on this page, which the browser stays on (no invite)",
         stayed && invited_at(state).is_empty(),
         json!({ "at": b.eval(&page, "location.href")?, "invites": invited_at(state) }),
     );

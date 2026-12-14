@@ -1,7 +1,8 @@
 // cell/shell/agent-settings.js `privateAsker`: New agent's New private
 // agent asks the platform for the person's own invite at their home's door
 // and goes there; for a person the home already has an account for, it
-// opens the home's window here instead. One ask at a time, and its answer goes somewhere only
+// opens the home's window here instead, while that home is still the
+// page's person's. One ask at a time, and its answer goes somewhere only
 // while the dialog that asked still wants it: an answer that comes after
 // the dialog was dismissed (Cancel, Escape) or its form sent for another
 // agent goes nowhere. A dropped ask still out holds the next one back
@@ -15,19 +16,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { privateAsker } from "../shell/agent-settings.js";
 
-// asks the test answers, where it went, and what it said
+// asks the test answers, where it went, what it said, and the page's
+// person's home (its origin), which the test may change
 function harness() {
   const asks = [];
   const went = [];
   const said = [];
   const opened = [];
+  const page = { home: "https://h1.example" };
   const asker = privateAsker(
     () => new Promise((resolve, reject) => asks.push({ resolve, reject })),
     (url) => went.push(url),
     (words) => said.push(words),
     () => opened.push("home"),
+    () => page.home,
   );
-  return { asks, went, said, opened, asker };
+  return { asks, went, said, opened, page, asker };
 }
 
 test("for a person the home has an account for, the answer opens the home's window here, the page stays, and the next press asks again", async () => {
@@ -43,6 +47,21 @@ test("for a person the home has an account for, the answer opens the home's wind
   h.asks[1].resolve({ url: "https://h1.example/", invited: false });
   await again;
   assert.deepEqual(h.opened, ["home", "home"]);
+});
+
+test("an answer naming another home than the page's person's (another tab switched accounts) opens nothing here", async () => {
+  const h = harness();
+  const pressed = h.asker.press(() => true);
+  h.page.home = "https://h2.example";
+  h.asks[0].resolve({ url: "https://h1.example/__door/signin", invited: false });
+  await pressed;
+  assert.deepEqual(h.opened, [], "not this page's person's home");
+  assert.deepEqual(h.went, []);
+  assert.equal(h.asker.pending(), false, "settled, the next press may ask");
+  const again = h.asker.press(() => true);
+  h.asks[1].resolve({ url: "https://h2.example/__door/signin", invited: false });
+  await again;
+  assert.deepEqual(h.opened, ["home"], "theirs, at its own door's sign-in");
 });
 
 test("dismissed before an answer for a person with an account, the home's window does not open", async () => {

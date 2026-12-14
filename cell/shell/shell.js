@@ -3089,11 +3089,13 @@ async function start(open) {
   // their home's window, as the address asks (`PRIVATE_WINDOW`), over what
   // the page shows: with no agent here (theirs is in the home), no first run
   const home = !open && location.hash === PRIVATE_WINDOW && !!me.privateHome;
-  if (location.hash === PRIVATE_WINDOW) history.replaceState(history.state, "", location.pathname + location.search);
   const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
+  // the address put back once their list is read: a start that waits for
+  // a deploy (`startOrWait`) starts again with the window still asked for
+  if (location.hash === PRIVATE_WINDOW) history.replaceState(history.state, "", location.pathname + location.search);
   setGuest(!!mine?.guest);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();
@@ -3128,7 +3130,7 @@ async function start(open) {
   else if (!state.focusAsk && !home) notice("No chats yet", "Make an agent to start.");
   if (state.focusAsk) renderComputer();
   // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
-  if (!settings) resumeFirstRun().catch(() => {});
+  if (!settings && !home) resumeFirstRun().catch(() => {});
   // an invite waits, and nothing it shares is open yet: a phone's sidebar,
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were

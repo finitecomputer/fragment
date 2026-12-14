@@ -82,8 +82,11 @@ export function cardsFor(roster, kept, make) {
 // newer one would leave the newer's link dead. An invite goes (`go`) to
 // the home's door, where its passkey is made top-level: it stays asked, as
 // the page is leaving. A person the home has an account for opens it here
-// instead (`open`, its window), and the ask settles.
-export function privateAsker(ask, go, said, open) {
+// instead (`open`, its window), and the ask settles: the home the answer
+// names alone, while it is still the page's person's (`home`, its origin;
+// another tab may have switched accounts since the page read them, and the
+// answer is for whoever is signed in now).
+export function privateAsker(ask, go, said, open, home) {
   let asking = null;
   let wanted = null;
   return {
@@ -98,7 +101,7 @@ export function privateAsker(ask, go, said, open) {
       try {
         const { url, invited } = await ask();
         if (ours() && invited) return go(url);
-        if (ours()) open();
+        if (ours() && new URL(url).origin === home()) open();
       } catch (e) {
         if (ours()) said(e.message);
       }
@@ -516,7 +519,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     }, () => {
       dialog.close();
       openPrivateHome();
-    });
+    }, () => me()?.privateHome?.origin);
     goPrivate.onclick = async () => {
       if (asker.pending()) return;
       goPrivate.disabled = true;
