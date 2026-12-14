@@ -76,7 +76,7 @@ impl RegistryCell {
         }
         let (intent, account) = b.intent.columns();
         self.exec("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at, intent, account, access) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&connection_signin::fingerprint(o)).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
+            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&self.cfg.connection_callback(&b.provider).fingerprint(o)).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
         Ok(ConnectionBegun { state, challenge: own_signin::challenge(&verifier) })
     }
 
@@ -106,14 +106,14 @@ impl RegistryCell {
     async fn finish_taken(&self, b: FinishConnectionIn, o: &ConnectionOAuth, pending: Pending, id: u64) -> CellResult<ConnectionFinished> {
         use ConnectionFinished::*;
         let issuer = keys::workos(&self.env, self.cfg).await?.issuer();
-        if pending.config != sha(&connection_signin::fingerprint(o)) || pending.issuer != issuer { return Ok(NotUnderWay); }
+        let callback = self.cfg.connection_callback(&b.provider);
+        if pending.config != sha(&callback.fingerprint(o)) || pending.issuer != issuer { return Ok(NotUnderWay); }
         let Some(code) = b.code.filter(|c| own_signin::valid_code(c)) else { return Ok(Declined) };
         let scope = format!("{}:connection:{}", keys::scope("Registry", &self.state), sha(&b.state));
         let verifier = keys::open(&self.env, &scope, &pending.sealed).await?;
         let verifier = std::str::from_utf8(&verifier.plaintext).map_err(|_| CellError::host("invalid connection verifier"))?;
         if !own_signin::valid_token(verifier) { return Err(CellError::host("invalid connection verifier")); }
-        let callback = format!("{}/api/connections/{}/callback", self.cfg.platform(), b.provider);
-        let (status, answer) = keys::connection_exchange(&self.env, &b.provider, o, &callback, &code, verifier).await?;
+        let (status, answer) = keys::connection_exchange(&self.env, &b.provider, o, &callback.uri, &code, verifier).await?;
         if (400..500).contains(&status) { return Ok(CodeRefused); }
         if status != 200 { return Ok(Failed); }
         // asked for what the person picked; a partial grant is imported as

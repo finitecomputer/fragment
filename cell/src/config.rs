@@ -147,6 +147,8 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// Only the managed dev branch deployer supplies these provider URIs.
+    preview_callbacks: std::collections::BTreeMap<String, String>,
     /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
     /// changelog fragment, as a local fragment name or external `https://` URL.
     pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
@@ -712,6 +714,9 @@ impl Config {
                 },
             }),
             platform_url,
+            preview_callbacks: var(env, "FRAGMENT_PREVIEW_CALLBACKS").map(|v| {
+                crate::json_text(&v).expect("FRAGMENT_PREVIEW_CALLBACKS maps connection names to shared callback URLs")
+            }).unwrap_or_default(),
             changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
             default_plan: default_plan(env),
@@ -782,6 +787,10 @@ impl Config {
 
     pub fn workos(&self) -> CellResult<&WorkOsConfig> {
         configured_workos(&self.workos)
+    }
+
+    pub fn connection_callback(&self, provider: &str) -> fragment_core::connection_signin::Callback {
+        fragment_core::connection_signin::Callback::new(&self.platform_url, provider, self.preview_callbacks.get(provider).map(String::as_str))
     }
 
     /// The platform's origin (`FRAGMENT_PLATFORM_URL`).
