@@ -88,3 +88,50 @@ test("the sandbox gets data and live themes only over its port, disposal restore
   assert.equal(view.panel.removed, true);
   assert.equal(fallback.hidden, false);
 });
+
+test("a dashed orbit, labels, rounded corners and shorthand colors need no title", () => {
+  const shapes = [
+    { tag: "circle", cx: 40, cy: 40, r: 30, fill: "none", stroke: "#AbF", "stroke-dasharray": "0, 3.5 2 .5", "stroke-linecap": "round", "stroke-opacity": 1 },
+    { tag: "rect", x: 0, y: 0, width: 30, height: 40, rx: 0, ry: 5, fill: "#000", opacity: 0, "fill-opacity": 0.5 },
+    { tag: "text", x: 10, y: 30, text: "Sun", "font-weight": 700 },
+  ];
+  const block = visualBlock(fence("draw", { width: 80, height: 80, shapes }));
+  assert.equal(block.spec.title, "Drawing");
+  assert.equal(block.spec.shapes[0].stroke, "#AAbbFF");
+  assert.equal(block.spec.shapes[1].fill, "#000000");
+  assert.ok(block.source.includes("#AbF"), "Source keeps the original JSON");
+  for (const weight of ["normal", "bold", "400", "500", 600, "700"]) assert.ok(draw({ ...shapes[2], "font-weight": weight }));
+  const mixer = compose({ type: "blend", colors: ["#f00", "#00F"], mix: 50 });
+  assert.deepEqual(mixer.spec.colors, ["#ff0000", "#0000FF"]);
+  assert.equal(mixer.spec.title, "Color mixer");
+  for (const title of ["", null, false, 1, {}]) assert.equal(compose({ ...blend, title }), null);
+});
+
+test("each presentation attribute rejects anything outside its own grammar", () => {
+  const rect = { tag: "rect", x: 0, y: 0, width: 10, height: 10 };
+  for (const key of ["opacity", "fill-opacity", "stroke-opacity"]) {
+    for (const value of [-0.1, 1.1, null, true, "0.5", "url(#id)"]) assert.equal(draw({ ...rect, [key]: value }), null);
+  }
+  for (const value of ["", " ", "1,", ",1", "1,,2", "-1 2", "1\n2", "1\t2", "1px", "1;stroke:red", "url(https://x)", "1 2<script>", "9".repeat(400), [1, 2], 3]) {
+    assert.equal(draw({ ...rect, "stroke-dasharray": value }), null);
+  }
+  assert.equal(draw({ ...rect, "stroke-dasharray": "9".repeat(32768) + ".." }), null);
+  assert.ok(draw({ tag: "polyline", points: "-1,-.5 3,4" }));
+  assert.equal(draw({ tag: "polyline", points: "--1,0 3,4" }), null);
+  for (const attrs of [{ rx: -1 }, { ry: "0" }, { "font-weight": "bold" }, { "stroke-linecap": "url(#id)" }, { stroke: "#ggg" }, { fill: "#abcd" }]) assert.equal(draw({ ...rect, ...attrs }), null);
+  for (const value of [true, [400], "bolder", 900, "url(#id)"]) assert.equal(draw({ tag: "text", x: 1, y: 1, text: "Sun", "font-weight": value }), null);
+  assert.equal(draw({ tag: "ellipse", cx: 0, cy: 0, rx: 0, ry: 1 }), null);
+});
+
+test("one visual after prose or other code matches Markdown whitespace, never an example inside a fence", () => {
+  const prefix = "Words\n```text\nother code\n```\n";
+  const source = JSON.stringify(blend, null, "\t");
+  const text = prefix + "  ``` compose  \n\n" + source + "\n\n  ````  \nMore";
+  const block = visualBlock(text.replaceAll("\n", "\r\n"));
+  assert.deepEqual(block.spec, blend);
+  assert.equal(block.source, JSON.stringify(blend, null, 4));
+  assert.equal(block.before, prefix);
+  assert.deepEqual(visualBlock(text.split("\n  ````")[0], true), { before: prefix });
+  for (const outer of ["````", "~~~"]) assert.equal(visualBlock(outer + "markdown\n" + text + "\n" + outer), null);
+  assert.equal(visualBlock(fence("compose", blend) + "\n" + fence("compose", { ...blend, mix: 80 })).spec.mix, 50);
+});

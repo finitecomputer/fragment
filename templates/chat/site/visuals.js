@@ -2,7 +2,8 @@
 // stays in place unless the fence closes, the data validates and the frame
 // reports a rendered height. Nothing in a reply is a document or program.
 const label = (v) => typeof v === "string" && !!v.trim();
-const color = (v) => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v);
+const color = (v) => typeof v === "string" && /^#(?:[0-9a-f]{3}){1,2}$/i.test(v);
+const fullColor = (v) => color(v) && v.length === 4 ? "#" + [...v.slice(1)].map((c) => c + c).join("") : v;
 const number = (v) => Number.isFinite(v) && Number.isFinite(Math.fround(v));
 const positive = (v) => number(v) && Math.fround(v) > 0;
 const only = (o, keys) => Object.keys(o).every((k) => keys.includes(k));
@@ -22,11 +23,20 @@ function chart(s) {
 // Flat shapes, in paint order. No markup, nested trees, references or CSS.
 // Values are checked by attribute as well as by name: even paint can be a URL.
 const paint = (v) => color(v) || v === "none" || v === "currentColor";
-const ink = { fill: paint, stroke: paint, "stroke-width": positive };
+const opacity = (v) => number(v) && v >= 0 && v <= 1;
+const radius = (v) => number(v) && v >= 0;
+const decimal = (x) => /^(?:\d+(?:\.\d*)?|\.\d+)$/.test(x) && number(Number(x));
+const dashes = (v) => typeof v === "string" && /^[0-9., ]+$/.test(v)
+  && v.split(",").every((part) => part.trim().split(/ +/).every(decimal));
+const ink = {
+  fill: paint, stroke: paint, "stroke-width": positive,
+  opacity, "fill-opacity": opacity, "stroke-opacity": opacity,
+  "stroke-dasharray": dashes, "stroke-linecap": (v) => ["butt", "round", "square"].includes(v),
+};
 const points = (v, min) => {
   if (!label(v)) return false;
   const coords = v.trim().split(/[ ,]+/);
-  return coords.length >= min * 2 && coords.length % 2 === 0 && coords.every((x) => /^-?(?:\d+\.?\d*|\.\d+)$/.test(x) && number(Number(x)));
+  return coords.length >= min * 2 && coords.length % 2 === 0 && coords.every((x) => decimal(x.replace(/^-/, "")));
 };
 const geometry = {
   rect: { x: number, y: number, width: positive, height: positive },
@@ -43,9 +53,10 @@ function shape(o) {
   const allowed = { ...required, ...ink };
   if (o.tag === "text") {
     allowed["font-size"] = positive;
+    allowed["font-weight"] = (v) => ["normal", "bold", "400", "500", "600", "700", 400, 500, 600, 700].includes(v);
     allowed["text-anchor"] = (v) => ["start", "middle", "end"].includes(v);
   }
-  if (o.tag === "rect") allowed.rx = positive;
+  if (o.tag === "rect") allowed.rx = allowed.ry = radius;
   return Object.keys(required).every((k) => Object.hasOwn(o, k))
     && Object.entries(o).every(([k, v]) => k === "tag" || (Object.hasOwn(allowed, k) && allowed[k](v)));
 }
@@ -56,23 +67,43 @@ export function visualReply(message, turn) {
   return !!turn && !message.code && !message.interim && (!turn.end || turn.end.outcome === "idle");
 }
 
+// Follow the Markdown renderer's fence boundaries and tab expansion. Skip
+// other code blocks whole, so a nested example never becomes a live visual.
 export function visualBlock(text, drafting = false) {
-  const start = /^ {0,3}(```|~~~)(.*)$/m.exec(text);
-  if (!start || start[1] !== "```") return null;
-  const kind = start[2].trim();
-  if (kind !== "compose" && kind !== "draw") return null;
-  const before = text.slice(0, start.index);
-  const rest = text.slice(start.index + start[0].length);
-  const close = /^ {0,3}```[ \t]*\r?$/m.exec(rest);
-  if (!close) return drafting ? { before } : null;
-  const source = rest.slice(0, close.index).replace(/\r\n?/g, "\n").trim();
-  let spec;
-  try { spec = JSON.parse(source); } catch { return null; }
-  if (!label(spec?.title)) return null;
-  const valid = kind === "compose" ? chart(spec) :
-    only(spec, ["title", "width", "height", "shapes"]) && positive(spec.width) && positive(spec.height)
-    && Array.isArray(spec.shapes) && spec.shapes.length > 0 && spec.shapes.every(shape);
-  return valid ? { before, source, spec } : null;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+    if (!open) continue;
+    const start = i;
+    const kind = open[2].trim();
+    const visual = open[1][0] === "`" && (kind === "compose" || kind === "draw");
+    while (++i < lines.length) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[i]);
+      if (close && close[1].startsWith(open[1])) break;
+    }
+    if (!visual) continue;
+    const before = lines.slice(0, start).join("\n") + (start ? "\n" : "");
+    if (i === lines.length) return drafting ? { before } : null;
+    const source = lines.slice(start + 1, i).join("\n").replace(/^\t+/gm, (tabs) => "    ".repeat(tabs.length)).trim();
+    let spec;
+    try { spec = JSON.parse(source); } catch { return null; }
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) return null;
+    if (!Object.hasOwn(spec, "title")) spec.title = kind === "draw" ? "Drawing" : spec.type === "blend" ? "Color mixer" : "Chart";
+    if (!label(spec.title)) return null;
+    if (kind === "compose") {
+      if (!chart(spec)) return null;
+      if (spec.colors) spec.colors = spec.colors.map(fullColor);
+    } else {
+      if (!only(spec, ["title", "width", "height", "shapes"]) || !positive(spec.width) || !positive(spec.height)
+        || !Array.isArray(spec.shapes) || !spec.shapes.length || !spec.shapes.every(shape)) return null;
+      for (const item of spec.shapes) {
+        if (item.fill) item.fill = fullColor(item.fill);
+        if (item.stroke) item.stroke = fullColor(item.stroke);
+      }
+    }
+    return { before, kind, source, spec };
+  }
+  return null;
 }
 
 // Self-contained trusted code, serialized by the chat. Only the private

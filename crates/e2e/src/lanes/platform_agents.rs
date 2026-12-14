@@ -350,6 +350,18 @@ fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -
     let ready = b.until(&frame, "!!document.querySelector('.visual.ready iframe')", wait);
     let sandbox = b.eval(&frame, "(() => { const f = document.querySelector('.visual iframe'); return f && [f.sandbox.value, f.referrerPolicy, f.contentDocument === null]; })()")?;
     s.ok("opt-in renders a persisted reply in an opaque sandbox", ready && sandbox == json!(["allow-scripts", "no-referrer", true]), &sandbox);
+    let greeted = b.eval(&frame, "new Promise(resolve => {
+        function receive(e) {
+            if (e.source === parent && e.data?.fragment === 'visuals') {
+                removeEventListener('message', receive);
+                resolve([e.origin, e.data.enabled]);
+            }
+        }
+        addEventListener('message', receive);
+        parent.postMessage({fragment:'agents?'}, '*');
+        setTimeout(() => resolve(null), 5000);
+    })")?;
+    s.ok("a chat asking again receives the current visuals choice from its shell", greeted == json!([api.base, true]), &greeted);
     if ready {
         let mut heights = Vec::new();
         for (width, height) in [(1280, 900), (390, 844)] {
@@ -397,6 +409,19 @@ fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -
         s.ok("FiniteAgent receives the versioned request and the exact quoted reply", replied && quoted && seen, json!([replied, quoted, seen]));
         b.eval(&frame, &click("Reset"))?;
         let reset = s.eventually(wait, || b.eval_in_frame(&frame, "about:srcdoc", "document.querySelector('output')?.textContent").ok() == Some(json!("#800080 · 50%")));
+        // The launcher posts directly, before the new frame can speak. The
+        // diagram follows unrelated code, with the model's tabs and CRLF.
+        s.ai.say_next(&["```text\nOrbit\n```\n\n  ```draw\r\n{\r\n\t\"width\":200,\"height\":100,\"shapes\":[{\"tag\":\"circle\",\"cx\":100,\"cy\":50,\"r\":40,\"fill\":\"none\",\"stroke\":\"#fff\",\"stroke-dasharray\":\"4 2\"}]}\r\n  ```"]);
+        b.eval(&page, "(document.getElementById('new-chat').click(), true)")?;
+        b.eval(&page, &fill("#workspace-search", "Draw an orbit"))?;
+        b.eval(&page, "(document.getElementById('search-form').requestSubmit(), true)")?;
+        let mut fresh = String::new();
+        let opened = s.eventually(wait, || own_labelled(api, op, "rowan-chat-2").map(|c| fresh = c).is_ok());
+        let rendered = opened && s.eventually(wait, || b.eval_in_frame(&page, &fresh, "!!document.querySelector('.visual.ready iframe') && !!document.querySelector('.md-code:not([hidden]) code[data-language=text]')").ok() == Some(json!(true)));
+        let posts = if opened { records(api, op, &fresh, "chat") } else { Vec::new() };
+        let advertised = posts.iter().any(|r| r["body"]["text"] == "Draw an orbit" && r["body"]["visuals"] == 1);
+        let replies = posts.iter().filter(|r| r["body"]["turn"].is_string()).count();
+        s.ok("a launcher's first message opts in and its new chat renders just the drawing", advertised && replies == 1 && rendered, json!({ "opened": opened, "advertised": advertised, "replies": replies, "rendered": rendered }));
         b.eval(&settings, &format!("({switch}.click(), true)"))?;
         let disposed = b.until(&frame, plain, wait);
         s.ok("Reset restores original controls and disabling removes the frame and restores Markdown", reset && disposed, json!([reset, disposed]));

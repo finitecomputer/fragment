@@ -1813,8 +1813,11 @@ export function mount(root) {
     const body = el("div", "md");
     body.append(renderMarkdown(m.text));
     const block = visual && visualBlock(m.text);
-    const fallback = block && body.querySelector(".md-code");
-    if (fallback && fallback.querySelector("code")?.textContent.trim() === block.source) {
+    const fallback = block && [...body.querySelectorAll(".md-code")].find((node) => {
+      const code = node.querySelector("code");
+      return code?.dataset.language === block.kind && code.textContent.trim() === block.source;
+    });
+    if (fallback) {
       const refine = canPost() ? (prompt) => {
         if (!canPost() || input.disabled) return;
         quote(m);

@@ -1216,7 +1216,7 @@ function dropFrame(name) {
 // Only the chat's own origin gets this preference, never an app in the viewer.
 function tellVisuals(frame) {
   const name = frame.dataset.fragment;
-  if (isChat(name)) frame.contentWindow?.postMessage({ fragment: KIND.visuals, enabled: inlineVisuals() }, originAt(name));
+  if (state.frames.get(name) === frame && isChat(name)) frame.contentWindow?.postMessage({ fragment: KIND.visuals, enabled: inlineVisuals() }, originAt(name));
 }
 onVisualsChange(() => { for (const frame of state.frames.values()) tellVisuals(frame); });
 
@@ -2360,7 +2360,7 @@ const { retitle, rename } = createTitles({ $, api, seg, byName, titleOf, reload:
 
 // ---- the launcher (launcher.js): one input for starting a chat or finding one again ----
 const launcher = createLauncher({
-  $, el, api, seg, state, byName, isChat, titleOf, chatTitle, mark, faceOf, iconOf, primaryAgent, newChatAgent, agentsOwnChat, UNTITLED,
+  $, el, api, seg, state, byName, isChat, titleOf, chatTitle, mark, faceOf, iconOf, primaryAgent, newChatAgent, agentsOwnChat, UNTITLED, inlineVisuals,
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
@@ -2875,9 +2875,13 @@ async function load(changed = false) {
     reads.wait = Math.min(reads.wait * 2, 30_000);
   }
   const list = listRead.value, computers = computerRead.value;
-  const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
-  if (list) state.fragments = list.fragments ?? [];
-  if (list) relend();
+  const before = new Map(state.fragments.map((f) => [f.name, { kind: f.kind, snapshot: JSON.stringify(f) }]));
+  if (list) {
+    state.fragments = list.fragments ?? [];
+    relend();
+    // A frame may have loaded and asked before its row identified it as a chat.
+    for (const [name, frame] of state.frames) if (before.get(name)?.kind !== "chat") tellVisuals(frame);
+  }
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
     const f = byName(s.dataset.fragment);
@@ -2925,7 +2929,7 @@ async function load(changed = false) {
   // answered, it goes on with what a failure put off, whoever asked
   if (computers && unknown) reopenSettings().catch(() => {});
   if (list && computers && onboarding.putOff()) resumeFirstRun();
-  const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name) !== JSON.stringify(f)).map((f) => f.name)) : null;
+  const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name)?.snapshot !== JSON.stringify(f)).map((f) => f.name)) : null;
   cardsLoad.wait = 0;
   loadCards(touched).catch(() => {});
 }
@@ -3010,6 +3014,8 @@ addEventListener("message", (event) => {
   const frame = frameOfWindow(event.source);
   if (!frame) return;
   if (d.fragment === KIND.agentsAsk) {
+    if (event.origin !== originAt(frame.dataset.fragment)) return;
+    tellVisuals(frame);
     refresh.greet(frame);
   } else if (d.busy === true) {
     refresh.busy(frame, true);

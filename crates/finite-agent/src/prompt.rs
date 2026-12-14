@@ -19,15 +19,22 @@ pub fn answer_format(visuals: bool) -> &'static str {
     if !visuals {
         return "Answer in words.";
     }
-    r##"Answer in words unless a visual genuinely helps. If so, keep prose short and use one fenced block with one complete JSON object, never a patch. No HTML, scripts or URLs. Put the closing triple backticks on their own line.
-Use ```compose for comparisons, trends or an interactive color mixer:
+    r##"When asked for a diagram, drawing, chart or color mixer, show it inline using the matching format below. Otherwise answer in words unless a visual genuinely helps. Keep prose short. Use exactly one fenced block with one complete JSON object, never a patch. No HTML, scripts or URLs.
+For comparisons use:
+```compose
 {"type":"bars","title":"Distance (km)","data":[["Mon",12],["Tue",21]]}
+```
 Use "line" instead for a trend with at least two points.
+For an interactive color mixer use:
+```compose
 {"type":"blend","title":"Mix colors","colors":["#2155ff","#ffe134"],"mix":50}
+```
 mix is an integer percent of the second color (0–100). Never repeat computed hex values in prose.
-Use ```draw for original diagrams and illustrations:
-{"title":"Orbit","width":400,"height":200,"shapes":[{"tag":"circle","cx":200,"cy":80,"r":50,"fill":"#4688ee"},{"tag":"text","x":200,"y":165,"text":"Earth","text-anchor":"middle"}]}
-Flat SVG shapes only. Supply all geometry as numbers: rect(x,y,width,height, optional rx), circle(cx,cy,r), ellipse(cx,cy,rx,ry), line(x1,y1,x2,y2), polygon or polyline(points string "x,y x,y ..."), text(x,y,text, optional font-size and text-anchor start/middle/end). Optional fill and stroke (#RRGGBB, currentColor or none), stroke-width. Use currentColor for readable labels. No extra keys."##
+For diagrams and illustrations use:
+```draw
+{"title":"Orbit","width":400,"height":200,"shapes":[{"tag":"ellipse","cx":200,"cy":100,"rx":150,"ry":75,"fill":"none","stroke":"currentColor","stroke-dasharray":"5 3"},{"tag":"circle","cx":200,"cy":100,"r":25,"fill":"#ffba30"},{"tag":"circle","cx":350,"cy":100,"r":10,"fill":"#4688ee"},{"tag":"text","x":350,"y":130,"text":"Earth","text-anchor":"middle"}]}
+```
+Flat SVG shapes only. Supply geometry as numbers: rect(x,y,width,height, optional rx and ry), circle(cx,cy,r), ellipse(cx,cy,rx,ry), line(x1,y1,x2,y2), polygon or polyline(points string "x,y x,y ..."), text(x,y,text, optional font-size, font-weight normal/bold/400/500/600/700 and text-anchor start/middle/end). Optional fill and stroke (#RRGGBB, currentColor or none), positive stroke-width, stroke-dasharray (space-separated numbers in a string), stroke-linecap (butt/round/square), opacity, fill-opacity and stroke-opacity (numbers from 0 to 1). Use currentColor for readable labels. No extra keys."##
 }
 
 /// The quote belongs to this user turn alone, never to the system prompt
@@ -41,6 +48,16 @@ pub fn with_quote(request: &str, quote: &str, own: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{answer_format, build_system_prompt, with_quote};
+
+    #[test]
+    fn visual_requests_have_complete_fenced_examples_in_the_system_prompt() {
+        let system = build_system_prompt(answer_format(true), "memory");
+        for kind in ["compose", "draw"] {
+            let (_, example) = system.split_once(&format!("\n```{kind}\n")).unwrap();
+            let (source, _) = example.split_once("\n```\n").unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(source).unwrap().is_object());
+        }
+    }
 
     #[test]
     fn visual_instructions_are_per_turn_and_quotes_are_data() {

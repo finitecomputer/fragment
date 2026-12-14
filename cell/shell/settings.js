@@ -350,7 +350,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       account.append(actionLine("Agent upgrades", open));
     }
     account.append(...themeLine());
-    if (visuals) account.append(line("Inline visuals", "Experimental · Show charts, drawings and color mixers in chats on this device.", visualSwitch));
+    if (visuals) account.append(line("Inline visuals", "Experimental · Show charts, drawings and color mixers on this device. Currently available only in FiniteAgent chats.", visualSwitch));
     account.append(...finiteRow(actionLine), legalLinks());
     if (lost()) return;
     // a guest has no agents to stop, nor a computer, skills or connections
