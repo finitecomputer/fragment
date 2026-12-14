@@ -1895,11 +1895,17 @@ export function mount(root) {
   // on a line of its own: its icon, which names its verb in the tense it is
   // in, and its arguments. A step opened shows its whole arguments and what
   // came of it.
+  // Reading widths inside closed details forces the browser to lay out
+  // hidden steps. Fit a card when it opens, and only open cards on resize.
+  function fitSteps(card) {
+    if (!card.open || !card.isConnected) return;
+    for (const args of card.querySelectorAll(".step-args")) fitStepArgs(args);
+  }
   let stepWidth = 0;
   const stepWidths = new ResizeObserver(([entry]) => {
     if (entry.contentRect.width === stepWidth) return;
     stepWidth = entry.contentRect.width;
-    for (const args of $("messages").querySelectorAll(".step-args")) fitStepArgs(args);
+    for (const card of $("messages").querySelectorAll("details.tools[open]")) fitSteps(card);
   });
   stepWidths.observe($("messages"));
   // Each live card's head counts the time its turn has worked.
@@ -1975,7 +1981,7 @@ export function mount(root) {
           const whole = state.toggled.get(key) === true;
           d.open = live || whole;
           d.classList.toggle("rolling", live && !whole);
-          requestAnimationFrame(() => { for (const args of d.querySelectorAll(".step-args")) fitStepArgs(args); });
+          if (d.open) requestAnimationFrame(() => fitSteps(d));
         };
         const toggle = () => {
           if (state.toggled.get(key) === true) state.toggled.delete(key);
