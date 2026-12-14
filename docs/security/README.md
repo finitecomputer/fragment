@@ -145,7 +145,7 @@ Google is a `connection` row of the deployment's catalog
    `oauth2.googleapis.com` with the confidential client.
 4. The Registry receives and parses Google's token response, and
    submits the tokens to WorkOS Pipes' import with the scopes Google
-   says it granted (`cell/src/registry/connection_signin.rs`,
+   says it granted (`cell/src/registry/object/connection_signin.rs`,
    `finish_taken`). The tokens are not written to any Registry row and
    are never sent to the browser (docs/pipes-browser-binding.md,
    "Tokens").

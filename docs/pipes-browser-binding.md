@@ -8,7 +8,7 @@ theirs. So Fragment runs the authorization-code flow itself, with PKCE
 `connection_oauth`. A row without it refuses to connect; nothing falls
 back to WorkOS's own authorize URL. The routes are docs/api.md's
 (Connections); the rules are `fragment_core::connection_signin` and
-`cell/src/registry/connection_signin.rs`.
+`cell/src/registry/object/connection_signin.rs`.
 
 - **Start** (`POST /api/connections/{provider}/authorize`) is a browser's
   signed in to the platform, never a signed key's. The registry keeps

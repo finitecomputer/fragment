@@ -201,7 +201,7 @@ we have not scheduled, and a move still under way carry no date.
   each such grant to its name as the ended life's (fragment.rs
   `forget_grants`, `vault/ended`), so the name made again binds none. The
   registry asks every person's Vault, once, to bind them all to the life
-  holding each name (registry/vaults.rs, Registry step 21's
+  holding each name (registry/object/vaults.rs, Registry step 21's
   `vault_binds`; vault.rs `bind_all`).
 - **Why:** no agent or app lost a grant at the deploy that began naming
   lives.
