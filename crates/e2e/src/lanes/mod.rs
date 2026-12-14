@@ -37,6 +37,8 @@ mod doc_for;
 mod door;
 mod embed;
 mod passkeys;
+mod private_agent;
+pub(crate) use private_agent::PrivateHome;
 mod finite_private;
 mod search;
 mod search_across;
@@ -117,6 +119,7 @@ const LANES: &[Lane] = &[
     door::door,
     passkeys::passkeys,
     embed::embed,
+    private_agent::private_agent,
     native::native,
     connections::connections,
     vault::vault,
@@ -264,7 +267,8 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
-        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "trials",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[

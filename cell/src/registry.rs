@@ -525,6 +525,7 @@ impl RegistryCell {
             created,
             // the router's to say, which reads the deployment (lib.rs `identities`)
             platform_agents: None,
+            private_home: None,
         })
     }
 
