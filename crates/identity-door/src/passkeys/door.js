@@ -257,11 +257,12 @@ people?.addEventListener("submit", (ev) => {
     listed.replaceChildren(...shown.people.map((p) => {
       const li = document.createElement("li");
       li.dataset.email = p.email;
+      li.dataset.id = p.id;
       li.append(Object.assign(document.createElement("span"), { textContent: p.owner ? `${p.email} (you, the owner)` : p.email }));
       if (!p.owner) {
         const remove = Object.assign(document.createElement("button"), { type: "button", textContent: "Remove" });
         remove.addEventListener("click", () => run(listed, async () => {
-          const done = await approved("/passkeys/remove/begin", { email: owner, person: p.email });
+          const done = await approved("/passkeys/remove/begin", { email: owner, person: p.id, since: p.since_s });
           li.remove();
           say(`${done.removed} is removed, with their passkeys: they can no longer sign in here.`);
         }));

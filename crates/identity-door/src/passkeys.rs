@@ -14,8 +14,11 @@
 //!   passkeys page the owner invites someone, sees the home's people, and
 //!   removes one, each approved by one of the owner's own passkeys
 //!   (`owner_begin`, `owner_finish`); no other account can. A removed
-//!   account goes with its passkeys, so it signs in no more. The owner's
-//!   own is never removed, so the first account stays the owner. The
+//!   account goes with its passkeys, so it signs in no more, and a code
+//!   issued to it before is refused at its exchange (`holds`). Its id is
+//!   kept (store.rs `Left`), so an invite for its email again brings back
+//!   the same person. The owner's own is never removed, so the first
+//!   account stays the owner. The
 //!   operator's `fragment-identity-door invite` needs a shell on the
 //!   door's machine, which a home gives no one.
 //! - *An invite asked for* by the door's inviter (`passkeys.inviter`: one
@@ -85,7 +88,7 @@ use crate::codes::random_code;
 use crate::person::{subject_of, Person};
 use crate::state::{Begun, StateKey};
 use backup::{Backup, Offered, Purpose};
-use store::{Account, Invite, Spent, State, Store, StoreError, EMAIL_BYTES_MAX, PASSKEYS_MAX, SPENT_MAX};
+use store::{Account, Invite, Left, Spent, State, Store, StoreError, ACCOUNTS_MAX, EMAIL_BYTES_MAX, PASSKEYS_MAX, SPENT_MAX};
 
 /// A ceremony in progress, at most this long.
 pub const FLOW_TTL_S: i64 = 300;
@@ -193,8 +196,10 @@ pub enum Act {
     Invite { invitee: String },
     /// The home's people, listed.
     People,
-    /// This email's account taken away, with its passkeys.
-    Remove { email: String },
+    /// The account the owner saw taken away, with its passkeys: by its id
+    /// and when it was made, so an approval begun before its person left
+    /// and came back takes nothing.
+    Remove { account: Uuid, since_s: i64 },
 }
 
 /// What an owner's act gave.
@@ -211,6 +216,7 @@ pub enum Done {
 /// One of the home's people, as its owner sees them.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Listed {
+    pub id: Uuid,
     pub email: String,
     /// When their account was made.
     pub since_s: i64,
@@ -353,6 +359,12 @@ impl Passkeys {
         state.by_email(&email).cloned().ok_or(PasskeyError::Refused("no account here has that email: ask for an invite"))
     }
 
+    /// Whether `person` (as a sign-in named them) still has an account
+    /// here: a code issued before their removal signs no one in.
+    pub fn holds(&self, person: &Person) -> Result<bool, PasskeyError> {
+        Ok(self.store.read()?.accounts.iter().any(|a| self.person(a).subject == person.subject))
+    }
+
     fn person(&self, a: &Account) -> Person {
         Person { subject: subject_of(&issuer_of(&self.config.rp_id), &a.id.to_string()), email: a.email.clone() }
     }
@@ -423,7 +435,9 @@ impl Passkeys {
         if self.store.read()?.by_email(&email).is_some() {
             return Err(PasskeyError::Refused("that email already has an account: sign in with its passkey"));
         }
-        let account = Uuid::new_v4();
+        // someone removed comes back as themselves: the platform holds
+        // their email for that one person
+        let account = self.store.read()?.left.iter().find(|l| l.email == email).map_or_else(Uuid::new_v4, |l| l.id);
         let (ccr, reg) = self.webauthn.start_passkey_registration(account, &email, &email, None).map_err(webauthn_error)?;
         let flow = self.seal(Flow::Enroll { invite_sha256: sha256_hex(invite), email, account, reg }, now_s)?;
         Ok((flow, ccr))
@@ -450,7 +464,12 @@ impl Passkeys {
             if st.credential_taken(&passkey) {
                 return Err(PasskeyError::Refused("that passkey is another account's"));
             }
+            // a new id, or the one this email had before its removal: never another's
+            if st.accounts.iter().any(|a| a.id == account) || st.left.iter().any(|l| (l.id == account) != (l.email == email)) {
+                return Err(PasskeyError::Refused("this enrollment's account is another's: start again from the invite"));
+            }
             st.invites.remove(at);
+            st.left.retain(|l| l.email != email);
             // the home's first account is its owner: every invite still
             // open was made before it had one, and goes
             let withdrawn = if st.accounts.is_empty() { std::mem::take(&mut st.invites).len() } else { 0 };
@@ -679,7 +698,7 @@ impl Passkeys {
         let act = match act {
             Act::Invite { invitee } => Act::Invite { invitee: email_ok(&invitee).ok_or(PasskeyError::Refused("whom to invite is not an email"))? },
             Act::People => Act::People,
-            Act::Remove { email } => Act::Remove { email: email_ok(&email).ok_or(PasskeyError::Refused("whom to remove is not an email"))? },
+            remove @ Act::Remove { .. } => remove,
         };
         let a = self.account(&self.store.read()?, email)?;
         if a.spent.iter().filter(|s| now_s.saturating_sub(s.at_s) < FLOW_TTL_S).count() >= SPENT_MAX {
@@ -703,13 +722,17 @@ impl Passkeys {
             }
             Ok(match act {
                 Act::Invite { invitee } => Done::Invited(invited(st, &invitee, INVITE_TTL_S, now_s)?),
-                Act::People => Done::People(st.accounts.iter().map(|a| Listed { email: a.email.clone(), since_s: a.created_at_s, owner: a.id == account }).collect()),
-                Act::Remove { email } => {
-                    let gone = st.by_email(&email).ok_or(PasskeyError::Refused("no one here has that email"))?.id;
+                Act::People => Done::People(st.accounts.iter().map(|a| Listed { id: a.id, email: a.email.clone(), since_s: a.created_at_s, owner: a.id == account }).collect()),
+                Act::Remove { account: gone, since_s } => {
                     if gone == account {
                         return Err(PasskeyError::Refused("the home's owner is never removed"));
                     }
+                    let email = st.accounts.iter().find(|a| a.id == gone && a.created_at_s == since_s).ok_or(PasskeyError::Refused("they are not here as you saw them: show the people again"))?.email.clone();
+                    if st.left.len() >= ACCOUNTS_MAX {
+                        return Err(PasskeyError::Refused("this home remembers as many people removed as it may"));
+                    }
                     st.accounts.retain(|a| a.id != gone);
+                    st.left.push(Left { id: gone, email: email.clone(), at_s: now_s });
                     Done::Removed(Person { subject: subject_of(&issuer_of(&self.config.rp_id), &gone.to_string()), email })
                 }
             })
@@ -907,30 +930,49 @@ mod tests {
         let Done::People(listed) = owner_act(&p, &owner, "own@example.com", Act::People, now).unwrap() else { panic!("the home's people") };
         assert_eq!(listed.iter().map(|l| (l.email.as_str(), l.owner)).collect::<Vec<_>>(), [("own@example.com", true), ("bo@example.com", false), ("cy@example.com", false)]);
         assert_eq!(owner_act(&p, &bo, "bo@example.com", Act::People, now).unwrap_err().to_string(), NOT_OWNER.to_string());
+        let seen = |email: &str| listed.iter().find(|l| l.email == email).map(|l| Act::Remove { account: l.id, since_s: l.since_s }).unwrap();
 
         // someone else removes no one, and the owner is never removed
-        assert_eq!(owner_act(&p, &bo, "bo@example.com", Act::Remove { email: "cy@example.com".into() }, now).unwrap_err().to_string(), NOT_OWNER.to_string());
-        assert!(matches!(owner_act(&p, &owner, "own@example.com", Act::Remove { email: "own@example.com".into() }, now), Err(PasskeyError::Refused(_))), "the owner's own account");
-        assert!(matches!(owner_act(&p, &owner, "own@example.com", Act::Remove { email: "nobody@example.com".into() }, now), Err(PasskeyError::Refused(_))), "no one with that email");
+        assert_eq!(owner_act(&p, &bo, "bo@example.com", seen("cy@example.com"), now).unwrap_err().to_string(), NOT_OWNER.to_string());
+        assert!(matches!(owner_act(&p, &owner, "own@example.com", seen("own@example.com"), now), Err(PasskeyError::Refused(_))), "the owner's own account");
+        let nobody = Act::Remove { account: Uuid::new_v4(), since_s: now };
+        assert!(matches!(owner_act(&p, &owner, "own@example.com", nobody, now), Err(PasskeyError::Refused(_))), "no one here");
         assert_eq!(p.store.read().unwrap().accounts.len(), 3, "none of those removed anyone");
 
-        // the owner removes bo: their passkeys go, and a flow of theirs begun before answers nothing
+        // the owner removes bo: their passkeys go; a flow of theirs begun
+        // before answers nothing, and a code issued to them before is no
+        // longer theirs to exchange (`holds`)
         let signed = sign_in(&p, &bo, "bo@example.com", now).unwrap();
+        assert!(p.holds(&signed).unwrap());
         let (theirs, options) = p.signin_begin(begun(), "bo@example.com", now).unwrap();
-        let Done::Removed(gone) = owner_act(&p, &owner, "own@example.com", Act::Remove { email: "Bo@Example.com".into() }, now).unwrap() else { panic!("removed") };
-        assert_eq!((gone.subject.as_str(), gone.email.as_str()), (signed.subject.as_str(), "bo@example.com"), "the person their sign-ins named");
+        let Done::Removed(gone) = owner_act(&p, &owner, "own@example.com", seen("bo@example.com"), now).unwrap() else { panic!("removed") };
+        assert_eq!(gone, signed, "the person their sign-ins named");
+        assert!(!p.holds(&signed).unwrap(), "their code, issued before, signs no one in");
         assert!(p.signin_finish(&theirs, &bo.get(&options), now).is_err(), "a sign-in begun before");
         assert!(sign_in(&p, &bo, "bo@example.com", now).is_err(), "they sign in no more");
-        let Done::People(listed) = owner_act(&p, &owner, "own@example.com", Act::People, now).unwrap() else { panic!("the home's people") };
-        assert_eq!(listed.iter().map(|l| l.email.as_str()).collect::<Vec<_>>(), ["own@example.com", "cy@example.com"], "the others as they were, the owner first");
+        let Done::People(after) = owner_act(&p, &owner, "own@example.com", Act::People, now).unwrap() else { panic!("the home's people") };
+        assert_eq!(after.iter().map(|l| l.email.as_str()).collect::<Vec<_>>(), ["own@example.com", "cy@example.com"], "the others as they were, the owner first");
         assert!(sign_in(&p, &cy, "cy@example.com", now).is_ok() && sign_in(&p, &owner, "own@example.com", now).is_ok());
 
-        // a way back in is the owner's invite again: a new account, not the old one
-        let t = owner_invite(&p, &owner, "own@example.com", "bo@example.com", now).unwrap();
-        joined(&p, &bo, &t, "bo@example.com", now).unwrap();
-        assert!(sign_in(&p, &bo, "bo@example.com", now).is_ok());
+        // the owner's invite brings them back as the same person (the
+        // platform holds their email for that one subject)
+        let t = owner_invite(&p, &owner, "own@example.com", "bo@example.com", now + 1).unwrap();
+        joined(&p, &bo, &t, "bo@example.com", now + 1).unwrap();
+        let back = sign_in(&p, &bo, "bo@example.com", now + 1).unwrap();
+        assert_eq!(back, signed, "the same person, not a second under their email");
+        assert!(p.store.read().unwrap().left.is_empty(), "no longer among those removed");
+        // an approval of the removal they saw before takes nothing now
+        assert!(matches!(owner_act(&p, &owner, "own@example.com", seen("bo@example.com"), now + 1), Err(PasskeyError::Refused(_))), "a removal of who they were before");
+        assert!(sign_in(&p, &bo, "bo@example.com", now + 1).is_ok(), "still here");
+
+        // those removed are kept across a restart
+        let Done::People(listed) = owner_act(&p, &owner, "own@example.com", Act::People, now + 1).unwrap() else { panic!("the home's people") };
+        let seen = |email: &str| listed.iter().find(|l| l.email == email).map(|l| Act::Remove { account: l.id, since_s: l.since_s }).unwrap();
+        assert!(matches!(owner_act(&p, &owner, "own@example.com", seen("cy@example.com"), now + 1), Ok(Done::Removed(_))));
         let again = restarted(&p);
-        assert_eq!(again.store.read().unwrap().accounts.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["own@example.com", "cy@example.com", "bo@example.com"], "kept across a restart");
+        let st = again.store.read().unwrap();
+        assert_eq!(st.accounts.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["own@example.com", "bo@example.com"]);
+        assert_eq!(st.left.iter().map(|l| l.email.as_str()).collect::<Vec<_>>(), ["cy@example.com"], "kept across a restart");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1402,9 +1444,10 @@ mod tests {
         // a backup key's public key and its time, its key at twice its size
         let backup = Some(Backup { public_key: "ab".repeat(64), made_at_s: i64::MIN });
         let worst = Account { id: Uuid::new_v4(), email: email.clone(), created_at_s: i64::MIN, passkeys, spent, backup };
-        let invite = Invite { token_sha256: sha256_hex("t"), email, expires_at_s: i64::MIN };
-        let (account, invite) = (serde_json::to_vec(&worst).unwrap().len() as u64, serde_json::to_vec(&invite).unwrap().len() as u64);
-        let file = store::ACCOUNTS_MAX as u64 * (account + 1) + store::INVITES_MAX as u64 * (invite + 1) + 64;
+        let invite = Invite { token_sha256: sha256_hex("t"), email: email.clone(), expires_at_s: i64::MIN };
+        let left = Left { id: Uuid::new_v4(), email, at_s: i64::MIN };
+        let (account, invite, left) = (serde_json::to_vec(&worst).unwrap().len() as u64, serde_json::to_vec(&invite).unwrap().len() as u64, serde_json::to_vec(&left).unwrap().len() as u64);
+        let file = store::ACCOUNTS_MAX as u64 * (account + 1) + store::INVITES_MAX as u64 * (invite + 1) + ACCOUNTS_MAX as u64 * (left + 1) + 64;
         eprintln!("the worst account: {account} bytes; the worst file: {file} bytes, of {}", store::FILE_BYTES_MAX);
         assert!(file <= store::FILE_BYTES_MAX, "{file} bytes past FILE_BYTES_MAX");
         std::fs::remove_dir_all(&d).unwrap();

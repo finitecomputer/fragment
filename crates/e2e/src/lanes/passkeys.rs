@@ -18,7 +18,8 @@
 //! others; new words, approved by a passkey, end the old ones; a door
 //! restarted keeps its accounts; the owner's invitee joins on their own
 //! device, and the owner sees the home's people and removes them, after
-//! which they sign in no more.
+//! which they sign in no more; invited again, they come back to the
+//! platform as the same person.
 //! Method: Chrome, its WebAuthn virtual authenticator as the person's
 //! device (a platform authenticator that verifies its user), driving the
 //! door's own pages at `http://localhost:<port>` (a passkey's relying
@@ -119,6 +120,14 @@ fn type_back(b: &mut Lease, page: &Page, words: &str) -> Result<()> {
 fn account_in(state: &Path, email: &str) -> Value {
     let file: Value = std::fs::read(state.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     file["accounts"].as_array().and_then(|a| a.iter().find(|a| a["email"] == email).cloned()).unwrap_or(Value::Null)
+}
+
+/// The emails of the door's accounts, in the order made: a state file that
+/// can't be read, or holds no list of accounts, is an error.
+fn accounts_in(state: &Path) -> Result<Vec<String>> {
+    let file: Value = serde_json::from_slice(&std::fs::read(state.join("accounts.json"))?)?;
+    let accounts = file["accounts"].as_array().ok_or_else(|| anyhow::anyhow!("the door's state holds no list of accounts"))?;
+    Ok(accounts.iter().map(|a| a["email"].as_str().unwrap_or("").to_string()).collect())
 }
 
 /// Whether the door's state holds an open invite for `email`: a state
@@ -407,11 +416,15 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     b.until(&their, &shows("enroll"), WAIT);
     b.eval(&their, "document.querySelector('#enroll button').click()")?;
     let made = b.until(&their, &shows("made"), WAIT);
-    let in_before = sign_in(&mut b, &their, api, &door_url, bo)?.is_some();
+    let them = match sign_in(&mut b, &their, api, &door_url, bo)? {
+        Some(session) => super::signin::who(api, &session)?,
+        None => Value::Null,
+    };
+    let their_id = them["id"].as_str().unwrap_or("").to_string();
     s.ok(
         "the owner's invitee saves their backup words and makes their passkey on their own device, and signs in to the platform with it",
-        made && in_before && b.passkeys_on(&their, &their_device)? == 1 && !account_in(state, bo).is_null(),
-        json!({ "made": made, "signed in": in_before }),
+        made && them["email"] == bo && !their_id.is_empty() && b.passkeys_on(&their, &their_device)? == 1 && accounts_in(state)? == [ada, bo],
+        json!({ "made": made, "me": them }),
     );
 
     // the owner sees the home's people, themselves first with no way to
@@ -445,7 +458,7 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     }
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
-    let gone = account_in(state, bo).is_null();
+    let gone = accounts_in(state)? == [ada];
     s.ok(
         "the owner sees the home's people (themselves first, with no Remove of their own) and removes one with their passkey: that account and its passkeys go from the door, and the list shows the rest",
         list_before == Value::Bool(false) && listed == json!([[ada, false], [bo, true]]) && !remove_refused && removed.contains("is removed") && after == json!([ada]) && gone,
@@ -462,11 +475,35 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     let (refusal, refused) = said(&mut b, &their);
     let still_on_device = b.passkeys_on(&their, &their_device)?;
     let session = b.cookies()?.into_iter().any(|c| c["name"] == "fragment_session" && c["domain"] == "127.0.0.1" && c["value"].as_str().is_some_and(|v| !v.is_empty()));
+    s.ok(
+        "someone removed signs in no more: the door refuses the passkey still on their device (no account has their email), and the platform sets no session",
+        at_door && refused && refusal.contains("no account here has that email") && still_on_device == 1 && !session,
+        json!({ "said": refusal, "passkeys on their device": still_on_device }),
+    );
+
+    // invited again by the owner, they join again and come back to the
+    // platform as the same person (it holds their email for that one)
+    b.navigate(&page, &format!("{door_url}/passkeys"))?;
+    anyhow::ensure!(ready(&mut b, &page), "the door's passkey page is ready");
+    b.eval(&page, &format!("(() => {{ const f = document.getElementById('invite'); f.email.value = {}; f.invitee.value = {}; f.requestSubmit(); }})()", json!(ada), json!(bo)))?;
+    b.until(&page, &format!("{} || document.getElementById('said').className === 'bad'", shows("link")), WAIT);
+    let again = b.eval(&page, "document.getElementById('link').value")?.as_str().unwrap_or("").to_string();
+    b.navigate(&their, &again)?;
+    anyhow::ensure!(ready(&mut b, &their), "the second invite's page is ready");
+    let words_again = shown_words(&mut b, &their);
+    type_back(&mut b, &their, &words_again)?;
+    b.until(&their, &shows("enroll"), WAIT);
+    b.eval(&their, "document.querySelector('#enroll button').click()")?;
+    let made_again = b.until(&their, &shows("made"), WAIT);
+    let back = match sign_in(&mut b, &their, api, &door_url, bo)? {
+        Some(session) => super::signin::who(api, &session)?,
+        None => Value::Null,
+    };
     b.close(their)?;
     s.ok(
-        "someone removed signs in no more: the door refuses the passkey still on their device, and the platform sets no session",
-        at_door && refused && still_on_device == 1 && !session,
-        json!({ "said": refusal, "passkeys on their device": still_on_device }),
+        "invited again, someone removed joins again and signs in to the platform as the same person they were",
+        made_again && back["email"] == bo && back["id"] == their_id.as_str() && accounts_in(state)? == [ada, bo],
+        json!({ "made": made_again, "me": back, "before": their_id }),
     );
     drop(door);
     Ok(())

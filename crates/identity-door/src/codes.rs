@@ -124,14 +124,6 @@ impl Codes {
         }
         Ok(grant.person)
     }
-
-    /// Every code for `subject` not yet taken, dropped: someone removed
-    /// signs in with none issued before. How many went.
-    pub fn forget(&mut self, subject: &str) -> usize {
-        let before = self.held.len();
-        self.held.retain(|_, g| g.person.subject != subject);
-        before - self.held.len()
-    }
 }
 
 /// A code's bytes from the OS's generator. A generator that fails is a
@@ -168,22 +160,6 @@ mod tests {
 
     /// Goal: a code past its time is refused, and taken (no second try).
     /// Method: take it one tick before and at its deadline.
-    #[test]
-    fn a_removed_persons_codes_are_dropped() {
-        let mut codes = Codes::new();
-        let now = Instant::now();
-        let theirs = codes.issue(random_code(), "c", ada(), now);
-        let other = Person { subject: "user_other".into(), email: "bo@example.com".into() };
-        let others = codes.issue(random_code(), "c", other.clone(), now);
-        assert_eq!(codes.forget(&ada().subject), 1);
-        assert_eq!(codes.take(&theirs, "c", now), Err(CodeRefusal::Unknown), "a code issued before the removal");
-        assert_eq!(codes.take(&others, "c", now), Ok(other), "another's, as it was");
-        // the codes' order still bounds what is held
-        for _ in 0..CODES_MAX {
-            codes.issue(random_code(), "c", ada(), now);
-        }
-        assert!(codes.held() <= CODES_MAX);
-    }
 
     #[test]
     fn a_code_expires() {

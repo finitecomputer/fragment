@@ -107,11 +107,26 @@ pub struct Invite {
     pub expires_at_s: i64,
 }
 
+/// Someone the home's owner removed: their account's id, kept so that an
+/// invite for their email again brings back the same person, as the
+/// platform names them. The platform holds an email for one person alone,
+/// so a second person under it could never sign in there.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Left {
+    pub id: Uuid,
+    pub email: String,
+    pub at_s: i64,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct State {
     pub accounts: Vec<Account>,
     pub invites: Vec<Invite>,
+    /// Those removed, at most `ACCOUNTS_MAX`; none of them has an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<Left>,
 }
 
 impl State {
@@ -146,6 +161,12 @@ impl State {
         }
         if self.invites.len() > INVITES_MAX {
             return Err(StoreError::Full("the door holds INVITES_MAX open invites"));
+        }
+        if self.left.len() > ACCOUNTS_MAX {
+            return Err(StoreError::Full("the door remembers ACCOUNTS_MAX people removed"));
+        }
+        if self.left.iter().any(|l| self.accounts.iter().any(|a| a.id == l.id || a.email.eq_ignore_ascii_case(&l.email))) {
+            return Err(StoreError::Invalid("someone removed has an account"));
         }
         for a in &self.accounts {
             if a.passkeys.len() > PASSKEYS_MAX {
