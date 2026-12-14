@@ -278,16 +278,20 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     b.until(&page, &resized(1280), WAIT);
     let home_left = format!("[!{row}.hidden, !!document.querySelector('#stack .pane[data-key^=\"private:\"]'), [...document.querySelectorAll('iframe')].some(f => (f.src || '').startsWith({door:?}))]");
     let before = b.eval(&page, &home_left)?;
+    // whether the home's frame is still in the page as the row hides: gone
+    // with it, not once its window has finished closing
+    b.eval(&page, &format!("window.__frameAtHide = null, new MutationObserver(() => {{ if ({row}.hidden && window.__frameAtHide === null) window.__frameAtHide = [...document.querySelectorAll('iframe')].some(f => (f.src || '').startsWith({door:?})); }}).observe({row}, {{ attributes: true, attributeFilter: ['hidden'] }}), true"))?;
     let other = api.sign_in(&format!("private-agent-stranger-{}@e2e.test", crate::api::now_s()))?;
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &other)?;
     let picture = shots.join("picture.png");
     std::fs::write(&picture, super::faces::orange())?;
     b.choose_files(&page, ".profile-picture input[type=file]", &[&picture])?;
     let gone = b.until(&page, &format!("(([row, pane, frame]) => !row && !pane && !frame)({home_left})"), WAIT);
+    let at_hide = b.eval(&page, "window.__frameAtHide")?;
     s.ok(
-        "when this page reads its person again and it is someone no home lists (another tab switched accounts), the row, the home's window and its frame all go",
-        before == json!([true, true, true]) && gone,
-        json!({ "row, window, frame before": before, "after": b.eval(&page, &home_left)? }),
+        "when this page reads its person again and it is someone no home lists (another tab switched accounts), the row, the home's window and its frame all go, the frame as the row hides",
+        before == json!([true, true, true]) && gone && at_hide == json!(false),
+        json!({ "row, window, frame before": before, "after": b.eval(&page, &home_left)?, "frame there as the row hid": at_hide }),
     );
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
     b.reload(&page)?;
