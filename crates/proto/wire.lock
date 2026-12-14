@@ -116,6 +116,7 @@ bound Notice.until default null
 bound NoticeAction.body default null
 bound NoticeAction.done default null
 bound NoticeAction.field default false
+bound NoticeAction.grants default false
 bound NoticeAction.open default null
 bound NoticeAction.post default null
 bound NoticeList.changelog default null
@@ -479,6 +480,7 @@ field Notice.until optional Until|null
 field NoticeAction.body optional any
 field NoticeAction.done optional string|null
 field NoticeAction.field optional boolean
+field NoticeAction.grants optional boolean
 field NoticeAction.label required string
 field NoticeAction.open optional string|null
 field NoticeAction.post optional string|null

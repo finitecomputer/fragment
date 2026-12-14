@@ -446,3 +446,48 @@ fn an_inviters_ask_makes_one_invite() {
     drop(door);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// Goal: a home shown in another site's page (`embedded_by`) has its
+// sign-in alone in that page's frame. Each page that grants access (adding
+// a passkey, the owner's invites and removals, on `/passkeys`; recovery by
+// the backup key; an invite's page, where a passkey is added) refuses
+// every frame and shows in the home's own tab alone.
+// Method: a passkey door with an embedder; each page's frame headers.
+#[test]
+fn with_an_embedder_only_the_sign_in_shows_in_its_frame() {
+    use fragment_identity_door::passkeys::PasskeysConfig;
+    const EMBEDDER: &str = "http://embedder.localhost:8080";
+    let inviter = fragment_nip98::Keys::from_secret_hex(&"33".repeat(32)).unwrap();
+    let dir = std::env::temp_dir().join(format!("door-framed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let passkeys = PasskeysConfig {
+        rp_id: "localhost".into(),
+        origin: url::Url::parse("http://localhost").unwrap(),
+        rp_name: "Fragment".into(),
+        state_dir: dir.clone(),
+        inviter: Some(inviter.pubkey_hex().to_string()),
+        embedded_by: Some(EMBEDDER.into()),
+    };
+    let client = Client::with_secret(CLIENT, SECRET, &["http://localhost/auth/callback"]).unwrap();
+    let config = Config::with_passkeys("127.0.0.1:0".parse().unwrap(), "http://localhost/__door", DOOR_SECRET.to_vec(), passkeys, vec![client]).unwrap();
+    let door = Door::start(config).unwrap();
+    let framed_by = |a: &Answer| (a.header("content-security-policy").unwrap_or_default(), a.header("x-frame-options"));
+
+    let signin = get_at(door.addr, &format!("http://localhost/user_management/authorize?client_id={CLIENT}&redirect_uri={}&response_type=code&state=s1", enc("http://localhost/auth/callback")));
+    assert_eq!(signin.status, 200, "{}", signin.body);
+    let (csp, xfo) = framed_by(&signin);
+    assert!(csp.ends_with(&format!("frame-ancestors {EMBEDDER}")) && xfo.is_none(), "the sign-in shows in the embedder's frame: {csp} / {xfo:?}");
+
+    let body = json!({ "email": "kit@example.com" }).to_string();
+    let made = ask(door.addr, Some(&inviter), &body, "application/json");
+    assert_eq!(made.status, 200, "{}", made.body);
+    let invite = made.json()["invite"].as_str().unwrap().replace("/__door", "");
+    for (path, what) in [("http://localhost/passkeys".to_string(), "adding a passkey, and the owner's invites and removals"), ("http://localhost/passkeys/recover".into(), "recovery by the backup key"), (invite, "an invite's page")] {
+        let a = get_at(door.addr, &path);
+        assert_eq!(a.status, 200, "{what}: {}", a.body);
+        let (csp, xfo) = framed_by(&a);
+        assert!(csp.ends_with("frame-ancestors 'none'") && xfo.as_deref() == Some("DENY"), "{what} refuses every frame: {csp} / {xfo:?}");
+    }
+    drop(door);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

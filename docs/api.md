@@ -786,10 +786,16 @@ finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
   (`frame-ancestors <embedder>`, no `X-Frame-Options`), and every policy
   that lets the platform's pages frame an answer names the embedder too,
   since a browser checks each ancestor (`fragment_core::frames::Shown`).
-  The embedder can lay those pages under a click of its own, so it is
-  trusted as the platform's own pages are, short of a grant pressed in
-  one click: there the shell reads its notices without `field=1`, so a
-  Vault ask's card is Open (its page, in the home's own tab) and Decline.
+  The embedder can lay those pages under a click of its own and steer a
+  press, so nothing that grants access is pressed in its frame: each
+  such answer is pressed in the home's own tab. The share sheet keeps
+  `frame-ancestors 'self'` (no embedder), so the shell opens it in a tab
+  of its own there, and the Apps page's Sharing is a link to it. The
+  shell reads its notices without `field=1`, so a Vault ask's card is
+  Open (its page, in the home's own tab) and Decline, and any notice
+  answer the server marks `grants` (an ask for access's Share) is one
+  link to the home's own tab (`cell/shell/embedded.js`). Settings'
+  Secrets reads there, with a link to the home's own tab.
 - A frame signs in as a page does: the same `/auth/login`, provider and
   `/auth/callback`, in the frame. A sign-in begun in a frame's navigation
   (`Sec-Fetch-Dest: iframe` or `frame`) keeps its round trip's state and
@@ -803,8 +809,10 @@ finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
   `Sec-Fetch-Site: same-origin`, and a write's exact `Origin`, and every
   sign-in form needs that `Origin`.
 - A passkey door (`crates/identity-door`, `passkeys.embedded_by`) shows
-  its sign-in in that page too, and its other pages in none. The
-  embedder's frame lets passkeys in (`allow="publickey-credentials-get"`).
+  its sign-in in that page too, and its other pages in none: adding a
+  passkey, the owner's invites and removals, recovery and an invite's
+  page each refuse every frame. The embedder's frame lets passkeys in
+  (`allow="publickey-credentials-get"`).
 
 ### Asking first
 

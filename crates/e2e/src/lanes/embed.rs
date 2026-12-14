@@ -8,7 +8,10 @@
 //! Goal: without an embedder no page frames the platform's; with one, its
 //! page alone frames the shell and the door's sign-in (never the door's
 //! other pages), and a fragment's answer in the shell's frames names it
-//! too. The person signs in in the frame by their passkey, the sign-in
+//! too. Nothing that grants access is pressed in the frame: the share
+//! sheet shows in no frame there, the Apps page's Sharing and an ask for
+//! access's answer are links to the home's own tab, and Settings' Secrets
+//! reads. The person signs in in the frame by their passkey, the sign-in
 //! they make anywhere, its session's cookie kept in the embedder's
 //! partition alone: the home's own page stays signed out, and signs in
 //! top-level with a cookie of its own, as before. An app opens in the
@@ -242,18 +245,26 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     }
     b.viewport(&page, 1280, 800, false)?;
 
-    // the shell's own dialogs frame the platform's pages under the
-    // embedder's page too: a new app's share sheet
+    // the share sheet grants access, so it shows in no frame of another
+    // site's page: in the embedder's frame a frame of it is refused (its
+    // `frame-ancestors 'self'` names no embedder), as a page laid over it
+    // could steer a press there
     let made = b.eval_in_frame(
         &page,
         &base,
         "(async () => { const r = await fetch('/api/fragments', { method: 'POST', headers: { 'x-fragment-shell': '1', 'content-type': 'application/json' }, body: JSON.stringify({ label: 'embedded-share' }) }); const j = await r.json(); \
-if (!j.name) return `no app: ${r.status}`; const f = document.createElement('iframe'); f.id = 'e2e-share'; f.src = `/share/${encodeURIComponent(j.name)}`; document.body.append(f); return j.name; })()",
+if (!j.name) return `no app: ${r.status}`; const f = document.createElement('iframe'); f.id = 'e2e-share'; f.onload = () => { f.dataset.loaded = '1'; }; f.src = `/share/${encodeURIComponent(j.name)}`; document.body.append(f); return j.name; })()",
     )?;
-    let sheet = "(() => { try { return document.getElementById('e2e-share').contentDocument.title.startsWith('Share') } catch { return false } })()";
-    let shared = until_in_frame(&mut b, &page, &base, sheet);
+    let loaded = until_in_frame(&mut b, &page, &base, "document.getElementById('e2e-share')?.dataset.loaded === '1'");
+    // a sheet refused is the browser's error page, of no origin the shell can read
+    let sheet = b.eval_in_frame(&page, &base, "(() => { try { return document.getElementById('e2e-share').contentDocument?.title ?? 'refused' } catch { return 'refused' } })()").unwrap_or(Value::Null);
     let _ = b.eval_in_frame(&page, &base, "document.getElementById('e2e-share')?.remove()");
-    s.ok("in the embedder's frame, the shell's share sheet for an app shows (the embedder above it is let frame it)", shared, &made);
+    s.ok(
+        "in the embedder's frame, an app's share sheet shows in no frame: it grants access, so it is refused under another site's page",
+        made.as_str().is_some_and(|n| !n.starts_with("no app")) && loaded && sheet == json!("refused"),
+        json!({ "app": made, "loaded": loaded, "the sheet": sheet }),
+    );
+    let made = made.as_str().unwrap_or("").to_string();
 
     // an app opens in the shell's frame as the shell opens any (the
     // platform's mint, `/auth/frame`), two frames under the embedder's page
@@ -296,6 +307,67 @@ const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/fra
         &framed_reads,
     );
 
+    // someone asks the person for access to their app: in the embedder's
+    // frame its notice has no Share (each grants access), but a link to
+    // the home's own tab, where it is answered; Dismiss stays
+    let (kit, _) = api.e2e_session("kit@embed.e2e.test")?;
+    let ask_at = format!("/auth/fragment/ask?name={made}&return=/");
+    let asking = super::signin::with_session(api, "GET", &ask_at, &kit)?;
+    std::thread::sleep(Duration::from_millis(fragment_core::form::DELAY_MS as u64 + 100));
+    let sent = super::share::post(api, &ask_at, &kit, &base, &[("form", &super::share::form_of(&asking)), ("life", &super::share::value_of(&asking, "name=\"life\""))])?;
+    anyhow::ensure!(sent.status == 200 && sent.text.contains("Request sent"), "kit's request for access: {sent}");
+    b.eval_in_frame(&page, &base, "location.reload()")?;
+    let asked_row = format!("document.querySelector('#notifications-popover .notif-item[data-id^=\"asked:{made}:\"]')");
+    let open_inbox = format!(
+        "(() => {{ const p = document.getElementById('notifications-popover'); if (p.hidden) document.getElementById('notifications-button').click(); return !p.hidden && !!{asked_row}; }})()"
+    );
+    let listed = until_in_frame(&mut b, &page, &base, &open_inbox);
+    let answers = format!(
+        "[...({asked_row}?.querySelectorAll('.notif-action') ?? [])].map((a) => [a.tagName, a.textContent, a.target ?? '', a.href ?? ''])"
+    );
+    let answers = b.eval_in_frame(&page, &base, &answers).unwrap_or(Value::Null);
+    let shares = b.eval_in_frame(&page, &base, "[...document.querySelectorAll('button, a')].filter((n) => n.textContent.startsWith('Share as')).length").unwrap_or(Value::Null);
+    s.ok(
+        "in the embedder's frame, someone's ask for access to the person's app has no Share in the frame (each grants access), but a link to the home's own tab, where it is answered, and Dismiss",
+        listed && answers == json!([["A", "Answer in this home's own tab", "_blank", format!("{base}/")], ["BUTTON", "Dismiss", "", ""]]) && shares == json!(0),
+        json!({ "listed": listed, "answers": answers, "Share buttons": shares }),
+    );
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        std::thread::sleep(Duration::from_millis(800));
+        // a resize closes the inbox: open it again at each width
+        let _ = until_in_frame(&mut b, &page, &base, &open_inbox);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&page, &shots.join(format!("asked-{width}.png")));
+    }
+    b.viewport(&page, 1280, 800, false)?;
+
+    // the Apps page's Sharing, in the embedder's frame: a link to the
+    // sheet in the home's own tab, never the sheet in a frame
+    b.eval_in_frame(&page, &base, "location.assign('/apps')")?;
+    let row = format!("document.querySelector('#apps-page .app-row[data-fragment=\"{made}\"]')");
+    let listed = until_in_frame(&mut b, &page, &base, &format!("!!{row}?.querySelector('button[data-action=sharing]')"));
+    if listed {
+        b.eval_in_frame(&page, &base, &format!("{row}.querySelector('button[data-action=sharing]').click()"))?;
+    }
+    let link = listed && until_in_frame(&mut b, &page, &base, &format!("!!{row}?.querySelector('.app-sharing-own-tab a')"));
+    let sharing = b
+        .eval_in_frame(&page, &base, &format!("(() => {{ const a = {row}?.querySelector('.app-sharing-own-tab a'); return [a?.href ?? null, a?.target ?? null, !!{row}?.querySelector('iframe')]; }})()"))
+        .unwrap_or(Value::Null);
+    s.ok(
+        "in the embedder's frame, the Apps page's Sharing is a link to the app's share sheet in the home's own tab, with no frame of it",
+        link && sharing == json!([format!("{base}/share/{made}"), "_blank", false]),
+        json!({ "listed": listed, "sharing": sharing }),
+    );
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = b.eval_in_frame(&page, &base, &format!("{row}?.querySelector('.app-sharing-own-tab')?.scrollIntoView({{ block: 'center' }})"));
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&page, &shots.join(format!("sharing-{width}.png")));
+    }
+    b.viewport(&page, 1280, 800, false)?;
+
     // connecting an account needs the home's own tab: the frame says so,
     // and opens no window that could not finish it
     b.eval_in_frame(&page, &base, "location.assign('/settings')")?;
@@ -320,6 +392,31 @@ const said = go.closest('[data-provider]').querySelector('.provider-said'); cons
     }
     b.viewport(&page, 1280, 800, false)?;
     let _ = b.eval_in_frame(&page, &base, "document.querySelector('dialog.provider-sheet[open]')?.close()");
+
+    // Settings' Secrets, in the embedder's frame: the list reads, and
+    // adding a secret or changing what may use one is a link to the home's
+    // own tab, with nothing to press in the frame
+    let secrets = b
+        .eval_in_frame(
+            &page,
+            &base,
+            "(() => { const s = document.getElementById('settings-secrets'); const a = s?.querySelector('.secret-own-tab a'); \
+return [a?.href ?? null, a?.target ?? null, s ? s.querySelectorAll('button, input, dialog, .provider-switch').length : null]; })()",
+        )
+        .unwrap_or(Value::Null);
+    s.ok(
+        "in the embedder's frame, Settings' Secrets reads, and adding or changing a secret is a link to the home's own tab, with nothing to press there",
+        secrets == json!([format!("{base}/settings"), "_blank", 0]),
+        &secrets,
+    );
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        std::thread::sleep(Duration::from_millis(800));
+        let _ = b.eval_in_frame(&page, &base, "document.getElementById('settings-secrets')?.scrollIntoView({ block: 'start' })");
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&page, &shots.join(format!("secrets-{width}.png")));
+    }
+    b.viewport(&page, 1280, 800, false)?;
 
     // the embedder's own page writes nothing as the person: its requests
     // carry the frame's cookie, and the home refuses them by their origin

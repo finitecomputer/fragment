@@ -59,7 +59,7 @@ fn now_ms() -> i64 {
 }
 
 /// A page's value for an input named or with the id `key`.
-fn value_of(r: &Reply, attr: &str) -> String {
+pub(super) fn value_of(r: &Reply, attr: &str) -> String {
     let at = r.text.find(attr).map(|i| i + attr.len());
     at.and_then(|i| r.text[i..].split_once("value=\"")).and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").replace("&amp;", "&")
 }
