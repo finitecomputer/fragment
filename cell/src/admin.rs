@@ -74,6 +74,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     let url = &url;
     match (req.method(), rest) {
         (Method::Get, ["health"]) => json_answer(&reads::health(env).await?),
+        (Method::Post, ["private-agent"]) => json_answer(&private_agent(env, cfg, &req, url, &bytes, by).await?),
         (Method::Get, ["glance"]) => json_answer(&crate::glance::glance(env, cfg, url).await?),
         (Method::Post, ["seats"]) => {
             let comp: CompSeat = body(&bytes)?;
@@ -170,6 +171,26 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/admin/{}", m.as_ref(), rest.join("/")))),
     }
+}
+
+/// `POST /api/admin/private-agent` (docs/api.md, "A private agent"): the
+/// operator's own new account at their private home (`orgs::private_home`:
+/// the one the deployment lists for them), by a one-time invite its door
+/// makes when asked (signed with the key every home's door trusts:
+/// keys.rs `private_home_ask`); for an email that has an account there,
+/// the home to sign in at, so this deployment never gets into an account
+/// at a home. The email is the operator's own, verified at their sign-in
+/// here, never the request's (it reads no body). Noted in the operators'
+/// log.
+async fn private_agent(env: &Env, cfg: &Config, req: &Request, url: &url::Url, bytes: &[u8], by: String) -> CellResult<fragment_proto::PrivateAgent> {
+    let view = ask_registry(env, &crate::registry::calls::View { identity: None, by: crate::orgs::signed_by(env, req, url, bytes)? }).await?;
+    let home = crate::orgs::private_home(cfg, &view).ok_or_else(|| CellError::new(ErrorCode::NotFound, "this deployment lists no private home of yours"))?;
+    let email = view.email.as_deref().ok_or_else(|| CellError::invalid("a private agent is a signed-in person's, by their email: you signed in with none"))?;
+    let (status, answer) = crate::keys::private_home_ask(env, &home.door, email).await?;
+    let agent = fragment_core::private_home::answered(&home.door, status, &answer).map_err(|why| CellError::new(ErrorCode::UpstreamFailed, why))?;
+    let detail = if agent.invited { "invited to a new account at their private home" } else { "has an account at their private home: to sign in" };
+    ask_registry(env, &admin::Note { by, action: "private-agent".into(), target: view.id, detail: detail.into(), request: None }).await?;
+    Ok(agent)
 }
 
 /// A person's page for operators: as the list shows them, their ledger,
