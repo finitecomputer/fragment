@@ -79,9 +79,11 @@ export function cardsFor(roster, kept, make) {
 // dismissed, or its form sent for another agent). A dropped ask still out
 // holds the next one back until it settles: the door's next invite for the
 // person replaces the one before, so an older ask reaching the door after a
-// newer one would leave the newer's link dead. Once it goes (`go`), it
-// stays asked: the page is leaving.
-export function privateAsker(ask, go, said) {
+// newer one would leave the newer's link dead. An invite goes (`go`) to
+// the home's door, where its passkey is made top-level: it stays asked, as
+// the page is leaving. A person the home has an account for opens it here
+// instead (`open`, its window), and the ask settles.
+export function privateAsker(ask, go, said, open) {
   let asking = null;
   let wanted = null;
   return {
@@ -94,8 +96,9 @@ export function privateAsker(ask, go, said) {
       const attempt = (asking = wanted = {});
       const ours = () => wanted === attempt && still();
       try {
-        const { url } = await ask();
-        if (ours()) return go(url);
+        const { url, invited } = await ask();
+        if (ours() && invited) return go(url);
+        if (ours()) open();
       } catch (e) {
         if (ours()) said(e.message);
       }
@@ -129,7 +132,7 @@ export function editTenancy(current) {
   };
 }
 
-export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
+export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me, openPrivateHome }) {
   // ---- an agent's name and picture (docs/api.md, "An agent's name and
   // picture"): its face's title (`retitle`) and its avatar.png, a commit to
   // main, which shows it with no deploy. Every page and the platform show
@@ -510,6 +513,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     const asker = privateAsker(() => api("POST", "/api/admin/private-agent"), (url) => location.assign(url), (words) => {
       error.textContent = words;
       error.hidden = false;
+    }, () => {
+      dialog.close();
+      openPrivateHome();
     });
     goPrivate.onclick = async () => {
       if (asker.pending()) return;

@@ -1138,7 +1138,7 @@ const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) =
 const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
   computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
-  primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
+  primaryAgent: () => primaryAgent(), chats, own, me: () => state.me, openPrivateHome: () => openPrivateHome(),
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it
@@ -2648,6 +2648,10 @@ $("schedules-link").onclick = () => openSchedules();
 // at each new view of them: a window of a home not theirs (another tab
 // switched accounts) goes, its frame at once ----
 const privateKey = (origin) => `private:${origin}`;
+// the address of this page with the home's window open: where the home's
+// door sends its owner back once their setup is made (identity-door's
+// passkeys.rs `HOME_WINDOW`)
+const PRIVATE_WINDOW = "#private";
 function renderPrivateHome() {
   const origin = state.me?.privateHome?.origin;
   $("private-link").hidden = !origin;
@@ -3082,6 +3086,10 @@ async function start(open) {
   }
   state.me = me;
   renderPrivateHome();
+  // their home's window, as the address asks (`PRIVATE_WINDOW`), over what
+  // the page shows: with no agent here (theirs is in the home), no first run
+  const home = !open && location.hash === PRIVATE_WINDOW && !!me.privateHome;
+  if (location.hash === PRIVATE_WINDOW) history.replaceState(history.state, "", location.pathname + location.search);
   const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts
@@ -3097,8 +3105,8 @@ async function start(open) {
   // after it is given: its first run waits for it (`seatFirst`)
   // settings or the Apps page, as the address asks
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
-  if (!open && !settings && await owesFirstAgent()) return creatingAgent(mine?.seat ? {} : null);
-  if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
+  if (!open && !settings && !home && await owesFirstAgent()) return creatingAgent(mine?.seat ? {} : null);
+  if (!state.fragments.length && !state.notices.length && !open && !settings && !home && state.guest) return welcome();
   showLayout();
   const askMatch = !open ? location.pathname.match(ASK_PATH) : null;
   state.focusAsk = askMatch ? `vault_ask:${askMatch[1]}` : null;
@@ -3117,7 +3125,7 @@ async function start(open) {
   // an ask's link keeps its path until the ask is answered or gone
   else if (pick) openChat(pick, !state.focusAsk);
   else if (state.guest) guestHome(mine.offer);
-  else if (!state.focusAsk) notice("No chats yet", "Make an agent to start.");
+  else if (!state.focusAsk && !home) notice("No chats yet", "Make an agent to start.");
   if (state.focusAsk) renderComputer();
   // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
   if (!settings) resumeFirstRun().catch(() => {});
@@ -3125,6 +3133,7 @@ async function start(open) {
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were
   reopenWindows(settings);
+  if (home) openPrivateHome();
 }
 
 // ---- a guest (`GET /api/seat`'s `guest`: no seat, and no plan of their

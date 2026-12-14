@@ -32,6 +32,7 @@ use fragment_identity_door::{Client, Config, Door};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
+use super::passkeys::{said, shown_words, shows, type_back};
 use crate::api::Api;
 use crate::devstack;
 use crate::{Need, Suite};
@@ -42,6 +43,10 @@ const WAIT: Duration = Duration::from_secs(20);
 
 /// What the home's own page says, in a frame that shows it.
 const HOME_SAYS: &str = "a private home";
+
+/// The address the door's Continue gives the home's owner on the page that
+/// embeds it (identity-door's passkeys.rs `HOME_WINDOW`).
+const PRIVATE_WINDOW: &str = "#private";
 
 /// The operator's private home, for the run: its origin (the stand-in
 /// page's, the door's), where the door keeps its state, the key it trusts
@@ -58,8 +63,10 @@ pub struct PrivateHome {
 }
 
 impl PrivateHome {
-    /// A door on a port of its own under `scratch`, trusting a new key.
-    pub fn start(scratch: &Path) -> Result<PrivateHome> {
+    /// A door on a port of its own under `scratch`, trusting a new key,
+    /// `embedder` (the node's origin) the page it goes back to once its
+    /// owner's account is made.
+    pub fn start(scratch: &Path, embedder: &str) -> Result<PrivateHome> {
         let port = devstack::free_port()?;
         let framed_by = Arc::new(Mutex::new("'none'".to_string()));
         let (by, door_at) = (framed_by.clone(), format!("http://127.0.0.1:{port}"));
@@ -86,9 +93,10 @@ impl PrivateHome {
             rp_name: "A private home".into(),
             state_dir: state.clone(),
             inviter: Some(inviter.pubkey_hex().to_string()),
+            // where the owner's Continue goes back to (`Passkeys::onward`);
             // this lane frames the home's own page, never the door's sign-in
             // (the embed lane's)
-            embedded_by: None,
+            embedded_by: Some(embedder.to_string()),
         };
         // the home's door signs people in to the home's own cell, its one
         // client: this run starts no such cell, so its callback goes unused
@@ -193,15 +201,16 @@ pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
     let noted = log.body["entries"].as_array().into_iter().flatten().filter(|e| e["action"] == "private-agent" && e["target"] == me.body["id"]).count();
     s.ok("each answered ask is in the operators' log, naming the operator", noted == 2, format!("{noted} entries"));
 
-    shell_offers(s, api, &operator, &session, &door, &framed_by)
+    shell_offers(s, api, &operator, &session, &door, &framed_by, &state)
 }
 
 /// The operator's shell: Settings' New agent offers New private agent in
 /// its dialog (alone while they have no agent, beside another's name once
 /// they have one), and the sidebar's row frames their home, at 1280 and
-/// 390, for as long as the page's person is theirs; anyone else's offers
-/// neither.
-fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str, framed_by: &Mutex<String>) -> Result<()> {
+/// 390, for as long as the page's person is theirs; pressed, their invite
+/// at the home's door (`state` its state), whose Continue brings them
+/// back with the home's window open; anyone else's offers neither.
+fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str, framed_by: &Mutex<String>, state: &Path) -> Result<()> {
     let Some(mut b) = s.browser()? else {
         s.ok("Chrome is installed for the operator's shell (set CHROME_BIN)", false, "no Chrome found");
         return Ok(());
@@ -341,6 +350,74 @@ fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: 
     let went = b.until(&page, &format!("location.href.startsWith({:?}) && document.querySelector('main')?.dataset.ready === '1'", format!("{door}/invite/")), WAIT);
     let _ = b.screenshot(&page, &shots.join("invite-1280.png"));
     s.ok("pressed, the browser goes to the operator's own invite at their home's door", went, b.eval(&page, "location.href")?);
+
+    // the owner's setup there, top-level (the passkey is made at the door's
+    // own page), and its Continue back to this page, the home's window
+    // asked for: the home's embedder (the node, here), its one way back
+    let phone = b.authenticator(&page)?;
+    let words = shown_words(&mut b, &page);
+    type_back(&mut b, &page, &words)?;
+    b.until(&page, &shows("enroll"), WAIT);
+    b.eval(&page, "document.querySelector('#enroll button').click(), true")?;
+    let made = b.until(&page, &shows("made"), WAIT) && b.passkeys_on(&page, &phone)? == 1;
+    let back = format!("{node}/{PRIVATE_WINDOW}");
+    let onward = b.eval(&page, "document.querySelector('#made a')?.href ?? ''")?;
+    let _ = b.screenshot(&page, &shots.join("made-1280.png"));
+    resize(&mut b, &page, 390, 844, true)?;
+    let made_fits = b.until(&page, &on_top("document.querySelector('#made a')"), WAIT);
+    let _ = b.screenshot(&page, &shots.join("made-390.png"));
+    s.ok(
+        "the owner's account made at their home's door, its Continue goes back to the page that embeds the home, the home's window asked for (/#private), whole at 1280 and 390",
+        made && onward == json!(back) && made_fits,
+        json!({ "Continue": onward, "the door said": said(&mut b, &page).0 }),
+    );
+
+    // Continue: this page again, the address put back, the home's window
+    // open over it and the home's own page in it
+    resize(&mut b, &page, 1280, 800, false)?;
+    b.click(&page, "#made a")?;
+    let returned = |b: &mut crate::browser::Lease| {
+        let open = b.until(&page, &format!("location.origin === {node:?} && location.hash === '' && {}", on_top(&framed)), WAIT);
+        let shown = Instant::now();
+        let mut seen = String::new();
+        while open && shown.elapsed() < WAIT && seen != HOME_SAYS {
+            seen = says(b);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        b.until(&page, "document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", WAIT);
+        (open && seen == HOME_SAYS, json!({ "at": b.eval(&page, "location.href").unwrap_or(Value::Null), "the frame says": seen }))
+    };
+    let (at_1280, seen_1280) = returned(&mut b);
+    let _ = b.screenshot(&page, &shots.join("returned-1280.png"));
+    // the same link at 390, from a page with no home's window (it is
+    // never kept over a reload)
+    resize(&mut b, &page, 390, 844, true)?;
+    b.navigate(&page, &format!("{}/settings", api.base))?;
+    let closed = b.until(&page, &format!("location.pathname === '/settings' && !!{new_agent} && !{framed}"), WAIT);
+    b.navigate(&page, &back)?;
+    let (at_390, seen_390) = returned(&mut b);
+    let _ = b.screenshot(&page, &shots.join("returned-390.png"));
+    s.ok(
+        "Continue lands back on this page with the address put back and the home's window open, its own page in it, at 1280 and at 390",
+        at_1280 && closed && at_390,
+        json!({ "1280": seen_1280, "390": seen_390 }),
+    );
+
+    // asked again, now that the home has their account: no invite, the
+    // home's window opens here, and the page stays where it was
+    resize(&mut b, &page, 1280, 800, false)?;
+    b.navigate(&page, &format!("{}/settings", api.base))?;
+    b.until(&page, &format!("location.pathname === '/settings' && !!{new_agent} && !{framed}"), WAIT);
+    b.eval(&page, &open_dialog)?;
+    b.until(&page, &format!("!!{offer} && {offer}.checkVisibility()"), WAIT);
+    b.eval(&page, &format!("({offer}).click(), true"))?;
+    let stayed = b.until(&page, &format!("location.href === {:?} && !document.getElementById('new-agent')?.open && {}", format!("{}/settings", api.base), on_top(&framed)), WAIT);
+    let _ = b.screenshot(&page, &shots.join("account-1280.png"));
+    s.ok(
+        "pressed once the home has their account, the dialog closes and the home's window opens on this page, which stays (no invite)",
+        stayed && invited_at(state).is_empty(),
+        json!({ "at": b.eval(&page, "location.href")?, "invites": invited_at(state) }),
+    );
     b.close(page)?;
 
     // anyone else: neither

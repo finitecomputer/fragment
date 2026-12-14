@@ -2149,9 +2149,11 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun<'_>)
         println!("shard {k}/{}: {}", lanes::SHARDS.len(), lanes::SHARDS[k as usize - 1].join(", "));
     }
     // the operator's private home, before the node that lists it (not a
-    // rehearsal's: a preview lists none of the suite's)
+    // rehearsal's: a preview lists none of the suite's), the node's page
+    // its embedder, as finite.chat is a home's
     if !hidden {
-        s.private_home = Some(lanes::PrivateHome::start(&s.scratch)?);
+        let node = format!("http://127.0.0.1:{}", s.port);
+        s.private_home = Some(lanes::PrivateHome::start(&s.scratch, &node)?);
     }
     let t0 = Instant::now();
     s.start(true)?;

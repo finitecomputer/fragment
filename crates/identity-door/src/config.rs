@@ -36,7 +36,8 @@
 //! its owner, its first account; from then on the owner alone invites.
 //! `embedded_by` (optional: an origin) is the one other site's page that
 //! may show the sign-in page in a frame (a private home's door, which
-//! finite.chat frames).
+//! finite.chat frames), and where the home's owner goes back to once their
+//! account is made (`Passkeys::onward`).
 //!
 //! `provider` also takes `scopes` (default `openid email profile`),
 //! `email_claim` (default `email`), `auth` (`client_secret_basic` or

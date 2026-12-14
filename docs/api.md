@@ -535,6 +535,11 @@ offers New private agent (the one way in; New agent shows for a listed
 person even before their first agent), and its sidebar a row that frames
 the home's own page,
 straight from its origin (the shell's `frame-src` names each listed home).
+New private agent takes the person to their invite at the home's door,
+where the passkey is made top-level, and the door's Continue brings the
+home's owner back to this page at `/#private`, the home's window open
+(a door its platform embeds, below). A person the home already has an
+account for gets the window at once, and signs in there.
 The shell can neither read nor change that frame: whether the home lets
 the platform frame it, and what it runs there, is the home's to decide.
 Home names are random, so the list names no one.
@@ -847,7 +852,10 @@ finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
   its sign-in in that page too, and its other pages in none: adding a
   passkey, the owner's invites and removals, recovery and an invite's
   page each refuse every frame. The embedder's frame lets passkeys in
-  (`allow="publickey-credentials-get"`).
+  (`allow="publickey-credentials-get"`). Once an invite makes the home's
+  owner, its Continue goes back to the embedder's page at `/#private`
+  (`Passkeys::onward`), the configured embedder alone; everyone else's,
+  and a door no page embeds, go on to the home.
 
 ### Asking first
 

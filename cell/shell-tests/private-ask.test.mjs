@@ -1,6 +1,7 @@
 // cell/shell/agent-settings.js `privateAsker`: New agent's New private
 // agent asks the platform for the person's own invite at their home's door
-// and goes there. One ask at a time, and its answer goes somewhere only
+// and goes there; for a person the home already has an account for, it
+// opens the home's window here instead. One ask at a time, and its answer goes somewhere only
 // while the dialog that asked still wants it: an answer that comes after
 // the dialog was dismissed (Cancel, Escape) or its form sent for another
 // agent goes nowhere. A dropped ask still out holds the next one back
@@ -19,19 +20,46 @@ function harness() {
   const asks = [];
   const went = [];
   const said = [];
+  const opened = [];
   const asker = privateAsker(
     () => new Promise((resolve, reject) => asks.push({ resolve, reject })),
     (url) => went.push(url),
     (words) => said.push(words),
+    () => opened.push("home"),
   );
-  return { asks, went, said, asker };
+  return { asks, went, said, opened, asker };
 }
+
+test("for a person the home has an account for, the answer opens the home's window here, the page stays, and the next press asks again", async () => {
+  const h = harness();
+  const pressed = h.asker.press(() => true);
+  h.asks[0].resolve({ url: "https://h1.example/", invited: false });
+  await pressed;
+  assert.deepEqual(h.went, [], "no page to go to: the browser stays");
+  assert.deepEqual(h.opened, ["home"]);
+  assert.equal(h.asker.pending(), false, "settled, the next press may ask");
+  const again = h.asker.press(() => true);
+  assert.equal(h.asks.length, 2);
+  h.asks[1].resolve({ url: "https://h1.example/", invited: false });
+  await again;
+  assert.deepEqual(h.opened, ["home", "home"]);
+});
+
+test("dismissed before an answer for a person with an account, the home's window does not open", async () => {
+  const h = harness();
+  const answered = h.asker.press(() => true);
+  h.asker.drop();
+  h.asks[0].resolve({ url: "https://h1.example/", invited: false });
+  await answered;
+  assert.deepEqual(h.opened, []);
+  assert.deepEqual(h.went, []);
+});
 
 test("pressed in a dialog still asking, the answer is where the browser goes, and it stays asked", async () => {
   const h = harness();
   const pressed = h.asker.press(() => true);
   assert.equal(h.asker.pending(), true);
-  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a" });
+  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a", invited: true });
   await pressed;
   assert.deepEqual(h.went, ["https://h1.example/__door/invite/a"]);
   assert.equal(h.asker.pending(), true, "the page is leaving: no second ask");
@@ -42,7 +70,7 @@ test("pressed again while one is out, no second ask is made", async () => {
   const first = h.asker.press(() => true);
   const second = h.asker.press(() => true);
   assert.equal(h.asks.length, 1);
-  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a" });
+  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a", invited: true });
   await Promise.all([first, second]);
   assert.deepEqual(h.went, ["https://h1.example/__door/invite/a"]);
 });
@@ -51,7 +79,7 @@ test("dismissed before its answer, the answer goes nowhere, and a failure says n
   const h = harness();
   const answered = h.asker.press(() => true);
   h.asker.drop();
-  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a" });
+  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a", invited: true });
   await answered;
   assert.deepEqual(h.went, []);
   assert.equal(h.asker.pending(), false);
@@ -69,13 +97,13 @@ test("dismissed and asked again, no new ask goes out until the dropped one settl
   assert.equal(h.asker.pending(), true, "the dropped ask is still out");
   await h.asker.press(() => true);
   assert.equal(h.asks.length, 1, "reopened, no second invite is asked for while the first may still reach the door");
-  h.asks[0].resolve({ url: "https://h1.example/__door/invite/dead" });
+  h.asks[0].resolve({ url: "https://h1.example/__door/invite/dead", invited: true });
   await old;
   assert.deepEqual(h.went, [], "the dropped ask's invite is never followed");
   assert.equal(h.asker.pending(), false, "settled, the next press may ask");
   const fresh = h.asker.press(() => true);
   assert.equal(h.asks.length, 2);
-  h.asks[1].resolve({ url: "https://h1.example/__door/invite/live" });
+  h.asks[1].resolve({ url: "https://h1.example/__door/invite/live", invited: true });
   await fresh;
   assert.deepEqual(h.went, ["https://h1.example/__door/invite/live"]);
 });
@@ -84,7 +112,7 @@ test("its form sent for another agent, whose making failed and brought the form 
   const h = harness();
   const pressed = h.asker.press(() => true);
   h.asker.drop();
-  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a" });
+  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a", invited: true });
   await pressed;
   assert.deepEqual(h.went, [], "the person stays on the form, reading why their agent wasn't made");
   assert.equal(h.asker.pending(), false);
@@ -95,7 +123,7 @@ test("its form hidden meanwhile (not still wanted), the answer goes nowhere and 
   let asking = true;
   const pressed = h.asker.press(() => asking);
   asking = false;
-  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a" });
+  h.asks[0].resolve({ url: "https://h1.example/__door/invite/a", invited: true });
   await pressed;
   assert.deepEqual(h.went, []);
   assert.equal(h.asker.pending(), false);

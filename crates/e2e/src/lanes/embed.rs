@@ -209,6 +209,10 @@ fn cases(s: &mut Suite, api: &Api, port: u16, inviter: &Keys, embedder: &str) ->
     b.eval(&page, "document.querySelector('#enroll button').click()")?;
     let made = b.until(&page, &shows("made"), WAIT) && b.passkeys_on(&page, &phone)? == 1;
     anyhow::ensure!(made, "the invite made the person's passkey: {:?}", said(&mut b, &page));
+    // not the home's owner (the passkeys section's door made ada's first):
+    // their Continue goes on to the home, never back to the embedder's page
+    let onward = b.eval(&page, "document.querySelector('#made a')?.href ?? ''")?;
+    s.ok("a person the home already has an owner for goes on to the home from its Continue, not to the page that embeds it", onward == json!(format!("{base}/")), &onward);
 
     // the embedder's page: the home's shell in its frame, signed out
     b.navigate(&page, &format!("{embedder}/"))?;

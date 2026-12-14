@@ -550,8 +550,8 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/enroll/finish" => {
-                passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?, now)?;
-                json!({ "continue": platform(shared) })
+                let enrolled = passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?, now)?;
+                json!({ "continue": passkeys.onward(enrolled, platform(shared)) })
             }
             "/passkeys/recover/begin" => {
                 let (flow, options) = passkeys.recover_begin(need(&step.email, "an email")?, now)?;

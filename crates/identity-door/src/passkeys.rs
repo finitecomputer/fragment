@@ -461,8 +461,9 @@ impl Passkeys {
     /// The new account, made, its one passkey the one just made and its
     /// backup key the one `backup` offers, signed for this flow: both in one
     /// change, or nothing. Its flow is spent with its invite: the same
-    /// answer again finds no invite.
-    pub fn enroll_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, backup: &Offered, now_s: i64) -> Result<(), PasskeyError> {
+    /// answer again finds no invite. What it made: the home's owner (its
+    /// first account), or one more of its people.
+    pub fn enroll_finish(&self, flow: &str, credential: &RegisterPublicKeyCredential, backup: &Offered, now_s: i64) -> Result<Enrolled, PasskeyError> {
         let (_, Flow::Enroll { invite_sha256, email, account, reg }) = self.open(flow, now_s)? else {
             return Err(PasskeyError::Refused("this is not an enrollment: start again"));
         };
@@ -486,17 +487,31 @@ impl Passkeys {
             st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![], backup: Some(backup) });
             // the home's first account is its owner: every invite still
             // open was made before it had one, and goes
-            Ok(st.withdraw_unowned())
+            let made = if owner(st).map(|o| o.id) == Some(account) { Enrolled::Owner } else { Enrolled::Member };
+            Ok((made, st.withdraw_unowned()))
         })
-        .map(|withdrawn| {
+        .map(|(made, withdrawn)| {
             // its id, never its email: the door's log names no one
-            if self.store.read().ok().and_then(|st| owner(&st).map(|o| o.id)) == Some(account) {
-                eprintln!("identity-door: account {account} enrolled a passkey and a backup key (an invite spent): the home's owner, {withdrawn} other open invites withdrawn");
-            } else {
-                eprintln!("identity-door: account {account} enrolled a passkey and a backup key (an invite spent)");
+            match made {
+                Enrolled::Owner => eprintln!("identity-door: account {account} enrolled a passkey and a backup key (an invite spent): the home's owner, {withdrawn} other open invites withdrawn"),
+                Enrolled::Member => eprintln!("identity-door: account {account} enrolled a passkey and a backup key (an invite spent)"),
             }
-        })?;
-        Ok(())
+            made
+        })
+    }
+
+    /// Where an enrolled person goes on to (the invite page's Continue).
+    /// The owner's setup, at a door whose sign-in another site's page
+    /// embeds (`embedded_by`), goes back to that page with the home's
+    /// window open there (`#private`, which the platform's shell opens):
+    /// the passkey had to be made top-level, here. Everyone else, and every
+    /// door no page embeds, goes on to `platform`. The configured embedder
+    /// alone, never a page a request names.
+    pub fn onward(&self, enrolled: Enrolled, platform: String) -> String {
+        match (enrolled, self.embedded_by()) {
+            (Enrolled::Owner, Some(embedder)) => format!("{embedder}/{HOME_WINDOW}"),
+            _ => platform,
+        }
     }
 
     // ---- signing in for the platform
@@ -775,6 +790,19 @@ const NOT_OWNER: PasskeyError = PasskeyError::Refused("only this home's owner in
 /// What the inviter's ask gets once the home has its owner, for any email
 /// but the owner's.
 const OWNERS: PasskeyError = PasskeyError::Refused("this home's owner invites its people");
+
+/// What an enrollment made (`Passkeys::enroll_finish`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enrolled {
+    /// The home's owner: its first account.
+    Owner,
+    /// One more of its people.
+    Member,
+}
+
+/// The embedder's address for its page with the home's window open
+/// (the platform's shell, cell/shell/shell.js `PRIVATE_WINDOW`).
+const HOME_WINDOW: &str = "#private";
 
 /// The home's owner: its first account (the owner removes others, never
 /// their own).
@@ -1725,8 +1753,33 @@ mod tests {
         joined(p, device, &t, email, now).unwrap();
     }
 
+    #[test]
+    fn the_owners_setup_goes_back_to_the_embedder_with_the_home_open_and_everyone_else_on_to_the_platform() {
+        let now = 1_000;
+        let platform = "https://home.example.com/".to_string();
+        let (plain, d) = door("onward-plain");
+        let embedded = Passkeys::new(PasskeysConfig { embedded_by: Some("https://chat.example.com".into()), state_dir: d.join("embedded"), ..plain.config.clone() }, SECRET).unwrap();
+        // embedded: the owner, back to the embedder's page, the home's window open
+        let own = Device::new();
+        let first = embedded.invite("own@example.com", 3600, now).unwrap();
+        let made = joined(&embedded, &own, &first, "own@example.com", now).unwrap();
+        assert_eq!(made, Enrolled::Owner);
+        assert_eq!(embedded.onward(made, platform.clone()), "https://chat.example.com/#private");
+        // the owner's invitee, on to the home itself: no listing at the embedder names them
+        let bo = owner_invite(&embedded, &own, "own@example.com", "bo@example.com", now).unwrap();
+        let made = joined(&embedded, &Device::new(), &bo, "bo@example.com", now).unwrap();
+        assert_eq!(made, Enrolled::Member);
+        assert_eq!(embedded.onward(made, platform.clone()), platform);
+        // a door no page embeds: its owner on to the platform, as before
+        let t = plain.invite("own@example.com", 3600, now).unwrap();
+        let made = joined(&plain, &Device::new(), &t, "own@example.com", now).unwrap();
+        assert_eq!(made, Enrolled::Owner);
+        assert_eq!(plain.onward(made, platform.clone()), platform);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// `email`'s account, enrolled by `invite` with `device`.
-    fn joined(p: &Passkeys, device: &Device, invite: &str, email: &str, now: i64) -> Result<(), PasskeyError> {
+    fn joined(p: &Passkeys, device: &Device, invite: &str, email: &str, now: i64) -> Result<Enrolled, PasskeyError> {
         let (flow, options) = p.enroll_begin(invite, now)?;
         p.enroll_finish(&flow, &device.create(&options), &offer(&words_for(email), Purpose::Enroll, &flow), now)
     }
