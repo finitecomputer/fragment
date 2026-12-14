@@ -491,7 +491,10 @@ fn cases(s: &mut Suite, api: &Api, port: u16, state: &Path, inviter: &Keys, door
     b.until(&page, "document.getElementById('said').textContent.includes('is back') || document.getElementById('said').className === 'bad'", WAIT);
     let (brought, back_refused) = said(&mut b, &page);
     let no_link = b.eval(&page, "document.getElementById('link').hidden")? == Value::Bool(true);
+    b.viewport(&page, 1280, 1500, false)?;
+    b.eval(&page, "document.getElementById('said').scrollIntoView({ block: 'center' })")?;
     let _ = b.screenshot(&page, &shots.join("back-1280-light.png"));
+    b.viewport(&page, 1280, 900, false)?;
     let back = match sign_in(&mut b, &their, api, &door_url, bo)? {
         Some(session) => super::signin::who(api, &session)?,
         None => Value::Null,
