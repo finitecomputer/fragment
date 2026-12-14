@@ -2624,18 +2624,51 @@ function leaveSchedules() {
 }
 $("schedules-link").onclick = () => openSchedules();
 
-// ---- the person's private home (docs/api.md, "A private agent"): a link
-// to its own origin, opened in a tab of its own. Never framed here: a page
-// around a home could cover it or steer its clicks, so a home is only ever
-// its own top-level page, where its address shows. The row shows when
-// their own view names one (`privateHome`) ----
+// ---- the person's private home (docs/api.md, "A private agent"): its own
+// page in a window of the viewer, framed straight from its origin (where
+// its TLS ends), its passkeys lent to it. This page can neither read nor
+// change it, and the home runs nothing that grants access inside a frame.
+// The row shows when their own view names one (`privateHome`), read again
+// at each new view of them: a window of a home not theirs (another tab
+// switched accounts) goes, its frame at once ----
+const privateKey = (origin) => `private:${origin}`;
 function renderPrivateHome() {
-  const link = $("private-link");
   const origin = state.me?.privateHome?.origin;
-  link.hidden = !origin;
-  if (origin) link.href = `${origin}/`;
-  else link.removeAttribute("href");
+  $("private-link").hidden = !origin;
+  for (const pane of document.querySelectorAll('#stack .pane[data-key^="private:"]')) {
+    if (origin && pane.dataset.key === privateKey(origin)) continue;
+    pane.querySelector("iframe")?.remove();
+    viewer.close(pane.dataset.key);
+  }
 }
+function openPrivateHome() {
+  const origin = state.me?.privateHome?.origin;
+  if (!origin) return;
+  const key = privateKey(origin);
+  const title = "Private agent";
+  const src = `${origin}/`;
+  const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
+  if (shown) {
+    show({ key, title });
+    leaveSidebar();
+    return;
+  }
+  const frame = frameOf(src, title);
+  frame.allow = `publickey-credentials-get ${origin}; clipboard-write ${origin}`;
+  show({
+    key,
+    title,
+    icon: paneIcon("lock"),
+    body: frame,
+    persist: false,
+    actions: [
+      { icon: "reload", title: "Reload", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; f.src = src; } },
+      { icon: "external", title: "Open in a new tab", onClick: () => window.open(src, "_blank", "noopener,noreferrer") },
+    ],
+  });
+  leaveSidebar();
+}
+$("private-link").onclick = () => openPrivateHome();
 
 // ---- the Skills page (skills-page.js): what their agents know, and the
 // optional skills they switch on, in the work area as Schedules is;

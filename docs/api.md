@@ -531,11 +531,11 @@ identity's, as an operator is (`fragment_core::private_home::home_for`).
 While homes are new, a deployment lists its operators' alone. A listed
 person's own `GET /api/identities/me` names their home's origin
 (`privateHome: {origin}`, the door's); the shell's Settings shows Add a
-private agent, and its sidebar a row that opens the home's own origin in a
-tab of its own. The shell never frames a home: a page around it could
-cover it or steer its clicks, so a home is only ever its own top-level
-page, where its address shows. Home names are random, so the list names
-no one.
+private agent, and its sidebar a row that frames the home's own page,
+straight from its origin (the shell's `frame-src` names each listed home).
+The shell can neither read nor change that frame: whether the home lets
+the platform frame it, and what it runs there, is the home's to decide.
+Home names are random, so the list names no one.
 
 Asked (`POST /api/admin/private-agent`), the admin asks the person's home's
 door (`POST <door>/passkeys/invites`, NIP-98 signed with that key, the body
