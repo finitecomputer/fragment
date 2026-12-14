@@ -109,6 +109,11 @@ pub struct Config {
     /// (finite_agent.rs). Off, its route is none, and its class and module
     /// are deployed and never used (Paul, 2026-12-09: dark in production).
     pub platform_agents: bool,
+    /// `FRAGMENT_PRIVATE_HOMES` (the deploy config's `private_homes.homes`):
+    /// whose private home is where (docs/api.md, "A private agent";
+    /// `fragment_core::private_home`). Empty: no one has one, and nothing
+    /// of it shows.
+    pub private_homes: Vec<fragment_core::private_home::Home>,
     /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
     /// here is shared beyond its members. Every fragment is served as
     /// members only, whatever its owner set before, a new app is made so,
@@ -880,6 +885,7 @@ impl Config {
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,
             platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
+            private_homes: var(env, "FRAGMENT_PRIVATE_HOMES").map_or_else(Vec::new, |l| fragment_core::private_home::parse_homes(&l).unwrap_or_else(|e| panic!("FRAGMENT_PRIVATE_HOMES: {e}"))),
             shareable: fragment_core::permit::Shareable::parse(var(env, "FRAGMENT_SHARING").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),

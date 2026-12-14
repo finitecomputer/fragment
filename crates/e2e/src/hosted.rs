@@ -358,6 +358,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         mail: Fake::absent("mail"),
         stripe: Fake::absent("Stripe"),
         observability: Fake::absent("Workers Observability"),
+        private_home: None,
         org_key: String::new(),
         host_secret: String::new(),
         test_secret: String::new(),
