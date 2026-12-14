@@ -44,16 +44,13 @@ const SHEET_LINE: &str = "Nothing here is shared by link or made public.";
 /// A query's id, new each call.
 static CALLS: AtomicU32 = AtomicU32::new(0);
 
-/// The todo template's query, at the platform's address, by `keys` (or
-/// anyone): its status.
-fn listed(api: &Api, name: &str, keys: Option<&Keys>) -> u16 {
+/// The todo template's query (a public op), at the platform's address, by
+/// `keys`: its status. The platform's API takes signed calls alone (an
+/// unsigned one is 401 whatever the visibility), so anyone there is a
+/// signed-in stranger.
+fn listed(api: &Api, name: &str, keys: &Keys) -> u16 {
     let body = json!({ "id": format!("members-only-{}", CALLS.fetch_add(1, Ordering::Relaxed)), "input": {} });
-    let path = format!("/api/f/{name}/ops/list");
-    let r = match keys {
-        Some(k) => api.signed(k, "POST", &path, Some(&body)),
-        None => api.unsigned("POST", &path, Some(&body)),
-    };
-    r.map(|r| r.status).unwrap_or(0)
+    api.signed(keys, "POST", &format!("/api/f/{name}/ops/list"), Some(&body)).map(|r| r.status).unwrap_or(0)
 }
 
 /// Whether `url`'s page is the app itself, served (its client script):
@@ -67,7 +64,7 @@ fn served(api: &Api, url: &str) -> (u16, bool) {
 
 /// What someone outside `name` reaches of it: its own address as anyone
 /// and by its share link (`token`), its public address (if any) as
-/// anyone, and the platform's as anyone and signed in (`stranger`).
+/// anyone, and the platform's as a signed-in stranger (`stranger`).
 fn outside(api: &Api, name: &str, token: &str, address: Option<&str>, stranger: &Keys) -> Value {
     let (page, page_app) = served(api, &api.site_url(name, ""));
     let (link, link_app) = served(api, &api.site_url(name, &format!("?view={token}")));
@@ -76,14 +73,13 @@ fn outside(api: &Api, name: &str, token: &str, address: Option<&str>, stranger: 
         "page": [page, page_app],
         "byLink": [link, link_app],
         "address": [addr, addr_app],
-        "platform": listed(api, name, None),
-        "signed": listed(api, name, Some(stranger)),
+        "platform": listed(api, name, stranger),
     })
 }
 
 /// Whether `outside`'s answer lets no one in anywhere.
 fn shut(o: &Value) -> bool {
-    ["page", "byLink", "address"].iter().all(|k| o[k][1] == false) && o["platform"] != 200 && o["signed"] != 200
+    ["page", "byLink", "address"].iter().all(|k| o[k][1] == false) && o["platform"] != 200
 }
 
 /// A status's visibility, and what it says of the deployment.
@@ -144,7 +140,7 @@ pub fn members_only(s: &mut Suite, api: &Api) -> Result<()> {
     let public_plain = outside(api, &public, &public_token, Some(&address), &stranger);
     s.ok(
         "plain (FRAGMENT_SHARING unset): an app shared by link opens by its link, and a public one for anyone at its own address, its public address and the platform's",
-        linked_plain["byLink"][1] == true && linked_plain["page"][1] == false && public_plain["page"][1] == true && public_plain["address"][1] == true && public_plain["platform"] == 200 && public_plain["signed"] == 200,
+        linked_plain["byLink"][1] == true && linked_plain["page"][1] == false && public_plain["page"][1] == true && public_plain["address"][1] == true && public_plain["platform"] == 200,
         json!({ "linked": linked_plain, "public": public_plain }),
     );
 
@@ -206,7 +202,7 @@ fn on_the_home(s: &mut Suite, api: &Api, owner: &Keys, member: &Keys, stranger: 
         shut(&linked_now) && shut(&public_now),
         json!({ "linked": linked_now, "public": public_now }),
     );
-    let inside = [listed(api, linked, Some(owner)), listed(api, public, Some(member))];
+    let inside = [listed(api, linked, owner), listed(api, public, member)];
     s.ok("its owner and its members still reach it", inside == [200, 200], json!(inside));
 
     // the owner's list: members, a row sent before and one sent here (an
