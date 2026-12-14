@@ -86,6 +86,9 @@ impl PrivateHome {
             rp_name: "A private home".into(),
             state_dir: state.clone(),
             inviter: Some(inviter.pubkey_hex().to_string()),
+            // this lane frames the home's own page, never the door's sign-in
+            // (the embed lane's)
+            embedded_by: None,
         };
         // the home's door signs people in to the home's own cell, its one
         // client: this run starts no such cell, so its callback goes unused
