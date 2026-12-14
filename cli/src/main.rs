@@ -475,7 +475,8 @@ enum Cmd {
         #[arg(long)]
         follow: bool,
     },
-    /// Show or set who can see a fragment: public | link | members
+    /// Show or set who can see a fragment: public | link | members (where
+    /// nothing is shared beyond its members, a private home's, members alone)
     Visibility { name: String, value: Option<String> },
     /// Show or change an agent's name and picture, as every page shows it:
     /// its agent fragment's title and its avatar.png, set at once
@@ -3418,6 +3419,8 @@ fn run(cli: Cli) -> Result<()> {
             match (&link, v.visibility) {
                 (Some(link), _) => println!("share link:  {link}"),
                 (None, Visibility::Link) => println!("share link:  its owner's to give: ask them, or ask them to add you by email"),
+                // a private home shares nothing beyond its members: no link to make
+                (None, _) if v.members_only_here => println!("share link:  none: nothing here is shared beyond its members (`fragment members add {name} <email>` adds someone)"),
                 (None, _) => println!("share link:  none: it is members only (`fragment visibility {name} link` makes one work)"),
             }
             println!("webhook URL: {webhook}");

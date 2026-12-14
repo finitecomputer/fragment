@@ -938,6 +938,11 @@ you can have sent are capped by the day. Only the owner manages members,
 invites, visibility, and tokens.
 `fragment.json` grants nothing.
 
+A private home shares nothing beyond its members (`fragment status`
+says `membersOnlyHere`): every fragment there is `members`, a new one
+too, whatever was set before, and `link` and `public` are refused (403
+`members_only_here`). Add people by name.
+
 ## Your ledger
 
 You pay for what is yours: your fragments' hosting (requests, storage, a

@@ -757,6 +757,32 @@ test("a focused Vault ask deep link highlights and auto-focuses the card, then c
   assert.deepEqual(cleared, [true, false], "cleared as missing");
 });
 
+test("in another site's frame, a Vault ask's deep link focuses its Open, the home's own tab, never Decline", (t) => {
+  const box = new Node("div", "computer-notices");
+  const cover = topLayer().dialog("must-answer");
+  globalThis.document = {
+    hidden: false, addEventListener() {}, removeEventListener() {},
+    getElementById: (id) => ({ "computer-notices": box, "must-answer": cover })[id] ?? null,
+    activeElement: null,
+  };
+  // the linked form a frame reads (shell.js `NOTICES`), its Open a grant
+  // that opens the home's own tab (embedded.js `framedNotice`)
+  const linked = asked({ field: undefined, actions: [{ label: "Open", open: "https://chat.test/vault/ask/0123456789abcdef0123456789abcdef", grants: true, ownTab: true }, { label: "Decline", post: `${ASK}/decline`, body: {} }] });
+  const stub = () => new Node("div");
+  const ui = createComputer({
+    api: () => new Promise(() => {}), el: (tag, cls, text) => new Node(tag, cls, text), seg: (s) => s, named: (n) => n, section: stub, line: stub, actionLine: stub,
+    computer: () => ({ computer: COMPUTER, phase: "awake", generation: 3, notices: [] }), notices: () => [linked], agents: () => new Map(), computerFailed: () => false, setupPending: () => true,
+    made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => ({ asked: 0, shown: 0, updating: false, listFailed: false, noticesFailed: false }), load: async () => {}, openPage: () => {},
+    focusedNotice: () => linked.id,
+    clearFocusedNotice: () => {},
+  });
+  t.after(() => ui.dispose());
+  ui.renderComputer();
+  const focused = globalThis.document.activeElement;
+  assert.equal(focused?.textContent, "Open", "Enter opens the ask in the home's own tab");
+  assert.equal(focused?.target, "_blank");
+});
+
 test("quiet notices stay out of the top banner while banner notices keep showing", (t) => {
   const p = page(t, [
     { id: "update:0123456789ab", kind: "update", level: "info", title: "An update is ready for your computer", quiet: false, actions: [] },

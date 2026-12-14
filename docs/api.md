@@ -737,8 +737,9 @@ Every navigation's answer carries `Vary: Sec-Fetch-Dest`. A frame's
 navigation is answered `Cache-Control: private, no-cache` and
 `frame-ancestors`: signed in by a frame session, `'self' <platform>`;
 from the fragment's own page, `'self'`; any other frame (a stranger's
-answer), `'self' <platform>`. A signed request carries no cookies and is
-unchanged.
+answer), `'self' <platform>`. On an embedded platform (Embedded, below)
+`<platform>` is followed by its embedder's origin. A signed request
+carries no cookies and is unchanged.
 
 ### Frame sessions
 
@@ -774,6 +775,44 @@ partitioned cookie (`fragment_core::frames`):
   page; without it, a page that posts `{fragment: "signin-blocked", name,
   why: "cookies"}` to its parent. Nothing in a request's URL changes which.
 - `fragment_frame` counts only in frames and on the fragment's own page.
+
+### Embedded
+
+A platform may be shown in one other site's page: a private home's, in
+finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
+(`cell/src/config.rs`); without it, nothing below changes.
+
+- The shell's page may be framed by the embedder alone
+  (`frame-ancestors <embedder>`, no `X-Frame-Options`), and every policy
+  that lets the platform's pages frame an answer names the embedder too,
+  since a browser checks each ancestor (`fragment_core::frames::Shown`).
+  The embedder can lay those pages under a click of its own and steer a
+  press, so nothing that grants access is pressed in its frame: each
+  such answer is pressed in the home's own tab. The share sheet keeps
+  `frame-ancestors 'self'` (no embedder), so the shell opens it in a tab
+  of its own there, and the Apps page's Sharing is a link to it. The
+  shell reads its notices without `field=1`, so a Vault ask's card is
+  Open (its page, in the home's own tab) and Decline, and any notice
+  answer the server marks `grants` (an ask for access's Share) is one
+  link to the home's own tab (`cell/shell/embedded.js`). Settings'
+  Secrets reads there, with a link to the home's own tab.
+- A frame signs in as a page does: the same `/auth/login`, provider and
+  `/auth/callback`, in the frame. A sign-in begun in a frame's navigation
+  (`Sec-Fetch-Dest: iframe` or `frame`) keeps its round trip's state and
+  then its session in cookies partitioned under the embedder
+  (`SameSite=None; Partitioned`, `auth::Jar`); `/auth/logout` and
+  `/auth/switch` in a frame clear them there. The platform's own pages,
+  top-level, keep theirs apart.
+- Such a cookie rides on every request to the platform made under the
+  embedder's page, its own included, so no write counts it by SameSite:
+  the shell's API counts the session only with the shell's header,
+  `Sec-Fetch-Site: same-origin`, and a write's exact `Origin`, and every
+  sign-in form needs that `Origin`.
+- A passkey door (`crates/identity-door`, `passkeys.embedded_by`) shows
+  its sign-in in that page too, and its other pages in none: adding a
+  passkey, the owner's invites and removals, recovery and an invite's
+  page each refuse every frame. The embedder's frame lets passkeys in
+  (`allow="publickey-credentials-get"`).
 
 ### Asking first
 
@@ -879,6 +918,19 @@ come to one answer, the fragment's own (`link_shut` in cell/src/reach.rs):
 `alone` for an agent's own, else `reach`, else none. Its visibility
 refuses `link` and `public` with it, its status says it (`linkShut`), and
 the sheet shows it, never deciding for itself.
+
+**A private home shares nothing beyond its members** (FIN-1254, gap 6;
+Paul, 2026-12-11: "Public apps shouldn't be on the home they should be on
+finite.place"). A deployment with `FRAGMENT_SHARING=members` (a home's
+release sets it) serves every fragment as `members`, whatever its owner
+set, at every address (`fragment_core::permit::Shareable::served`, read
+where the cell reads its visibility), so no link opens one and none is
+public. A new app is made `members`; `link` and `public` are 403 `reason:
+members_only_here` from its visibility, a create that asks for one (which
+makes nothing) and the sheet's form. Its status says `membersOnlyHere`,
+the sheet has no switch and says why, and the app and the CLI offer no
+link. What its owner set is kept, not rewritten: without the setting,
+each is served as its owner last set it.
 
 **"Only you" or "Shared"** (FIN-615 PR 18). Each fragment says which,
 derived as it is read and never kept. It's "Only you" when its owner's

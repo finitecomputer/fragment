@@ -42,6 +42,104 @@ pub fn platform_frame(dest: &str, mode: &str, site: &str) -> bool {
     framed && mode == "navigate" && site == "same-origin"
 }
 
+/// Where the platform's own pages show (the shell, and the pages it
+/// frames): on the platform's origin and, on a platform one other site's
+/// page embeds (`FRAGMENT_EMBEDDED_BY`: a private home's, which
+/// finite.chat frames; docs/api.md, Embedded), in that page too. A
+/// browser checks `frame-ancestors` against every ancestor of a frame,
+/// not its parent alone, so each policy that lets the platform's pages
+/// frame an answer names the embedder beside them, and only through this.
+/// The embedder is trusted as the platform's own pages are: it can lay
+/// what it frames under a click of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    platform: String,
+    embedder: Option<String>,
+}
+
+/// Why `embedder` may not show `platform`'s pages, if it may not (both
+/// origins, `is_origin`):
+///
+/// - Not over https: a CSP's `http:` source admits its `https:` twin
+///   too, another origin. A dev stack's own machine (`localhost`, a
+///   `*.localhost`, a loopback address) is the exception.
+/// - The platform's own site: within one site a browser sends the
+///   platform's top-level cookie into the frame beside the one it keeps
+///   for the embedder, under one name, so the frame could act as another
+///   session. Each host's site is taken as its last two labels (no Public
+///   Suffix List here): that refuses more than a browser's sites would
+///   (`a.co.uk` and `b.co.uk`), never less.
+pub fn embedder_refused(embedder: &str, platform: &str) -> Option<&'static str> {
+    let (Ok(e), Ok(p)) = (url::Url::parse(embedder), url::Url::parse(platform)) else { return Some("an embedder and its platform are origins") };
+    let this_machine = |u: &url::Url| match u.host() {
+        Some(url::Host::Domain(d)) => d == "localhost" || d.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let site = |u: &url::Url| {
+        let host = u.host_str().unwrap_or("");
+        let labels: Vec<&str> = host.rsplitn(3, '.').take(2).collect();
+        let parent = match u.host() {
+            Some(url::Host::Domain(_)) => labels.into_iter().rev().collect::<Vec<_>>().join("."),
+            _ => host.to_string(),
+        };
+        (u.scheme().to_string(), parent)
+    };
+    if e.scheme() != "https" && !this_machine(&e) {
+        return Some("an embedder is served over https (a dev stack's own machine aside)");
+    }
+    if site(&e) == site(&p) {
+        return Some("an embedder is another site than the platform's");
+    }
+    None
+}
+
+impl Shown {
+    pub fn new(platform: &str, embedder: Option<&str>) -> Shown {
+        assert!(is_origin(platform), "the platform is named by its origin: {platform:?}");
+        assert!(embedder.is_none_or(is_origin), "an embedder is named by its origin: {embedder:?}");
+        if let Some(why) = embedder.and_then(|e| embedder_refused(e, platform)) {
+            panic!("{why}: {embedder:?} for {platform:?}");
+        }
+        Shown { platform: platform.to_string(), embedder: embedder.map(str::to_string) }
+    }
+
+    /// The sources naming the platform's pages in another origin's
+    /// policy (a fragment's, a computer's).
+    pub fn elsewhere(&self) -> String {
+        self.and(&self.platform)
+    }
+
+    /// The sources naming the platform's pages in its own origin's policy
+    /// (a page the shell frames: `/auth/frame`, a notice).
+    pub fn at_home(&self) -> String {
+        self.and("'self'")
+    }
+
+    /// The sources that may frame the shell's page itself: the embedder's
+    /// page alone, or none.
+    pub fn shell(&self) -> String {
+        self.embedder.clone().unwrap_or_else(|| "'none'".to_string())
+    }
+
+    /// Whether another site's page shows the platform's, which
+    /// `X-Frame-Options` cannot name: a page that sends it to a browser
+    /// without CSP sends it only when not.
+    pub fn embedded(&self) -> bool {
+        self.embedder.is_some()
+    }
+
+    fn and(&self, first: &str) -> String {
+        let named = match &self.embedder {
+            Some(embedder) => format!("{first} {embedder}"),
+            None => first.to_string(),
+        };
+        assert!(!named.contains([';', ',']), "one directive's sources");
+        named
+    }
+}
+
 /// Whom a fragment's answer to a frame's navigation was made for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framed {
@@ -75,14 +173,13 @@ pub enum Framed {
 /// - A stranger's answer may show in this origin's pages and the
 ///   platform's (the shell shows a public fragment to someone signed out).
 ///   It acts for no one, and no other page may lay it under a click.
-pub fn ancestors(framed: Framed, platform: &str) -> String {
-    assert!(is_origin(platform), "the platform is named by its origin: {platform:?}");
-    let named = match framed {
-        Framed::Session | Framed::Stranger => format!("'self' {platform}"),
+///
+/// The platform's pages are wherever they show (`Shown`).
+pub fn ancestors(framed: Framed, shown: &Shown) -> String {
+    match framed {
+        Framed::Session | Framed::Stranger => format!("'self' {}", shown.elsewhere()),
         Framed::OwnPage => "'self'".to_string(),
-    };
-    assert!(!named.contains(';') && !named.contains(','), "one directive's sources");
-    named
+    }
 }
 
 #[cfg(test)]
@@ -150,15 +247,68 @@ mod tests {
     #[test]
     fn frame_ancestors() {
         for platform in ["https://fragment.club", "http://127.0.0.1:8790"] {
-            assert_eq!(ancestors(Framed::Session, platform), format!("'self' {platform}"));
-            assert_eq!(ancestors(Framed::OwnPage, platform), "'self'");
-            assert_eq!(ancestors(Framed::Stranger, platform), format!("'self' {platform}"));
+            let shown = Shown::new(platform, None);
+            assert_eq!(ancestors(Framed::Session, &shown), format!("'self' {platform}"));
+            assert_eq!(ancestors(Framed::OwnPage, &shown), "'self'");
+            assert_eq!(ancestors(Framed::Stranger, &shown), format!("'self' {platform}"));
         }
+    }
+
+    /// Goal: on a platform another site's page embeds, every policy that
+    /// lets the platform's pages frame an answer names that page too (a
+    /// browser checks each ancestor), and the shell's own page shows in
+    /// that page alone; without one, nothing changes. Method: each
+    /// source list, embedded and not.
+    #[test]
+    fn an_embedder_is_named_wherever_the_platform_is() {
+        let alone = Shown::new("https://h1.example", None);
+        assert_eq!((alone.elsewhere(), alone.at_home(), alone.shell(), alone.embedded()), ("https://h1.example".into(), "'self'".into(), "'none'".into(), false));
+        let embedded = Shown::new("https://h1.example", Some("https://finite.chat"));
+        assert_eq!(embedded.elsewhere(), "https://h1.example https://finite.chat");
+        assert_eq!(embedded.at_home(), "'self' https://finite.chat");
+        assert_eq!(embedded.shell(), "https://finite.chat");
+        assert!(embedded.embedded());
+        assert_eq!(ancestors(Framed::Session, &embedded), "'self' https://h1.example https://finite.chat");
+        assert_eq!(ancestors(Framed::Stranger, &embedded), "'self' https://h1.example https://finite.chat");
+        assert_eq!(ancestors(Framed::OwnPage, &embedded), "'self'");
     }
 
     #[test]
     #[should_panic(expected = "the platform is named by its origin")]
     fn a_platform_that_is_no_origin_is_never_named() {
-        ancestors(Framed::Stranger, "https://fragment.club https://evil.example");
+        Shown::new("https://fragment.club https://evil.example", None);
+    }
+
+    // Goal: an embedder is https (a dev stack's own machine aside) and
+    // another site than the platform's; its last two labels stand for its
+    // site, so a doubt refuses.
+    #[test]
+    fn an_embedder_is_another_site_over_https() {
+        for (embedder, platform) in [
+            ("https://finite.chat", "https://ada.homes.finite.house"),
+            ("http://embedder.localhost:8791", "http://127.0.0.1:8790"),
+            ("https://finite.chat", "http://h.fragment.localhost:8790"),
+        ] {
+            assert_eq!(embedder_refused(embedder, platform), None, "{embedder} for {platform}");
+        }
+        for (embedder, platform, why) in [
+            ("http://portal.example.com", "https://home.example.com", "https"),
+            ("https://portal.example.com", "https://home.example.com", "another site"),
+            ("https://example.com", "https://home.example.com", "another site"),
+            ("https://a.b.example.com", "https://c.example.com:8443", "another site"),
+            ("https://a.co.uk", "https://b.co.uk", "another site"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1:8790", "another site"),
+            ("https://home.example.com", "https://home.example.com", "another site"),
+        ] {
+            let refused = embedder_refused(embedder, platform);
+            assert!(refused.is_some_and(|r| r.contains(why)), "{embedder} for {platform}: {refused:?}");
+        }
+        assert!(std::panic::catch_unwind(|| Shown::new("https://home.example.com", Some("https://portal.example.com"))).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "an embedder is named by its origin")]
+    fn an_embedder_that_is_no_origin_is_never_named() {
+        Shown::new("https://h1.example", Some("https://finite.chat 'unsafe-inline'"));
     }
 }
