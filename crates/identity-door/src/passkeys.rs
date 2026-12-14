@@ -1651,6 +1651,25 @@ mod tests {
         enroll(&p, &owner, "own@example.com", now);
         let bo = owner_invite(&p, &owner, "own@example.com", "bo@example.com", now).unwrap();
         let earlier = left_by_an_earlier_door(&d, "cy@example.com", now);
+        // the door before owners, as it parses the accounts' file: it still
+        // starts (a rollback), and the owner's invite is not there for it
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Before {
+            accounts: Vec<serde_json::Value>,
+            invites: Vec<BeforeInvite>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct BeforeInvite {
+            token_sha256: String,
+            email: String,
+            expires_at_s: i64,
+        }
+        let before: Before = serde_json::from_slice(&std::fs::read(d.join("accounts.json")).unwrap()).expect("the door before owners reads the accounts' file");
+        assert!(!before.invites.iter().any(|i| i.token_sha256 == sha256_hex(&bo)), "the owner's invite is in a file of its own");
         let again = restarted(&p);
         assert!(again.invite_email(&earlier, now).is_err(), "an earlier door's invite opens nothing");
         assert!(again.enroll_begin(&earlier, now).is_err());
