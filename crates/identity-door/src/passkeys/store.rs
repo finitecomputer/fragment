@@ -275,6 +275,11 @@ impl Store {
         // account again. The accounts are the authority.
         let here = &state.accounts;
         state.left.retain(|l| !here.iter().any(|a| a.id == l.id || a.email.eq_ignore_ascii_case(&l.email)));
+        // an invite is for an email with no account, here or removed: one
+        // whose enrollment made its account, cut short before the owner's
+        // invites' file was written (`write`), is spent
+        let taken = |email: &str| state.accounts.iter().chain(&state.left).any(|a| a.email.eq_ignore_ascii_case(email));
+        state.invites.retain(|i| !taken(&i.email));
         state.withdraw_unowned();
         state.check().map_err(|e| StoreError::Malformed { path: self.dir.join(FILE), why: e.to_string() })?;
         Ok(state)

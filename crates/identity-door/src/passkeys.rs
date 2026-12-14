@@ -1674,7 +1674,13 @@ mod tests {
         assert!(again.invite_email(&earlier, now).is_err(), "an earlier door's invite opens nothing");
         assert!(again.enroll_begin(&earlier, now).is_err());
         assert_eq!(again.invite_email(&bo, now).unwrap(), "bo@example.com", "the owner's kept across a restart");
+        let owned_file = std::fs::read(d.join("invites-owned.json")).unwrap();
         joined(&again, &Device::new(), &bo, "bo@example.com", now).unwrap();
+        // cut short between the two files: bo's account made, the owner's
+        // invites' file not yet written, so it still holds bo's invite
+        std::fs::write(d.join("invites-owned.json"), &owned_file).unwrap();
+        assert!(restarted(&again).invite_email(&bo, now).is_err(), "an invite for an email with an account opens nothing");
+        assert!(!restarted(&again).store.read().unwrap().invites.iter().any(|i| i.email == "bo@example.com"), "nor holds a place among the invites");
         let file = std::fs::read_to_string(d.join("accounts.json")).unwrap();
         assert!(!file.contains(&sha256_hex(&earlier)), "gone from the file at the next change");
         assert_eq!(again.store.read().unwrap().accounts.len(), 2);
