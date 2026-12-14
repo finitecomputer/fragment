@@ -14,12 +14,15 @@
 //! one (which makes nothing), by the share sheet's form (which offers
 //! neither, and says why) and by the CLI (whose `open` says why), while
 //! members only is still set; a deploy whose fragment.json names `public`
-//! shares nothing. Started plain again (the way back), each is served as
-//! its owner set it, since nothing was rewritten, and the app made on the
-//! home stays members only.
+//! shares nothing. The owner's list says members of each, a row sent on
+//! the home too. Started plain again (the way back), each is served as its
+//! owner set it, since nothing was rewritten, its row in the owner's list
+//! says so (the row sent on the home kept what was set), and the app made
+//! on the home stays members only.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use fragment_nip98::Keys;
@@ -91,6 +94,15 @@ fn said(api: &Api, owner: &Keys, name: &str) -> Value {
     }
 }
 
+/// The owner's list's row of `name`: its sharing (`Sharing`), as the list
+/// shows it.
+fn row(api: &Api, owner: &Keys, name: &str) -> Value {
+    match api.signed(owner, "GET", "/api/fragments", None) {
+        Ok(r) => r.body["fragments"].as_array().and_then(|rows| rows.iter().find(|f| f["name"] == name)).map_or(Value::Null, |f| f["sharing"].clone()),
+        Err(e) => json!({ "error": format!("{e:#}") }),
+    }
+}
+
 /// Whether a CLI run with `--json` was refused with the home's words.
 fn cli_refused(out: &std::process::Output) -> bool {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
@@ -153,6 +165,8 @@ pub fn members_only(s: &mut Suite, api: &Api) -> Result<()> {
     let public_back = outside(&api, &public, &public_token, Some(&address), &stranger);
     let fresh = made_on_home.as_ref().ok().cloned();
     let fresh_said = fresh.as_deref().map(|f| said(&api, &owner, f)).unwrap_or(json!("not made"));
+    // the public app's row was last sent on the home (its invite)
+    let rows = [row(&api, &owner, &linked), row(&api, &owner, &public)];
     s.ok(
         "started plain again, each is served as its owner set it (nothing was rewritten): the linked app opens by its link, the public one for anyone at every address; the app made on the home stays members only",
         said(&api, &owner, &linked)["visibility"] == "link"
@@ -163,6 +177,11 @@ pub fn members_only(s: &mut Suite, api: &Api) -> Result<()> {
             && public_back["platform"] == 200
             && fresh_said["visibility"] == "members",
         json!({ "linked": linked_back, "public": public_back, "madeOnHome": fresh_said }),
+    );
+    s.ok(
+        "the owner's list says so too: link and public, the row sent on the home as well (it kept what its owner set)",
+        rows[0]["visibility"] == "link" && rows[1]["visibility"] == "public" && rows[1]["invites"] == 1,
+        json!(rows),
     );
     made_on_home.map(|_| ())
 }
@@ -189,6 +208,17 @@ fn on_the_home(s: &mut Suite, api: &Api, owner: &Keys, member: &Keys, stranger: 
     );
     let inside = [listed(api, linked, Some(owner)), listed(api, public, Some(member))];
     s.ok("its owner and its members still reach it", inside == [200, 200], json!(inside));
+
+    // the owner's list: members, a row sent before and one sent here (an
+    // invite, which the row counts, sends it again)
+    let invited = api.signed(owner, "POST", &format!("/api/f/{public}/invites"), Some(&json!({ "email": format!("{}@home.test", s.name("invitee")), "role": "viewer" })))?;
+    let sent = s.eventually(Duration::from_secs(20), || row(api, owner, public)["invites"] == 1);
+    let rows = [row(api, owner, linked), row(api, owner, public)];
+    s.ok(
+        "the owner's list says members of each, the row it took before and the row sent here",
+        invited.status == 200 && sent && rows.iter().all(|r| r["visibility"] == "members"),
+        json!({ "invited": invited.status, "rows": rows }),
+    );
 
     // a new app: members only
     let fresh = api.qualified(owner, &s.name("home-new"))?;

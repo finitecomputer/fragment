@@ -901,8 +901,20 @@ impl FragmentCell {
     /// (`permit::Shareable::served`): the one every decision, page and
     /// answer reads. A private home's is members only, whatever was set.
     fn served_visibility(&self, stored: &str) -> CellResult<Visibility> {
-        let set = Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))?;
-        Ok(self.cfg.shareable.served(set))
+        Ok(self.cfg.shareable.served(Self::set_visibility_of(stored)?))
+    }
+
+    /// The visibility its owner set, before the deployment's sharing: what
+    /// the owner's list row keeps (members.rs), which the list serves as
+    /// its deployment does as it reads the row (principal.rs `listed`), so
+    /// the row is right whichever way `FRAGMENT_SHARING` goes. No decision
+    /// reads it: they read `facts()` and `visibility()`.
+    pub(crate) fn visibility_as_set(&self) -> CellResult<Visibility> {
+        Self::set_visibility_of(&self.must(MetaKey::Visibility)?)
+    }
+
+    fn set_visibility_of(stored: &str) -> CellResult<Visibility> {
+        Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))
     }
 
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {

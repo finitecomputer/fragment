@@ -490,9 +490,13 @@ impl FragmentCell {
                     Err(e) => console_error!("{name}: its face did not read ({:?})", e.code),
                 }
                 // the owner's row: the sharing now, which no later change
-                // undoes (a later one sends a newer version, made after it)
+                // undoes (a later one sends a newer version, made after it),
+                // its visibility as its owner set it, which the list serves
+                // as the deployment does (principal.rs `listed`): a row sent
+                // while a home's FRAGMENT_SHARING held stays right once it is
+                // unset
                 if principal == owner {
-                    match self.sharing_counts() {
+                    match self.sharing_counts().and_then(|s| self.visibility_as_set().map(|visibility| Sharing { visibility, ..s })) {
                         Ok(sharing) => change.sharing = Some(sharing),
                         Err(e) => console_error!("{name}: its sharing did not read ({:?})", e.code),
                     }

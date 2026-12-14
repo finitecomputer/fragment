@@ -16,19 +16,12 @@ struct AppDetails: Decodable, Sendable {
     let urls: URLs
     var viewToken: String?
     var page: Page?
-    /// Why its link and public stay shut, if they do (a key or a door, an
-    /// agent's own page): read as any word, so a newer reason still reads.
-    var linkShut: String?
     /// Nothing here is shared beyond its members (a private home's).
     var membersOnlyHere: Bool?
     var canEdit: Bool { role == "owner" || role == "editor" }
-    /// What its owner may set it to: members only where its link and public
-    /// stay shut, or nothing here is shared beyond its members, beside what
-    /// it is now; else every choice.
-    var access: [AppAccess] {
-        guard linkShut != nil || membersOnlyHere == true else { return AppAccess.allCases }
-        return AppAccess.allCases.filter { $0 == .members || $0.rawValue == visibility }
-    }
+    /// What its owner may set it to: members only where nothing is shared
+    /// beyond its members; else every choice.
+    var access: [AppAccess] { membersOnlyHere == true ? [.members] : AppAccess.allCases }
     var shareURL: URL? {
         if visibility == "public" { return urls.canonical }
         guard visibility == "link", role == "owner", let viewToken else { return nil }

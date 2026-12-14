@@ -28,12 +28,9 @@ struct AppSettingsTests {
         // a private home: nothing beyond its members
         let home = try details(#"{"owner":"npub1me","role":"owner","visibility":"members","membersOnlyHere":true,\#(canonical)}"#)
         #expect(home.access == [.members] && home.shareURL == nil)
-        // a key's: members only, beside the link it kept from before
-        let keyed = try details(#"{"owner":"npub1me","role":"owner","visibility":"link","linkShut":"reach",\#(canonical)}"#)
-        #expect(keyed.access == [.members, .link])
-        // a reason this build does not know still reads, and still shuts them
-        let newer = try details(#"{"owner":"npub1me","role":"owner","visibility":"members","linkShut":"from_later",\#(canonical)}"#)
-        #expect(newer.access == [.members])
+        // said false (or not said, by an older cell): every choice, as before
+        let said = try details(#"{"owner":"npub1me","role":"owner","visibility":"members","membersOnlyHere":false,\#(canonical)}"#)
+        #expect(said.access == [.members, .link, .public])
     }
 
     @Test func membersAndInvitesAreReadAsListed() async throws {
