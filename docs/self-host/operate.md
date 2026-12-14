@@ -74,12 +74,16 @@ Stopping the engine or the VM does stop the computers: see [After a
 Mac restarts](#after-a-mac-restarts).
 
 **The placer** stays up while Fragment restarts, and you can restart it
-with Fragment running. Every computer keeps running through it.
+with Fragment running. Every awake computer keeps running through it.
 Fragment holds a call open to the placer for each awake computer. When a
 restart cuts those calls, Fragment asks the placer each second whether
 each computer still runs, and holds on to it once the placer answers.
-Awake agents pause for the few seconds the restart takes. Check its
-settings first, so it comes back:
+Awake agents pause for the few seconds the restart takes. A computer
+that was starting at that moment can fail to start, and show "Won't
+start"
+([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)),
+so restart the placer in a quiet hour. Check its settings first, so it
+comes back:
 
 ```sh
 sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null && sudo systemctl restart sandcastle-placer
@@ -138,7 +142,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Those at work or always on start again by themselves, the rest when next used, each from its last save |
-| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. An agent whose computer was awake there waits up to 2 minutes, then its computer starts again on another Mac, from its last save. An asleep computer that last ran there starts on another Mac without waiting, the next time its agent is used |
+| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. After up to 2 minutes, those that were at work or always on start again on another Mac, the rest when next used, each from its last save. A computer that was already asleep when the Mac went away starts on another Mac without waiting, the next time its agent is used |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.

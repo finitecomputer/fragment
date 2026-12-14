@@ -447,13 +447,15 @@ Restarting the engine stops every awake computer.
 **Fix:** none needed. Each computer starts again from its last save the
 next time it's used. To restart the engine on purpose, stop Fragment
 first ([operate.md](operate.md#start-stop-and-restart)). Restarting the
-placer doesn't stop any computer.
+placer doesn't stop an awake computer.
 
 ### Every agent that was awake shows its computer "Won't start"
 
 **Cause:** the placer was down for more than 10 minutes while Fragment
-ran. Fragment counted each awake computer as ended and started each
-again, but the old copies still run, so each new start is refused.
+ran. Fragment counted each awake computer as ended, but the old copies
+still run, so each new start is refused: at once for those at work, and
+for the rest when next used. A single computer can show it too, if the
+placer restarted while that computer was starting.
 
 **Fix:** once the placer answers again, each person whose computer
 shows it opens Settings, Computer, and presses **Restart computer**.
@@ -498,10 +500,11 @@ from their last saves. Send the moved file to Finite.
 ### A Mac you added doesn't answer
 
 `fragment-box check` warns `machine studio-b (over the tailnet) doesn't
-answer`. No computer starts there while it doesn't. Agents whose
-computers were awake there wait up to 2 minutes, then their computers
-start again on another Mac, each from its last save. A computer that was
-asleep starts on another Mac without waiting.
+answer`. No computer starts there while it doesn't. After up to 2
+minutes, the computers that were at work there or always on start again
+on another Mac, the rest when next used, each from its last save. A
+computer that was already asleep when the Mac stopped answering starts
+on another Mac without waiting.
 
 **Cause and fix:** look, in this order:
 

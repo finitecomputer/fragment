@@ -11,9 +11,10 @@ that are yours to make, with a fifth you can leave for later.
 Fragment runs on one Mac, Studio A: the platform, all its data, and
 agents' computers. **Each Mac you add runs more agents' computers,** so
 more agents can be awake at once ([Hardware](#hardware) says how many).
-Studio A starts each computer on the Mac with the most room for it. A
-computer on a Mac that goes away starts again on another Mac, from its
-last save. An added Mac keeps no data of its own: only the computers
+Studio A starts each computer on a Mac with room for it: the one it ran
+on last, while that one has room, and otherwise the one with the most
+room. A computer on a Mac that goes away starts again on another Mac,
+from its last save. An added Mac keeps no data of its own: only the computers
 running on it. Give it to Fragment alone, with nobody using it as a
 desktop ([Hardware](#hardware) says why).
 

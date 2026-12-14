@@ -5,15 +5,17 @@
 //! those connections, and its socket is refused for the seconds it takes to
 //! come back, while the computers' VMs run on.
 //!
-//! Goal: a computer awake as its engine's socket is cut (the command
+//! Goal: a computer awake, its container ready (its start answered, its
+//! wait held), as its engine's socket is cut (the command
 //! `FRAGMENT_E2E_ENGINE_CUT` names, which returns once the socket serves
-//! again: the placer's restart, or a proxy's cut standing in for one) is
-//! awake on the same start after it, its wait held again (celld's
-//! `container_wait_resumed`), never told it won't wake; it then sleeps and
+//! again: the placer's restart, or a proxy's cut standing in for one) runs
+//! on: the same container, started at the same time, the same start of
+//! its computer, awake and never told it won't wake, its wait held again
+//! (celld's `container_wait_resumed`) and held still. It then sleeps and
 //! wakes on a new start. Before, celld read the cut as its run's end, its
-//! object started it again, the engine refused (409, already running), and
-//! it ended won't wake. The section skips with no command: only a node on
-//! celld, in front of an engine that command restarts, has the seam.
+//! object started it again, and the engine refused (409, already running).
+//! The section skips with no command: only a node on celld, in front of an
+//! engine that command restarts, has the seam.
 
 use std::time::Duration;
 
@@ -38,9 +40,14 @@ const RESUMED: Duration = Duration::from_secs(60);
 /// How long after that the computer is watched for a start that should not
 /// come: a run read as ended is started again within seconds.
 const SETTLED: Duration = Duration::from_secs(15);
+/// How long its wait is then watched for breaking again (held again each
+/// second if it did), and its view asked for.
+const STILL: Duration = Duration::from_secs(5);
+/// From its engine's ready to its start answered and its wait sent.
+const HANDED: Duration = Duration::from_secs(2);
 
 const CHECKS: [&str; 2] = [
-    "an awake computer's engine socket cut (the placer restarted) and back: its wait held again, it is awake on the same start, never told it won't wake",
+    "an awake computer's engine socket cut (the placer restarted) and back: the same container runs, started when it was, its wait held again and still, its computer awake on the same start, never told it won't wake",
     "it then sleeps, and wakes again on a new start",
 ];
 
@@ -64,30 +71,44 @@ pub fn box_engine_cut(s: &mut Suite, api: &Api) -> Result<()> {
     let id = made.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(made.status == 200, "a computer: {made}");
     let view = || api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let earlier: Vec<Value> = s.engine_containers()?.into_iter().map(|c| c["name"].clone()).collect();
     let _ = api.patient(WAKE).signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    // its container: the one its wake started (and any other started
+    // meanwhile), each ready as its engine says (`running`: its start's
+    // `?wait=ready` answered), so the cut finds a wait, not a start
     let mut before = Value::Null;
-    let awake = s.eventually(WAKE, || {
+    let mut ours: Vec<Value> = vec![];
+    let ready = s.eventually(WAKE, || {
         before = view();
-        before["phase"] == "awake"
+        ours = s.engine_containers().unwrap_or_default().into_iter().filter(|c| !earlier.contains(&c["name"])).collect();
+        before["phase"] == "awake" && !ours.is_empty() && ours.iter().all(|c| c["state"] == "running")
     });
-    anyhow::ensure!(awake, "its computer awake before the cut: {before}");
+    anyhow::ensure!(ready, "its computer awake and its container ready before the cut: {before} {ours:?}");
+    // the start's answer reaches celld, and its wait is sent, a moment on
+    std::thread::sleep(HANDED);
     let life = before["generation"].clone();
 
     let held = resumed(s);
     let ran = std::process::Command::new("sh").arg("-c").arg(&cut).status()?;
     anyhow::ensure!(ran.success(), "{CUT} ({cut}): {ran}");
-    let mut after = Value::Null;
-    let back = s.eventually(RESUMED, || {
-        after = view();
-        resumed(s) > held || after["generation"] != life || after["phase"] != "awake"
-    });
+    s.eventually(RESUMED, || resumed(s) > held);
+    // watched on: a run read as ended is started again within seconds, and
+    // a wait that keeps breaking is held again each second
     std::thread::sleep(SETTLED);
-    after = view();
+    let settled = resumed(s);
+    std::thread::sleep(STILL);
     let resumes = resumed(s) - held;
+    let mut after = Value::Null;
+    s.eventually(STILL, || {
+        after = view();
+        !after.is_null()
+    });
+    let now = s.engine_containers().unwrap_or_default();
+    let same = ours.iter().all(|c| now.iter().any(|n| n["name"] == c["name"] && n["state"] == "running" && n["startedAtMs"].is_number() && n["startedAtMs"] == c["startedAtMs"]));
     s.ok(
         CHECKS[0],
-        back && resumes > 0 && after["phase"] == "awake" && after["generation"] == life && notice(&after, "wont_wake").is_null(),
-        json!({ "before": before, "after": after, "resumed": resumes }),
+        same && resumes > 0 && resumed(s) == settled && after["phase"] == "awake" && after["generation"] == life && notice(&after, "wont_wake").is_null(),
+        json!({ "before": before, "after": after, "containers": { "before": ours, "after": now }, "resumed": resumes, "still": resumed(s) == settled }),
     );
 
     let (slept, last) = put_to_sleep(s, api, &owner, &id);
