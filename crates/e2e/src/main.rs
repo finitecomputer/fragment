@@ -1292,6 +1292,13 @@ impl Suite {
         celld.engine.containers_of(&self.project)
     }
 
+    /// The name celld's node gives object `scope`'s container
+    /// (devstack::celld `container_name`).
+    pub fn engine_container_name(&self, scope: &str) -> Result<String> {
+        anyhow::ensure!(self.celld.is_some(), "only celld's node names its containers");
+        devstack::celld::container_name(&self.project, scope)
+    }
+
     /// Starts a container by `name`, one of the node's, on celld's krun
     /// engine, as celld starts one (devstack::celld `Engine::start_named`):
     /// a stand-in for one a crash of the node left running.

@@ -73,20 +73,31 @@ Fragment does, and starts again from its last save.
 Stopping the engine or the VM does stop the computers: see [After a
 Mac restarts](#after-a-mac-restarts).
 
-**The placer** stays up while Fragment restarts. Restart it only with
-Fragment stopped: Fragment holds a call open to the placer for each
-awake computer, and a restart that cuts those calls reads to Fragment as
-each computer's end. Each awake computer then won't start until its
-owner restarts it
-([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)).
-Stopped first, Fragment takes each computer back, still running, when
-it starts:
+**The placer** stays up while Fragment restarts, and you can restart it
+with Fragment running. Every awake computer keeps running through it.
+Fragment holds a call open to the placer for each awake computer. When a
+restart cuts those calls, Fragment asks the placer each second whether
+each computer still runs, and holds on to it once the placer answers.
+Awake agents pause for the few seconds the restart takes. A computer
+that was starting at that moment can fail to start, and show "Won't
+start"
+([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)),
+so restart the placer in a quiet hour. Check its settings first, so it
+comes back:
 
 ```sh
-sudo systemctl stop fragment-box
-sudo systemctl restart sandcastle-placer
-sudo systemctl start fragment-box
+sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null && sudo systemctl restart sandcastle-placer
 ```
+
+Fragment waits up to 10 minutes for the placer to answer. If the placer
+doesn't come back
+([troubleshoot.md](troubleshoot.md#fragment-wont-start-and-its-log-names-runsandcastle-placerenginesock)),
+stop Fragment (`sudo systemctl stop fragment-box`) before those 10
+minutes pass, and start it once the placer answers: Fragment then takes
+each computer back, still running. Left running longer, Fragment counts
+each awake computer as ended, and it won't start until its owner
+restarts it
+([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)).
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -131,7 +142,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Those at work or always on start again by themselves, the rest when next used, each from its last save |
-| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. An agent whose computer ran there waits up to 2 minutes, then its computer starts again on another Mac, from its last save |
+| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. After up to 2 minutes, those that were at work or always on start again on another Mac, the rest when next used, each from its last save. A computer that had been asleep for more than a few seconds when the Mac went away starts on another Mac without waiting, the next time its agent is used |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.

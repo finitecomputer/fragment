@@ -135,13 +135,20 @@ fn accounts_in(state: &Path) -> Result<Vec<String>> {
     Ok(accounts.iter().map(|a| a["email"].as_str().unwrap_or("").to_string()).collect())
 }
 
-/// Whether the door's state holds an open invite for `email`: a state
-/// file that can't be read, or holds no list of invites, is an error,
-/// never "none".
+/// Whether the door's state holds an open invite for `email`, in the
+/// accounts' file or in the owner's invites' own (`invites-owned.json`,
+/// none until the owner's first): a state file that can't be read, or
+/// holds no list of invites, is an error, never "none".
 fn invited_in(state: &Path, email: &str) -> Result<bool> {
     let file: Value = serde_json::from_slice(&std::fs::read(state.join("accounts.json"))?)?;
     let invites = file["invites"].as_array().ok_or_else(|| anyhow::anyhow!("the door's state holds no list of invites"))?;
-    Ok(invites.iter().any(|i| i["email"] == email))
+    let owned: Value = match std::fs::read(state.join("invites-owned.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!([]),
+        Err(e) => return Err(e.into()),
+    };
+    let owned = owned.as_array().ok_or_else(|| anyhow::anyhow!("the owner's invites' file holds no list of invites"))?;
+    Ok(invites.iter().chain(owned).any(|i| i["email"] == email))
 }
 
 /// The person recovers `email`'s account at the door's recovery page with

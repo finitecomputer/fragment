@@ -1,7 +1,7 @@
 //! The passkey door's state (passkeys.rs): its accounts, each with its
 //! passkeys and the flows they answered lately, and its open invites'
-//! hashes; and, in a file of their own, the accounts the home's owner
-//! removed.
+//! hashes; and, in files of their own, the accounts the home's owner
+//! removed and the invites made since the home had its owner.
 //! JSON files, owner-only, in their own directory (a box's encrypted
 //! disk). Every change is a read, a change and an atomic replace under an
 //! exclusive lock, so the running door and its `invite` command, two
@@ -52,6 +52,10 @@ const LOCK: &str = "accounts.lock";
 const ASKS: &str = "asks.json";
 /// The asks' file at most (`passkeys::ASKS_MAX` asks are some 20 KB).
 const ASKS_BYTES_MAX: u64 = 64 << 10;
+/// The open invites made since the home had its owner (`Invite::owned`),
+/// beside the accounts in a file of their own. Bounded as the accounts'
+/// is (`INVITES_MAX` invites are some 40 KB).
+const OWNED: &str = "invites-owned.json";
 
 /// Whether an id is answered here for the first time.
 #[derive(Debug, PartialEq, Eq)]
@@ -112,6 +116,16 @@ pub struct Invite {
     pub token_sha256: String,
     pub email: String,
     pub expires_at_s: i64,
+    /// Made once the home had its owner (passkeys.rs `owner`, its first
+    /// account): the owner's, or the operator's command's. In a home with
+    /// an owner only these open (`State::withdraw_unowned`). Every other
+    /// was made before the home had one, or by a door from before owners.
+    /// Not a field in a file: these are kept in a file of their own
+    /// (`OWNED`), so the accounts' file stays as a door from before owners
+    /// reads it, and a rollback past owners starts (to it, the owner's
+    /// open invites are not there).
+    #[serde(skip)]
+    pub owned: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -152,6 +166,20 @@ impl State {
         self.invites.retain(|i| i.expires_at_s > now_s);
     }
 
+    /// Once the home has its owner (its first account), drops every open
+    /// invite made before it had one, or by a door from before owners
+    /// (`Invite::owned`): from then on the owner alone invites. How many
+    /// went. Every read applies it (`Store::load`), so none of those opens
+    /// on any path, and the next change writes the file without them.
+    pub fn withdraw_unowned(&mut self) -> usize {
+        if self.accounts.is_empty() {
+            return 0;
+        }
+        let before = self.invites.len();
+        self.invites.retain(|i| i.owned);
+        before - self.invites.len()
+    }
+
     /// The state's own bounds, checked after every change.
     fn check(&self) -> Result<(), StoreError> {
         if self.accounts.len() + self.left.len() > ACCOUNTS_MAX {
@@ -178,6 +206,11 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// The open invites made since the home had its owner, as `OWNED` holds them.
+fn owned_of(state: &State) -> Vec<Invite> {
+    state.invites.iter().filter(|i| i.owned).cloned().collect()
 }
 
 /// The state's directory: made owner-only, refused when others may read it.
@@ -235,11 +268,19 @@ impl Store {
     fn load(&self) -> Result<State, StoreError> {
         let mut state: State = self.load_file(FILE, FILE_BYTES_MAX)?;
         state.left = self.load_file(LEFT, FILE_BYTES_MAX)?;
+        let owned: Vec<Invite> = self.load_file(OWNED, FILE_BYTES_MAX)?;
+        state.invites.extend(owned.into_iter().map(|i| Invite { owned: true, ..i }));
         // someone in both files is here: a change cut short between its
         // two writes (`write`), or a rollback's door that made them an
         // account again. The accounts are the authority.
         let here = &state.accounts;
         state.left.retain(|l| !here.iter().any(|a| a.id == l.id || a.email.eq_ignore_ascii_case(&l.email)));
+        // an invite is for an email with no account, here or removed: one
+        // whose enrollment made its account, cut short before the owner's
+        // invites' file was written (`write`), is spent
+        let taken = |email: &str| state.accounts.iter().chain(&state.left).any(|a| a.email.eq_ignore_ascii_case(email));
+        state.invites.retain(|i| !taken(&i.email));
+        state.withdraw_unowned();
         state.check().map_err(|e| StoreError::Malformed { path: self.dir.join(FILE), why: e.to_string() })?;
         Ok(state)
     }
@@ -256,9 +297,13 @@ impl Store {
         let _lock = self.lock(true)?;
         let mut state = self.load()?;
         let left: Vec<Uuid> = state.left.iter().map(|a| a.id).collect();
+        let owned = owned_of(&state);
         let out = change(&mut state)?;
         state.check()?;
         self.write(&state, &left)?;
+        if owned_of(&state) != owned {
+            self.write_file(OWNED, &serde_json::to_vec(&owned_of(&state)).expect("invites serialize"), FILE_BYTES_MAX)?;
+        }
         Ok(out)
     }
 
@@ -284,9 +329,20 @@ impl Store {
     /// `state` written, its removed accounts' file only when `left` (their
     /// ids before the change) moved. Someone moving between the two files
     /// is in the one they come to first, so a change cut short leaves them
-    /// in both (read as here: `load`), never in neither.
+    /// in both (read as here: `load`), never in neither. The owner's
+    /// invites' file (`OWNED`) is written after, by `change`: an invite
+    /// spent by an enrollment cut short between the two stays, its email
+    /// with an account now, which no invite enrolls again.
     fn write(&self, state: &State, left: &[Uuid]) -> Result<(), StoreError> {
-        let accounts = || self.write_file(FILE, &serde_json::to_vec(state).expect("the state serializes"), FILE_BYTES_MAX);
+        // the accounts' file as the door before owners wrote it: its
+        // invites are those made before the home had an owner
+        #[derive(Serialize)]
+        struct Accounts<'a> {
+            accounts: &'a [Account],
+            invites: Vec<&'a Invite>,
+        }
+        let file = Accounts { accounts: &state.accounts, invites: state.invites.iter().filter(|i| !i.owned).collect() };
+        let accounts = || self.write_file(FILE, &serde_json::to_vec(&file).expect("the state serializes"), FILE_BYTES_MAX);
         let removed = || self.write_file(LEFT, &serde_json::to_vec(&state.left).expect("accounts serialize"), FILE_BYTES_MAX);
         let now: Vec<Uuid> = state.left.iter().map(|a| a.id).collect();
         if now == left {
@@ -368,7 +424,7 @@ mod tests {
         let s = Store::open(&d).unwrap();
         s.change(|st| -> Result<(), StoreError> {
             st.accounts.push(account("ada@example.com"));
-            st.invites.push(Invite { token_sha256: "b".repeat(64), email: "bo@example.com".into(), expires_at_s: 100 });
+            st.invites.push(Invite { token_sha256: "b".repeat(64), email: "bo@example.com".into(), expires_at_s: 100, owned: true });
             Ok(())
         })
         .unwrap();
@@ -396,7 +452,7 @@ mod tests {
         let s = Store::open(&d).unwrap();
         let many: Result<(), StoreError> = s.change(|st| {
             for i in 0..=INVITES_MAX {
-                st.invites.push(Invite { token_sha256: format!("{i:064}"), email: "x@example.com".into(), expires_at_s: 100 });
+                st.invites.push(Invite { token_sha256: format!("{i:064}"), email: "x@example.com".into(), expires_at_s: 100, owned: false });
             }
             Ok(())
         });
@@ -477,8 +533,8 @@ mod tests {
     #[test]
     fn expired_invites_are_pruned() {
         let mut st = State::default();
-        st.invites.push(Invite { token_sha256: "a".repeat(64), email: "a@example.com".into(), expires_at_s: 10 });
-        st.invites.push(Invite { token_sha256: "b".repeat(64), email: "b@example.com".into(), expires_at_s: 20 });
+        st.invites.push(Invite { token_sha256: "a".repeat(64), email: "a@example.com".into(), expires_at_s: 10, owned: false });
+        st.invites.push(Invite { token_sha256: "b".repeat(64), email: "b@example.com".into(), expires_at_s: 20, owned: false });
         st.prune(10);
         assert_eq!(st.invites.len(), 1);
         assert_eq!(st.invites[0].email, "b@example.com");
