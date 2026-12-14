@@ -715,12 +715,15 @@ case "$HOME" in
                     let person = data["email"].as_str().unwrap().split('@').next().unwrap();
                     json!({"session":person,"identity":person})
                 }
-                ("GET", "/api/fragments") if session == "leak" => json!({"fragments":[{"name":"outside","role":"owner"}]}),
+                ("GET", "/api/fragments") if session == "leak" && !events.contains(&"delete leak".to_owned()) =>
+                    json!({"fragments":[{"name":"skills--mx3c","role":"owner"}]}),
+                ("GET", "/api/fragments") if session == "other_run" =>
+                    json!({"fragments":[{"name":"e2e-aaaaaaaaaa-other--abcd","role":"owner"}]}),
                 ("GET", "/api/fragments") if session == "shared" => json!({"fragments":[{"name":"collab--abcd","role":"viewer"}]}),
-                ("GET", "/api/fragments") if session != "empty" && !events.contains(&format!("delete {session}")) =>
+                ("GET", "/api/fragments") if !matches!(session, "empty" | "leak") && !events.contains(&format!("delete {session}")) =>
                     json!({"fragments":[{"name":name,"role":"owner"}]}),
                 ("GET", "/api/fragments") => json!({"fragments":[]}),
-                ("DELETE", path) if path == format!("/api/f/{name}") => {
+                ("DELETE", path) if path == format!("/api/f/{name}") || path == "/api/f/skills--mx3c" => {
                     events.push(format!("delete {session}"));
                     json!({})
                 }
@@ -762,6 +765,9 @@ case "$HOME" in
         save(&journal, &json!({"owner":record("shared")}))?;
         recover(&api, &dir, RUN)?;
         save(&journal, &json!({"owner":record("leak")}))?;
+        recover(&api, &dir, RUN)?;
+        assert!(events.lock().unwrap().contains(&"delete leak".to_owned()));
+        save(&journal, &json!({"owner":record("other_run")}))?;
         assert!(recover(&api, &dir, RUN).unwrap_err().to_string().contains("unexpected fragment"));
         save(&journal, &json!({"owner":record("stuck")}))?;
         assert!(recover(&api, &dir, RUN).unwrap_err().to_string().contains("cleanup incomplete"));

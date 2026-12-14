@@ -361,7 +361,14 @@ pub(super) fn sweep_session(api: &Api, scope: &Scope, email: &str, session: &str
     for f in listed.body["fragments"].as_array().into_iter().flatten().filter(|f| f["role"] == "owner") {
         let name = f["name"].as_str().unwrap_or("");
         let label = fragment_proto::split_fragment_name(name).map_or(name, |(label, _)| label);
-        match choose(scope, label, || created_ms(api, session, name), now_ms) {
+        // A fresh world identity is exclusive to this run, so owned fragments created
+        // by the shell or interactive dogfooding (e.g. skills--xxxx, new chats) belong
+        // to this run too; still never touch another run's e2e-<other>-* fragment.
+        let choice = match choose(scope, label, || created_ms(api, session, name), now_ms) {
+            Choice::Keep(Kept::NotE2e) if exclusive => Choice::Delete,
+            other => other,
+        };
+        match choice {
             Choice::Keep(Kept::NotE2e) => swept.not_e2e += 1,
             Choice::Keep(why) => {
                 spared += 1;
