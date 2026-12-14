@@ -18,6 +18,26 @@ fn get(api: &Api, path: &str) -> Result<Option<Value>> {
     Ok(Some(body["result"].clone()))
 }
 
+// The cleaner has no HTTP route or object bindings. Ask Cloudflare for
+// the live Worker's release variable without exposing its settings.
+pub(super) fn verify_cleaner(api: &Api, n: &Names, expected: Option<&str>) -> Result<()> {
+    let settings = get(api, &format!("/workers/scripts/{}/settings", n.cleaner))?.context("missing cleaner Worker")?;
+    check_cleaner(&settings, expected)
+}
+
+fn check_cleaner(settings: &Value, expected: Option<&str>) -> Result<()> {
+    // The legacy deployer publishes a cleaner with no release variable.
+    // Still require its live settings and reject any stale modern binding.
+    let mut ids = settings["bindings"].as_array().context("missing cleaner bindings")?.iter()
+        .filter(|b| b["name"] == "FRAGMENT_DEPLOY_ID");
+    let binding = ids.next();
+    ensure!(ids.next().is_none() && match expected {
+        Some(id) => binding.is_some_and(|b| b["type"] == "plain_text" && b["text"] == id),
+        None => binding.is_none(),
+    }, "unexpected cleaner release");
+    Ok(())
+}
+
 fn id(row: &Value, field: &str) -> Result<String> {
     let value = row[field].as_str().context("missing resource identifier")?;
     ensure!(!value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'), "unexpected Cloudflare identifier");
@@ -287,6 +307,18 @@ pub(super) fn teardown(api: &Api, n: &Names, owned: &Inventory, dry: bool, conta
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cleaner_settings_distinguish_legacy_from_a_missing_or_stale_release() {
+        let legacy = serde_json::json!({"bindings":[{"type":"r2_bucket","name":"BLOBS"}]});
+        let modern = serde_json::json!({"bindings":[{"type":"plain_text","name":"FRAGMENT_DEPLOY_ID","text":"current"}]});
+        assert!(check_cleaner(&legacy, None).is_ok());
+        assert!(check_cleaner(&legacy, Some("current")).is_err());
+        assert!(check_cleaner(&modern, Some("current")).is_ok());
+        assert!(check_cleaner(&modern, Some("other")).is_err());
+        assert!(check_cleaner(&modern, None).is_err());
+        assert!(check_cleaner(&Value::Null, None).is_err());
+    }
 
     #[test]
     fn sync_never_inherits_replaced_storage_or_workers() {

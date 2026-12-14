@@ -1,6 +1,6 @@
 //! Which build of the cell `cell/build/` holds: the release's, which a
-//! deploy uploads and the e2e stages, or `cargo xtask dev`'s, which only
-//! `wrangler dev` under it serves (xtask/src/build.rs, `Profile`). Each
+//! deploy uploads and the e2e stages, or the development build for local
+//! use and managed branch previews (xtask/src/build.rs, `Profile`). Each
 //! build removes the mark before it starts and writes it when it is done,
 //! naming its profile, the commit it was made from, and the list of every
 //! file it wrote with its SHA-256 (`FILES`, beside it, in `sha256sum`'s
@@ -190,6 +190,9 @@ fn lock(dir: &Path, hold: Hold) -> Result<File, BuiltError> {
 pub struct Building {
     dir: PathBuf,
     profile: &'static str,
+    /// A development rebuild may retain files only from a whole build of
+    /// the same profile, verified under this writer's exclusive lock.
+    pub previous: Option<Mark>,
     _lock: File,
 }
 
@@ -199,15 +202,16 @@ pub struct Building {
 pub fn building(dir: &Path, profile: &'static str) -> Result<Building, BuiltError> {
     fs::create_dir_all(dir).map_err(|source| BuiltError::Io { what: format!("create {}", dir.display()), source })?;
     let lock = lock(dir, Hold::Alone)?;
+    let previous = if profile == RELEASE { None } else { mark_of(dir).ok().filter(|m| m.profile == profile) };
     clear(dir)?;
-    Ok(Building { dir: dir.to_path_buf(), profile, _lock: lock })
+    Ok(Building { dir: dir.to_path_buf(), profile, previous, _lock: lock })
 }
 
 impl Building {
     /// The build is done writing: its mark names the Wasm it wrote, which
     /// no other build could replace meanwhile, and the commit it was made
     /// from (`None`: none, its tree had changes); then it lets `dir` go.
-    pub fn finish(self, made_from: Option<&str>) -> Result<(), BuiltError> {
+    pub fn finish(self, made_from: Option<&str>) -> Result<Mark, BuiltError> {
         mark(&self.dir, self.profile, made_from)
     }
 }
@@ -244,13 +248,16 @@ fn is_commit(s: &str) -> bool {
 
 /// After a build of `profile` from `made_from` finished writing `dir`:
 /// its list, then the mark that names it.
-fn mark(dir: &Path, profile: &str, made_from: Option<&str>) -> Result<(), BuiltError> {
+fn mark(dir: &Path, profile: &str, made_from: Option<&str>) -> Result<Mark, BuiltError> {
     assert!(!profile.is_empty() && !profile.contains(char::is_whitespace), "a profile is one word");
     assert!(made_from.is_none_or(is_commit), "a build is made from a commit, named in full, or from none");
     let write = |file: &str, text: &str| fs::write(dir.join(file), text).map_err(|source| BuiltError::Io { what: format!("write {}", dir.join(file).display()), source });
-    let list = list(&files_of(dir)?);
+    let files = files_of(dir)?;
+    let list = list(&files);
+    let files_sha256 = sha256_hex(list.as_bytes());
     write(FILES, &list)?;
-    write(MARK, &format!("{profile} {} {}\n", sha256_hex(list.as_bytes()), made_from.unwrap_or(NO_COMMIT)))
+    write(MARK, &format!("{profile} {files_sha256} {}\n", made_from.unwrap_or(NO_COMMIT)))?;
+    Ok(Mark { profile: profile.to_owned(), files_sha256, files: files.len(), made_from: made_from.map(str::to_owned) })
 }
 
 /// The finished build in `dir`, as its mark names it.

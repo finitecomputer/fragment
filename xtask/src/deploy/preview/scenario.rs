@@ -289,7 +289,7 @@ fn execute(env: &mut Environment, args: &Args) -> Result<Value> {
     }
     let before = env.state.source.clone();
     if args.action == "sync" || (!env.state.attached && env.state.active.is_none() && matches!(args.action.as_str(), "up" | "run")) {
-        env.sync()?;
+        env.sync(env.state.profile.unwrap_or(Profile::Dev))?;
     } else if !cleaning {
         env.verify()?;
         if !env.state.attached && matches!(args.action.as_str(), "up" | "run" | "reset") {
