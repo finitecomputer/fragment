@@ -112,6 +112,19 @@ pub struct Invite {
     pub token_sha256: String,
     pub email: String,
     pub expires_at_s: i64,
+    /// Made once the home had its owner (passkeys.rs `owner`, its first
+    /// account): the owner's, or the operator's command's. In a home with
+    /// an owner only these open (`State::withdraw_unowned`). Every other
+    /// was made before the home had one, or by a door from before owners,
+    /// which wrote no such field (and, as its `deny_unknown_fields` reads,
+    /// stops at a state holding it: a rollback past owners refused while
+    /// an owner's invite is open).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub owned: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -150,6 +163,20 @@ impl State {
     /// Drops expired invites.
     pub fn prune(&mut self, now_s: i64) {
         self.invites.retain(|i| i.expires_at_s > now_s);
+    }
+
+    /// Once the home has its owner (its first account), drops every open
+    /// invite made before it had one, or by a door from before owners
+    /// (`Invite::owned`): from then on the owner alone invites. How many
+    /// went. Every read applies it (`Store::load`), so none of those opens
+    /// on any path, and the next change writes the file without them.
+    pub fn withdraw_unowned(&mut self) -> usize {
+        if self.accounts.is_empty() {
+            return 0;
+        }
+        let before = self.invites.len();
+        self.invites.retain(|i| i.owned);
+        before - self.invites.len()
     }
 
     /// The state's own bounds, checked after every change.
@@ -240,6 +267,7 @@ impl Store {
         // account again. The accounts are the authority.
         let here = &state.accounts;
         state.left.retain(|l| !here.iter().any(|a| a.id == l.id || a.email.eq_ignore_ascii_case(&l.email)));
+        state.withdraw_unowned();
         state.check().map_err(|e| StoreError::Malformed { path: self.dir.join(FILE), why: e.to_string() })?;
         Ok(state)
     }
@@ -368,7 +396,7 @@ mod tests {
         let s = Store::open(&d).unwrap();
         s.change(|st| -> Result<(), StoreError> {
             st.accounts.push(account("ada@example.com"));
-            st.invites.push(Invite { token_sha256: "b".repeat(64), email: "bo@example.com".into(), expires_at_s: 100 });
+            st.invites.push(Invite { token_sha256: "b".repeat(64), email: "bo@example.com".into(), expires_at_s: 100, owned: true });
             Ok(())
         })
         .unwrap();
@@ -396,7 +424,7 @@ mod tests {
         let s = Store::open(&d).unwrap();
         let many: Result<(), StoreError> = s.change(|st| {
             for i in 0..=INVITES_MAX {
-                st.invites.push(Invite { token_sha256: format!("{i:064}"), email: "x@example.com".into(), expires_at_s: 100 });
+                st.invites.push(Invite { token_sha256: format!("{i:064}"), email: "x@example.com".into(), expires_at_s: 100, owned: false });
             }
             Ok(())
         });
@@ -477,8 +505,8 @@ mod tests {
     #[test]
     fn expired_invites_are_pruned() {
         let mut st = State::default();
-        st.invites.push(Invite { token_sha256: "a".repeat(64), email: "a@example.com".into(), expires_at_s: 10 });
-        st.invites.push(Invite { token_sha256: "b".repeat(64), email: "b@example.com".into(), expires_at_s: 20 });
+        st.invites.push(Invite { token_sha256: "a".repeat(64), email: "a@example.com".into(), expires_at_s: 10, owned: false });
+        st.invites.push(Invite { token_sha256: "b".repeat(64), email: "b@example.com".into(), expires_at_s: 20, owned: false });
         st.prune(10);
         assert_eq!(st.invites.len(), 1);
         assert_eq!(st.invites[0].email, "b@example.com");

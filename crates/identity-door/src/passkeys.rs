@@ -29,7 +29,10 @@
 //!   nonce, so two asks in one second are two events). Before the home has
 //!   an owner, a new email gets an invite good for `INVITE_ASKED_TTL_S`
 //!   (`asked_invite`). The first account made withdraws every other open
-//!   invite, so nothing the inviter asked for makes a second. From then on
+//!   invite, so nothing the inviter asked for makes a second: once a home
+//!   has its owner, only an invite made since opens (store.rs
+//!   `Invite::owned`), so none an earlier door left, nor an enrollment it
+//!   began on one, makes an account either. From then on
 //!   the owner alone invites: an ask for the owner's email gets "sign in",
 //!   and one for any other email is refused, account or not, so the ask
 //!   tells the inviter nothing of who else is here (a sign-in's first
@@ -469,11 +472,10 @@ impl Passkeys {
                 return Err(REMOVED);
             }
             st.invites.remove(at);
+            st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![], backup: Some(backup) });
             // the home's first account is its owner: every invite still
             // open was made before it had one, and goes
-            let withdrawn = if st.accounts.is_empty() { std::mem::take(&mut st.invites).len() } else { 0 };
-            st.accounts.push(Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: vec![passkey.clone()], spent: vec![], backup: Some(backup) });
-            Ok(withdrawn)
+            Ok(st.withdraw_unowned())
         })
         .map(|withdrawn| {
             // its id, never its email: the door's log names no one
@@ -793,7 +795,8 @@ fn invited(st: &mut State, email: &str, ttl_s: i64, now_s: i64) -> Result<String
     }
     let t = token();
     st.invites.retain(|i| i.email != email);
-    st.invites.push(Invite { token_sha256: sha256_hex(&t), email, expires_at_s: now_s + ttl_s });
+    let owned = owner(st).is_some();
+    st.invites.push(Invite { token_sha256: sha256_hex(&t), email, expires_at_s: now_s + ttl_s, owned });
     Ok(t)
 }
 
@@ -1482,7 +1485,7 @@ mod tests {
         // a backup key's public key and its time, its key at twice its size
         let backup = Some(Backup { public_key: "ab".repeat(64), made_at_s: i64::MIN });
         let worst = Account { id: Uuid::new_v4(), email: email.clone(), created_at_s: i64::MIN, passkeys, spent, backup };
-        let invite = Invite { token_sha256: sha256_hex("t"), email, expires_at_s: i64::MIN };
+        let invite = Invite { token_sha256: sha256_hex("t"), email, expires_at_s: i64::MIN, owned: true };
         let (account, invite) = (serde_json::to_vec(&worst).unwrap().len() as u64, serde_json::to_vec(&invite).unwrap().len() as u64);
         // the accounts' file; the removed ones' (store.rs `LEFT`) holds
         // fewer, those here and removed being `ACCOUNTS_MAX` together
@@ -1622,6 +1625,61 @@ mod tests {
             }))
             .unwrap()
         }
+    }
+
+    /// An open invite for `email`, as a door from before owners left it in
+    /// a home's accounts' file (no word of who made it): its link's token.
+    fn left_by_an_earlier_door(d: &std::path::Path, email: &str, now: i64) -> String {
+        let t = token();
+        let path = d.join("accounts.json");
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["invites"].as_array_mut().unwrap().push(serde_json::json!({ "token_sha256": sha256_hex(&t), "email": email, "expires_at_s": now + 3600 }));
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        t
+    }
+
+    // Goal: a home that had its owner before this door keeps no invite an
+    // earlier door made (the inviter's asks then made invites into a home
+    // with an owner): once it runs, an unused one opens nothing, and the
+    // file loses it at the next change. The owner's own invite, made by
+    // this door, is kept across a restart and opens.
+    #[test]
+    fn an_earlier_doors_invite_opens_nothing_in_a_home_with_an_owner() {
+        let (p, d) = door("earlier-unused");
+        let now = clock();
+        let owner = Device::new();
+        enroll(&p, &owner, "own@example.com", now);
+        let bo = owner_invite(&p, &owner, "own@example.com", "bo@example.com", now).unwrap();
+        let earlier = left_by_an_earlier_door(&d, "cy@example.com", now);
+        let again = restarted(&p);
+        assert!(again.invite_email(&earlier, now).is_err(), "an earlier door's invite opens nothing");
+        assert!(again.enroll_begin(&earlier, now).is_err());
+        assert_eq!(again.invite_email(&bo, now).unwrap(), "bo@example.com", "the owner's kept across a restart");
+        joined(&again, &Device::new(), &bo, "bo@example.com", now).unwrap();
+        let file = std::fs::read_to_string(d.join("accounts.json")).unwrap();
+        assert!(!file.contains(&sha256_hex(&earlier)), "gone from the file at the next change");
+        assert_eq!(again.store.read().unwrap().accounts.len(), 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Goal: an enrollment an earlier door began on such an invite, in a
+    // home with its owner, and finished on this door makes no account:
+    // its flow is good (the same secret sealed it), its invite is not.
+    #[test]
+    fn an_enrollment_an_earlier_door_began_makes_no_account() {
+        let (p, d) = door("earlier-begun");
+        let now = clock();
+        enroll(&p, &Device::new(), "own@example.com", now);
+        let earlier = left_by_an_earlier_door(&d, "cy@example.com", now);
+        // the begin as the earlier door made it: its invite open there
+        let account = Uuid::new_v4();
+        let (options, reg) = p.webauthn.start_passkey_registration(account, "cy@example.com", "cy@example.com", None).unwrap();
+        let flow = p.seal(Flow::Enroll { invite_sha256: sha256_hex(&earlier), email: "cy@example.com".into(), account, reg }, now).unwrap();
+        let again = restarted(&p);
+        let finished = again.enroll_finish(&flow, &Device::new().create(&options), &offer(&words_for("cy@example.com"), Purpose::Enroll, &flow), now);
+        assert!(matches!(finished, Err(PasskeyError::Refused(_))), "{finished:?}");
+        assert_eq!(again.store.read().unwrap().accounts.len(), 1, "no account made");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// `email`'s account, enrolled by an invite with `device`, its backup
