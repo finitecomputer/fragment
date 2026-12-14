@@ -267,6 +267,8 @@ fn shell_offers(s: &mut Suite, api: &Api, session: &str, door: &str, framed_by: 
     b.click(&page, "#private-link")?;
     let whole = b.until(&page, &on_top(&framed), WAIT);
     let says_390 = says(&mut b);
+    // shot once the sidebar has finished leaving (no finite motion left)
+    b.until(&page, "document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", WAIT);
     let _ = b.screenshot(&page, &shots.join("framed-390.png"));
     let still = b.until(&page, &on_top(&framed), WAIT);
     s.ok(
