@@ -46,7 +46,7 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// on 2026-12-03, the object and what it reaches. The cell's whole `Config`
 /// would add only 20 KB here (the object reads the catalog, the models and
 /// the price book itself), so a guard holds it to `config::Computer`
-/// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
+/// (guards.rs, `objects_read_their_own_settings`), not this budget.
 /// 1.90 MB on 2026-12-08, once its lines went through `diagnose` (FIN-1108,
 /// #1793) and serde_json became 1.0.157 (#1783): each fit alone, together
 /// 1,977 bytes past 1.9 MB.
@@ -56,6 +56,18 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// boot), so the budget leaves room for a long while, and no clarity is
 /// traded for its bytes.
 pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
+
+/// The most the Registry's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and the one that hosts the fleet's Registry instantiates it beside the
+/// cell's. 1.71 MB on 2026-12-03, the object and what it reaches; 1.80 MB
+/// on 2026-12-14, with master's own Registry code since (announcements,
+/// the Vaults' binds, notices) and none of the cell's. The cell's whole
+/// `Config` would add 142 KB here (a helper that read it,
+/// `keys::connection_exchange`, brought it in), and this refuses that; a
+/// guard holds the object's own files to `config::Registry` (guards.rs,
+/// `objects_read_their_own_settings`).
+pub const REGISTRY_WASM_MAX_BYTES: u64 = 1_900_000;
 
 /// The most FiniteAgent's own Wasm module may be, raw (cell/src/lib.rs,
 /// "One Worker, several Wasm modules"): every isolate's start compiles it,
@@ -130,6 +142,10 @@ pub const SEARCH_INDEX_BUILD: &str = "build/search-index";
 /// is: cell/entry.mjs imports it from there.
 pub const COMPUTER_BUILD: &str = "build/computer";
 
+/// The Registry's module's build, in the cell's `build/` as the Computer's
+/// is: cell/entry.mjs imports it from there.
+pub const REGISTRY_BUILD: &str = "build/registry";
+
 /// FiniteAgent's module's build, in the cell's `build/` as SearchIndex's
 /// is: cell/entry.mjs imports it from there.
 pub const FINITE_AGENT_BUILD: &str = "build/finite-agent";
@@ -153,19 +169,11 @@ pub const CLEANER_BUILD: &str = "build/cleaner";
 /// same (main.rs `check`).
 pub const CELL_TARGET_FLAGS: [&str; 1] = ["-Ctarget-feature=+simd128"];
 
-/// Which build of the cell: the release's, which deploys upload and the
-/// e2e stages, or `cargo xtask dev`'s, which only `wrangler dev` under it
-/// runs (`cargo xtask build --dev`: cell/wrangler.jsonc's `build`, and
-/// `dev`'s first build). The two compile the same source with the same
-/// flags into the same `build/`, and write the same release's files
-/// beside it, which the cell reads by the same index through the same
-/// code; dev's compiles without fat LTO, into many codegen units,
-/// incrementally, and skips wasm-opt (cell/Cargo.toml, `[profile.devstack]`),
-/// so a change to a file of the release, which moves only the index the
-/// cell carries, rebuilds in seconds, not minutes. Its Wasm is about 7.7 MB
-/// to the release's 5.5, and no budget holds it. Each build marks what it built
-/// (devstack's built.rs), and a deploy and the e2e take the release's alone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Deploy and e2e always use Release. Local development and managed branch
+/// previews use the same source and assets with incremental codegen, no fat
+/// LTO and no wasm-opt. Both profiles mark the entire shared build directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Profile {
     Release,
     Dev,
@@ -176,7 +184,7 @@ const DEV_PROFILE: &str = "devstack";
 
 impl Profile {
     /// Its cargo profile (cell/Cargo.toml), as its build marks it.
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Profile::Release => devstack::built::RELEASE,
             Profile::Dev => DEV_PROFILE,
@@ -191,6 +199,116 @@ impl Profile {
     }
 }
 
+// Include host build scripts as well as the Wasm target. cc and pkg-config
+// accept both target spellings and host/target overrides. Keep raw OS bytes
+// in the digest only, never in the receipt or build log.
+fn build_environment(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> String {
+    use sha2::{Digest, Sha256};
+    let settings: std::collections::BTreeMap<_, _> = vars.into_iter().filter(|(key, _)| {
+        let name = key.to_string_lossy();
+        [
+            "CARGO", "RUST", "CC", "AR", "CFLAGS", "CXX", "CPP", "LD", "RANLIB", "HOST_", "TARGET_",
+            "ZSTD_", "ICU4X_", "PKG_CONFIG", "CLANG", "LLVM", "WASM", "BINDGEN", "BINARYEN",
+            "LIBC_", "LIBSQLITE3_", "SQLITE_", "RING_", "RC_", "MACOSX_", "WORKER_",
+        ].iter().any(|prefix| name.starts_with(prefix))
+            || name.ends_with("_INCLUDE_PATH") || name.ends_with("_PKG_CONFIG")
+            || matches!(&*name, "PATH" | "HOME" | "CPATH" | "COMPILER_PATH" | "LIBRARY_PATH" | "CRATE_CC_NO_DEFAULTS"
+                | "DEVELOPER_DIR" | "SDKROOT" | "TOOLCHAINS" | "SOURCE_DATE_EPOCH" | "OPT_LEVEL" | "DEBUG" | "OUT_DIR")
+    }).collect();
+    let mut hash = Sha256::new();
+    for (key, value) in settings {
+        for part in [key, value] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_encoded_bytes());
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn verify_resolved_packages(canonical_root: &Path, packages: &[serde_json::Value]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    anyhow::ensure!(!packages.is_empty(), "cargo metadata returned no packages");
+    let mut entries: Vec<(String, String, String)> = Vec::with_capacity(packages.len());
+    for pkg in packages {
+        let id = pkg["id"].as_str().context("package missing id")?.to_owned();
+        let manifest_str = pkg["manifest_path"].as_str().context("package missing manifest_path")?;
+        let source = match pkg.get("source") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) | None => {
+                let manifest = Path::new(manifest_str).canonicalize().with_context(|| format!("canonicalize {manifest_str}"))?;
+                anyhow::ensure!(
+                    manifest.starts_with(canonical_root),
+                    "external path dependency outside checkout: {}",
+                    manifest.display()
+                );
+                String::new()
+            }
+            Some(other) => bail!("unexpected package source {other}"),
+        };
+        entries.push((id, source, manifest_str.to_owned()));
+    }
+    entries.sort();
+    let mut hash = Sha256::new();
+    for (id, source, manifest) in entries {
+        for part in [id, source, manifest] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn resolved_dependencies(root: &Path) -> Result<String> {
+    let canonical_root = root.canonicalize().context("canonicalize repo root")?;
+    let manifest = canonical_root.join("cell/Cargo.toml");
+    anyhow::ensure!(manifest.is_file(), "missing cell manifest at {}", manifest.display());
+    let out = crate::devstack::outside_cargo("cargo")
+        .args([
+            "metadata",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .args([
+            "--locked",
+            "--offline",
+            "--all-features",
+            "--filter-platform",
+            "wasm32-unknown-unknown",
+            "--format-version",
+            "1",
+        ])
+        .current_dir(canonical_root.join("cell"))
+        .output()?;
+    anyhow::ensure!(out.status.success(), "cargo metadata failed for auxiliary module reuse");
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let packages = meta["packages"].as_array().context("cargo metadata missing packages")?;
+    verify_resolved_packages(&canonical_root, packages)
+}
+
+/// The cell and admin both read the shell index. Of the other four
+/// modules only FiniteAgent reads a generated asset, TOOLS_INDEX. Default
+/// to invalidation for *every* other path, including new and dirty inputs.
+/// Never use a commit or mtimes as a proxy for a developer's working bytes.
+fn auxiliary_inputs(root: &Path, flags: &str, tools: &str) -> Result<String> {
+    let paths = Command::new("git")
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":!cell/shell", ":!templates"])
+        .current_dir(root).output()?;
+    anyhow::ensure!(paths.status.success() && !paths.stdout.is_empty(), "cannot list development build inputs");
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = Command::new(compiler).arg("-vV").current_dir(root.join("cell")).output()?;
+    anyhow::ensure!(version.status.success(), "cannot identify the Wasm compiler");
+    let deps = resolved_dependencies(root)?;
+    let settings = build_environment(std::env::vars_os());
+    let base = format!("{WORKER_BUILD_VERSION} {flags:?} {tools} {deps} {settings:?} {}", String::from_utf8(version.stdout)?);
+    crate::inputs::working_key(root, &base, &paths.stdout)
+}
+
+fn reuse_modules(receipt: &Path, key: Option<&str>, previous: Option<&devstack::built::Mark>) -> bool {
+    key.zip(previous).is_some_and(|(key, mark)| {
+        mark.profile == DEV_PROFILE && std::fs::read_to_string(receipt).is_ok_and(|saved| saved == format!("{key} {}", mark.files_sha256))
+    })
+}
+
 /// The release's cell (`Profile::Release`).
 pub fn cell() -> Result<()> {
     cell_as(Profile::Release)
@@ -200,6 +318,12 @@ pub fn cell() -> Result<()> {
 /// in `build/assets`, the Worker's Static Assets (cell/wrangler.jsonc): what
 /// a deploy uploads, `wrangler dev` serves and the e2e's staged copy holds.
 pub fn cell_as(profile: Profile) -> Result<()> {
+    cell_mark(profile).map(|_| ())
+}
+
+/// Capture the exact files while the writer still holds the lock. A preview
+/// must detect even another dev build between this build and upload.
+pub fn cell_mark(profile: Profile) -> Result<devstack::built::Mark> {
     worker_build_installed()?;
     let over = OverBudget::from_env()?;
     let t0 = Instant::now();
@@ -214,12 +338,28 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let given = (std::env::var("CARGO_ENCODED_RUSTFLAGS").ok(), std::env::var("RUSTFLAGS").ok());
     let ours: Vec<String> = local.remapped().into_iter().chain(CELL_TARGET_FLAGS.map(String::from)).collect();
     let flags = encoded_rustflags(given, &ours);
+    // A receipt outside build/ binds the inputs to the entire verified
+    // build. Missing, stale or corrupt receipts cost a full development
+    // build. Release never consults or writes this cache.
+    let root = devstack::repo_root();
+    let receipt = dir.join("target/preview-modules");
+    let inputs = || auxiliary_inputs(&root, &flags, fragment_templates::TOOLS_INDEX.sha256).ok();
+    let key = if profile == Profile::Dev { inputs() } else { None };
+    let reuse = reuse_modules(&receipt, key.as_deref(), building.previous.as_ref());
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
     let size = wasm_built(&out, &local, profile, over, &Wasm::CELL)?;
-    // the admin Worker, SearchIndex's module, the Computer's, FiniteAgent's
-    // and the disks' cleaner Worker: the same crate and flags,
-    // each its own feature alone, after the cell's (whose build clears `build/`)
+    // the admin Worker, SearchIndex's module, the Computer's, the
+    // Registry's, FiniteAgent's and the disks' cleaner Worker: the same
+    // crate and flags, each its own feature alone. Check again after
+    // worker-build wrote the cell in the parent directory, in case it
+    // cleared a child.
     let other = |out_dir: &str, feature: &str| -> Result<()> {
+        let module = dir.join(out_dir);
+        if reuse && matches!(out_dir, SEARCH_INDEX_BUILD | COMPUTER_BUILD | REGISTRY_BUILD | FINITE_AGENT_BUILD | CLEANER_BUILD)
+            && module.join("index.js").is_file() && module.join(devstack::built::WASM).is_file() {
+            println!("reusing verified {feature} module");
+            return Ok(());
+        }
         let built = crate::devstack::outside_cargo("worker-build")
             .args(profile.worker_build_args())
             .args(["--out-dir", out_dir, "--", "--no-default-features", "--features", feature])
@@ -235,6 +375,8 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, over, &Wasm::SEARCH_INDEX)?;
     other(COMPUTER_BUILD, "computer")?;
     let computer_size = wasm_built(&dir.join(COMPUTER_BUILD), &local, profile, over, &Wasm::COMPUTER)?;
+    other(REGISTRY_BUILD, "registry")?;
+    let registry_size = wasm_built(&dir.join(REGISTRY_BUILD), &local, profile, over, &Wasm::REGISTRY)?;
     other(FINITE_AGENT_BUILD, "finite_agent")?;
     let finite_size = wasm_built(&dir.join(FINITE_AGENT_BUILD), &local, profile, over, &Wasm::FINITE_AGENT)?;
     other(CLEANER_BUILD, "cleaner")?;
@@ -242,15 +384,21 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
     // a commit's build only if its tree held that commit throughout
     let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
-    building.finish(made_from.as_deref())?;
+    // Never seed a later build from inputs that moved while compiling.
+    // The managed deployer independently refuses to publish a moving tree.
+    let key = key.filter(|before| inputs().as_ref() == Some(before));
+    let mark = building.finish(made_from.as_deref())?;
+    if let Some(key) = key {
+        let _ = std::fs::write(receipt, format!("{key} {}", mark.files_sha256));
+    }
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; FiniteAgent's module: {finite_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; the Registry's module: {registry_size}; FiniteAgent's module: {finite_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
         bytes as f64 / 1e6,
         made_from.as_deref().unwrap_or("no commit (the tree has changes)")
     );
-    Ok(())
+    Ok(mark)
 }
 
 /// The commit the checkout holds, in full, when its tree is that commit's
@@ -304,6 +452,12 @@ impl Wasm {
         max_bytes: COMPUTER_WASM_MAX_BYTES,
         limit: "COMPUTER_WASM_MAX_BYTES",
         why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
+    };
+    const REGISTRY: Wasm = Wasm {
+        file: "cell/build/registry/index_bg.wasm",
+        max_bytes: REGISTRY_WASM_MAX_BYTES,
+        limit: "REGISTRY_WASM_MAX_BYTES",
+        why: "every isolate's start compiles the Registry's module, and the one that hosts the fleet's Registry instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Registry`, not the cell's `Config`",
     };
     const FINITE_AGENT: Wasm = Wasm {
         file: "cell/build/finite-agent/index_bg.wasm",
@@ -653,6 +807,91 @@ fn docker_build(image: &serde_json::Value, tag: Option<&str>, how: &[&std::ffi::
 mod tests {
     use std::collections::HashMap;
 
+    #[test]
+    fn module_identity_tracks_compiler_and_build_script_environment() {
+        for name in [
+            "CFLAGS_wasm32_unknown_unknown", "CC_wasm32-unknown-unknown", "TARGET_CFLAGS", "HOST_ARFLAGS",
+            "ZSTD_SYS_USE_PKG_CONFIG", "ICU4X_DATA_DIR", "CXXFLAGS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+            "PKG_CONFIG_PATH", "C_INCLUDE_PATH", "CRATE_CC_NO_DEFAULTS", "SDKROOT", "SOURCE_DATE_EPOCH",
+        ] {
+            let key = |v: &str| super::build_environment([(name.into(), v.into())]);
+            assert_ne!(key("one"), key("two"), "{name}");
+            assert_ne!(key(""), super::build_environment([]), "{name}");
+        }
+    }
+
+    #[test]
+    fn shell_edits_keep_only_verified_modules_with_the_same_rust_and_tools() -> anyhow::Result<()> {
+        use fragment_devstack::built;
+        use std::fs;
+        let root = fragment_devstack::repo_root().join("target/xtask-tests").join(fragment_devstack::random_hex(8));
+        fs::create_dir_all(root.join("cell/shell"))?;
+        fs::create_dir_all(root.join("cell/src"))?;
+        fs::create_dir_all(root.join("templates/chat"))?;
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status()?.success());
+        fs::write(root.join("cell/Cargo.toml"), "[workspace]\n[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?;
+        fs::write(root.join("cell/src/lib.rs"), "")?;
+        fs::write(root.join("cell/Cargo.lock"), "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n")?;
+        fs::write(root.join("cell/dep.txt"), "one")?;
+        let key = |flags, tools| super::auxiliary_inputs(&root, flags, tools).unwrap();
+        let before = key("flags", "tools");
+        fs::write(root.join("cell/shell/shell.js"), "one")?;
+        fs::write(root.join("templates/chat/site.css"), "two")?;
+        assert_eq!(key("flags", "tools"), before);
+        assert_ne!(key("other", "tools"), before);
+        assert_ne!(key("flags", "changed tools.json"), before);
+        fs::write(root.join("cell/dep.txt"), "two")?;
+        assert_ne!(key("flags", "tools"), before);
+        fs::write(root.join("cell/dep.txt"), "one")?;
+        fs::write(root.join("cell/new.rs"), "new")?;
+        assert_ne!(key("flags", "tools"), before);
+        fs::remove_file(root.join("cell/new.rs"))?;
+        assert_eq!(key("flags", "tools"), before);
+
+        // The target is in a tree otherwise excluded from module identity.
+        let link = root.join("cell/linked.rs");
+        std::os::unix::fs::symlink("shell/shell.js", &link)?;
+        let linked = key("flags", "tools");
+        fs::write(root.join("cell/shell/shell.js"), "changed")?;
+        assert_ne!(key("flags", "tools"), linked);
+        fs::remove_file(root.join("cell/shell/shell.js"))?;
+        assert!(super::auxiliary_inputs(&root, "flags", "tools").is_err());
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink(fragment_devstack::repo_root().join("Cargo.toml"), &link)?;
+        assert!(super::auxiliary_inputs(&root, "flags", "tools").is_err());
+        fs::remove_file(link)?;
+
+        let out = root.join("build");
+        let receipt = root.join("receipt");
+        let start = || built::building(&out, super::DEV_PROFILE).unwrap();
+        let writer = start();
+        fs::write(out.join(built::WASM), "verified")?;
+        let mark = writer.finish(None)?;
+        fs::write(&receipt, format!("{before} {}", mark.files_sha256))?;
+        let writer = start();
+        let matches = |key| super::reuse_modules(&receipt, Some(key), writer.previous.as_ref());
+        assert!(matches(&before));
+        assert!(!matches("changed"));
+        assert!(built::mark_of(&out).is_err(), "old mark cleared under lock");
+        writer.finish(None)?;
+        fs::write(out.join(built::WASM), "tampered")?;
+        assert!(start().previous.is_none());
+        assert!(start().previous.is_none(), "interrupted build");
+        built::building(&out, built::RELEASE)?.finish(None)?;
+        assert!(start().previous.is_none(), "a release is never a dev cache");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_dev_uses_the_incremental_profile_and_skips_wasm_opt() {
+        use super::Profile;
+        assert_eq!(Profile::Dev.worker_build_args(), ["--profile", "devstack", "--no-opt"]);
+        assert_eq!(Profile::Dev.name(), "devstack");
+        assert_eq!(Profile::Release.worker_build_args(), ["--release"]);
+        assert_eq!(Profile::Release.name(), fragment_devstack::built::RELEASE);
+    }
+
     /// Goal: an image built ahead of the node reads the Actions cache only
     /// when CI names one, and writes it only when asked, from the config's
     /// first image. Valid: outside Actions (nothing set, or an empty name),
@@ -790,6 +1029,18 @@ mod tests {
         assert!(super::Wasm::COMPUTER.file.starts_with("cell/") && super::Wasm::COMPUTER.file.ends_with(&format!("{}/{}", super::COMPUTER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
+    /// The Registry's module is held to its own budget, under the cell's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_registry_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::REGISTRY_WASM_MAX_BYTES < super::CELL_WASM_MAX_BYTES, "an object's module is smaller than the cell");
+        let max = super::REGISTRY_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::REGISTRY, max, super::OverBudget::Refuse).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::REGISTRY, max + 1, super::OverBudget::Refuse).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/registry/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, REGISTRY_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::REGISTRY.file.starts_with("cell/") && super::Wasm::REGISTRY.file.ends_with(&format!("{}/{}", super::REGISTRY_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
     /// FiniteAgent's module is held to its own budget, under the cell's,
     /// and its refusal names its own file and limit.
     #[test]
@@ -828,7 +1079,7 @@ mod tests {
             let said = super::OverBudget::from_value(Some(typo)).unwrap_err().to_string();
             assert_eq!(said, format!("FRAGMENT_WASM_BUDGET is warn or unset (refuse), not {typo:?}"));
         }
-        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER, &super::Wasm::CLEANER] {
+        for w in [&super::Wasm::CELL, &super::Wasm::ADMIN, &super::Wasm::SEARCH_INDEX, &super::Wasm::COMPUTER, &super::Wasm::REGISTRY, &super::Wasm::CLEANER] {
             let max = w.max_bytes;
             assert_eq!(super::within_budget(w, max, Warn).unwrap(), super::within_budget(w, max, Refuse).unwrap(), "{}", w.file);
             let refused = super::within_budget(w, max + 1, Refuse).unwrap_err().to_string();
@@ -995,5 +1246,35 @@ mod tests {
             let copied_templates: BTreeSet<String> = paths.iter().filter(|p| p.starts_with("templates/")).map(|p| p.to_string()).collect();
             assert_eq!(copied_templates, templates, "{file}: and each template the CLI scaffolds: every one but the platform's own");
         }
+    }
+
+    #[test]
+    fn auxiliary_reuse_fails_closed_on_external_path_dependencies() -> anyhow::Result<()> {
+        let base = std::env::temp_dir().join(super::devstack::random_hex(12));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("crates/local"))?;
+        std::fs::create_dir_all(&outside)?;
+        let local_manifest = repo.join("crates/local/Cargo.toml");
+        let outside_manifest = outside.join("Cargo.toml");
+        std::fs::write(&local_manifest, "[package]\nname=\"local\"\n")?;
+        std::fs::write(&outside_manifest, "[package]\nname=\"outside\"\n")?;
+        let canonical_repo = repo.canonicalize()?;
+
+        let ok = serde_json::json!([
+            { "id": "local", "source": null, "manifest_path": local_manifest },
+            { "id": "serde", "source": "registry+https://github.com/rust-lang/crates.io-index", "manifest_path": "/cargo/serde/Cargo.toml" }
+        ]);
+        let key1 = super::verify_resolved_packages(&canonical_repo, ok.as_array().unwrap())?;
+        assert!(!key1.is_empty());
+
+        let external = serde_json::json!([
+            { "id": "local", "source": null, "manifest_path": local_manifest },
+            { "id": "patched", "source": null, "manifest_path": outside_manifest }
+        ]);
+        assert!(super::verify_resolved_packages(&canonical_repo, external.as_array().unwrap()).is_err());
+
+        std::fs::remove_dir_all(base)?;
+        Ok(())
     }
 }

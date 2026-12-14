@@ -173,8 +173,23 @@ enum Cmd {
         #[arg(long)]
         apply_mass_delete: bool,
     },
-    /// Full-hash audit of the folder against the fragment (no shortcuts)
-    Verify { name: String, #[arg(long, default_value = ".")] dir: PathBuf },
+    /// Audit a folder against main, or confirm a Brain page on main and in search
+    Verify {
+        name: String,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Compare this Brain path with the same path under --dir (editor access)
+        #[arg(long)]
+        page: Option<String>,
+        /// Compare with this file instead, as in fragment write --from
+        #[arg(long, requires = "page", conflicts_with = "dir")]
+        from: Option<PathBuf>,
+    },
+    /// Find local changes since the last sync under a folder. Reads only, offline
+    Checkouts {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Delete a fragment you own, for everyone in it: its pages, data and
     /// files go, and its name is free. At a terminal it asks you
     /// to type its name first, unless --yes
@@ -466,7 +481,8 @@ enum Cmd {
         #[arg(long)]
         follow: bool,
     },
-    /// Show or set who can see a fragment: public | link | members
+    /// Show or set who can see a fragment: public | link | members (where
+    /// nothing is shared beyond its members, a private home's, members alone)
     Visibility { name: String, value: Option<String> },
     /// Show or change an agent's name and picture, as every page shows it:
     /// its agent fragment's title and its avatar.png, set at once
@@ -2654,6 +2670,26 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // read here, changing nothing: no platform, no key
+        Cmd::Checkouts { dir } => {
+            let report = sync::changed_checkouts(&dir);
+            if j {
+                emit_ok(&report);
+            } else {
+                for path in &report.changed {
+                    println!("local changes since the last sync in {path:?} — review before publishing");
+                }
+                for issue in &report.skipped {
+                    eprintln!("skipped {issue}");
+                }
+                if report.changed.is_empty() && report.skipped.is_empty() {
+                    println!("no changes since the last sync found under {}", dir.display());
+                }
+            }
+            if !report.skipped.is_empty() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Cmd::Home { sub } if !sub.calls() => {
             let done = home::run(sub, None)?;
             json_exit(j, &done);
@@ -2846,6 +2882,9 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("sync {} ({})", name, dir.display());
                 report.print();
+                if let Some(note) = report.local_copy_note(&name, &dir) {
+                    println!("{note}");
+                }
             }
             std::process::exit(report.exit_code());
         }
@@ -2874,7 +2913,18 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &done);
             println!("unarchived {}: back in your lists.", done.name);
         }
-        Cmd::Verify { name, dir } => {
+        Cmd::Verify { name, dir, page: Some(path), from } => {
+            let path = fragment_proto::RepoPath::parse(&path).map_err(|e| usage(e.to_string()))?;
+            let file = from.unwrap_or_else(|| dir.join(path.as_str()));
+            let state = sync::verify_page(&c, &name, path.as_str(), &file)?;
+            if j {
+                emit_ok(&json!({ "path": path.as_str(), "state": state }));
+            } else {
+                println!("{}: {}", path.as_str(), state.message());
+            }
+            std::process::exit(state.exit_code());
+        }
+        Cmd::Verify { name, dir, .. } => {
             let report = sync::verify(&c, &name, &dir).map_err(cs_anyhow)?;
             if j {
                 emit_ok(&report);
@@ -3548,7 +3598,7 @@ fn run(cli: Cli) -> Result<()> {
                 req = req.header(api::AGENT_HEADER, &mode.agent);
             }
             let resp = req.send()?;
-            let resp = api::Resp { status: resp.status().as_u16(), body: api::owned(resp.bytes()?) };
+            let resp = api::Resp { status: resp.status().as_u16(), body: api::owned(resp.bytes()?), fragment_ref: None };
             let v = c.call(resp)?;
             json_exit(j, &v);
             println!("{}", serde_json::to_string(&v)?);
@@ -3570,6 +3620,8 @@ fn run(cli: Cli) -> Result<()> {
             match (&link, v.visibility) {
                 (Some(link), _) => println!("share link:  {link}"),
                 (None, Visibility::Link) => println!("share link:  its owner's to give: ask them, or ask them to add you by email"),
+                // a private home shares nothing beyond its members: no link to make
+                (None, _) if v.members_only_here => println!("share link:  none: nothing here is shared beyond its members (`fragment members add {name} <email>` adds someone)"),
                 (None, _) => println!("share link:  none: it is members only (`fragment visibility {name} link` makes one work)"),
             }
             println!("webhook URL: {webhook}");
@@ -4080,7 +4132,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &json!({ "visibility": visibility }));
             println!("{name}: {}", visibility.as_str());
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Checkouts { .. } | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }

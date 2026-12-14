@@ -12,7 +12,7 @@ use fragment_proto::ErrorCode;
 use worker::*;
 
 use crate::ReadJson;
-use crate::config::Config;
+use crate::config::Mailing;
 use crate::error::{CellError, CellResult};
 use crate::js;
 
@@ -29,22 +29,22 @@ struct Answer {
 }
 
 /// Sends `mail`: its message id.
-pub async fn send(env: &Env, cfg: &Config, mail: &Mail) -> CellResult<String> {
+pub async fn send(env: &Env, cfg: Mailing<'_>, mail: &Mail) -> CellResult<String> {
     if let Some(why) = mail::refusal(mail) {
         return Err(CellError::invalid(why));
     }
     // an e2e person's address (`<name>@e2e.test`) names no mailbox: on a
     // preview, whose mail is real, it goes nowhere rather than bounce
-    if cfg.mail_url.is_none() && cfg.test_hooks && fragment_core::levers::valid_e2e_email(&mail.to) {
+    if cfg.url.is_none() && cfg.test_hooks && fragment_core::levers::valid_e2e_email(&mail.to) {
         return Ok(format!("e2e-unsent-{}", js::random_hex::<8>()));
     }
-    let from = cfg.mail_from.as_ref().ok_or_else(|| CellError::host("this deployment sends no mail: set its mail_from (FRAGMENT_MAIL_FROM)"))?;
+    let from = cfg.from.ok_or_else(|| CellError::host("this deployment sends no mail: set its mail_from (FRAGMENT_MAIL_FROM)"))?;
     deliver(env, cfg, &mail::message(from, mail)).await
 }
 
 /// One provider boundary for platform mail and approved agent replies.
-pub(crate) async fn deliver(env: &Env, cfg: &Config, message: &serde_json::Value) -> CellResult<String> {
-    let Some(url) = &cfg.mail_url else {
+pub(crate) async fn deliver(env: &Env, cfg: Mailing<'_>, message: &serde_json::Value) -> CellResult<String> {
+    let Some(url) = cfg.url else {
         return js::email_send(env.as_ref(), message).await.map_err(|(code, why)| refused(&code, &why));
     };
     // the lower rung: the binding's input, to a fake at the vendor boundary

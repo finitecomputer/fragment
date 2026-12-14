@@ -56,7 +56,11 @@ impl Local {
 pub fn read_local(dir: &Path, name: &str) -> Result<Local, SyncError> {
     refuse_place(dir, dirs::home_dir().as_deref()).map_err(SyncError::Refused)?;
     let (state, journal) = read_state(dir, name).map_err(|e| SyncError::Io(e.to_string()))?;
-    let Scan { files, stats, refused, profile } = scan_local(dir, Some(&state), Reader::Pass).map_err(|e| SyncError::Io(e.to_string()))?;
+    scan_checkout(dir, state, journal, Reader::Pass)
+}
+
+pub(super) fn scan_checkout(dir: &Path, state: SyncState, journal: Option<Vec<u8>>, reader: Reader) -> Result<Local, SyncError> {
+    let Scan { files, stats, refused, profile } = scan_local(dir, Some(&state), reader).map_err(|e| SyncError::Io(e.to_string()))?;
     if let Some(found) = profile {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         return Err(SyncError::Refused(DirRefused::BrowserProfile { dir, found }));
@@ -127,6 +131,9 @@ pub enum Reader {
     /// it is read (a file there no one may read once made the refusal an
     /// error a watch retried, and a large profile was hashed for nothing)
     Pass,
+    /// A restored file can have its old size and timestamp. Hash it
+    /// again, but stop short of a browser profile as a pass does.
+    Recovery,
     /// the audit (`verify`): every file is read and hashed, a profile's too
     Audit,
 }
@@ -161,7 +168,7 @@ pub fn scan_local(dir: &Path, state: Option<&SyncState>, reader: Reader) -> Resu
             let resolved = root.join(entry.path().strip_prefix(dir).unwrap_or(entry.path()));
             if browser_profile(&resolved, entry.depth(), file) {
                 profile = Some(resolved);
-                if reader == Reader::Pass {
+                if reader != Reader::Audit {
                     break;
                 }
             }

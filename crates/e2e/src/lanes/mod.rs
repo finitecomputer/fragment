@@ -21,6 +21,7 @@ mod author;
 mod billing;
 mod checkout;
 mod box_connections;
+mod box_engine_cut;
 mod box_prices;
 mod computers;
 mod disks;
@@ -35,7 +36,10 @@ mod deliver;
 mod doc;
 mod doc_for;
 mod door;
+mod embed;
 mod passkeys;
+mod private_agent;
+pub(crate) use private_agent::PrivateHome;
 mod finite_private;
 mod search;
 mod search_across;
@@ -55,6 +59,7 @@ mod levers;
 mod ledger;
 mod limits;
 mod members;
+mod members_only;
 mod migrations;
 mod moves;
 mod native;
@@ -114,6 +119,8 @@ const LANES: &[Lane] = &[
     signin::signin,
     door::door,
     passkeys::passkeys,
+    embed::embed,
+    private_agent::private_agent,
     native::native,
     connections::connections,
     vault::vault,
@@ -182,6 +189,7 @@ const LANES: &[Lane] = &[
     ledger::ledger_lane,
     ledger::transcribe_lane,
     box_prices::box_prices,
+    members_only::members_only,
     finite_private::finite_private,
     orgs::orgs,
     seat_history::seat_history,
@@ -200,6 +208,7 @@ const LANES: &[Lane] = &[
     awake::awake,
     disks::disks,
     box_connections::box_connections,
+    box_engine_cut::box_engine_cut,
     export::export,
     search::search,
     search_across::search_across,
@@ -252,7 +261,7 @@ const LANES: &[Lane] = &[
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
     &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
-    &["shell-ui", "export", "computer-room", "computer-damage", "computer-awake", "faces", "disks", "box-connections"],
+    &["shell-ui", "export", "computer-room", "computer-damage", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
@@ -260,13 +269,14 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
-        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "trials",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox", "platform-agents", "box-prices",
+        "public-inbox", "platform-agents", "box-prices", "members-only",
     ],
 ];
 

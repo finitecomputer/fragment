@@ -581,6 +581,11 @@ pub struct Fleet {
     /// and margin (dev's and the e2e's); `List`, neither (a self-hosted
     /// box's, whose client pays its providers directly).
     pub prices: fragment_core::price::Prices,
+    /// How far its fragments are shared (`FRAGMENT_SHARING`,
+    /// `fragment_core::permit::Shareable`): `AsSet`, as each owner sets it
+    /// (dev's, the e2e's, a box's); `MembersOnly`, nothing beyond its
+    /// members (a private home's).
+    pub shareable: fragment_core::permit::Shareable,
     /// The wait before a delivery is retried, every time (`None`: the
     /// cell's, 10 s growing with the delivery's age to an hour).
     pub delivery_retry_s: Option<u32>,
@@ -591,6 +596,10 @@ pub struct Fleet {
     /// The account's Workers Logs, which the operators' glance reads (the
     /// fake in `crates/fakes`; `None`: the glance says they are not configured).
     pub observability: Option<ObservabilityVars>,
+    /// Its people's private homes (`FRAGMENT_PRIVATE_HOMES`, and the key
+    /// their doors trust, bound as a deploy binds `private_homes.key`'s;
+    /// `None`: no one has one).
+    pub private_homes: Option<PrivateHomesVars>,
     /// The platform's origin (sign-in, the platform session;
     /// `FRAGMENT_PLATFORM_URL`, which every fleet names).
     pub platform_url: String,
@@ -598,6 +607,10 @@ pub struct Fleet {
     /// (`FRAGMENT_INBOX_URL`): a self-hosted box's public inbox
     /// (public_inbox.rs). `None`: the platform's.
     pub inbox_url: Option<String>,
+    /// The other platform whose page may frame this one's
+    /// (`FRAGMENT_EMBEDDED_BY`, an origin): a private home's, framed by
+    /// finite.chat. `None`: no page frames the platform's.
+    pub embedded_by: Option<String>,
     /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
     /// `fragment_core::release::valid`): a self-hosted box's, its release's
     /// version; `None`, the cell's `dev`.
@@ -722,6 +735,17 @@ pub struct ObservabilityVars {
 /// deploy/example.jsonc names it.
 pub const OBSERVABILITY_READ_NAME: &str = "fragment-observability-read";
 
+/// Private homes as the admin asks them: whose home is where (the JSON
+/// list `FRAGMENT_PRIVATE_HOMES` takes), and the nostr key (64 hex) the
+/// admin signs with.
+pub struct PrivateHomesVars {
+    pub homes: String,
+    pub key: String,
+}
+
+/// The store name devstack binds the private homes' key under.
+pub const PRIVATE_HOME_KEY_NAME: &str = "fragment-private-home-key";
+
 /// The key of a slot of the model route on an OpenAI-compatible API
 /// (`fragment_core::models::SLOTS`): its secret's name in the store, bound
 /// for the slot as a deploy binds the one its config names, and its value.
@@ -748,6 +772,7 @@ impl Fleet {
         bound.model_keys = self.model_keys.iter().map(|k| (k.slot.clone(), k.name.clone())).collect();
         bound.connection_secrets = self.connection_secret_values.iter().map(|(p, _)| (p.clone(), format!("fragment-{p}-oauth-secret"))).collect();
         bound.observability_read = self.observability.as_ref().map(|_| OBSERVABILITY_READ_NAME.to_string());
+        bound.private_home_key = self.private_homes.as_ref().map(|_| PRIVATE_HOME_KEY_NAME.to_string());
         bound
     }
 
@@ -779,6 +804,9 @@ impl Fleet {
         }
         if let (Some(name), Some(o)) = (&bound.observability_read, &self.observability) {
             values.push((name.as_str(), o.key.as_str()));
+        }
+        if let (Some(name), Some(h)) = (&bound.private_home_key, &self.private_homes) {
+            values.push((name.as_str(), h.key.as_str()));
         }
         assert_eq!(values.len(), bound.secrets().len(), "every secret bound has its value, once");
         Ok(values)
@@ -874,6 +902,9 @@ impl Fleet {
         if let Some(p) = self.prices.var() {
             vars.push(("FRAGMENT_PRICES", p));
         }
+        if let Some(s) = self.shareable.var() {
+            vars.push(("FRAGMENT_SHARING", s));
+        }
         let retry = self.delivery_retry_s.map(|r| r.to_string());
         if let Some(r) = &retry {
             vars.push(("FRAGMENT_DELIVERY_RETRY_S", r.as_str()));
@@ -904,6 +935,9 @@ impl Fleet {
         if let Some((mover, cutoff_ms)) = &self.migrations {
             vars.push(("FRAGMENT_MIGRATIONS_MOVER", mover.as_str()));
             vars.push(("FRAGMENT_MIGRATIONS_CUTOFF_MS", cutoff_ms.as_str()));
+        }
+        if let Some(h) = &self.private_homes {
+            vars.push(("FRAGMENT_PRIVATE_HOMES", h.homes.as_str()));
         }
         if let Some(o) = &self.observability {
             vars.push(("FRAGMENT_ACCOUNT_ID", o.account_id.as_str()));
@@ -957,6 +991,9 @@ impl Fleet {
         }
         if let Some(c) = &self.connectors {
             vars.push(("FRAGMENT_CONNECTORS", c.as_str()));
+        }
+        if let Some(u) = &self.embedded_by {
+            vars.push(("FRAGMENT_EMBEDDED_BY", u.as_str()));
         }
         if let Some(u) = &self.inbox_url {
             vars.push(("FRAGMENT_INBOX_URL", u.as_str()));

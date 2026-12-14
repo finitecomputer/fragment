@@ -395,7 +395,7 @@ impl FragmentCell {
             // Claim synchronously before crossing the provider boundary.
             // A lost answer must never cause a second delivery.
             self.exec("UPDATE agent_mail SET state = 'uncertain' WHERE id = ?", vec![id.into()])?;
-            let sent = crate::mail::deliver(&self.env, self.cfg, &body).await;
+            let sent = crate::mail::deliver(&self.env, self.cfg.mailing(), &body).await;
             self.same_life(life, "recording an email reply")?;
             match sent {
                 Ok(_) => self.exec(
