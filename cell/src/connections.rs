@@ -355,7 +355,13 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             }
             let begun = crate::ask_registry(env, &crate::registry::calls::BeginConnection { session, provider: provider.to_string(), intent, access }).await?;
             if !roundtrip::valid_state(&begun.state) || !own_signin::valid_token(&begun.challenge) { return Err(CellError::host("invalid connection challenge")); }
-            let to = fragment_core::connection_signin::authorize_url(o, grant, &callback_url(cfg, provider), &begun.challenge, &begun.state);
+            let callback = cfg.connection_callback(provider);
+            let state = if callback.shared {
+                return_ticket(env, &callback.uri, &begun.state).await?
+            } else {
+                begun.state.clone()
+            };
+            let to = fragment_core::connection_signin::authorize_url(o, grant, &callback.uri, &begun.challenge, &state);
             let mut resp = json_response(&json!({ "provider": provider, "url": to }))?;
             resp.headers_mut().append("set-cookie", &crate::auth::Jar::Own.begun(Trip::Connection, &begun.state, url))?;
             Ok(resp)
@@ -481,6 +487,20 @@ fn missing(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Vec<St
     let (o, granted) = o.zip(account.scopes.as_deref())?;
     let grant = access(Some(o), account).and_then(|a| o.access.of(a)).or(o.access.write.as_ref()).or(o.access.read.as_ref())?;
     Some(fragment_core::connection_signin::missing(&grant.scopes, granted))
+}
+
+/// The named service binding fixes this preview's identity independently
+/// of the browser. A failed registration never falls back to another URI.
+async fn return_ticket(env: &Env, uri: &str, state: &str) -> CellResult<String> {
+    let failed = || CellError::host("could not register the preview connection callback");
+    let relay = env.service("PREVIEW_CALLBACKS").map_err(|_| failed())?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(state.into()));
+    let mut response = relay.fetch_request(Request::new_with_init(uri, &init)?).await.map_err(|_| failed())?;
+    if response.status_code() != 200 { return Err(failed()); }
+    let ticket = response.text().await.map_err(|_| failed())?;
+    if !roundtrip::valid_state(&ticket) || ticket == state { return Err(failed()); }
+    Ok(ticket)
 }
 
 /// Where the provider sends the person's browser back.

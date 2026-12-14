@@ -44,6 +44,8 @@
 //!                    on the running dev stack: a fragment from a template
 //!                    (todo, inbox, notes), scaffolded under target/devstack/try
 //!                    so nothing lands in the repo; prints what to open and paste
+//!   preview         deploy or reuse a branch preview (preview --help)
+//!   scenario        run a Calendar scenario (scenario --help)
 //!   e2e [args...]    build, then run crates/e2e (args pass through: --only <section>[,...],
 //!                    --except <section>[,...], or --shard <k>/<n> (the table's, as CI
 //!                    splits it); --rehearse keeps the hosted lane's rules on the
@@ -441,6 +443,8 @@ fn dev(args: &[String]) -> Result<()> {
         mail_from: Some(DEV_MAIL_FROM.into()),
         // a dev person is a seat, with the month's included credit
         default_plan: Some("seat".into()),
+        // the hosted platform's fee and margin, as a deployment charges
+        prices: fragment_core::price::Prices::Marked,
         delivery_retry_s: None,
         workos: Some(workos),
         stripe: Some(devstack::StripeVars {
@@ -1164,6 +1168,8 @@ fn main() -> Result<()> {
         Some("build") => build_cmd(&args[1..]),
         Some("dev") => dev(&args[1..]),
         Some("try") => try_template(&args[1..]),
+        Some("preview") => deploy::preview::run(&args[1..]),
+        Some("scenario") => deploy::preview::scenario::run(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
         Some("check") => check(),
         Some("box") => box_pack::run(&args[1..]),
@@ -1177,7 +1183,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 

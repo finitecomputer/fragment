@@ -23,6 +23,10 @@ Any route may answer:
   `Retry-After: 3` and `no-store`, reloading itself after three seconds.
 - 500 `schema_refused`: a platform object refuses its code's schema
   (docs/MODEL.md, Schemas); the message names the object and why.
+- 503 `node_full`, "the server is busy right now; try again shortly": the
+  runtime would not run one of the platform's objects the request needed
+  (Cloudflare's overloaded Durable Object, a self-hosted box with no room
+  left for it). Nothing ran in it; ask again shortly.
 
 ## Configuration
 

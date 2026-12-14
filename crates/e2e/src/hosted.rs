@@ -47,6 +47,7 @@
 //!   e2e fragment at least an hour old and puts their people's computers
 //!   to sleep. Either says what it kept, and why (sweep.rs).
 
+pub mod scenario;
 pub mod sweep;
 
 use std::path::{Path, PathBuf};
