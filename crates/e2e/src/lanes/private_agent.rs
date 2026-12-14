@@ -228,6 +228,9 @@ fn shell_offers(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: 
     let agent = s.named(api, operator, "pa-agent")?;
     let made = api.signed(operator, "POST", "/api/fragments", Some(&json!({ "name": agent, "template": "agent", "title": "Wren" })))?;
     anyhow::ensure!(made.status == 200, "the operator's agent: {made}");
+    // on their roster with no computer: an operator's agent on the platform
+    let hosted = api.signed(operator, "PUT", &format!("/api/platform/agents/{agent}"), None)?;
+    anyhow::ensure!(hosted.status == 200, "the operator's agent on the platform: {hosted}");
     b.reload(&page)?;
     b.until(&page, &format!("location.pathname === '/settings' && !!{new_agent} && (document.getElementById('settings-page')?.innerText ?? '').includes('Wren')"), WAIT);
     b.eval(&page, &open_dialog)?;

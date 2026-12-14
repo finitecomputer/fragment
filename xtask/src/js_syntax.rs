@@ -98,6 +98,7 @@ const SHELL_TESTS: &[&str] = &[
     "cell/shell-tests/notifications.test.mjs",
     "cell/shell-tests/onboarding.test.mjs",
     "cell/shell-tests/port-bridge.test.mjs",
+    "cell/shell-tests/private-ask.test.mjs",
     "cell/shell-tests/restart-follow.test.mjs",
     "cell/shell-tests/schedules-page.test.mjs",
     "cell/shell-tests/screen-attend.test.mjs",
