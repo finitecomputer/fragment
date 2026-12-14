@@ -617,19 +617,28 @@ fn a_vendors_number_is_charged_at_its_unit_and_once() {
     let grok = charged("xai", "POST", "/v1/responses", Some(1_234_567_000)).unwrap();
     let spoken = charged("elevenlabs", "POST", "/v1/text-to-speech/voice", Some(200)).unwrap();
     let scraped = charged("firecrawl", "POST", "/v2/scrape", Some(5)).unwrap();
+    let parsed = charged("firecrawl", "POST", "/v2/parse", Some(4)).unwrap();
+    let free_discovery = charged("firecrawl", "POST", "/v2/search", Some(0)).unwrap();
     let searched = charged("perplexity", "POST", "/search", None).unwrap();
     assert_eq!(grok, Usage::Key { key: "xai:tick".into(), units: 1_234_567_000 });
     assert_eq!(spoken, Usage::Key { key: "elevenlabs:character".into(), units: 200 });
-    assert_eq!((&scraped, &searched), (&Usage::Key { key: "firecrawl:credit".into(), units: 5 }, &Usage::Key { key: "perplexity:call".into(), units: 1 }));
+    assert_eq!((&scraped, &parsed, &free_discovery, &searched), (&Usage::Key { key: "firecrawl:credit".into(), units: 5 }, &Usage::Key { key: "firecrawl:credit".into(), units: 4 }, &Usage::Key { key: "firecrawl:credit".into(), units: 0 }, &Usage::Key { key: "perplexity:call".into(), units: 1 }));
     let mut w = World::seat();
     w.ok(Op::Book(configured.clone()));
     let before = w.balance();
-    let rows = vec![row("key:c-1:a1", grok.clone(), None, T0), row("key:c-1:a2", spoken, None, T0), row("key:c-1:a3", scraped, None, T0), row("key:c-1:a4", searched, None, T0)];
+    let rows = vec![
+        row("key:c-1:a1", grok.clone(), None, T0),
+        row("key:c-1:a2", spoken, None, T0),
+        row("key:c-1:a3", scraped, None, T0),
+        row("key:c-1:a4", searched, None, T0),
+        row("key:c-1:a5", parsed, None, T0),
+        row("key:c-1:a6", free_discovery, None, T0),
+    ];
     let batch = meter("key:c-1:a1", rows);
     // $0.1234567 rounded up once with the margin; 200 characters at $0.08
-    // per 1,000; 5 credits at $0.005; a search at $5 per 1,000
-    let total = 185_186 + 24_000 + 37_500 + 7_500;
-    let answered = Outcome::Metered(Metered { charged: total, rows_new: 4, rows_before: 0, refused: vec![] });
+    // per 1,000; 5 + 4 credits at $0.005 (0 credits charges nothing); a search at $5 per 1,000
+    let total = 185_186 + 24_000 + 37_500 + 7_500 + 30_000;
+    let answered = Outcome::Metered(Metered { charged: total, rows_new: 6, rows_before: 0, refused: vec![] });
     assert_eq!(w.replays(batch.clone()), answered);
     assert_eq!(w.balance(), before - total);
     let mut w = w.restarted();

@@ -7,7 +7,7 @@ tokens and Google data are kept out.
 
 | Log | What writes it | Where it is kept | How long |
 |---|---|---|---|
-| Worker logs | the cell and the admin Worker: one JSON line per event (`console_log!`, `console_error!`; lesson 14 in docs/cloudflare-v1.md) and Cloudflare's own record of each request | Cloudflare Workers Logs (Workers Observability), turned on by `cargo xtask deploy` | Cloudflare's retention for the account's plan (To confirm). The privacy policy says "about a week". |
+| Worker logs | the cell and the admin Worker: one JSON line per event (`console_log!`, `console_error!`; lesson 14 in docs/cloudflare-v1.md), and Cloudflare's own record of each request only where the deployment asks for it (below) | Cloudflare Workers Logs (Workers Observability), turned on by `cargo xtask deploy` | Cloudflare's retention for the account's plan (To confirm). The privacy policy says "about a week". |
 | Container logs | the bridge on each computer: one JSON line per event on stderr (`images/bridge/src/log.rs`) | the container's output, which Cloudflare's container runtime collects (To confirm) | To confirm |
 | The operators' log | most operator writes: comps, trial codes, pins, ledger commands, migration actions. Not every one: an operator's object wake (`POST /api/admin/objects/{class}/wake`, which can advance an object's schema) writes no row (`cell/src/routed.rs`, `wake`), and a wipe is recorded in `wipes`, not here | the Registry's `admin_log` table (`cell/src/registry/admin.rs`, `log_admin`), read at `GET /api/admin/log` | the newest `ADMIN_LOG_MAX` rows, trimmed by `log_admin`. Some org actions insert their row directly (`cell/src/registry/content.rs`, `org-payer`) and skip that trim |
 | A fragment's audit trail | members, invites, grants, revokes, pin moves, face changes | the fragment's `events` channel (docs/MODEL.md, "One log: channels") | `AUDIT_RETENTION_MS` and `AUDIT_KEPT` (`crates/proto/src/lib.rs`) |
@@ -16,6 +16,15 @@ tokens and Google data are kept out.
 
 Not logged, by design:
 
+- **Cloudflare's record of each request is off unless a deployment asks
+  for it.** That record (Workers Logs' invocation log) holds the
+  request's URL and headers and the class that took it; on a computer's
+  egress, the container's id, which ties a guest's traffic to one
+  computer. `cargo xtask deploy` turns it off for the cell and the admin
+  Worker (`observability.logs.invocation_logs`) unless the deployment's
+  config sets `request_logs` (`xtask/src/deploy.rs`; tested in the same
+  file). Production sets none; a preview sets it, to debug its hosted
+  runs. Our own lines are kept either way.
 - **Traces are off.** A Workers trace records each fetch's URL and query,
   and a job's fetch can carry a secret filled into its URL. `cargo
   xtask deploy` pins `observability.traces` off for the cell and the
@@ -106,8 +115,9 @@ only its status.
 
 ### Request URLs
 
-Cloudflare's own record of a request includes its URL (To confirm which
-fields Workers Logs keeps). These platform URLs carry a value in their
+Cloudflare's own record of a request includes its URL, on a deployment
+that keeps that record (a preview: above; To confirm which fields
+Workers Logs keeps). These platform URLs carry a value in their
 query:
 
 - a share link, `?view=<token>` (decision 48; docs/api.md): long-lived,
@@ -139,7 +149,7 @@ operator actions are logged.
 | Operator actions | mostly | the operators' log (above), with the gaps the table above names; a wipe in `wipes` |
 | Grants and revokes of fragment access | yes | the fragment's `events` |
 | Org content-admin changes | yes | `org_governance` |
-| Sign-in | partly | the Registry keeps each subject's last sign-in time (`subjects.signed_in_at`); no log line per sign-in, beyond Cloudflare's request record |
+| Sign-in | partly | the Registry keeps each subject's last sign-in time (`subjects.signed_in_at`); no log line per sign-in, beyond Cloudflare's request record where it is kept |
 | Sign-out, session revoked | partly | a platform sign-out marks the session revoked (`revoked_at`, `cell/src/registry/signin.rs`, `logout`); no log line on success |
 | Connection granted or revoked | partly | only failures are logged (`cell/src/connections.rs`: `connection-sign-in` unfinished, `connection-disconnect` not revoked); success is not |
 
@@ -153,8 +163,8 @@ Filed as FIN-632.
   the swap's refusal line (table above; FIN-633).
 - The operators' log misses object wakes, and some org actions skip its
   trim (FIN-651).
-- A share-link token, or request headers, may reach Workers Logs
-  (FIN-634).
+- A share-link token, or request headers, may reach Workers Logs where
+  a deployment keeps its requests' record (FIN-634).
 - Log retention and container log collection are not written down from
   Cloudflare's settings.
 

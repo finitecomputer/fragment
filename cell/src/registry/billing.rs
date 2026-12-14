@@ -676,7 +676,7 @@ impl RegistryCell {
                 })
             });
             if let Err(e) = applied {
-                console_error!("{}", json!({ "reconcile": d.id, "failed": e.message }));
+                console_error!("{}", json!({ "reconcile": d.id, "failed": e.code }));
                 // tried again at the next run, not at once
                 self.seats_changed(|| {
                     seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;

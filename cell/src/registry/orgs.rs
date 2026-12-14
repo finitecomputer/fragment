@@ -657,7 +657,7 @@ impl RegistryCell {
             match self.push(&r.person, d, seq).await {
                 Ok(()) => self.exec("DELETE FROM plan_syncs WHERE person = ? AND since = ?", vec![r.person.as_str().into(), since])?,
                 Err(e) => {
-                    console_error!("{}", json!({ "plan-sync": r.person, "tries": r.tries + 1, "failed": e.message }));
+                    console_error!("{}", json!({ "plan-sync": r.person, "tries": r.tries + 1, "failed": e.code }));
                     let wait = SYNC_RETRY_MS.saturating_mul(1 << r.tries.clamp(0, 6));
                     self.exec(
                         "UPDATE plan_syncs SET tries = tries + 1, due = ? WHERE person = ? AND since = ?",

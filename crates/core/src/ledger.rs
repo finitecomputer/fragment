@@ -983,6 +983,13 @@ impl Ledger {
         money
     }
 
+    /// Whether this ledger's current standing is a guest's (`permit::guest`),
+    /// matching `/api/seat` (`orgs.rs`).
+    pub fn is_guest(&self, now_ms: i64) -> bool {
+        let money = self.money_at(now_ms);
+        crate::permit::guest(money.plan, money.seat)
+    }
+
     /// What this ledger tells its person (FIN-458; `said::standing`): its
     /// standing short of `Ok` for want of credit, with a pack to buy when
     /// packs are `sold` and they hold an active seat the registry gave them
@@ -996,8 +1003,14 @@ impl Ledger {
         if self.org.is_some() {
             return vec![];
         }
-        let seat = matches!(self.money.plan, Plan::Seat | Plan::SeatAlwaysOn) && self.money.seat == SeatState::Active && self.money.seat_seq > 0;
-        said::standing(self.standing(now_ms), sold && seat).into_iter().chain(said::spending(spent_hour.0, spent_hour.1)).collect()
+        let money = self.money_at(now_ms);
+        let standing = money.standing();
+        let active_seat = matches!(money.plan, Plan::Seat | Plan::SeatAlwaysOn) && money.seat == SeatState::Active;
+        let may_buy = sold && active_seat && money.seat_seq > 0;
+        let low = (standing == Standing::Ok)
+            .then(|| said::low_credit(money.plan, active_seat, money.balance(), &money.month.label(), money.totals.purchased, may_buy))
+            .flatten();
+        said::standing(standing, may_buy).into_iter().chain(low).chain(said::spending(spent_hour.0, spent_hour.1)).collect()
     }
 
     /// What the ledger keeps of what it last told its person (`told` in its
@@ -1005,7 +1018,7 @@ impl Ledger {
     /// told to their pages once (`said::news`), its standing or anything
     /// else they say (a seat's Buy credit). As the route answers them.
     pub fn told_key(&self, now_ms: i64, sold: bool, spent_hour: (i64, Option<i64>)) -> String {
-        serde_json::to_string(&fragment_proto::notice::NoticeList { notices: self.said(now_ms, sold, spent_hour) }).expect("notices serialize")
+        serde_json::to_string(&fragment_proto::notice::NoticeList { notices: self.said(now_ms, sold, spent_hour), changelog: None }).expect("notices serialize")
     }
 
     pub fn standing(&self, now_ms: i64) -> Standing {

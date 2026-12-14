@@ -87,7 +87,7 @@ pub async fn settle(env: &Env, bills: Vec<(Bill, Option<Usage>)>) {
         return;
     }
     if let Err(e) = js::queue_send(env.as_ref(), QUEUE_BINDING, &bodies).await {
-        console_error!("{}", json!({ "event": "ledger.charge-lost", "refs": refs, "message": e.message }));
+        console_error!("{}", json!({ "event": "ledger.charge-lost", "refs": refs, "error": e.code }));
     }
 }
 

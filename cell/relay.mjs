@@ -6,7 +6,7 @@
 // and a SimpleX door's container (entry.mjs `DoorEgress`). Bytes pass
 // untouched both ways, the core's TLS end to end; this sees their count
 // and times alone, and logs its open and close (`of`: whose it is), never
-// what is carried. It ends at its bounds (bytes, time), on either side's
+// what is carried, nor where (FIN-1108: what its agent did). It ends at its bounds (bytes, time), on either side's
 // close or error, and once, telling `closed` what it carried.
 // Not piped through Rust: a stream of bytes, nothing in it to decide.
 import { connect } from "cloudflare:sockets";
@@ -35,7 +35,7 @@ export function relay(ctx, { host, port, bytesMax, msMax }, of, closed) {
     clearTimeout(timer);
     try { server.close(code, why); } catch {}
     socket.close().catch(() => {});
-    console.log(JSON.stringify({ relay: "close", ...of, host, port, bytes, ms: Date.now() - t0, why }));
+    console.log(JSON.stringify({ relay: "close", ...of, port, bytes, ms: Date.now() - t0, why }));
     ctx.waitUntil(closed(bytes));
   };
   const timer = setTimeout(() => end("its time is up", 4008), msMax);
@@ -60,7 +60,7 @@ export function relay(ctx, { host, port, bytesMax, msMax }, of, closed) {
   server.addEventListener("close", () => end("its client closed it", 1000));
   server.addEventListener("error", () => end("its client's side failed", 1011));
   socket.opened.then(
-    () => console.log(JSON.stringify({ relay: "open", ...of, host, port })),
+    () => console.log(JSON.stringify({ relay: "open", ...of, port })),
     () => end("the server did not answer", 1011),
   );
   ctx.waitUntil((async () => {

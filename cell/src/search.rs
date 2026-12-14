@@ -162,12 +162,12 @@ impl FragmentCell {
         );
         let due = match claimed {
             Ok(due) => due,
-            Err(e) => return console_error!("{name}: the search outbox did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: the search outbox did not read ({:?})", e.code),
         };
         assert!(due.len() as i64 <= FLUSH_PEOPLE_MAX, "a flush sends a bounded set of cursors");
         for cursor in due {
             if let Err(e) = self.send_search(&name, incarnation, &cursor).await {
-                console_error!("{name}: search entries for {} did not go ({:?}): {}", cursor.principal, e.code, e.message);
+                console_error!("{name}: search entries for {} did not go ({:?})", cursor.principal, e.code);
             }
         }
     }

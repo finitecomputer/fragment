@@ -124,7 +124,7 @@ RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \
 # - cua-driver-rs 0.28.3: its Linux binary tarball.
 # - gws 0.22.5: musl's x86_64 build; glibc's for aarch64, the only Linux
 #   arm64 build the release has (the base is Debian's).
-# - fpac v0.1.3, a computer's disk's daemon (docs/computers.md, "A disk"):
+# - fpac v0.1.4, a computer's disk's daemon (docs/computers.md, "A disk"):
 #   its x86_64 static build, named by its own SHA-256 (FPAC's
 #   docs/release.md). The release has no arm64 build: there, a stand-in
 #   that says so, and no computer of this image goes on a disk.
@@ -132,12 +132,12 @@ FROM alpine:3.20 AS downloads-amd64
 ADD --checksum=sha256:895fb14cfaa662d1c0947f2f871141fc89680fe3e70bff64c366cbe9e59aa4f0 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-24_04-x86_64 /simplex-chat
 ADD --checksum=sha256:51de56e37e1e57cca613cff06e22a3c64bf8285ed97e518660f3d1cb2a4e6fcf https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-x86_64-binary.tar.gz /cua-driver.tgz
 ADD --checksum=sha256:4db473dde4b1ab872e4ff35d769b0d4af1f1a6441a605e79d5cf8ada9c87e920 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-x86_64-unknown-linux-musl.tar.gz /gws.tgz
-ADD --checksum=sha256:11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d https://github.com/finitecomputer/fpac/releases/download/v0.1.3/fpac-11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d /fpac
+ADD --checksum=sha256:ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 https://github.com/finitecomputer/fpac/releases/download/v0.1.4/fpac-ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 /fpac
 FROM alpine:3.20 AS downloads-arm64
 ADD --checksum=sha256:91f332edc813cab78a848da7ba75ed91bcb8d09abf1fc92eca74330dc29ec970 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-22_04-aarch64 /simplex-chat
 ADD --checksum=sha256:392cc554eb916b37d585c2ee2e8090cb1efe8d34b1657df77afd2e7a67d0f83b https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-arm64-binary.tar.gz /cua-driver.tgz
 ADD --checksum=sha256:94490295d9580e1e88574e715a0a162991747d12d62f8c7b8dcc8268b6c1cea0 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-aarch64-unknown-linux-gnu.tar.gz /gws.tgz
-RUN printf '#!/bin/sh\necho "fpac: v0.1.3 has no arm64 build" >&2\nexit 1\n' > /fpac
+RUN printf '#!/bin/sh\necho "fpac: v0.1.4 has no arm64 build" >&2\nexit 1\n' > /fpac
 FROM downloads-${TARGETARCH} AS downloads
 
 # sandbox-shim, the Sandbox SDK's in-container half (its DirectoryBackup's
@@ -197,12 +197,78 @@ RUN tar -C /usr/local/bin -xzf /tmp/cua-driver.tgz cua-driver && rm /tmp/cua-dri
 # which the computer's egress swaps for the real token on Google's hosts
 # (`downloads`).
 COPY --from=downloads /gws.tgz /tmp/gws.tgz
-RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz \
- && printf '%s\n' '#!/bin/sh' '# gws with the agent'"'"'s Google connection (images/hermes/Dockerfile).' \
-      '[ -n "$GOOGLE_WORKSPACE_CLI_TOKEN" ] || [ -z "$GOOGLE_OAUTH_ACCESS_TOKEN" ] || export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"' \
-      'exec /opt/gws/gws "$@"' > /usr/local/bin/gws \
- && chmod 0755 /usr/local/bin/gws \
- && /usr/local/bin/gws --version | grep -q '0\.22\.5'
+RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.tgz
+COPY --chmod=0755 <<'EOF' /usr/local/bin/gws
+#!/bin/sh
+# gws with the agent's Google connection (images/hermes/Dockerfile).
+# Set GOOGLE_ACCOUNT=<email|nickname|id> to target a specific account when
+# the agent has several connected Google accounts (`FRAGMENT_CONNECTIONS_FILE`).
+if [ -n "${GOOGLE_ACCOUNT+x}" ]; then
+  if [ -n "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ]; then
+    echo "cannot set both GOOGLE_ACCOUNT and GOOGLE_WORKSPACE_CLI_TOKEN; unset one" >&2
+    exit 2
+  fi
+  token="$(python3 -c '
+import json, os, sys
+sel = os.environ.get("GOOGLE_ACCOUNT", "").strip()
+if not sel:
+    print("GOOGLE_ACCOUNT is set but empty; unset it to use the default account", file=sys.stderr)
+    sys.exit(2)
+ready_path = os.environ.get("FRAGMENT_READY_FILE", "").strip()
+agent_id = os.environ.get("FRAGMENT_AS_AGENT", "").strip()
+if ready_path:
+    try:
+        with open(ready_path, "r", encoding="utf-8") as rf:
+            ready_data = json.load(rf)
+        runtimes = ready_data.get("runtimes")
+        if not isinstance(runtimes, dict) or not agent_id or not runtimes.get(agent_id):
+            raise ValueError("not ready")
+    except Exception:
+        print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: connections catalog is refreshing", file=sys.stderr)
+        sys.exit(2)
+path = os.environ.get("FRAGMENT_CONNECTIONS_FILE", "")
+if not path or not os.path.isfile(path):
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is not available", file=sys.stderr)
+    sys.exit(2)
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is unreadable", file=sys.stderr)
+    sys.exit(2)
+accts = (data.get("providers") or {}).get("google") or []
+low = sel.lower()
+def label(a):
+    n, e, i = a.get("nickname"), a.get("account"), a.get("id")
+    if n and e: return f"{n} ({e})"
+    return n or e or i or "?"
+exact = [a for a in accts if (a.get("id") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("account") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("nickname") or "").strip().lower() == low]
+if len(exact) == 1:
+    p = exact[0].get("placeholder") or ""
+    if not p:
+        print(f"GOOGLE_ACCOUNT={sel!r} has no placeholder", file=sys.stderr)
+        sys.exit(2)
+    print(p)
+elif len(exact) > 1:
+    names = ", ".join(label(a) for a in exact)
+    print(f"GOOGLE_ACCOUNT={sel!r} is ambiguous (matches: {names}); use the email address or account id", file=sys.stderr)
+    sys.exit(2)
+else:
+    avail = ", ".join(label(a) for a in accts) if accts else "none"
+    print(f"GOOGLE_ACCOUNT={sel!r} matched no allowed Google account (available: {avail})", file=sys.stderr)
+    sys.exit(2)
+')" || exit 2
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$token"
+elif [ -z "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ] && [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
+fi
+exec /opt/gws/gws "$@"
+EOF
+RUN /usr/local/bin/gws --version | grep -q '0\.22\.5'
 
 # Root for the session (Paul, 2026-10-05: "hermes needs to be able to
 # install binaries (not persisted)"). Hermes stays its unprivileged user, as
@@ -482,7 +548,8 @@ COPY images/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-dep
 COPY images/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-activity
 COPY images/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-native-images
 COPY images/hermes/plugins/fragment-ask /opt/hermes/plugins/fragment-ask
-RUN /opt/hermes/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /opt/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-ask > /dev/null
+COPY images/hermes/plugins/fragment-checkout /opt/hermes/plugins/fragment-checkout
+RUN /opt/hermes/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /opt/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-ask /opt/hermes/plugins/fragment-checkout > /dev/null
 
 # Ours (layer 2): each of our files at its place in the image, root's, as
 # the base's directories they land in are.
@@ -613,13 +680,17 @@ exec /usr/local/bin/node "$@"
 EOF
 COPY images/hermes/preload.py /opt/fragment/preload.py
 COPY images/hermes/tool_threads.py /opt/fragment/tool_threads.py
+COPY images/hermes/dashboard_lazy.py /opt/fragment/dashboard_lazy.py
+COPY images/hermes/hook_gate.py /opt/fragment/hook_gate.py
 COPY images/hermes/relay_stop.py /opt/fragment/relay_stop.py
+COPY images/hermes/start_timing.py /opt/fragment/start_timing.py
 COPY images/hermes/deploy_wait.py /opt/fragment/deploy_wait.py
 COPY --from=plugin /opt/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-skill-fork
 COPY --from=plugin /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-deploy-wait
 COPY --from=plugin /opt/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-activity
 COPY --from=plugin /opt/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-native-images
 COPY --from=plugin /opt/hermes/plugins/fragment-ask /opt/hermes/plugins/fragment-ask
+COPY --from=plugin /opt/hermes/plugins/fragment-checkout /opt/hermes/plugins/fragment-checkout
 COPY images/hermes/screen /opt/fragment/screen
 COPY --from=novnc /novnc/core /opt/fragment/screen/novnc/core
 COPY --from=novnc /novnc/vendor /opt/fragment/screen/novnc/vendor

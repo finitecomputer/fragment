@@ -16,6 +16,9 @@ pub const ACCOUNT_ID_MAX_BYTES: usize = 64;
 /// An account's identifier (`account_identifier`: the ID token's `sub`,
 /// which the import sets), at most.
 pub const IDENTIFIER_MAX_BYTES: usize = 255;
+/// An owner-chosen nickname for a connected account ("Work", "Personal"),
+/// at most in characters.
+pub const NICKNAME_MAX_CHARS: usize = 40;
 
 /// Whether `id` is a connected account's id as Pipes makes them: 1 to
 /// `ACCOUNT_ID_MAX_BYTES` letters, digits and `_`. It goes in a query and
@@ -28,6 +31,61 @@ pub fn valid_account_id(id: &str) -> bool {
 /// no space, bounded (Google's `sub` is digits).
 pub fn identifier_ok(identifier: &str) -> bool {
     (1..=IDENTIFIER_MAX_BYTES).contains(&identifier.len()) && identifier.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Validates and trims an owner-chosen account nickname: 1 to
+/// `NICKNAME_MAX_CHARS` printable non-control characters with no bidi
+/// reordering characters. Empty/whitespace-only returns `Ok(None)` (clear).
+pub fn clean_nickname(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let chars = trimmed.chars().count();
+    if chars > NICKNAME_MAX_CHARS {
+        return Err(format!("an account nickname is at most {NICKNAME_MAX_CHARS} characters (got {chars})"));
+    }
+    let reorders = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if trimmed.chars().any(|c| c.is_control() || reorders(c)) {
+        return Err("an account nickname is one line of plain text with no control characters".into());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// `PUT /api/connections/{provider}/accounts/{account}`'s body: set/clear a
+/// nickname and/or set/clear this account as the provider's default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefAsk {
+    /// `Some(Some(s))`: set nickname; `Some(None)`: clear nickname; `None`: leave unchanged.
+    pub nickname: Option<Option<String>>,
+    /// `Some(true)`: make default; `Some(false)`: clear default if this account; `None`: leave unchanged.
+    pub default: Option<bool>,
+}
+
+impl PrefAsk {
+    pub fn parse(body: &Value) -> Result<PrefAsk, String> {
+        let Some(o) = body.as_object() else {
+            return Err("body must be a JSON object naming `nickname` and/or `default`".into());
+        };
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "nickname" | "default")) {
+            return Err(format!("account preferences name `nickname` and/or `default`, not {k:?}"));
+        }
+        let nickname = match o.get("nickname") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(s)) => Some(clean_nickname(s)?),
+            Some(_) => return Err("`nickname` must be a string or null".into()),
+        };
+        let default = match o.get("default") {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err("`default` must be true or false".into()),
+        };
+        if nickname.is_none() && default.is_none() {
+            return Err("name `nickname` and/or `default` to update".into());
+        }
+        Ok(PrefAsk { nickname, default })
+    }
 }
 
 /// A connected account as Pipes describes it, with no token: its id (none
@@ -122,8 +180,19 @@ pub(crate) fn entry_accounts<'a>(answer: &'a Value, provider: &str) -> Result<&'
 /// another: the oldest connected one, else (none connected) the oldest;
 /// never one they disconnected.
 pub fn default_of(accounts: &[PipesAccount]) -> Option<&PipesAccount> {
+    default_of_with(accounts, None)
+}
+
+/// Like `default_of`, honoring an owner-selected default account id when
+/// that account is still listed, non-fenced, and connected (falling back to
+/// oldest connected, then oldest non-fenced).
+pub fn default_of_with<'a>(accounts: &'a [PipesAccount], chosen_default: Option<&str>) -> Option<&'a PipesAccount> {
     let theirs = || accounts.iter().filter(|a| !a.fenced);
-    theirs().find(|a| a.state == ProviderState::Connected).or(theirs().next())
+    chosen_default
+        .and_then(|id| theirs().find(|a| a.id.as_deref() == Some(id) && a.state == ProviderState::Connected))
+        .or_else(|| theirs().find(|a| a.state == ProviderState::Connected))
+        .or_else(|| chosen_default.and_then(|id| theirs().find(|a| a.id.as_deref() == Some(id))))
+        .or_else(|| theirs().next())
 }
 
 /// A provider's state, from its accounts: connected while any is.
@@ -179,18 +248,58 @@ pub fn lasting(gone: Option<&PipesAccount>, others: usize) -> Lasting {
     }
 }
 
-/// An account as a computer holds it, to choose one for a swap: its id and
-/// state, in its person's list's order.
+/// An account as a computer holds it, to choose one for a swap and describe
+/// it to its guest: its id, state, label, optional nickname, default flag,
+/// access level and granted scopes, in its person's list's order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
     pub id: String,
     pub state: ProviderState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ConnectionAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<Vec<String>>,
 }
 
 /// What a computer holds of each account: those with an id, in order,
 /// never one the person disconnected.
 pub fn held(accounts: &[PipesAccount]) -> Vec<Held> {
-    accounts.iter().filter(|a| !a.fenced).filter_map(|a| a.id.clone().map(|id| Held { id, state: a.state })).collect()
+    held_with(accounts, &[], None, None)
+}
+
+/// Like `held`, attaching owner-chosen nicknames, the owner's default flag,
+/// and per-account access level (derived from its catalog OAuth config).
+pub fn held_with(
+    accounts: &[PipesAccount],
+    nicknames: &[(&str, &str)],
+    chosen_default: Option<&str>,
+    oauth: Option<&crate::catalog::ConnectionOAuth>,
+) -> Vec<Held> {
+    let def_id = default_of_with(accounts, chosen_default).and_then(|a| a.id.as_deref());
+    accounts
+        .iter()
+        .filter(|a| !a.fenced)
+        .filter_map(|a| {
+            let id = a.id.clone()?;
+            let nickname = nicknames.iter().find(|(aid, _)| *aid == id).map(|(_, n)| (*n).to_string());
+            let access = oauth.zip(a.scopes.as_deref()).and_then(|(o, g)| crate::connection_signin::access_of(o, g));
+            Some(Held {
+                default: def_id == Some(id.as_str()),
+                id,
+                state: a.state,
+                account: a.label.clone(),
+                nickname,
+                access,
+                granted: a.scopes.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Why no account is chosen for a swap.
@@ -208,11 +317,92 @@ pub enum Unchosen {
 /// in its place), else the default (`default_of`): a pick whose account is
 /// gone falls back to it.
 pub fn chosen<'a>(pick: Option<&str>, accounts: &'a [Held]) -> Result<&'a str, Unchosen> {
-    let one = pick.and_then(|p| accounts.iter().find(|a| a.id == p)).or_else(|| accounts.iter().find(|a| a.state == ProviderState::Connected)).or(accounts.first());
+    let one = pick
+        .and_then(|p| accounts.iter().find(|a| a.id == p))
+        .or_else(|| accounts.iter().find(|a| a.default && a.state == ProviderState::Connected))
+        .or_else(|| accounts.iter().find(|a| a.state == ProviderState::Connected))
+        .or(accounts.first());
     match one {
         Some(a) if a.state == ProviderState::Connected => Ok(&a.id),
         Some(_) => Err(Unchosen::NeedsReauthorization),
         None => Err(Unchosen::NotConnected),
+    }
+}
+
+/// The connected accounts an agent may use at a multi-account provider,
+/// paired with whether each account is the agent's primary/default account.
+/// When a default is connected, it is placed first (so older running guests
+/// that read only the first entry still use the right default).
+///
+/// - `allowed`: `None` means all of the owner's accounts (decision 44);
+///   `Some(ids)` restricts the agent strictly to those account ids.
+/// - `pick`: optional agent-level default account id. If `pick` names an
+///   account present in the allowed scope that currently needs
+///   reauthorization, NO other account is promoted to default (so default
+///   calls fail closed identically for old and new guests, while explicit
+///   account selection still reaches the other connected accounts).
+pub fn active_for<'a>(allowed: Option<&[String]>, pick: Option<&str>, accounts: &'a [Held]) -> Vec<(&'a Held, bool)> {
+    let scoped: Vec<&'a Held> = accounts
+        .iter()
+        .filter(|a| allowed.is_none_or(|ids| ids.iter().any(|id| id == &a.id)))
+        .collect();
+    let default_id: Option<&str> = if let Some(p) = pick.and_then(|p| scoped.iter().copied().find(|a| a.id == p)) {
+        (p.state == ProviderState::Connected).then_some(p.id.as_str())
+    } else {
+        scoped
+            .iter()
+            .copied()
+            .find(|a| a.default && a.state == ProviderState::Connected)
+            .or_else(|| scoped.iter().copied().find(|a| a.state == ProviderState::Connected))
+            .map(|a| a.id.as_str())
+    };
+    let connected: Vec<&'a Held> = scoped.into_iter().filter(|a| a.state == ProviderState::Connected).collect();
+    let mut out = Vec::with_capacity(connected.len());
+    if let Some(def) = default_id {
+        if let Some(pos) = connected.iter().position(|a| a.id == def) {
+            out.push((connected[pos], true));
+            for (i, a) in connected.into_iter().enumerate() {
+                if i != pos {
+                    out.push((a, false));
+                }
+            }
+            return out;
+        }
+    }
+    for a in connected {
+        out.push((a, false));
+    }
+    out
+}
+
+/// Resolves which connected account an agent's swap targets:
+/// - `target: Some(id)`: an explicit account-bound placeholder (`fcx_<provider>_<tag>`).
+///   Must match that exact account (never substituted with another!).
+/// - `target: None`: a provider-level placeholder (legacy/default). Uses the
+///   agent's allowed default (respecting `allowed` subset and `pick`).
+pub fn chosen_for<'a>(allowed: Option<&[String]>, pick: Option<&str>, target: Option<&str>, accounts: &'a [Held]) -> Result<&'a str, Unchosen> {
+    if let Some(id) = target {
+        return match accounts.iter().find(|a| a.id == id) {
+            Some(a) if a.state == ProviderState::Connected => Ok(&a.id),
+            Some(_) => Err(Unchosen::NeedsReauthorization),
+            None => Err(Unchosen::NotConnected),
+        };
+    }
+    match allowed {
+        None => chosen(pick, accounts),
+        Some(ids) => {
+            let scoped: Vec<&'a Held> = accounts.iter().filter(|a| ids.iter().any(|id| id == &a.id)).collect();
+            let one = pick
+                .and_then(|p| scoped.iter().copied().find(|a| a.id == p))
+                .or_else(|| scoped.iter().copied().find(|a| a.default && a.state == ProviderState::Connected))
+                .or_else(|| scoped.iter().copied().find(|a| a.state == ProviderState::Connected))
+                .or_else(|| scoped.first().copied());
+            match one {
+                Some(a) if a.state == ProviderState::Connected => Ok(&a.id),
+                Some(_) => Err(Unchosen::NeedsReauthorization),
+                None => Err(Unchosen::NotConnected),
+            }
+        }
     }
 }
 
@@ -564,7 +754,7 @@ mod tests {
 
     #[test]
     fn a_swap_uses_its_agents_pick_while_it_is_listed_else_the_default() {
-        let held = |l: &[(&str, ProviderState)]| l.iter().map(|(id, state)| Held { id: id.to_string(), state: *state }).collect::<Vec<_>>();
+        let held = |l: &[(&str, ProviderState)]| l.iter().map(|(id, state)| Held { id: id.to_string(), state: *state, account: None, nickname: None, default: false, access: None, granted: None }).collect::<Vec<_>>();
         use ProviderState::{Connected, NeedsReauthorization};
         let two = held(&[("old", NeedsReauthorization), ("a", Connected), ("b", Connected)]);
         assert_eq!(chosen(None, &two), Ok("a"), "the default: the oldest connected");
@@ -573,6 +763,41 @@ mod tests {
         assert_eq!(chosen(Some("old"), &two), Err(Unchosen::NeedsReauthorization), "a pick that needs authorizing again is refused, never swapped for another account");
         assert_eq!(chosen(None, &held(&[("old", NeedsReauthorization)])), Err(Unchosen::NeedsReauthorization));
         assert_eq!(chosen(Some("b"), &[]), Err(Unchosen::NotConnected));
+
+        // owner-selected default, per-agent active_for ordering, and explicit chosen_for target
+        let mut with_def = held(&[("old", NeedsReauthorization), ("a", Connected), ("b", Connected), ("c", Connected)]);
+        with_def[2].default = true; // b is owner's default
+        assert_eq!(chosen(None, &with_def), Ok("b"), "owner's chosen default wins over oldest");
+        let all: Vec<(&str, bool)> = active_for(None, None, &with_def).into_iter().map(|(h, d)| (h.id.as_str(), d)).collect();
+        assert_eq!(all, vec![("b", true), ("a", false), ("c", false)], "default first, then remaining connected in order");
+        let pick_c: Vec<(&str, bool)> = active_for(None, Some("c"), &with_def).into_iter().map(|(h, d)| (h.id.as_str(), d)).collect();
+        assert_eq!(pick_c, vec![("c", true), ("a", false), ("b", false)], "agent default pick first");
+        // if agent's picked default needs reauthorization, NO other account is promoted to default
+        let pick_reauth: Vec<(&str, bool)> = active_for(Some(&["old".into(), "a".into()]), Some("old"), &with_def).into_iter().map(|(h, d)| (h.id.as_str(), d)).collect();
+        assert_eq!(pick_reauth, vec![("a", false)], "needs-reauth pick never silently promotes another account to default");
+        let subset: Vec<(&str, bool)> = active_for(Some(&["a".into(), "c".into()]), None, &with_def).into_iter().map(|(h, d)| (h.id.as_str(), d)).collect();
+        assert_eq!(subset, vec![("a", true), ("c", false)], "narrowed subset excludes owner default outside set");
+        assert_eq!(chosen_for(None, None, Some("a"), &with_def), Ok("a"), "explicit target resolves that exact account");
+        assert_eq!(chosen_for(None, None, Some("old"), &with_def), Err(Unchosen::NeedsReauthorization), "explicit target needing reauth never falls back");
+        assert_eq!(chosen_for(None, None, Some("gone"), &with_def), Err(Unchosen::NotConnected), "disconnected explicit target never falls back");
+        assert_eq!(chosen_for(Some(&["a".into()]), None, None, &with_def), Ok("a"), "provider-level placeholder respects subset");
+        assert_eq!(chosen_for(Some(&[]), None, None, &with_def), Err(Unchosen::NotConnected), "empty subset refuses");
+    }
+
+    #[test]
+    fn nicknames_and_account_prefs_are_bounded_and_validated() {
+        assert_eq!(clean_nickname("  Work  "), Ok(Some("Work".into())));
+        assert_eq!(clean_nickname("   "), Ok(None));
+        assert!(clean_nickname(&"a".repeat(NICKNAME_MAX_CHARS)).is_ok());
+        assert!(clean_nickname(&"a".repeat(NICKNAME_MAX_CHARS + 1)).is_err());
+        assert!(clean_nickname("Work\nPersonal").is_err());
+        assert!(clean_nickname("Work\u{202e}evil").is_err());
+        assert_eq!(PrefAsk::parse(&json!({ "nickname": "Work", "default": true })), Ok(PrefAsk { nickname: Some(Some("Work".into())), default: Some(true) }));
+        assert_eq!(PrefAsk::parse(&json!({ "nickname": null })), Ok(PrefAsk { nickname: Some(None), default: None }));
+        assert_eq!(PrefAsk::parse(&json!({ "default": false })), Ok(PrefAsk { nickname: None, default: Some(false) }));
+        for bad in [json!({}), json!({ "other": 1 }), json!({ "nickname": 7 }), json!({ "default": "yes" }), json!("x")] {
+            assert!(PrefAsk::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

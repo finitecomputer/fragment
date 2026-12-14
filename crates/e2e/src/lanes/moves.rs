@@ -901,6 +901,69 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let after = fetched(s, 4, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("it says it is done: the move waits for staff's retire, and its stage's routes refuse at once", done.starts_with("fetched 200:") && done.contains("retiring") && after.starts_with("fetched 409:"), format!("{done} | {after}"));
     mover.run_once()?;
+
+    // FIN-1136: staff's retry of a finished upgrade (retiring, no command)
+    // sends the repair routine text telling the agent to re-read
+    // import-agent-home and run fragment session import first, and keeps
+    // doing so if that repair fails and is retried again; after done ok and
+    // restart-old + a fresh Yes, the routine returns to the normal text.
+    let op_session = api.sign_in("operator@e2e.test")?;
+    let _ = api.approve(&op_session, &s.operator);
+    let operator = s.operator.clone();
+    let act = |op: &str| api.signed(&operator, "POST", &format!("/api/admin/migrations/{old}"), Some(&json!({ "op": op })));
+    let routine_for = |st: &str| {
+        records(api, &owner, &agent_name, "tasks")
+            .into_iter()
+            .find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(st)))
+    };
+
+    // 1. retry from retiring -> repair routine
+    let r2 = act("retry")?;
+    anyhow::ensure!(r2.status == 200 && r2.body["attempt"] == 2, "retry from retiring: {r2}");
+    mover.run_once()?;
+    let stage2 = format!("{old}.p1.2");
+    let landed2 = s.eventually(Duration::from_secs(30), || routine_for(&stage2).is_some());
+    let text2 = routine_for(&stage2).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "staff retry of a finished upgrade sends the repair routine telling the agent to re-read import-agent-home and run fragment session import",
+        landed2 && text2 == fragment_core::migrations::repair_routine_text(&stage2),
+        json!({ "landed": landed2, "text": text2 }),
+    );
+
+    // 2. repair fails (held) -> staff retry again -> still repair routine
+    let base2 = format!("http://api.fragment.internal/api/migrations/stages/{stage2}");
+    let fail2 = fetched(s, 8, &format!("fetch {base2}/done with {agent_name} in x-fragment-agent posting {{\"ok\":false,\"why\":\"chat files: not counted\"}}"))?;
+    anyhow::ensure!(fail2.starts_with("fetched 200:") && fail2.contains("held"), "repair fail -> held: {fail2}");
+    let r3 = act("retry")?;
+    anyhow::ensure!(r3.status == 200 && r3.body["attempt"] == 3, "retry held repair: {r3}");
+    mover.run_once()?;
+    let stage3 = format!("{old}.p1.3");
+    let landed3 = s.eventually(Duration::from_secs(30), || routine_for(&stage3).is_some());
+    let text3 = routine_for(&stage3).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "retrying a held repair still sends the repair routine text",
+        landed3 && text3 == fragment_core::migrations::repair_routine_text(&stage3),
+        json!({ "landed": landed3, "text": text3 }),
+    );
+
+    // 3. repair succeeds (retiring), then restart-old + fresh Yes -> normal routine text again
+    let base3 = format!("http://api.fragment.internal/api/migrations/stages/{stage3}");
+    let ok3 = fetched(s, 9, &format!("fetch {base3}/done with {agent_name} in x-fragment-agent posting {{\"ok\":true}}"))?;
+    anyhow::ensure!(ok3.starts_with("fetched 200:") && ok3.contains("retiring"), "repair ok -> retiring: {ok3}");
+    let restarted = act("restart-old")?;
+    anyhow::ensure!(restarted.status == 200 && restarted.body["state"] == "open", "restart-old: {restarted}");
+    mover.run_once()?;
+    let yes4 = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity })))?;
+    anyhow::ensure!(yes4.status == 200 && yes4.body["attempt"] == 4, "fresh yes after restart-old: {yes4}");
+    mover.run_once()?;
+    let stage4 = format!("{old}.p1.4");
+    let landed4 = s.eventually(Duration::from_secs(30), || routine_for(&stage4).is_some());
+    let text4 = routine_for(&stage4).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(
+        "after restart-old and a fresh Yes, the routine returns to the normal import text",
+        landed4 && text4 == fragment_core::migrations::routine_text(&stage4),
+        json!({ "landed": landed4, "text": text4 }),
+    );
     Ok(())
 }
 

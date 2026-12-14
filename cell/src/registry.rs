@@ -54,10 +54,12 @@ pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
 mod seat_log;
+pub(crate) mod announcements;
 pub(crate) mod trials;
 mod signin;
 mod connection_signin;
 pub(crate) mod wipe;
+mod vaults;
 use calls::{
     Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
     ProfilesAnswer, Redeem, RegisterAgent, Resolve, RevokeKey, Session, SetPicture, SubjectOf, TestHook, View, WipeBegin, WipeBilling, WipeLook, WipeStep,
@@ -168,8 +170,8 @@ impl DurableObject for RegistryCell {
     }
 
     /// Sign-in's sweep of expired rows (signin.rs), off every request, the
-    /// seat holders' plans pushed (orgs.rs), and the invite claims a
-    /// sign-in could not make tried again (invites.rs). A failed run of any
+    /// seat holders' plans pushed (orgs.rs), and every person's Vault asked
+    /// to bind its grants from before lives (vaults.rs). A failed run of any
     /// is logged and arms its next itself; failing that too, the alarm
     /// fails and the node retries it.
     async fn alarm(&self) -> Result<Response> {
@@ -178,32 +180,31 @@ impl DurableObject for RegistryCell {
             return Response::ok("");
         }
         if let Err(e) = self.sweep_alarm().await {
-            console_error!("the registry's sweep failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's sweep failed ({:?})", e.code);
             self.sweep_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.reconcile_alarm().await {
-            console_error!("the registry's reconcile with Stripe failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's reconcile with Stripe failed ({:?})", e.code);
         }
         if let Err(e) = self.arm_reconcile().await {
-            console_error!("the registry's next reconcile was not armed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's next reconcile was not armed ({:?})", e.code);
         }
         if let Err(e) = self.quantity_alarm().await {
-            console_error!("the registry's pushes of seat counts to Stripe failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's pushes of seat counts to Stripe failed ({:?})", e.code);
         }
         if let Err(e) = self.cancel_alarm().await {
-            console_error!("the registry's cancels of subscriptions failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's cancels of subscriptions failed ({:?})", e.code);
         }
         if let Err(e) = self.sync_alarm().await {
-            console_error!("the registry's plan pushes failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's plan pushes failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
         }
         if let Err(e) = self.comps_alarm().await {
-            console_error!("the registry's comps' ends failed ({:?}): {}", e.code, e.message);
+            console_error!("the registry's comps' ends failed ({:?})", e.code);
             self.sync_later().await.map_err(|e| Error::RustError(e.message))?;
         }
-        if let Err(e) = self.claims_alarm().await {
-            console_error!("the registry's kept invite claims failed ({:?}): {}", e.code, e.message);
-            self.claims_later().await.map_err(|e| Error::RustError(e.message))?;
+        if let Err(e) = self.vaults_alarm().await {
+            console_error!("the registry's binding of Vault grants from before lives failed ({:?})", e.code);
         }
         Response::ok("")
     }
@@ -522,6 +523,8 @@ impl RegistryCell {
             agents,
             subjects: self.subjects_of(&who.id)?,
             created,
+            // the router's to say, which reads the deployment (lib.rs `identities`)
+            platform_agents: None,
         })
     }
 
@@ -794,13 +797,16 @@ impl RegistryCell {
             TestHook::E2ePeople(page) => Ok(json!(self.e2e_people(page.after.as_deref())?)),
             TestHook::E2eIs(identity) => Ok(json!({ "e2e": self.is_e2e(&identity)? })),
             TestHook::Schema => crate::schema::view(self.state.storage().sql(), &fragment_core::migrate::REGISTRY),
-            TestHook::InvitesBefore(email) => {
-                let made = self.rows::<Value>("UPDATE invites_waiting SET role = NULL, title = NULL, sharer = NULL WHERE email = ? RETURNING fragment", vec![email.into()])?;
-                Ok(json!({ "before": made.len() }))
-            }
             TestHook::CompEnds(email) => {
                 let ends = self.rows::<Value>("SELECT until_ms FROM org_members WHERE email = ? AND comped = 1 ORDER BY added_at, id", vec![signin::email_of(&email).unwrap_or_default().into()])?;
                 Ok(json!({ "ends": ends.iter().map(|r| r["until_ms"].clone()).collect::<Vec<_>>() }))
+            }
+            TestHook::VaultBinds(after) => {
+                if let Some(after) = after {
+                    self.exec("INSERT INTO vault_binds (one, after) VALUES (1, ?) ON CONFLICT (one) DO UPDATE SET after = excluded.after", vec![after.into()])?;
+                    self.state.storage().set_alarm(signin::alarm_at(js::now_ms())).await?;
+                }
+                Ok(json!({ "sweeping": self.count("SELECT COUNT(*) AS n FROM vault_binds", vec![])? == 1 }))
             }
         }
     }
@@ -852,6 +858,9 @@ impl RegistryCell {
         if let Some(answer) = self.trials_route(&path, &bytes) {
             return answer;
         }
+        if let Some(answer) = self.announcements_route(&path, &bytes) {
+            return answer;
+        }
         if let Some(answer) = self.content_route(&path, &bytes) {
             return answer;
         }
@@ -865,6 +874,7 @@ impl RegistryCell {
             calls::FinishConnection::PATH => reply::<calls::FinishConnection>(self.finish_connection(body(&bytes)?).await),
             calls::FenceConnection::PATH => reply::<calls::FenceConnection>(self.fence_connection(body(&bytes)?)),
             calls::ConnectionFences::PATH => reply::<calls::ConnectionFences>(self.connection_fences(body(&bytes)?)),
+            calls::SetConnectionAccountPref::PATH => reply::<calls::SetConnectionAccountPref>(self.set_connection_account_pref(body(&bytes)?)),
             calls::Disconnected::PATH => reply::<calls::Disconnected>(self.disconnected(body(&bytes)?)),
             Resolve::PATH => reply::<Resolve>(self.key_holder(&body::<Resolve>(&bytes)?.key)),
             Lookup::PATH => reply::<Lookup>(self.lookup(body(&bytes)?)),

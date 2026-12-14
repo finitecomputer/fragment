@@ -116,7 +116,8 @@ channels: the `ops` and `posts` sections do).
 | `POST files`, `deploy`, `refresh` | editor | `publish.rs` `write_files_api`, `deploy_api`; `plane.rs` `refresh` |
 | `PUT blobs/{sha}` | editor; on a connector, also the agent it is an open door of, as itself (rule 5's exception) | `blobs.rs` `store_blob`; the router checks the declared length first (`lib.rs` `blob_length`) |
 | `POST card`, `PUT card`, `PUT face`, `PUT`/`DELETE icon`, `POST icon/make` | editor | `card.rs`; `members.rs` `face_put`; `icon.rs` |
-| `POST replay`, `pause`, `schedules`; `PUT`/`DELETE schedules/{id}` | editor | `jobs.rs`; `schedules.rs` |
+| `POST replay`, `pause`, `schedules`; `PUT`/`DELETE schedules/{id}` | editor; a schedule's `when` guard also needs its asker's read of the guard's query, on its own fragment or another, bound to that fragment's life | `jobs.rs`; `schedules.rs` (`add_schedule`, `TargetCheck`) |
+| `POST schedules/{id}/fire` | editor, and only the schedule's asker, in person or through their own agent; its `when` guard is asked again as that asker | `schedules.rs` `fire_schedule` |
 | `POST search/upsert`, `search/delete`; `GET search/sources` | editor | `searchable.rs` |
 | `POST ops/{op}` | the operation's declared role. A mutation or job decides as acting, so reading through one's agent's membership lends nothing; an operation declared `public` on a public fragment is anyone's to call, a mutation or a job included, rate limited per caller (`RateLimited`) | `ops.rs` `call_op` |
 | `POST reads/{op}` | as `ops/{op}`, for a query alone (any other kind 403) | `ops.rs` `api_op`, `call_op` (`reads`) |
@@ -127,6 +128,8 @@ channels: the `ops` and `posts` sections do).
 | `GET`/`POST invites`, `DELETE invites/{email}` | owner, or their own agent sharing for them | `members.rs` `sharer` |
 | `PUT visibility`, `POST rotate` | owner, or their own agent sharing for them, as for members | `members.rs`; reserved as sharing at the router (`permit::reserved`, `agent_may_ask`) |
 | `GET`/`POST door`, `GET database` | owner | `doors.rs`; `export.rs` `database` |
+| `GET grants` | viewer | `jobs.rs` `grants_api` |
+| `PUT grants`, `DELETE grants/{target}/{op}` | owner, in person: an agent, or anyone acting for someone, 403. A `PUT` also needs the fragment to be its owner's alone, with no one else's code, and the owner's own access to the target's operation; every refusal there, a missing target's too, is the same 403. A run uses a grant (`job.invoke`) only as the owner, the fragment's own trigger key, or an unheld agent of the owner's that edits it, while the fragment is still the owner's alone; the target decides each call as the owner's own direct call, and refuses it once the target was made again since the grant | `jobs.rs` `grants_api`, `put_grant_api`, `delete_grant_api`, `step_invoke`; the target's `target_check` and `EXPECTED_LIFE_HEADER` (`fragment.rs`) |
 | `DELETE` (the fragment), `PUT cap` | owner: only the owner's own request, in person, does it. An agent asking it for someone is always refused; where rule 8 applies (an unheld agent, asked by the owner, or by a member when the agent's own owner owns it) it also asks the owner on a card, in the chat of the agent's fragment if it has one | `fragment.rs` `delete`, `meter.rs` `put_cap`, each after `owner_ask.rs` `confirm_first` (`permit::decide`, rule 8: `Action::Dangerous`) |
 | `POST subscriptions` | a member whose role may read the channel; each delivery asks again (FIN-656) | `subscriptions.rs` `subscriber`; `record_delivery` |
 | `GET subscriptions`, `DELETE subscriptions/{id}` | any signer, no membership: scoped to the signer's own, the owner's all, so another's id removes nothing (`removed: 0`) | `subscriptions.rs` `subscriptions`, `unsubscribe` (`WHERE principal = ? OR owner`) |
@@ -187,7 +190,7 @@ itself, which no one holds yet.
 | `GET /api/identities/{id}/picture` | public by design: a face | `lib.rs` `picture` | `faces` |
 | `/api/invites`, `/api/invites/{name}/accept\|decline` | an invite to one of the signer's verified emails | registry `invites.rs` `answer_invite` (`invite_to` by the signer's id) | `idor` (another's invite is 404), `members` |
 | `GET /api/access`, `GET`/`POST /share/{name}` | the fragments the signer owns; the sheet acts through the fragment's own handlers | `share.rs` `access`, sheet with Origin and form-token checks | `share` |
-| `GET /api/notices` | the signer's ledger, computer, registry rows | `notices.rs` | `computers`, `orgs` |
+| `GET /api/notices`, `POST /api/notices/read\|dismiss` | the signer's ledger, vault, computer, registry rows, and own `PrincipalCell` `notice_acks` (people only; agents 403) | `notices.rs` | `computers`, `orgs`, `admin`, `admin-page` |
 | `/api/models/v1/…` | paid by the signer's payer | `models.rs` `caller` | `ledger`, `deliver` |
 | `/api/migrations/stages/{stage}/…` | the stage, read as the signing agent | the `Migrations` object (`readable/{stage}/{agent}`); `copy` writes through the target fragment's editor check | `moves` |
 | `/api/migrations/offers`, `/api/migrations/offers/{old}/{op}` | the signer, a person (an agent is 403); the `Migrations` object answers only an offer that is theirs | `migrations.rs` `offer_route` | `move` |
