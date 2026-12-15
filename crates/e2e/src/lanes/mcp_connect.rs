@@ -203,23 +203,45 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
     let after = view["keys"].as_array().and_then(|k| k.iter().find(|k| k["npub"] == npub)).cloned().unwrap_or(Value::Null);
     s.ok("Settings' view says it was revoked", after["revokedAt"].is_i64() && after["writes"].is_null(), &after);
 
-    // unused for its refresh token's life: ended, as a revoke ends it
+    // unused for its refresh token's life: ended, as a revoke ends it,
+    // whether its client tries it again or the sweep finds it first
     if s.hosted() {
         s.skip("a connection unused for its refresh token's life is ended, and Settings says so", "a preview's registry levers are scoped");
         return Ok(());
     }
+    let key_of = |view: &Value, not: &[&str]| view["keys"].as_array().and_then(|k| k.iter().find(|k| k["label"].is_string() && !not.contains(&k["npub"].as_str().unwrap_or_default()))).cloned().unwrap_or(Value::Null);
+    let wnpub = key_of(&api.who(&session)?, &[npub])["npub"].as_str().unwrap_or_default().to_string();
     let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "expireToken": wrefresh } })))?;
     s.ok("(the lever expires the writing connection's refresh token)", r.status == 200, &r);
-    let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "sweep" })))?;
-    s.ok("(the sweep runs)", r.status == 200, &r);
-    let writing = |view: &Value| view["keys"].as_array().and_then(|k| k.iter().find(|k| k["label"].is_string() && k["npub"] != npub)).cloned().unwrap_or(Value::Null);
+    let r = token(api, &[("grant_type", "refresh_token"), ("refresh_token", &wrefresh), ("client_id", &client)])?;
+    let after = key_of(&api.who(&session)?, &[npub]);
+    let r2 = mcp(api, Some(&waccess), &json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list" }))?;
+    s.ok(
+        "its client trying it after it expired ends the connection: invalid_grant, its key revoked, its access token 401",
+        r.status == 400 && r.body["error"] == "invalid_grant" && after["npub"] == wnpub.as_str() && after["revokedAt"].is_i64() && r2.status == 401,
+        format!("{r} / {after} / {r2}"),
+    );
+    // a third, idle: the sweep ends it
+    let (iverifier, ipkce) = pkce();
+    let iq = authorize_query(&client, &ipkce, "s-idle");
+    let ishown = page(api, &iq, Some(&session))?;
+    let iform = form_token(&ishown.text).context("the idle connection's consent page's form token")?;
+    std::thread::sleep(Duration::from_millis(fragment_core::form::DELAY_MS as u64 + 200));
+    let r = consent(api, &iq, &session, &iform, "yes", false, None)?;
+    let icode = field(&r.header("location"), "code").unwrap_or_default();
+    let r = token(api, &[("grant_type", "authorization_code"), ("code", &icode), ("code_verifier", &iverifier), ("redirect_uri", REDIRECT), ("client_id", &client)])?;
+    let (iaccess, irefresh) = (r.body["access_token"].as_str().unwrap_or_default().to_string(), r.body["refresh_token"].as_str().unwrap_or_default().to_string());
+    s.ok("(a third connection, left idle)", r.status == 200 && iaccess.len() == 64, &r);
+    let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "expireToken": irefresh } })))?;
+    let r2 = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "sweep" })))?;
+    s.ok("(its refresh token expires, and the sweep runs)", r.status == 200 && r2.status == 200, format!("{r} / {r2}"));
     let mut last = Value::Null;
     let ended = s.eventually(Duration::from_secs(10), || {
-        last = api.who(&session).map(|v| writing(&v)).unwrap_or(Value::Null);
+        last = api.who(&session).map(|v| key_of(&v, &[npub, wnpub.as_str()])).unwrap_or(Value::Null);
         last["revokedAt"].is_i64()
     });
-    let r = mcp(api, Some(&waccess), &json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list" }))?;
-    s.ok("a connection unused for its refresh token's life is ended, and Settings says so", ended && r.status == 401, format!("{last} then {r}"));
+    let r = mcp(api, Some(&iaccess), &json!({ "jsonrpc": "2.0", "id": 9, "method": "tools/list" }))?;
+    s.ok("one unused for its refresh token's life is ended by the sweep, and Settings says so", ended && r.status == 401, format!("{last} then {r}"));
     Ok(())
 }
 

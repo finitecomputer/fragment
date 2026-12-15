@@ -268,10 +268,12 @@ impl RegistryCell {
                 vec![SqlStorageValue::Integer(now - oauth::CODE_TTL_MS), batch.clone()],
             )?
             .len(),
-            // a connection whose refresh token expired ends first, as a revoke ends it
+            // a connection whose refresh token expired ends, as a revoke ends it
+            // (its tokens with it); expired access tokens alone go here, so no
+            // refresh token goes without its connection ending
             self.end_unused(now, SWEEP_BATCH as i64)?,
             self.rows::<IgnoredAny>(
-                "DELETE FROM client_tokens WHERE hash IN (SELECT hash FROM client_tokens WHERE expires_at <= ? LIMIT ?) RETURNING hash",
+                "DELETE FROM client_tokens WHERE hash IN (SELECT hash FROM client_tokens WHERE refresh = 0 AND expires_at <= ? LIMIT ?) RETURNING hash",
                 vec![SqlStorageValue::Integer(now), batch.clone()],
             )?
             .len(),

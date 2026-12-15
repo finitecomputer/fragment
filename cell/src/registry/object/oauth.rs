@@ -249,6 +249,8 @@ impl RegistryCell {
             return invalid_grant("this refresh token is unknown, or was replaced: connect again");
         };
         if spent.expires_at <= now {
+            // its last way in, spent: the connection ends now, as the sweep would end it
+            self.retire_key(&spent.key, now)?;
             return invalid_grant("this connection went unused too long: connect again");
         }
         let live = self.row::<ConnectionRow>("SELECT c.client, k.revoked_at FROM client_keys c JOIN keys k ON k.key = c.key WHERE c.key = ?", vec![spent.key.as_str().into()])?;
