@@ -132,11 +132,15 @@ From docs/secrets.md:
   and deletes the account at Pipes either way (README.md,
   "Disconnecting").
 
-There is no rotation schedule in the repo.
+Keys rotate on events, not on a fixed schedule. A key is rotated at once
+when it may have been exposed, when someone who could read it leaves,
+and when a vendor reports a breach that touches it. Once a year the
+security owner reviews every key and its age; the first review is still
+to run. The host secret gets no promised rotation date until every value
+sealed under it can be resealed ("Gaps").
 
 ## Gaps
 
-- No written rotation schedule for the deployment's own secrets.
 - No application-level encryption of people's content beyond what the
   providers give.
 - Provider encryption at rest is assumed, not yet cited.
@@ -150,6 +154,3 @@ There is no rotation schedule in the repo.
   Workflows and Queues.
 - Alex: code.storage's and WorkOS Pipes' encryption at rest, from their
   security pages or reports.
-- Paul: whether we commit to a rotation schedule (for example yearly for
-  the host secret and vendor keys) or rotate on events only.
-- Paul: when the host secret was last rotated, if ever.
