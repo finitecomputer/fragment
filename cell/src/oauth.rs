@@ -187,7 +187,7 @@ async fn authorize(req: &Request, env: &Env, platform: &str, url: &Url) -> CellR
          <p>It can list your fragments, read them, and call their queries.</p>\
          <form method=\"post\" action=\"/oauth/authorize?{q}\"><input type=\"hidden\" name=\"form\" value=\"{f}\">\
          <p><label><input type=\"checkbox\" name=\"write\" value=\"1\"> Let it change them too: call their operations, and make new fragments</label></p>\
-         <button data-arm disabled name=\"answer\" value=\"yes\">Connect</button> <button name=\"answer\" value=\"no\" class=\"secondary\">Cancel</button></form>\
+         <footer class=\"answer\"><button class=\"quiet\" name=\"answer\" value=\"no\">Cancel</button><button data-arm disabled name=\"answer\" value=\"yes\">Connect</button></footer></form>\
          <p class=\"hint\">It shows in Settings as a key of yours, named <b>{label}</b>; revoke it there at any time. Didn't connect an app just now? Cancel.</p>",
         name = esc(&client.name),
         host = esc(&host_of(&a.redirect_uri)),
