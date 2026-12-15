@@ -88,7 +88,8 @@ pub(crate) const FACES_MAX: usize = 64;
 /// one role menu open at a time (a click elsewhere or Escape closes it;
 /// one with no room below opens upward), shows the change it sent as
 /// sending (its button `aria-busy`, a switch's form) and sends no other
-/// until the sheet comes back, and closes the sheet (its X; framed,
+/// button's until the sheet comes back (or ten seconds pass: a send the
+/// browser stopped), and closes the sheet (its X; framed,
 /// Escape too). Framed, it tells the page around it, the platform's own,
 /// its height as it changes and when it is done, and takes its light or
 /// dark (the shell's theme messages; `FRAMED` took it as it loaded).
@@ -101,18 +102,27 @@ const SCRIPT: &str = r#"<script>(() => {
     timer = setTimeout(() => { for (const b of acting()) b.disabled = false; }, DELAY_MS);
   };
   arm();
-  // the sheet's one change at a time: the one sent shows it is on its
-  // way, and another waits for the sheet it comes back to (or the page
-  // kept in the browser's history, shown again, sends anew)
-  let sent = null;
+  // the sheet's changes as they are sent: a button's shows it is on its
+  // way, and another button's waits for the sheet it comes back to; a
+  // switch's card sends all its switches, so the last one sent wins. A
+  // send the browser stopped leaves this page as it was: after a while
+  // the next one goes (and at once on the page kept in the browser's
+  // history, shown again)
+  const busy = new Set();
+  let sent = null, lapse = 0;
+  const free = () => { for (const b of busy) b.removeAttribute("aria-busy"); busy.clear(); sent = null; };
   document.addEventListener("submit", (e) => {
     if (e.defaultPrevented || !document.documentElement.classList.contains("share")) return;
-    if (sent) return e.preventDefault();
-    sent = e.submitter ?? e.target;
-    sent.setAttribute("aria-busy", "true");
+    if (e.submitter && sent) return e.preventDefault();
+    const by = e.submitter ?? e.target;
+    if (e.submitter) sent = by;
+    by.setAttribute("aria-busy", "true");
+    busy.add(by);
+    clearTimeout(lapse);
+    lapse = setTimeout(free, 10000);
   });
   addEventListener("pageshow", (e) => {
-    if (e.persisted && sent) { sent.removeAttribute("aria-busy"); sent = null; }
+    if (e.persisted) free();
     arm();
   });
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") arm(); });
