@@ -66,6 +66,32 @@ The exact preview zone and any other hostnames are in the private
 deployment configs (finitecomputer/fragment-deploy) and are not copied
 here.
 
+### What the assessment covers
+
+This is the scope we propose. The lab and Google have the last word.
+
+**In scope:** the production service at `finite.chat` and
+`*.finite.place`, with the import path from our previous platform
+(docs/migrations.md). No other host serves it, the API included: a
+production deploy routes `finite.chat`, `finite.place` and
+`*.finite.place` alone, with `workers.dev` and preview URLs off
+(`xtask/src/deploy.rs`).
+
+**Out of scope:**
+
+- **Preview.** It isn't production: it runs in a Cloudflare account of
+  its own, on WorkOS's staging environment (docs/cloudflare-v1.md,
+  decision 3), and its Google connection uses a different Google Cloud
+  project from production's.
+- **finite.computer, our previous platform.** It is a separate
+  application, with its own code, servers and Google connection, and is
+  being retired. Production still depends on it for one thing: Finite
+  Private's limiter asks it to admit each model call
+  (`crates/core/src/models.rs`, `falls_back`; `FINITE_USAGE_API_URL` in
+  finitecomputer/confidential-finite-private). It is sent the platform's
+  key, the model's name and token counts, not the prompt. That has to
+  end before the assessment for this exclusion to hold.
+
 ### Components
 
 | Component | Where it runs | Holds | Source |
@@ -91,7 +117,7 @@ here.
 ### Processors (outside services)
 
 The public privacy policy (https://finite.chat/privacy, last updated
-2026-10-22) names these. The column on the right says how the code uses
+2026-12-01) names these. The column on the right says how the code uses
 each.
 
 | Service | Its part | In the code |
@@ -215,16 +241,10 @@ every later swap of it, and answers whether Google confirmed the revoke
 whose swaps then refuse the provider at once; if that call fails, the
 disconnect answers an error and the person is asked to disconnect again
 (`disconnect`, `revoke_grant`, `disconnected_told`). Deleting Google
-data an agent already saved is FIN-588.
+data an agent already saved is FIN-646.
 
 ## To confirm
 
-- Alex: whether the lab's scope includes preview deployments, or
-  production alone.
-- Alex: whether the old finite.computer service, still used for the
-  migration (docs/migrations.md) and the support address, is in scope.
-- Alex: whether any API host other than `finite.chat` serves the
-  platform (the FIN-572 ticket names "the API").
 - Paul: the privacy policy says Finite uses one cookie; the platform
   sets several (session, share view, connection sign-in; docs/api.md).
   The wording may need an update before the lab reads it.
