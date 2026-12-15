@@ -188,7 +188,7 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     let after = api.signed(&wiper, "GET", &format!("/api/people/{person_id}/wipe"), None)?;
     s.ok(
         "their wipe takes their agent's own computer too: done, and nothing of theirs found after it",
-        last["done"] == true && destroyed && after.body["found"].get("computers").is_none() && after.body["found"]["computer"].is_null(),
+        last["done"] == true && destroyed && after.body["found"].get("computers").is_none() && after.body["found"]["computer"]["saves"] == 0 && after.body["found"]["computer"]["backups"] == 0,
         json!({ "wipe": last, "after": after.body["found"] }),
     );
     Ok(())
