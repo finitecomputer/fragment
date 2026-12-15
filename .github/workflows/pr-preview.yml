@@ -3,18 +3,21 @@
 # How it works:
 # - Add the `preview` label to any open same-repo PR (forks are always skipped
 #   so deployment secrets are never exposed on this public repository).
-# - Every event for a PR enters one serialized concurrency group and runs a
-#   secret-free `reconcile` job that reads live PR state and the sticky preview
-#   comment from the GitHub API, preventing concurrency replacement from ever
-#   dropping a teardown.
-# - `deploy` runs ONLY on `pull_request` for open same-repo PRs with `preview`,
-#   using `branch-preview.jsonc` from private `finitecomputer/fragment-deploy`
-#   (team-only sign-in allowlist enforced fail-closed via `preview plan`).
-# - `teardown` runs on `pull_request_target` (`unlabeled` / `closed`, so cleanup
-#   still runs even if the PR has merge conflicts), on any serialized reconcile
-#   that sees an active preview whose PR is now unlabeled or closed, or via
-#   manual `workflow_dispatch`. `teardown` ALWAYS checks out only the default
-#   branch and never executes PR code with deployment credentials.
+# - Only meaningful preview events enter the serialized `pr-preview-<N>` queue;
+#   unrelated label add/remove events route to an isolated no-op group so they
+#   never evict a pending deploy or teardown.
+# - Every serialized run starts with a secret-free `reconcile` job loaded from
+#   the default branch that reads live PR state and the workflow bot's sticky
+#   comment from the GitHub API.
+# - `deploy` runs ONLY on `pull_request` for open same-repo PRs with `preview`
+#   whose triggering head SHA still matches the live PR head, checking out and
+#   advertising that exact commit SHA (never publishing stale code over newer
+#   commits or advertising a different SHA than built).
+# - `teardown` runs on `pull_request_target` (`unlabeled` of `preview` /
+#   `closed`, so cleanup still runs even on conflicted PRs), on any serialized
+#   reconcile that sees an active bot sticky comment whose PR is now unlabeled
+#   or closed, or via manual `workflow_dispatch`. `teardown` ALWAYS checks out
+#   only the default branch and never executes PR code with deployment creds.
 #
 # Required GitHub Environment: `pr-preview` (allowing same-repo branches) with:
 # - `DEPLOY_REPO_TOKEN` (fine-grained Contents: Read token for finitecomputer/fragment-deploy)
@@ -35,7 +38,11 @@ on:
         type: string
 
 concurrency:
-  group: pr-preview-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: >-
+    ${{ ((github.event_name == 'pull_request_target' && github.event.action == 'unlabeled' && github.event.label.name != 'preview')
+         || (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'preview'))
+        && format('pr-preview-ignore-{0}', github.run_id)
+        || format('pr-preview-{0}', github.event.pull_request.number || inputs.pr_number) }}
   cancel-in-progress: false
 
 env:
@@ -46,7 +53,9 @@ jobs:
   reconcile:
     if: >-
       github.event_name == 'workflow_dispatch'
-      || github.event.pull_request.head.repo.full_name == github.repository
+      || (github.event.pull_request.head.repo.full_name == github.repository
+          && !(github.event_name == 'pull_request_target' && github.event.action == 'unlabeled' && github.event.label.name != 'preview')
+          && !(github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'preview'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -55,7 +64,7 @@ jobs:
     outputs:
       action: ${{ steps.decide.outputs.action }}
       pr_number: ${{ steps.decide.outputs.pr_number }}
-      head_sha: ${{ steps.decide.outputs.head_sha }}
+      deploy_sha: ${{ steps.decide.outputs.deploy_sha }}
     steps:
       # Always load the reconciler from the trusted default branch (never PR code).
       - uses: actions/checkout@v4
@@ -71,6 +80,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_ACTION: ${{ github.event.action }}
           EVENT_LABEL: ${{ github.event.label.name }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         with:
           script: |
@@ -79,17 +89,21 @@ jobs:
             if (!fs.existsSync(scriptPath)) {
               core.setOutput('action', 'noop');
               core.setOutput('pr_number', '');
-              core.setOutput('head_sha', '');
+              core.setOutput('deploy_sha', '');
               core.info('pr-preview reconciler is not on the default branch yet; skipping');
               return;
             }
-            const { STICKY_MARKER, decidePreviewAction, validPrNumber } = await import(scriptPath);
+            const {
+              findStickyPreviewComment,
+              decidePreviewAction,
+              validPrNumber,
+            } = await import(scriptPath);
             const eventName = process.env.EVENT_NAME;
             const prNumber = String(process.env.PR_NUMBER || '').trim();
             if (!validPrNumber(prNumber)) {
               core.setOutput('action', 'noop');
               core.setOutput('pr_number', '');
-              core.setOutput('head_sha', '');
+              core.setOutput('deploy_sha', '');
               core.info(`Ignoring invalid PR number: ${prNumber}`);
               return;
             }
@@ -102,7 +116,7 @@ jobs:
               });
               core.setOutput('action', res.action);
               core.setOutput('pr_number', String(number));
-              core.setOutput('head_sha', '');
+              core.setOutput('deploy_sha', '');
               core.info(`reconcile -> ${res.action} (${res.reason})`);
               return;
             }
@@ -114,11 +128,12 @@ jobs:
               issue_number: number,
               per_page: 100,
             });
-            const sticky = comments.find((c) => c.body && c.body.includes(STICKY_MARKER));
+            const sticky = findStickyPreviewComment(comments);
             const res = decidePreviewAction({
               eventName,
               eventAction: process.env.EVENT_ACTION || '',
               eventLabel: process.env.EVENT_LABEL || '',
+              eventHeadSha: process.env.EVENT_HEAD_SHA || '',
               repository: `${owner}/${repo}`,
               pr: {
                 number: livePr.number,
@@ -131,13 +146,14 @@ jobs:
             });
             core.setOutput('action', res.action);
             core.setOutput('pr_number', String(livePr.number));
-            core.setOutput('head_sha', livePr.head?.sha ?? '');
+            core.setOutput('deploy_sha', res.deploySha || '');
             core.info(`reconcile PR #${livePr.number} -> ${res.action} (${res.reason})`);
 
   deploy:
     needs: reconcile
     if: >-
       needs.reconcile.outputs.action == 'deploy'
+      && needs.reconcile.outputs.deploy_sha != ''
       && github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -147,9 +163,34 @@ jobs:
       contents: read
       pull-requests: write
     steps:
+      # Check out the exact verified head SHA that reconcile bound and will advertise.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.reconcile.outputs.deploy_sha }}
           persist-credentials: false
+
+      - name: verify checked-out commit matches reconciled SHA
+        env:
+          DEPLOY_SHA: ${{ needs.reconcile.outputs.deploy_sha }}
+        run: |
+          ACTUAL_SHA=$(git rev-parse HEAD)
+          test "$ACTUAL_SHA" = "$DEPLOY_SHA" || {
+            echo "::error::Checked-out commit ($ACTUAL_SHA) does not match reconciled deploy SHA ($DEPLOY_SHA)"
+            exit 1
+          }
+
+      # Load the shared sticky-comment helper from the trusted default branch so
+      # older PR branches without `.github/scripts` still use the bot-only lookup.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          path: .pr-preview-scripts
+          persist-credentials: false
+
+      - run: |
+          cp .pr-preview-scripts/.github/scripts/pr-preview-reconcile.mjs "$RUNNER_TEMP/pr-preview-reconcile.mjs"
+          rm -rf .pr-preview-scripts
 
       - env:
           DEPLOY_REPO_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
@@ -190,7 +231,7 @@ jobs:
             target/debug
             target/release
             cell/target
-          key: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ github.sha }}
+          key: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ needs.reconcile.outputs.deploy_sha }}
           restore-keys: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
 
       - shell: bash
@@ -213,12 +254,12 @@ jobs:
       - name: build cell and xtask
         run: cargo xtask build
 
-      - name: verify allowlist and mark preview deploying
+      - name: verify allowlist and bind preview outputs
         id: predeploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           PR_NUMBER: ${{ needs.reconcile.outputs.pr_number }}
-          HEAD_SHA: ${{ needs.reconcile.outputs.head_sha }}
+          DEPLOY_SHA: ${{ needs.reconcile.outputs.deploy_sha }}
         run: |
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::pr-preview environment has no CLOUDFLARE_API_TOKEN"; exit 1; }
@@ -228,16 +269,13 @@ jobs:
             exit 1
           fi
           BRANCH="pr-${PR_NUMBER}"
-          SHORT_SHA="${HEAD_SHA:0:12}"
-          if [ -z "$SHORT_SHA" ]; then
-            SHORT_SHA=$(git rev-parse --short=12 HEAD)
-          fi
+          SHORT_SHA="${DEPLOY_SHA:0:12}"
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           echo "url=https://${BRANCH}.finite.build" >> "$GITHUB_OUTPUT"
           echo "sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
 
-      # Record the active sticky marker before touching Cloudflare so even a
-      # partial deploy failure is reconciled and torn down if unlabeled/closed.
+      # Record the active bot-authored sticky marker before touching Cloudflare
+      # so even a partial deploy failure is reconciled and torn down if unlabeled/closed.
       - name: mark sticky PR preview comment deploying
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
@@ -246,12 +284,14 @@ jobs:
           PREVIEW_SHA: ${{ steps.predeploy.outputs.sha }}
         with:
           script: |
-            const marker = '<!-- fragment-pr-preview -->';
+            const { STICKY_MARKER, findStickyPreviewComment } = await import(
+              `${process.env.RUNNER_TEMP}/pr-preview-reconcile.mjs`
+            );
             const url = process.env.PREVIEW_URL;
             const sha = process.env.PREVIEW_SHA;
             const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
             const body = [
-              marker,
+              STICKY_MARKER,
               '### Branch Preview Deploying',
               '',
               `- **URL:** ${url}`,
@@ -261,7 +301,7 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = Number(process.env.PR_NUMBER);
             const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = findStickyPreviewComment(comments);
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
@@ -285,12 +325,14 @@ jobs:
           PREVIEW_SHA: ${{ steps.predeploy.outputs.sha }}
         with:
           script: |
-            const marker = '<!-- fragment-pr-preview -->';
+            const { STICKY_MARKER, findStickyPreviewComment } = await import(
+              `${process.env.RUNNER_TEMP}/pr-preview-reconcile.mjs`
+            );
             const url = process.env.PREVIEW_URL;
             const sha = process.env.PREVIEW_SHA;
             const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
             const body = [
-              marker,
+              STICKY_MARKER,
               '### Branch Preview Ready',
               '',
               `- **URL:** ${url}`,
@@ -303,7 +345,7 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = Number(process.env.PR_NUMBER);
             const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = findStickyPreviewComment(comments);
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
@@ -372,11 +414,13 @@ jobs:
           PR_NUMBER: ${{ needs.reconcile.outputs.pr_number }}
         with:
           script: |
-            const marker = '<!-- fragment-pr-preview -->';
+            const { STICKY_MARKER, TORN_DOWN_HEADING, findStickyPreviewComment } = await import(
+              `${process.env.GITHUB_WORKSPACE}/.github/scripts/pr-preview-reconcile.mjs`
+            );
             const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
             const body = [
-              marker,
-              '### Branch Preview Torn Down',
+              STICKY_MARKER,
+              TORN_DOWN_HEADING,
               '',
               `- **Branch:** \`pr-${process.env.PR_NUMBER}\``,
               `- **Torn down:** ${now}`,
@@ -386,7 +430,7 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = Number(process.env.PR_NUMBER);
             const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = findStickyPreviewComment(comments);
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             }
