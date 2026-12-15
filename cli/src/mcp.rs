@@ -354,11 +354,10 @@ impl Platform<'_> {
         // a fresh id: each call is an action of its own, and the client's
         // retries of one request reuse it, so it runs once
         let id = format!("mcp-{:016x}", rand::random::<u64>());
-        let last = match call.then(&first, &id)? {
-            Some(then) => self.ask(&then).map_err(|f| platform::failed_then(&then, &f.code, &f.message))?,
-            None => first,
-        };
-        call.said(&last)
+        let Some(then) = call.then(&first, &id)? else { return call.said(&first) };
+        let last = self.ask(&then).map_err(|f| platform::failed_then(&then, Some(&f.code), &f.message))?;
+        // it ran: an answer this tool can't read still names its id
+        call.said(&last).map_err(|why| platform::failed_then(&then, None, &why))
     }
 
     /// `ask`'s answer, asked as this machine's key; or what it failed with.
@@ -783,6 +782,9 @@ mod tests {
                     })),
                     ("GET", _, Some("status")) => Response::json(200, &status("editor")),
                     ("POST", _, Some("reads/list")) => Response::json(200, &json!({ "result": { "todos": [{ "id": 1, "text": "milk" }] }, "replayed": false })),
+                    ("POST", _, Some("ops/add")) if body["input"]["text"] == "spill" => {
+                        Response::json(422, &json!({ "error": "app_failed", "message": "add committed, but the platform refused its effects: no" }))
+                    }
                     ("POST", _, Some("ops/add")) => Response::json(200, &json!({ "result": { "id": 7 }, "replayed": false })),
                     ("POST", _, Some("ops/digest")) => Response::unanswered(),
                     _ => Response::json(404, &json!({ "error": "not_found", "message": "no such route" })),
@@ -798,7 +800,7 @@ mod tests {
     /// says, signed as this machine's key: the list, a fragment's status
     /// then its query, and with --write an operation by a fresh id (or the
     /// call's own) and a create. A write without --write is no tool, and a
-    /// call whose answer was lost says the id that replays it.
+    /// call whose answer was lost, or that failed, says its id.
     #[test]
     fn with_no_fragment_named_it_serves_the_platforms_tools() {
         let (host, seen) = platform_host();
@@ -827,18 +829,21 @@ mod tests {
             call(3, platform::CALL, json!({ "fragment": NAME, "operation": "add", "id": "mine-1" })),
             call(4, platform::CALL, json!({ "fragment": NAME, "operation": "digest" })),
             call(5, platform::CREATE, json!({ "template": "todo", "title": "Shopping" })),
+            call(6, platform::CALL, json!({ "fragment": NAME, "operation": "add", "input": { "text": "spill" } })),
         ]);
         assert_eq!(names(&wrote[0]).len(), 8, "two tools more: {:?}", names(&wrote[0]));
         assert_eq!(text(&wrote[1]), r#"{"id":7}"#);
         assert_eq!(wrote[3]["result"]["isError"], true);
         assert!(text(&wrote[3]).contains("It may have run: call it again with id mcp-"), "{}", text(&wrote[3]));
         assert!(text(&wrote[4]).starts_with("Made todo--n3w1, yours: https://todo--n3w1.x/"), "{}", text(&wrote[4]));
+        // it committed, then failed: its id still named, so calling it again with it runs nothing twice
+        assert!(text(&wrote[5]).starts_with("app_failed: add committed, but the platform refused its effects: no (operation id mcp-"), "{}", text(&wrote[5]));
 
         let seen = seen.lock().unwrap();
         let posts = |path: &str| seen.iter().filter(|r| r.0 == "POST" && r.1 == path).map(|r| r.2.clone()).collect::<Vec<_>>();
         assert_eq!(posts(&format!("/api/f/{NAME}/reads/list")).len(), 1, "read-only, the query alone left");
         let adds = posts(&format!("/api/f/{NAME}/ops/add"));
-        assert_eq!(adds.len(), 2, "each write once, and none read-only: {adds:?}");
+        assert_eq!(adds.len(), 3, "each write once, and none read-only: {adds:?}");
         assert!(adds[0]["id"].as_str().is_some_and(|id| id.starts_with("mcp-") && fragment_proto::valid_op_id(id)), "a fresh id");
         assert_eq!((&adds[0]["input"], &adds[1]["id"], &adds[1]["input"]), (&json!({ "text": "eggs" }), &json!("mine-1"), &json!({})), "the call's own id");
         let digests = posts(&format!("/api/f/{NAME}/ops/digest"));

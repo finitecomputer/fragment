@@ -120,11 +120,10 @@ async fn run(env: &Env, ctx: &Context, cfg: &'static Config, platform: &str, c: 
     let first = ask(env, ctx, cfg, platform, &keys, &call.ask()).await.map_err(|(code, message)| format!("{code}: {message}"))?;
     // a fresh id: each call is an action of its own
     let id = format!("mcp-{}", crate::js::random_hex::<8>());
-    let last = match call.then(&first, &id)? {
-        Some(then) => ask(env, ctx, cfg, platform, &keys, &then).await.map_err(|(code, message)| tools::failed_then(&then, &code, &message))?,
-        None => first,
-    };
-    call.said(&last)
+    let Some(then) = call.then(&first, &id)? else { return call.said(&first) };
+    let last = ask(env, ctx, cfg, platform, &keys, &then).await.map_err(|(code, message)| tools::failed_then(&then, Some(&code), &message))?;
+    // it ran: an answer this tool can't read still names its id
+    call.said(&last).map_err(|why| tools::failed_then(&then, None, &why))
 }
 
 /// One ask of the platform's API, signed with `keys` and answered by the

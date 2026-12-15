@@ -128,7 +128,7 @@ pub fn offered(write: bool) -> Vec<Value> {
                     "fragment": fragment,
                     "operation": { "type": "string", "description": "The operation's name" },
                     "input": { "type": "object", "description": "Its input, as its schema says (none: {})" },
-                    "id": { "type": "string", "description": "This call's id (letters, digits, `.`, `_`, `:`, `-`; at most 128): the same id again answers the first call's result. None: a new call" },
+                    "id": { "type": "string", "description": "This call's id (letters, digits, `.`, `_`, `:`, `-`; at most 128; not starting `job:`): the same id again, within a week, answers the first call's result. None: a new call" },
                 },
                 "additionalProperties": false,
             },
@@ -200,13 +200,21 @@ fn tool_call(params: &Value, write: bool, only_reads: &str) -> Result<Result<Cal
     Ok(Call::read(name, args, write))
 }
 
-/// A call's second ask that failed (`code`, `message`), in words: an
-/// operation's whose outcome is unknown may have run, and its id runs it
-/// once however often it is called again.
-pub fn failed_then(then: &Ask, code: &str, message: &str) -> String {
-    match (code, then.body.as_ref().and_then(|b| b["id"].as_str())) {
-        ("outcome_unknown", Some(id)) => format!("{code}: {message} It may have run: call it again with id {id}, which never runs it twice."),
-        _ => format!("{code}: {message}"),
+/// Words about a call whose second ask (`then`) failed (its error's
+/// `code`, and `message`), or whose answer could not be read (no code).
+/// They name the id it was sent with, as `fragment mcp <fragment>` does,
+/// since a call can commit and still fail. Sent again with that id, a call
+/// is answered from its first run for a week instead of running again
+/// (cell/src/ops.rs); an ephemeral operation keeps no such record.
+pub fn failed_then(then: &Ask, code: Option<&str>, message: &str) -> String {
+    let words = match code {
+        Some(code) => format!("{code}: {message}"),
+        None => message.to_string(),
+    };
+    let Some(id) = then.body.as_ref().and_then(|b| b["id"].as_str()) else { return words };
+    match code {
+        Some("outcome_unknown") => format!("{words} (operation id {id}). It may have run: call it again with id {id} to find out; within a week that id answers its first run instead of running it again, unless the operation is ephemeral."),
+        _ => format!("{words} (operation id {id})."),
     }
 }
 
