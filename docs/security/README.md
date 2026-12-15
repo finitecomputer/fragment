@@ -43,7 +43,8 @@ stops short: Google's answers come back unredacted.
 | [uploads.md](uploads.md) | untrusted uploaded files | FIN-583 |
 | [error-responses.md](error-responses.md) | what an error answer says, and what it keeps back | FIN-587 |
 
-Finite's policies are kept in its private compliance repo, not here.
+Finite's policies are kept in its private compliance repo, not here,
+and so is the decision on what the assessment covers (FIN-572).
 Three pages only point there:
 [incident-response.md](incident-response.md) (FIN-591),
 [vulnerability-management.md](vulnerability-management.md) (FIN-592) and
@@ -94,7 +95,7 @@ here.
 ### Processors (outside services)
 
 The public privacy policy (https://finite.chat/privacy, last updated
-2026-10-22) names these. The column on the right says how the code uses
+2026-12-01) names these. The column on the right says how the code uses
 each.
 
 | Service | Its part | In the code |
@@ -218,16 +219,10 @@ every later swap of it, and answers whether Google confirmed the revoke
 whose swaps then refuse the provider at once; if that call fails, the
 disconnect answers an error and the person is asked to disconnect again
 (`disconnect`, `revoke_grant`, `disconnected_told`). Deleting Google
-data an agent already saved is FIN-588.
+data an agent already saved is FIN-646.
 
 ## To confirm
 
-- Alex: whether the lab's scope includes preview deployments, or
-  production alone.
-- Alex: whether the old finite.computer service, still used for the
-  migration (docs/migrations.md) and the support address, is in scope.
-- Alex: whether any API host other than `finite.chat` serves the
-  platform (the FIN-572 ticket names "the API").
 - Paul: the privacy policy says Finite uses one cookie; the platform
   sets several (session, share view, connection sign-in; docs/api.md).
   The wording may need an update before the lab reads it.
