@@ -1876,3 +1876,21 @@ we have not scheduled, and a move still under way carry no date.
   fragment's platform runs, that reports back), and always on is gone
   with it. Then `fragment awake`, its route and the lifecycle's holds go
   together.
+
+## The shell is JavaScript beside its first TypeScript
+
+- **Shortcut:** cell/shell's modules are JavaScript, unchecked, beside
+  the TypeScript that `cargo xtask check` type-checks (place.ts, and the
+  wire's types, wire.ts). A module becomes TypeScript as it moves onto
+  places (FIN-1268), not in one rewrite.
+- **Why:** the shell is about 50 modules and 880 KB written over a year;
+  a rewrite at once would hold every other shell change for weeks, and
+  leave finite.chat frozen while it lands. esbuild bundles both alike, so
+  each module can move on its own (crates/templates/bundle.rs).
+- **Risk:** a call from JavaScript into a typed module is not checked: a
+  wrong argument fails as it always did, at run time, in the e2e or for
+  a person.
+- **Delete when:** no `.js` module of cell/shell is left but the service
+  worker (`alerts-sw.js`, a classic script) and `vendor/`, and
+  `checkJs` has nothing to check.
+- **Retire by:** 2027-06-30.

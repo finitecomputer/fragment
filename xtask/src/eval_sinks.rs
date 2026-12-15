@@ -152,7 +152,8 @@ pub fn lang(path: &str) -> Option<Lang> {
     match name.rsplit_once('.').map(|(_, ext)| ext) {
         Some("rs") => Some(Lang::Rust),
         Some("swift") => Some(Lang::Swift),
-        Some("js" | "mjs" | "cjs") => Some(Lang::JavaScript),
+        // TypeScript is JavaScript with types, read the same way
+        Some("js" | "mjs" | "cjs" | "ts") => Some(Lang::JavaScript),
         Some("html") => Some(Lang::Html),
         Some("py" | "sh") => Some(Lang::Hash),
         _ if name == "Dockerfile" => Some(Lang::Hash),

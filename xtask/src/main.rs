@@ -1015,6 +1015,21 @@ fn javascript_tests(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
+/// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
+/// and the node_modules its npm installs. esbuild only strips types as it
+/// bundles (crates/templates/bundle.rs): this is where they are held.
+fn typescript_checks(root: &Path) -> Result<()> {
+    let tools = root.join(devstack::TOOLS_DIR);
+    let cache = root.join(devstack::CACHE_DIR);
+    let node = devstack::node::locate(&tools)?;
+    devstack::node::ensure_modules(&node, root, &tools, &cache)?;
+    let started = std::time::Instant::now();
+    run(node.script(&root.join("node_modules/typescript/bin/tsc"), &cache)?.args(["--project", "cell/shell"]).current_dir(root))?;
+    println!("TypeScript: cell/shell type-checks (tsc, {:.1?})", started.elapsed());
+    Ok(())
+}
+
 /// No first-party JavaScript turns a string into markup
 /// (xtask/src/html_sinks.rs): text becomes DOM only by the DOM's own
 /// constructors, so no file or message can script a fragment's origin.
@@ -1071,6 +1086,7 @@ fn check() -> Result<()> {
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
+    typescript_checks(&root)?;
     run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
