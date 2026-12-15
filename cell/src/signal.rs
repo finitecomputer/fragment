@@ -91,12 +91,16 @@ impl SignalArchive {
     }
 }
 
-async fn answer(mut response: Response) -> CellResult<Value> {
+async fn answer_as<T: serde::de::DeserializeOwned>(mut response: Response) -> CellResult<T> {
     let bytes = response.bytes().await?;
     if response.status_code() != 200 {
         return Err(routed::refusal(&bytes, || "private archive refused the call".into()));
     }
     serde_json::from_slice(&bytes).map_err(|_| CellError::host("invalid private archive response"))
+}
+
+async fn answer(response: Response) -> CellResult<Value> {
+    answer_as(response).await
 }
 
 #[derive(Deserialize)]
@@ -135,7 +139,7 @@ async fn archive(env: &Env, person: String, action: &str, data: String) -> CellR
         // Grants live in the supervisor. Revoke them even if the pinned app
         // has changed and its code may no longer run on the reader's behalf.
         let response = route.ask_with(env, Method::Get, "/api/grants", None, None, &headers).await?;
-        let list: CallGrantList = serde_json::from_value(answer(response).await?).map_err(|_| CellError::host("invalid archive grant list"))?;
+        let list: CallGrantList = answer_as(response).await?;
         for grant in list.grants.into_iter().filter(|g| g.op == "ingest") {
             let path = format!("/api/grants/{}/ingest", grant.target);
             let response = route.ask_with(env, Method::Delete, &path, None, None, &headers).await?;
