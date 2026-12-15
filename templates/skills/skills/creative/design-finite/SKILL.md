@@ -80,8 +80,12 @@ pure decoration. Verify the actual foreground/background pairs, accounting for
 opacity, rather than assuming a token name or lightness difference guarantees
 contrast. See [WCAG text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html).
 
-Use screenshots to judge composition and show meaningful changes. State what
-you checked and what remains untested.
+Use screenshots to judge composition and show meaningful changes. Before
+replying on any newly built or redesigned app, do one quick real-browser check
+(1280px desktop and 390px phone, light and dark if shipped) and fix any obvious
+visual or accessibility issues in one pass: keep all readable text >= 12px,
+interactive touch targets >= 40px on phone, and muted labels at >= 4.5:1
+contrast. State what you checked and what remains untested.
 
 ## When needed
 
