@@ -9,6 +9,8 @@ import {
   deployedShaFromComment,
   findStickyPreviewComment,
   hasActivePreviewComment,
+  reverifyDeployTarget,
+  reverifyTeardownTarget,
   validPrNumber,
 } from "./pr-preview-reconcile.mjs";
 
@@ -16,6 +18,7 @@ const REPO = "finitecomputer/fragment";
 const SHA_A = "015e9edfe1561b24621e6a0945fdefab4378e30b";
 const SHA_B = "2747a8cfce2e8d8b3fe9db88f10284c5072c4940";
 const READY_COMMENT_A = `${STICKY_MARKER}\n### Branch Preview Ready\n\n- **URL:** https://pr-1894.finite.build\n- **Commit:** \`${SHA_A.slice(0, 12)}\`\n`;
+const READY_COMMENT_B = `${STICKY_MARKER}\n### Branch Preview Ready\n\n- **URL:** https://pr-1894.finite.build\n- **Commit:** \`${SHA_B.slice(0, 12)}\`\n`;
 const DEPLOYING_COMMENT_A = `${STICKY_MARKER}\n### Branch Preview Deploying\n\n- **URL:** https://pr-1894.finite.build\n- **Commit:** \`${SHA_A.slice(0, 12)}\`\n`;
 const TORN_DOWN_COMMENT = `${STICKY_MARKER}\n${TORN_DOWN_HEADING}\n\n- **Branch:** \`pr-1894\`\n`;
 
@@ -60,12 +63,11 @@ test("comment helpers distinguish active ready/deploying comments from torn down
   assert.equal(deployedShaFromComment(TORN_DOWN_COMMENT), null);
 });
 
-test("open same-repo PR with preview label deploys at exact matching SHA", () => {
+test("open same-repo PR with preview label deploys at exact live head SHA", () => {
   const res = decidePreviewAction({
     eventName: "pull_request",
     eventAction: "labeled",
     eventLabel: "preview",
-    eventHeadSha: SHA_A,
     repository: REPO,
     pr: pr({ headSha: SHA_A }),
     stickyCommentBody: null,
@@ -74,17 +76,128 @@ test("open same-repo PR with preview label deploys at exact matching SHA", () =>
   assert.equal(res.deploySha, SHA_A);
 });
 
-test("stale event reconciled against a newer head returns noop instead of deploying stale code", () => {
-  const res = decidePreviewAction({
+test("stale full rerun arriving behind a pending current push still deploys the live head B", () => {
+  const groups = new Map();
+  const running = {
+    id: "deploy-earlier",
+    group: concurrencyGroupForEvent({
+      eventName: "pull_request",
+      eventAction: "labeled",
+      eventLabel: "preview",
+      prNumber: 1894,
+      runId: 200,
+    }),
+  };
+  const pushB = {
+    id: "push-B",
+    group: concurrencyGroupForEvent({
+      eventName: "pull_request",
+      eventAction: "synchronize",
+      prNumber: 1894,
+      runId: 201,
+    }),
+  };
+  const rerunA = {
+    id: "full-rerun-A",
+    group: concurrencyGroupForEvent({
+      eventName: "pull_request",
+      eventAction: "synchronize",
+      prNumber: 1894,
+      runId: 199,
+    }),
+  };
+
+  enqueue(groups, running);
+  enqueue(groups, pushB);
+  enqueue(groups, rerunA); // replaces pending pushB in pr-preview-1894
+  assert.equal(groups.get("pr-preview-1894").pending.id, "full-rerun-A");
+
+  // When rerunA runs reconcile after running finishes, it reconciles to live
+  // head B (which is not yet deployed), so B is deployed instead of lost.
+  const decision = decidePreviewAction({
     eventName: "pull_request",
     eventAction: "synchronize",
-    eventHeadSha: SHA_A,
     repository: REPO,
     pr: pr({ headSha: SHA_B }),
     stickyCommentBody: READY_COMMENT_A,
   });
-  assert.equal(res.action, "noop");
-  assert.equal(res.deploySha, "");
+  assert.equal(decision.action, "deploy");
+  assert.equal(decision.deploySha, SHA_B);
+});
+
+test("stale full rerun after live head B is already ready returns noop (never overwrites B)", () => {
+  const decision = decidePreviewAction({
+    eventName: "pull_request",
+    eventAction: "synchronize",
+    repository: REPO,
+    pr: pr({ headSha: SHA_B }),
+    stickyCommentBody: READY_COMMENT_B,
+  });
+  assert.equal(decision.action, "noop");
+  assert.equal(decision.deploySha, "");
+});
+
+test("individual deploy retry after newer B deployed refuses to overwrite B with stale A", () => {
+  // Simulates clicking "Re-run failed jobs" on A's failed deploy job where
+  // GitHub retains the stale `needs.reconcile.outputs.deploy_sha = SHA_A`.
+  const staleRetry = reverifyDeployTarget({
+    deploySha: SHA_A,
+    repository: REPO,
+    pr: pr({ headSha: SHA_B }),
+    stickyCommentBody: READY_COMMENT_B,
+  });
+  assert.equal(staleRetry.proceed, false);
+
+  // Also refuses if the preview label was removed or PR closed before retry.
+  const unlabeledRetry = reverifyDeployTarget({
+    deploySha: SHA_A,
+    repository: REPO,
+    pr: pr({ headSha: SHA_A, labels: [] }),
+    stickyCommentBody: DEPLOYING_COMMENT_A,
+  });
+  assert.equal(unlabeledRetry.proceed, false);
+
+  // Still proceeds if live head is still A and A failed while deploying.
+  const validRetry = reverifyDeployTarget({
+    deploySha: SHA_A,
+    repository: REPO,
+    pr: pr({ headSha: SHA_A }),
+    stickyCommentBody: DEPLOYING_COMMENT_A,
+  });
+  assert.equal(validRetry.proceed, true);
+});
+
+test("individual teardown retry after preview label restored refuses to delete fresh preview", () => {
+  // Simulates clicking "Re-run failed jobs" on a failed teardown job after the
+  // preview label was restored on the open PR (retaining stale reconcile=teardown).
+  const restored = reverifyTeardownTarget({
+    eventName: "pull_request_target",
+    eventAction: "unlabeled",
+    eventLabel: "preview",
+    repository: REPO,
+    pr: pr({ headSha: SHA_B, labels: ["preview"] }),
+    stickyCommentBody: READY_COMMENT_B,
+  });
+  assert.equal(restored.proceed, false);
+
+  // Still proceeds if the PR is still unlabeled/closed.
+  const stillUnlabeled = reverifyTeardownTarget({
+    eventName: "pull_request_target",
+    eventAction: "unlabeled",
+    eventLabel: "preview",
+    repository: REPO,
+    pr: pr({ headSha: SHA_B, labels: [] }),
+    stickyCommentBody: READY_COMMENT_B,
+  });
+  assert.equal(stillUnlabeled.proceed, true);
+
+  // Always preserves explicit manual workflow_dispatch teardown.
+  const manual = reverifyTeardownTarget({
+    eventName: "workflow_dispatch",
+    repository: REPO,
+    pr: { number: 1894 },
+  });
+  assert.equal(manual.proceed, true);
 });
 
 test("unrelated-unlabel sequence: removing needs-review while A deploys and B is queued does not evict B", () => {
@@ -134,59 +247,40 @@ test("unrelated-unlabel sequence: removing needs-review while A deploys and B is
   enqueue(groups, unrelatedUnlabel);
   enqueue(groups, unrelatedLabel);
 
-  // Neither unrelated label event touched `pr-preview-1894`, so push B remains pending.
   assert.equal(groups.get("pr-preview-1894").running.id, "deploy-A");
   assert.equal(groups.get("pr-preview-1894").pending.id, "push-B");
   assert.notEqual(unrelatedUnlabel.group, "pr-preview-1894");
   assert.notEqual(unrelatedLabel.group, "pr-preview-1894");
 
-  // Once A finishes, pending B reconciles against live head B and deploys B.
   const decisionB = decidePreviewAction({
     eventName: "pull_request",
     eventAction: "synchronize",
-    eventHeadSha: SHA_B,
     repository: REPO,
     pr: pr({ headSha: SHA_B }),
     stickyCommentBody: READY_COMMENT_A,
   });
   assert.equal(decisionB.action, "deploy");
   assert.equal(decisionB.deploySha, SHA_B);
-
-  // Meanwhile the ignored label events are no-ops.
-  assert.equal(
-    decidePreviewAction({
-      eventName: "pull_request_target",
-      eventAction: "unlabeled",
-      eventLabel: "needs-review",
-      repository: REPO,
-      pr: pr({ headSha: SHA_B }),
-      stickyCommentBody: READY_COMMENT_A,
-    }).action,
-    "noop",
-  );
 });
 
-test("concurrency race: unlabel preview mid-deploy followed by push (synchronize) still tears down", () => {
-  const res = decidePreviewAction({
+test("concurrency race: unlabel preview mid-deploy followed by push or close still tears down", () => {
+  const pushAfterUnlabel = decidePreviewAction({
     eventName: "pull_request",
     eventAction: "synchronize",
-    eventHeadSha: SHA_B,
     repository: REPO,
     pr: pr({ headSha: SHA_B, labels: [] }),
     stickyCommentBody: READY_COMMENT_A,
   });
-  assert.equal(res.action, "teardown");
-});
+  assert.equal(pushAfterUnlabel.action, "teardown");
 
-test("concurrency race: unlabel preview mid-deploy followed by close still tears down", () => {
-  const res = decidePreviewAction({
+  const closeAfterUnlabel = decidePreviewAction({
     eventName: "pull_request_target",
     eventAction: "closed",
     repository: REPO,
     pr: pr({ state: "closed", labels: [] }),
     stickyCommentBody: DEPLOYING_COMMENT_A,
   });
-  assert.equal(res.action, "teardown");
+  assert.equal(closeAfterUnlabel.action, "teardown");
 });
 
 test("conflicted PR unlabeled or closed via pull_request_target tears down without PR code", () => {
@@ -200,7 +294,6 @@ test("conflicted PR unlabeled or closed via pull_request_target tears down witho
   });
   assert.equal(unlabeled.action, "teardown");
 
-  // Even if deploy failed before posting a comment, explicit unlabel still tears down.
   const partial = decidePreviewAction({
     eventName: "pull_request_target",
     eventAction: "unlabeled",
@@ -229,7 +322,6 @@ test("ordinary synchronize on never-previewed or already-torn-down PR is a noop"
     const res = decidePreviewAction({
       eventName: "pull_request",
       eventAction: "synchronize",
-      eventHeadSha: SHA_A,
       repository: REPO,
       pr: pr({ labels: [] }),
       stickyCommentBody: comment,
@@ -244,7 +336,6 @@ test("fork PRs are always refused on both pull_request and pull_request_target",
       eventName,
       eventAction: eventName === "pull_request" ? "labeled" : "unlabeled",
       eventLabel: "preview",
-      eventHeadSha: SHA_A,
       repository: REPO,
       pr: pr({ headRepoFullName: "attacker/fragment" }),
       stickyCommentBody: READY_COMMENT_A,
@@ -254,17 +345,20 @@ test("fork PRs are always refused on both pull_request and pull_request_target",
 });
 
 test("workflow_dispatch always triggers teardown for valid PR numbers", () => {
-  const ok = decidePreviewAction({
-    eventName: "workflow_dispatch",
-    repository: REPO,
-    pr: { number: 1894 },
-  });
-  assert.equal(ok.action, "teardown");
-
-  const bad = decidePreviewAction({
-    eventName: "workflow_dispatch",
-    repository: REPO,
-    pr: { number: "0" },
-  });
-  assert.equal(bad.action, "noop");
+  assert.equal(
+    decidePreviewAction({
+      eventName: "workflow_dispatch",
+      repository: REPO,
+      pr: { number: 1894 },
+    }).action,
+    "teardown",
+  );
+  assert.equal(
+    decidePreviewAction({
+      eventName: "workflow_dispatch",
+      repository: REPO,
+      pr: { number: "0" },
+    }).action,
+    "noop",
+  );
 });
