@@ -50,6 +50,7 @@ import * as making from "./making.js";
 import { createAsks } from "./asks.js";
 import { screenActive } from "./screen-active.js";
 import { ApiError, UPDATING, servedFrom } from "./place.ts";
+import { createDirectory } from "./directory.ts";
 
 const $ = (id) => document.getElementById(id);
 const CURRENT = "shell.chat.v1";
@@ -88,9 +89,10 @@ if (APP_PROMPTS.length < 2 * PROMPT_HAND || APP_PROMPTS.length % PROMPT_HAND) th
 const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), deck: shuffled(APP_PROMPTS.map((_, i) => i).slice(PROMPT_HAND)) };
 
 // me: the signed-in person; guest: whether they are a guest (`GET /api/seat`), who
-// makes nothing (decision 49); fragments: their list (name, role, kind,
-// title, agents, preview, sharing, archived: a chat's agents the lead
-// first, and its newest message); computer: theirs, with its agents;
+// makes nothing (decision 49); their list (name, role, kind, title,
+// agents, preview, sharing, archived: a chat's agents the lead first, and
+// its newest message) is each place's, in the directory (`places`, below):
+// `fragments` reads them together, never a copy; computer: theirs, with its agents;
 // agents: by identity; computerFailed: whether the last read of their computer
 // failed (what an earlier one said stays: a failure is not "none");
 // notices: what they are told, in the server's words (`GET /api/notices`):
@@ -98,14 +100,15 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, get fragments() { return places.all(); }, limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
-// ---- the API, as this page calls it: the person's platform session, at
-// the place that served it (place.ts) ----
-const here = servedFrom({ heard: (r) => heard(r) });
-const api = here.api;
+// ---- where the person's things are (directory.ts): each call goes to
+// its place, today the one that served this page, called with the
+// person's platform session (place.ts) ----
+const places = createDirectory(servedFrom({ heard: (r) => heard(r) }));
+const api = places.api;
 
-const byName = (name) => state.fragments.find((f) => f.name === name);
+const byName = (name) => places.find(name);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
 const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
 const own = (f) => f.role === "owner";
@@ -156,7 +159,7 @@ const docked = () => shown(apps()).filter((f) => f.dock !== false);
 // A path segment: the API's ids keep their ":" (`computer:…`) as
 // sent, since the router matches segments as they are, not decoded.
 const seg = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
-const framed = (name, path = "/") => `/auth/frame?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`;
+const framed = (name, path = "/") => places.frame(name, path);
 // A fragment's origin, as the cell names it on this page (its
 // `fragment-origin` meta, `{name}` where the name goes: the origin its
 // status's canonical URL names), with no request; `originOf` as a
@@ -1212,10 +1215,7 @@ const cards = new Map();
 // "new", "same", or "none" (no card yet)
 async function loadCard(name) {
   const known = cards.get(name);
-  const headers = { "x-fragment-shell": "1" };
-  if (known) headers["if-none-match"] = known.etag;
-  const r = await fetch(`/api/f/${seg(name)}/card`, { headers, credentials: "same-origin" });
-  heard(r);
+  const r = await places.read(`/api/f/${seg(name)}/card`, known ? { "if-none-match": known.etag } : {});
   if (r.status === 304) return "same";
   if (r.status === 404 && !known) return "none";
   if (!r.ok) return "same";
@@ -2656,7 +2656,7 @@ $("private-link").onclick = () => openPrivateHome();
 // reached from Settings' Skills ----
 // a file's text, as `api` reads JSON: a SKILL.md
 async function fileText(name, path) {
-  const r = await fetch(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" });
+  const r = await places.read(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`);
   if (!r.ok) throw new ApiError(r.status, null, r.statusText);
   return r.text();
 }
@@ -2894,7 +2894,7 @@ async function load(changed = false) {
   }
   const list = listRead.value, computers = computerRead.value;
   const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
-  if (list) state.fragments = list.fragments ?? [];
+  if (list) places.listed(places.here, list.fragments ?? []);
   if (list) relend();
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
@@ -2970,7 +2970,7 @@ function watchList() {
   watching.on = true;
   clearTimeout(watching.timer);
   if (watching.socket) return;
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/fragments/watch`);
+  const ws = places.here.watch();
   watching.socket = ws;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
@@ -3001,7 +3001,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const refresh = createSessionRefresh({
-  held: () => !menu.hidden || here.writing() > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
+  held: () => !menu.hidden || places.writing() > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
   getFrames: () => state.frames.values(), personId: () => state.me?.id,
   viewerKeys: () => viewer.keys, validFragment: (name) => FRAGMENT_NAME.test(name), openApp, originOf,
   endAlerts: () => { alertsEnded = true; }, dropAlerts,

@@ -1,0 +1,81 @@
+// The directory: where each of the person's things is, and so which place
+// each call is for (place.ts). A call's route says: one about an item
+// (`/api/f/{name}…`, `/api/fragments/{name}…`, `/api/platform/agents/{name}`)
+// goes to the place that lists the item, and any other (who they are,
+// their seat, their computer, billing, search) to the place that served
+// this page, `here`. So the shell's modules call `api` as they always did,
+// and which place answers is decided here alone. Each place's list is its
+// own, as it last answered; the person's list (`all`) is theirs together,
+// worked out at each read, never a copy kept in step. Today the shell
+// knows one place, the one that served it; FIN-1266 adds the person's
+// others (finite.chat beside a private home), and names an item by its
+// place and its name there. Until then an item's name is its key.
+import type { ListedFragment } from "./wire.ts";
+import type { Body, Place } from "./place.ts";
+
+export interface Directory {
+  /** The place that served this page: the person's own calls go there. */
+  readonly here: Place;
+  /** Each of the person's places, `here` first. */
+  places(): Place[];
+  /** What `place` listed, as it answered last: it replaces what it listed before. */
+  listed(place: Place, rows: ListedFragment[]): void;
+  /** Every place's rows, `here`'s first: the person's list. */
+  all(): ListedFragment[];
+  /** An item by its name, at the place that lists it. */
+  find(name: string): ListedFragment | undefined;
+  /** The place an item is at: the one that lists it, else `here` (one made a moment ago, before a read lists it). */
+  of(name: string): Place;
+  /** The place a call is for, by its route (above). */
+  for(path: string): Place;
+  /** Calls the place `path` is for (Place's `api`). */
+  api<T = any>(method: string, path: string, body?: Body, type?: string, signal?: AbortSignal): Promise<T>;
+  /** Reads bytes from the place `path` is for (Place's `read`). */
+  read(path: string, headers?: Record<string, string>): Promise<Response>;
+  /** A frame's address: `name`'s page at `path`, signed in by its place. */
+  frame(name: string, path?: string): string;
+  /** How many writes are still going, at every place: a reload for a new release waits for them. */
+  writing(): number;
+}
+
+// The routes that name an item, its name the first segment after them (as
+// sent: a segment encoded as `seg` in shell.js encodes it).
+const ITEM = /^\/api\/(?:f|fragments|platform\/agents)\/([^/?#]+)/;
+
+export function createDirectory(here: Place): Directory {
+  const lists = new Map<Place, ListedFragment[]>([[here, []]]);
+  const find = (name: string) => {
+    for (const [place, rows] of lists) {
+      const f = rows.find((r) => r.name === name);
+      if (f) return { place, f };
+    }
+    return undefined;
+  };
+  const of = (name: string) => find(name)?.place ?? here;
+  const placeFor = (path: string) => {
+    const item = ITEM.exec(path)?.[1];
+    if (item === undefined) return here;
+    try {
+      return of(decodeURIComponent(item));
+    } catch {
+      // no name a list holds: sent where it always went
+      return here;
+    }
+  };
+  return {
+    here,
+    places: () => [...lists.keys()],
+    listed(place, rows) {
+      lists.set(place, rows);
+    },
+    // one place's rows are its list itself, as `listed` was given them
+    all: () => (lists.size === 1 ? (lists.get(here) ?? []) : [...lists.values()].flat()),
+    find: (name) => find(name)?.f,
+    of,
+    for: placeFor,
+    api: (method, path, body, type, signal) => placeFor(path).api(method, path, body, type, signal),
+    read: (path, headers) => placeFor(path).read(path, headers),
+    frame: (name, path) => of(name).frame(name, path),
+    writing: () => [...lists.keys()].reduce((n, p) => n + p.writing(), 0),
+  };
+}
