@@ -4,8 +4,9 @@
 // they run it (`GET /api/org`, which answers its admins alone). Both are
 // the shell's own reads of what this person sees already, so a suggestion
 // shows no one new. Read once, when the field is first used; those on
-// this sheet already (its `data-here`, as the sheet lists them: the access
-// view may hold only some of a fragment's), and the owner, are never offered.
+// this sheet already (its `data-here`, as the sheet lists them, since the
+// access view may hold only some of a fragment's; and its row there, read
+// later), and the owner, are never offered.
 const field = document.querySelector("main.share form.add input[type=email]");
 const MAX = 5;
 
@@ -32,6 +33,13 @@ if (field) {
       .catch(() => null);
   const gather = async () => {
     const [access, org] = await Promise.all([read("/api/access"), read("/api/org")]);
+    // this fragment's row, read now, is never a source: who it adds (an
+    // invite sent since the sheet was drawn, in another tab) is on it too
+    const name = decodeURIComponent(location.pathname.replace(/^\/share\//, ""));
+    const rows = access?.fragments ?? [];
+    for (const f of rows.filter((f) => f.name === name)) {
+      for (const p of [...(f.members ?? []), ...(f.invites ?? [])]) if (p.email) here.add(lower(p.email));
+    }
     const found = new Map();
     const add = (email, from) => {
       const key = lower(email);
@@ -40,7 +48,8 @@ if (field) {
     };
     // the list's order, newest first; a fragment's invites newest first,
     // then its people (an agent is its person's)
-    for (const f of access?.fragments ?? []) {
+    for (const f of rows) {
+      if (f.name === name) continue;
       const from = f.title || f.name.split("--")[0];
       for (const i of [...(f.invites ?? [])].sort((a, b) => b.expiresAt - a.expiresAt)) add(i.email, from);
       for (const m of f.members ?? []) if (m.kind !== "agent") add(m.email, from);
