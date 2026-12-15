@@ -808,6 +808,8 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // the people: the owner's invite form, then everyone in and invited
     out += "<section><h2>People with access</h2>";
     if sheet.owner() && !alone {
+        // who is on it already, by email, whom share-people.js never offers
+        let here: Vec<&str> = sheet.members.iter().filter_map(|m| sheet.profiles.get(&m.principal)?.email.as_deref()).chain(sheet.invites.iter().map(|i| i.email.as_str())).collect();
         let radio = |value: &str, name: &str, checked: bool| {
             format!(
                 "<label class=\"menu-radio\"><input type=\"radio\" name=\"role\" value=\"{value}\"{}><span>{name}</span>{}</label>",
@@ -819,10 +821,11 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             sheet,
             "invite",
             &format!(
-                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\" data-me=\"{}\">\
+                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\" data-me=\"{}\" data-here=\"{}\">\
                  <details class=\"menu\" data-invite-role><summary><span data-label>Viewer</span>{}</summary><div class=\"menu-panel\" role=\"group\" aria-label=\"their role\">{}{}</div></details></div>\
                  <button data-arm disabled>Invite</button>",
                 esc(&sheet.me),
+                esc(&here.join(" ")),
                 svg("i", CHEVRON),
                 radio("viewer", "Viewer", true),
                 radio("editor", "Editor", false)

@@ -4,13 +4,15 @@
 // they run it (`GET /api/org`, which answers its admins alone). Both are
 // the shell's own reads of what this person sees already, so a suggestion
 // shows no one new. Read once, when the field is first used; those on
-// this sheet already, and the owner, are never offered.
+// this sheet already (its `data-here`, as the sheet lists them: the access
+// view may hold only some of a fragment's), and the owner, are never offered.
 const field = document.querySelector("main.share form.add input[type=email]");
 const MAX = 5;
 
 if (field) {
   const me = field.dataset.me;
-  const here = decodeURIComponent(location.pathname.replace(/^\/share\//, ""));
+  const lower = (email) => (email ?? "").toLowerCase();
+  const here = new Set((field.dataset.here ?? "").split(" ").filter(Boolean).map(lower));
   const list = document.createElement("ul");
   list.id = "people-suggest";
   list.className = "suggest";
@@ -30,20 +32,15 @@ if (field) {
       .catch(() => null);
   const gather = async () => {
     const [access, org] = await Promise.all([read("/api/access"), read("/api/org")]);
-    const rows = access?.fragments ?? [];
-    const on = rows.find((f) => f.name === here);
-    const lower = (email) => (email ?? "").toLowerCase();
-    const skip = new Set([...(on?.members ?? []).map((m) => lower(m.email)), ...(on?.invites ?? []).map((i) => lower(i.email))]);
     const found = new Map();
     const add = (email, from) => {
       const key = lower(email);
-      if (!key || skip.has(key) || found.has(key)) return;
+      if (!key || here.has(key) || found.has(key)) return;
       found.set(key, { email: key, from });
     };
     // the list's order, newest first; a fragment's invites newest first,
     // then its people (an agent is its person's)
-    for (const f of rows) {
-      if (f.name === here) continue;
+    for (const f of access?.fragments ?? []) {
       const from = f.title || f.name.split("--")[0];
       for (const i of [...(f.invites ?? [])].sort((a, b) => b.expiresAt - a.expiresAt)) add(i.email, from);
       for (const m of f.members ?? []) if (m.kind !== "agent") add(m.email, from);
