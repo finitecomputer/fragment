@@ -1881,8 +1881,9 @@ we have not scheduled, and a move still under way carry no date.
 
 - **Shortcut:** cell/shell's modules are JavaScript, unchecked, beside
   the TypeScript that `cargo xtask check` type-checks (place.ts, and the
-  wire's types, wire.ts). A module becomes TypeScript as it moves onto
-  places (FIN-1268), not in one rewrite.
+  wire's types, wire.ts). A new module is TypeScript; an old one
+  becomes TypeScript on its own, with a change to it big enough to
+  carry it (FIN-1266), not in one rewrite.
 - **Why:** the shell is about 50 modules and 880 KB written over a year;
   a rewrite at once would hold every other shell change for weeks, and
   leave finite.chat frozen while it lands. esbuild bundles both alike, so
