@@ -806,9 +806,23 @@ pub(super) fn working_card(s: &mut Suite, api: &Api, owner: &Keys, chrome: &mut 
     chrome.eval(&page, "(() => { document.querySelector('.msg.agent[data-step]').scrollIntoView({block:'start'}); return true; })()")?;
     let shots = s.dir("working-card");
     chrome.screenshot(&page, &shots.join("desktop.png"))?;
-    // the folded cards opened, as a person opens one: their steps are measured once shown
-    chrome.eval(&page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); a.querySelector('summary').click(); b.querySelector('summary').click(); return true; })()")?;
+    // A width read can force layout even inside closed details. Narrow the
+    // column while the cards are folded, then open them at the new width.
+    chrome.eval(&page, r#"(() => {
+        window.foldedReads = 0;
+        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth').get;
+        for (const line of document.querySelectorAll('details.tools:not([open]) .step-args')) {
+            Object.defineProperty(line, 'clientWidth', { get() {
+                if (!this.closest('details').open) window.foldedReads++;
+                return width.call(this);
+            } });
+        }
+        return true;
+    })()"#)?;
     super::fit(chrome, &page, 375, 1000, true)?;
+    let reads = chrome.eval(&page, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.foldedReads))))")?;
+    s.ok("resizing the chat measures no folded tool arguments", reads == 0, reads);
+    chrome.eval(&page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); a.querySelector('summary').click(); b.querySelector('summary').click(); return true; })()")?;
     s.ok("a narrow step stays one line, shortening directories in the middle while keeping the filename", super::shows(chrome, &page, "(() => { const a = document.querySelectorAll('.step-args')[1]; const h = Number.parseFloat(getComputedStyle(a).lineHeight); return a.textContent.startsWith('~/') && a.textContent.includes('…/') && a.textContent.endsWith('/WorkingCard.tsx') && a.scrollWidth <= a.clientWidth && a.clientHeight <= h + 1 && a.title.endsWith('/layout/WorkingCard.tsx'); })()"), chrome.eval(&page, "document.querySelectorAll('.step-args')[1].textContent")?);
     s.ok("the older bridge's path also keeps its filename visible when shortened on a phone", super::shows(chrome, &page, "(() => { const a = document.querySelectorAll('.step-args')[2]; return a.textContent.startsWith('ls -R skills/') && a.textContent.includes('…/') && a.textContent.endsWith('/engineering-style.md') && a.title.startsWith('ls -R /data/hermes/managed-skills/') && a.scrollWidth <= a.clientWidth; })()"), chrome.eval(&page, "document.querySelectorAll('.step-args')[2].textContent")?);
     s.ok("the working turn fits the phone without horizontal page scrolling", chrome.eval(&page, "document.documentElement.scrollWidth <= innerWidth && document.getElementById('scroll').scrollWidth === document.getElementById('scroll').clientWidth")? == true, "");
