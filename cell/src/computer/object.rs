@@ -4277,7 +4277,8 @@ impl ComputerCell {
     /// taken, sent now. An agent's delete leaves its person's ledger, which
     /// would never be told otherwise; a person's wipe empties theirs after
     /// its computers (`fragment_core::wipe::STEPS`) (Codex, FIN-1223). A
-    /// failed send fails the call, which its wipe asks again.
+    /// failed send fails the call, which its wipe asks again; a ledger
+    /// wiped already (404: cell/src/ledger.rs, "Wiped") is owed nothing.
     async fn settle_awake(&self) -> CellResult<()> {
         if self.meta(MetaKey::Id)?.is_none() || self.meta(MetaKey::Owner)?.is_none() {
             return Ok(());
@@ -4290,7 +4291,10 @@ impl ComputerCell {
             }
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
         }
-        self.try_flush_awake().await
+        match self.try_flush_awake().await {
+            Err(e) if e.code == ErrorCode::NotFound => Ok(()),
+            done => done,
+        }
     }
 
     /// That `owner` owns it (an export's reads: anyone else finds none).
