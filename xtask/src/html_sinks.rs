@@ -89,7 +89,11 @@ fn quoted_word(after: &str, word: &str) -> bool {
 }
 
 /// The places that must, each `(path, name, why)`.
-pub const ALLOWED: [(&str, &str, &str); 1] = [(
+pub const ALLOWED: [(&str, &str, &str); 2] = [(
+    "templates/chat/site/visuals.js",
+    "srcdoc",
+    "the chat's opaque sandbox runs only its own nonce-bound renderer under a deny-all CSP. Validated JSON arrives over a private port, never in the document",
+), (
     "templates/board/site/board.js",
     "srcdoc",
     "a board's frame: the agent's own page, shown in an iframe sandboxed without allow-same-origin, so an opaque origin and never this fragment's; how the board shows a page of any size with its scripts while the platform serves the file itself inert (FIN-428)",
@@ -120,9 +124,18 @@ pub struct Source {
 /// each inline script of its pages.
 pub fn sources(root: &Path) -> Result<Vec<Source>> {
     let listed = crate::js_syntax::listed(root)?;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out = vec![];
     for (path, _) in crate::js_syntax::select(listed.iter().cloned())? {
         let text = std::fs::read_to_string(root.join(&path)).with_context(|| format!("read {path}"))?;
+        // A connector serves the chat's very same module through a symlink.
+        // Scan every file, attributing a link only to its listed source.
+        let path = if root.join(&path).is_symlink() {
+            let target = root.join(&path).canonicalize()?;
+            target.strip_prefix(&canonical_root).ok().and_then(Path::to_str).and_then(|p| listed.get(p)).cloned().unwrap_or(path)
+        } else {
+            path
+        };
         out.push(Source { path, text, first_line: 1 });
     }
     for path in listed.iter().filter(|p| p.ends_with(".html") && !crate::js_syntax::vendored(p)) {

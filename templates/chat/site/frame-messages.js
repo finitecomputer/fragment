@@ -51,6 +51,12 @@ export const MESSAGES = Object.freeze({
     says: "Tries a failed setup step again.",
   },
   // ---- a chat's page and the shell ----
+  visuals: {
+    kind: "visuals",
+    from: "the shell → a chat",
+    fields: "{enabled: boolean}",
+    says: "Show inline visuals and advertise version 1 on this device, only while enabled by the platform parent.",
+  },
   compose: {
     kind: "compose",
     from: "the shell → a chat it framed, once the chat asked `agents?`",

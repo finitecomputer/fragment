@@ -1727,6 +1727,13 @@ impl FragmentCell {
                 seed::Effect::FlushIndex => {
                     self.flush_index().await;
                     laps.lap("list");
+                    // A platform agent subscribes on join. The launcher can
+                    // post as soon as create answers, before the join alarm,
+                    // and no computer polls for a missed first message.
+                    if self.cfg.platform_agents && agent.is_some() && making == seed::Making::SeedsLater {
+                        self.flush_joined().await;
+                        laps.lap("joined");
+                    }
                 }
                 // its seed, from its commit on (publish.rs `seed`): one that
                 // did not land is retried by the alarm, and whichever seed

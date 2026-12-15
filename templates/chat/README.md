@@ -26,7 +26,9 @@ which the shell's launcher links to), `speakers.js` (whose words a
 message is, a relay's as its members say),
 `markdown.js`
 (agents' text as DOM, never as markup: the platform's renderer,
-`./__markdown.js`, with the chat's choices), `media.js` (a message's
+`./__markdown.js`, with the chat's choices), `visuals.js` (opt-in charts,
+mixers and drawings from JSON, in a sandbox with no network access),
+`media.js` (a message's
 attachments: images, audio and video shown inline, every one saved
 under its own name by the page itself), `response-actions.js` (copy, share and their feedback),
 `icons.js` (Lucide's shapes, each icon built through the DOM;

@@ -57,6 +57,7 @@ import * as fragment from "./__fragment.js";
 import { colorOf } from "./agent-color.js";
 import { controlledBy, controllerOf, running as ran } from "./control.js";
 import { icon } from "./icons.js";
+import { createVisual, visualBlock, visualReply } from "./visuals.js";
 import { inline, renderMarkdown } from "./markdown.js";
 import { renderAttachments as renderMessageAttachments } from "./media.js";
 import { share, feedback } from "./response-actions.js";
@@ -1038,7 +1039,7 @@ export function mount(root) {
     const replyTo = Number.isInteger(body.reply_to) && body.reply_to > 0 ? body.reply_to : null;
     // a message relayed from its owner or heard from an outside speaker in a room
     const { relayed, heard, room, context } = parseDoorFields(body, record.principal, turn, code);
-    keep(record, historical, { seq: record.seq, at: record.at, n, principal: record.principal, text: typeof body.text === "string" ? body.text : "", command: null, turn, to, attachments: attachmentsOf(body), replyTo, post: sentIds.get(record.seq) ?? null, relayed, heard, room, context, author, code });
+    keep(record, historical, { seq: record.seq, at: record.at, n, principal: record.principal, text: typeof body.text === "string" ? body.text : "", command: null, turn, interim: body.interim === true, to, attachments: attachmentsOf(body), replyTo, post: sentIds.get(record.seq) ?? null, relayed, heard, room, context, author, code });
     if (caughtUp && !stuck && !historical && record.seq > latestSeq) newMessages++;
     latestSeq = Math.max(latestSeq, record.seq);
     if (turn) {
@@ -1300,6 +1301,8 @@ export function mount(root) {
 
   // ---- rendering: one node per item, made again only when what it shows
   // changed, so a card being clicked is never swapped out under the hand ----
+  let visualsEnabled = false;
+  const visuals = new Map(); // message node -> its live frame
   const nodes = new Map(); // key -> { sig, node }
   const keyOf = new WeakMap(); // node -> its item's key, so a place survives its node made again
   const fresh = new Set(); // bubbles made since the last fit
@@ -1406,6 +1409,11 @@ export function mount(root) {
       if (col.children[i] !== node) col.insertBefore(node, col.children[i] ?? null);
     });
     while (col.children.length > shown.length) col.lastElementChild.remove();
+    for (const [node, visual] of visuals) {
+      if (col.contains(node)) continue;
+      visual.dispose();
+      visuals.delete(node);
+    }
     fitUserBubbles([...fresh]);
     fresh.clear();
     renderChrome();
@@ -1650,10 +1658,12 @@ export function mount(root) {
     const key = `m:${m.seq}`;
     const quoted = m.replyTo ? (state.chat.find((x) => x.seq === m.replyTo) ?? null) : null;
     const waits = !w.agent && queued(m);
-    const turnRoom = w.agent && m.turn ? roomLabel(state.turns.get(turnKey(m.principal, m.turn))?.room) : "";
+    const turn = w.agent && m.turn ? state.turns.get(turnKey(m.principal, m.turn)) : null;
+    const turnRoom = roomLabel(turn?.room);
+    const visual = visualsEnabled && visualReply(m, turn);
     const ctxSig = context.length ? `${context.length}:${context[0].name}:${context[context.length - 1].text.length}` : "";
-    const sig = [w.name, w.agent, mine, w.picture ?? "", w.color ?? "", canPost(), waits, quoted ? `${quoted.seq}:${whoMessage(quoted).name}` : m.replyTo ?? "", m.error ?? "", m.retrying ?? false, m.sending ?? false, m.post ?? "", m.via ?? "", heard?.from ?? "", room?.id ?? "", room?.name ?? "", ctxSig, turnRoom].join("|");
-    return [key, cached(key, sig, () => (w.agent ? agentMessage(m, w, true, turnRoom || null) : userMessage(m, w, mine, quoted, waits)))];
+    const sig = [w.name, w.agent, mine, w.picture ?? "", w.color ?? "", canPost(), waits, quoted ? `${quoted.seq}:${whoMessage(quoted).name}` : m.replyTo ?? "", m.error ?? "", m.retrying ?? false, m.sending ?? false, m.post ?? "", m.via ?? "", heard?.from ?? "", room?.id ?? "", room?.name ?? "", ctxSig, turnRoom, visual].join("|");
+    return [key, cached(key, sig, () => (w.agent ? agentMessage(m, w, true, turnRoom || null, visual) : userMessage(m, w, mine, quoted, waits)))];
   }
 
   /// Whether a person's message waits for its agent: no turn started on it
@@ -1796,12 +1806,29 @@ export function mount(root) {
     return wrap;
   }
 
-  function agentMessage(m, w, quotable = true, roomTag = null) {
+  function agentMessage(m, w, quotable = true, roomTag = null, visual = false) {
     const wrap = el("div", "msg agent");
     if (m.seq !== null) wrap.dataset.seq = m.seq;
     if (m.turn) wrap.dataset.turn = m.turn;
     const body = el("div", "md");
     body.append(renderMarkdown(m.text));
+    const block = visual && visualBlock(m.text);
+    const fallback = block && [...body.querySelectorAll(".md-code")].find((node) => {
+      const code = node.querySelector("code");
+      return code?.dataset.language === block.kind && code.textContent.trim() === block.source;
+    });
+    if (fallback) {
+      const refine = canPost() ? (prompt) => {
+        if (!canPost() || input.disabled) return;
+        quote(m);
+        const handle = m.principal !== lead() && handleOf(m.principal);
+        input.value += (input.value ? "\n" : "") + (handle ? `@${handle} ` : "") + prompt;
+        grow();
+      } : null;
+      const view = createVisual(block, fallback, refine);
+      visuals.set(wrap, view);
+      fallback.after(view.panel);
+    }
     openBeside(body);
     wrap.append(byline(m.principal, w, roomTag), body);
     if (m.attachments.length) wrap.append(attachmentsNode(m.attachments));
@@ -2342,7 +2369,7 @@ export function mount(root) {
     const key = `d:${turnKey}`;
     const w = who(d.principal);
     const roomTag = roomLabel(state.turns.get(turnKey)?.room);
-    const sig = `${w.name}|${roomTag}`;
+    const sig = `${w.name}|${roomTag}|${visualsEnabled}`;
     let c = nodes.get(key);
     if (!c || c.sig !== sig) {
       const node = el("div", "msg agent streaming");
@@ -2353,7 +2380,9 @@ export function mount(root) {
     }
     if (c.text !== d.text) {
       const md = c.node.querySelector(".md");
-      md.replaceChildren(renderMarkdown(d.text));
+      const block = visualsEnabled && w.agent && visualBlock(d.text, true);
+      md.replaceChildren(renderMarkdown(block ? block.before : d.text));
+      if (block) md.append(el("p", "hint", block.spec ? "Finishing visual…" : "Drawing visual…"));
       const last = md.lastElementChild;
       (last && last.tagName === "P" ? last : md).append(el("span", "cursor"));
       c.text = d.text;
@@ -3416,7 +3445,7 @@ export function mount(root) {
       // bounded: at most the platform's filesPerMessage (just checked)
       for (const f of files) named.push(await fragment.blob(f.file, { name: f.name }));
       const replyTo = state.replyTo?.seq ?? null;
-      const body = { text, ...(to.length ? { to } : {}), ...(named.length ? { attachments: named } : {}), ...(replyTo ? { reply_to: replyTo } : {}) };
+      const body = { text, ...(to.length ? { to } : {}), ...(named.length ? { attachments: named } : {}), ...(replyTo ? { reply_to: replyTo } : {}), ...(visualsEnabled ? { visuals: 1 } : {}) };
       const id = unsent && JSON.stringify(unsent.body) === JSON.stringify(body) ? unsent.id : crypto.randomUUID();
       unsent = { id, body };
       if (!sendReducedMotion.matches) outgoingOrigins.set(id, sendOrigin);
@@ -3643,7 +3672,19 @@ export function mount(root) {
     const d = event.data;
     if (d && d.fragment === KIND.theme && (d.mode === "light" || d.mode === "dark")) {
       document.documentElement.dataset.theme = d.mode;
+      for (const view of visuals.values()) view.theme(d.mode);
       if (typeof d.mobile === "boolean") document.documentElement.dataset.mobile = String(d.mobile);
+    }
+    else if (d?.fragment === KIND.visuals && typeof d.enabled === "boolean") {
+      fragment.me().then((hello) => {
+        if (event.origin !== hello.platform || visualsEnabled === d.enabled) return;
+        visualsEnabled = d.enabled;
+        if (!visualsEnabled) {
+          for (const view of visuals.values()) view.dispose();
+          visuals.clear();
+        }
+        schedule();
+      });
     }
     else if (d && d.fragment === KIND.compose && typeof d.text === "string") compose(event, d.text);
     else if (d && d.fragment === KIND.forgetDraft) forgetDraft(event);

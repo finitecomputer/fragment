@@ -45,7 +45,7 @@ function say(text) {
   return p;
 }
 
-export function createSettings({ api, $, asks, account, navigation, notices, sections, agents, releaseInfo, allFragments, own, freeLabel, load, named, openApp, openFiles, openSkills, markOffer, theme }) {
+export function createSettings({ api, $, asks, account, navigation, notices, sections, agents, releaseInfo, allFragments, own, freeLabel, load, named, openApp, openFiles, openSkills, markOffer, theme, visuals }) {
   const { person, setPerson, isGuest, setGuest, setSeat, support, seatIs, switchForm, noSeatSaid } = account;
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
@@ -76,6 +76,15 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     });
     return p;
   }
+  const visualSwitch = visuals && el("input", "settings-switch");
+  if (visualSwitch) {
+    visualSwitch.type = "checkbox";
+    visualSwitch.setAttribute("aria-label", "Inline visuals");
+    visualSwitch.checked = visuals.enabled();
+    visualSwitch.onchange = () => visuals.choose(visualSwitch.checked);
+    visuals.listen((enabled) => { visualSwitch.checked = enabled; });
+  }
+
   // Light or dark on this device (`theme`: shell.js hands theme.js's
   // `themes`, `choice` and `choose`; FIN-652): the system's by default, or
   // the one the person picks, which the shell, its pages and each app's
@@ -340,7 +349,9 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       open.onclick = () => location.assign("/move");
       account.append(actionLine("Agent upgrades", open));
     }
-    account.append(...themeLine(), ...finiteRow(actionLine), legalLinks());
+    account.append(...themeLine());
+    if (visuals) account.append(line("Inline visuals", "Experimental · Show charts, drawings and color mixers on this device. Currently available only in FiniteAgent chats.", visualSwitch));
+    account.append(...finiteRow(actionLine), legalLinks());
     if (lost()) return;
     // a guest has no agents to stop, nor a computer, skills or connections
     // for them, nor apps to publish: a seat to get comes first, then who they

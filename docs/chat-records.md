@@ -100,6 +100,10 @@ until a reply of that turn replaces it.
 
 - `text`: at most 32 KiB (more is cut). `kind` is absent or `"message"`.
   A body that is a bare string is a message with that text.
+- `visuals: 1`, optional, says this page can show an inline visual. The
+  platform's agent may answer with a complete JSON object in a `compose`
+  or `draw` Markdown fence. Absent or unknown, it answers in words.
+  The reply is still ordinary text. Only an opted-in chat page renders it.
 - `reply_to`, optional: the `chat` seq of the message it quotes, a
   positive integer (anything else makes the body no message). The
   runtime is handed the quoted text, and whether it is the agent's own.

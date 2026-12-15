@@ -325,6 +325,110 @@ fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -
             && drawn,
         json!({ "agent": agent, "chat": chat, "hosted": hosted, "joined": joined, "runtime": runtime, "computers": computers.body, "shown": shown, "work": work, "drawn": drawn }),
     );
+    // The actual Settings switch in a second tab changes a live chat. Only
+    // the model's answer is scripted, through the normal FiniteAgent turn.
+    let settings = b.open(&format!("{}/settings", api.base))?;
+    let switch = "document.querySelector('input[aria-label=\"Inline visuals\"]')";
+    let off = b.until(&settings, &format!("{switch}?.checked === false"), wait);
+    let frame = b.frame(&chat)?;
+    let say = |b: &mut crate::browser::Browser, text: &str| -> Result<()> {
+        b.eval(&frame, &fill("#text", text))?;
+        b.eval(&frame, "(document.getElementById('say').requestSubmit(), true)")?;
+        Ok(())
+    };
+    let mixer = "Try a blend.\n```compose\n{\"type\":\"blend\",\"title\":\"Sunset\",\"colors\":[\"#ff0000\",\"#0000ff\"],\"mix\":50}\n```";
+    s.ai.say_next(&[mixer]);
+    say(&mut b, "Mix red and blue")?;
+    let plain = "!!document.querySelector('.md-code:not([hidden]) code[data-language=compose]') && !document.querySelector('.visual')";
+    let ordinary = b.until(&frame, plain, wait);
+    let first = records(api, op, &chat, "chat");
+    let original = first.iter().find(|r| r["body"]["text"] == mixer).context("the scripted mixer")?;
+    let absent = first.iter().any(|r| r["body"]["text"] == "Mix red and blue" && r["body"].get("visuals").is_none());
+    s.ok("inline visuals default off: an ordinary message and Markdown reply", off && ordinary && absent, json!([off, ordinary, absent]));
+    b.eval(&settings, &format!("({switch}.click(), true)"))?;
+    b.front(&page)?;
+    let ready = b.until(&frame, "!!document.querySelector('.visual.ready iframe')", wait);
+    let sandbox = b.eval(&frame, "(() => { const f = document.querySelector('.visual iframe'); return f && [f.sandbox.value, f.referrerPolicy, f.contentDocument === null]; })()")?;
+    s.ok("opt-in renders a persisted reply in an opaque sandbox", ready && sandbox == json!(["allow-scripts", "no-referrer", true]), &sandbox);
+    let greeted = b.eval(&frame, "new Promise(resolve => {
+        function receive(e) {
+            if (e.source === parent && e.data?.fragment === 'visuals') {
+                removeEventListener('message', receive);
+                resolve([e.origin, e.data.enabled]);
+            }
+        }
+        addEventListener('message', receive);
+        parent.postMessage({fragment:'agents?'}, '*');
+        setTimeout(() => resolve(null), 5000);
+    })")?;
+    s.ok("a chat asking again receives the current visuals choice from its shell", greeted == json!([api.base, true]), &greeted);
+    if ready {
+        let mut heights = Vec::new();
+        for (width, height) in [(1280, 900), (390, 844)] {
+            b.viewport(&page, width, height, width == 390)?;
+            for scheme in ["light", "dark"] {
+                b.color_scheme(&page, scheme)?;
+                let fits = s.eventually(wait, || {
+                    let expr = format!("document.documentElement.dataset.theme === '{scheme}' && document.body.scrollWidth <= innerWidth && document.querySelector('output')?.textContent === '#800080 · 50%'");
+                    b.eval_in_frame(&frame, "about:srcdoc", &expr).ok() == Some(json!(true))
+                });
+                s.ok(&format!("the live mixer fits at {width}, {scheme}"), fits, &sandbox);
+                b.screenshot(&page, &shots.join(format!("visual-{width}-{scheme}.png")))?;
+            }
+            heights.push(b.eval(&frame, "document.querySelector('.visual iframe').height")?);
+        }
+        let click = |name: &str| format!("([...document.querySelectorAll('.visual button')].find(b => b.textContent === '{name}').click(), true)");
+        b.eval(&frame, &click("Expand"))?;
+        let mixed = b.eval_in_frame(&frame, "about:srcdoc", "(() => { const slider = document.querySelector('input[type=range]'); slider.value = 75; slider.dispatchEvent(new Event('input')); window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'})); return document.querySelector('output').textContent; })()")?;
+        let closed = b.until(&frame, "!document.querySelector('.visual').open", wait);
+        s.ok("mixer resizes, updates its output and collapses on Escape", heights[0] != heights[1] && mixed == "#4000BF · 75%" && closed, json!([heights, mixed, closed]));
+        b.eval(&frame, &click("Source"))?;
+        let source = b.eval(&frame, "document.querySelector('.visual pre:not([hidden])')?.textContent.includes('Sunset')")?;
+        b.eval(&frame, &click("Preview"))?;
+        // Neither a script nor paint with a network destination is a shape.
+        b.hold(&frame, &["*visual-probe.invalid*"])?;
+        s.ai.say_next(&["```draw\n{\"title\":\"Rejected\",\"width\":100,\"height\":50,\"shapes\":[{\"tag\":\"script\",\"text\":\"parent.postMessage('visual-probe','*')\"},{\"tag\":\"rect\",\"x\":0,\"y\":0,\"width\":50,\"height\":30,\"fill\":\"url(https://visual-probe.invalid/)\"}]}\n```"]);
+        b.eval(&frame, "(window.addEventListener('message', e => { if (e.data === 'visual-probe') window.probe = true; }), true)")?;
+        say(&mut b, "Draw it")?;
+        let rejected = b.until(&frame, "!!document.querySelector('.md-code:not([hidden]) code[data-language=draw]') && document.querySelectorAll('.visual iframe').length === 1 && !window.probe", wait);
+        let requests = b.held(&frame)?;
+        b.release(&frame, true)?;
+        s.ok("hostile drawing stays code without script execution or an outgoing request", rejected && requests.is_empty(), json!([rejected, requests]));
+        b.eval(&frame, &click("Refine"))?;
+        let typed = b.eval(&frame, "[document.querySelector('#text').value, !document.querySelector('#quoting').hidden]")?;
+        let before = records(api, op, &chat, "chat");
+        s.ok("Source and Preview keep the mix, Refine only fills the composer and quotes the older reply", source == true && typed == json!(["Using mix = 75%, update this visual to ", true]) && before.last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|v| v.contains("Rejected"))), &typed);
+        s.ai.say_next(&["Done."]);
+        b.eval(&frame, "(document.getElementById('say').requestSubmit(), true)")?;
+        let replied = b.until(&frame, "[...document.querySelectorAll('.msg.agent .md')].some(m => m.innerText.trim() === 'Done.')", wait);
+        let quoted = records(api, op, &chat, "chat").iter().any(|r| r["body"]["visuals"] == 1 && r["body"]["reply_to"] == original["seq"]);
+        let seen = s.ai.chats().iter().any(|call| {
+            let input = call["messages"].to_string();
+            input.contains("Quoted from your earlier reply") && input.contains("> ```compose") && input.contains("Sunset") && input.contains("Using mix = 75%") && input.contains("never a patch")
+        });
+        s.ok("FiniteAgent receives the versioned request and the exact quoted reply", replied && quoted && seen, json!([replied, quoted, seen]));
+        b.eval(&frame, &click("Reset"))?;
+        let reset = s.eventually(wait, || b.eval_in_frame(&frame, "about:srcdoc", "document.querySelector('output')?.textContent").ok() == Some(json!("#800080 · 50%")));
+        // The launcher posts directly, before the new frame can speak. The
+        // diagram follows unrelated code, with the model's tabs and CRLF.
+        s.ai.say_next(&["```text\nOrbit\n```\n\n  ```draw\r\n{\r\n\t\"width\":200,\"height\":100,\"shapes\":[{\"tag\":\"circle\",\"cx\":100,\"cy\":50,\"r\":40,\"fill\":\"none\",\"stroke\":\"#fff\",\"stroke-dasharray\":\"4 2\"}]}\r\n  ```"]);
+        b.eval(&page, "(document.getElementById('new-chat').click(), true)")?;
+        b.eval(&page, &fill("#workspace-search", "Draw an orbit"))?;
+        b.eval(&page, "(document.getElementById('search-form').requestSubmit(), true)")?;
+        let mut fresh = String::new();
+        let opened = s.eventually(wait, || own_labelled(api, op, "rowan-chat-2").map(|c| fresh = c).is_ok());
+        let rendered = opened && s.eventually(wait, || b.eval_in_frame(&page, &fresh, "!!document.querySelector('.visual.ready iframe') && !!document.querySelector('.md-code:not([hidden]) code[data-language=text]')").ok() == Some(json!(true)));
+        let posts = if opened { records(api, op, &fresh, "chat") } else { Vec::new() };
+        let advertised = posts.iter().any(|r| r["body"]["text"] == "Draw an orbit" && r["body"]["visuals"] == 1);
+        let replies = posts.iter().filter(|r| r["body"]["turn"].is_string()).count();
+        s.ok("a launcher's first message opts in and its new chat renders just the drawing", advertised && replies == 1 && rendered, json!({ "opened": opened, "advertised": advertised, "replies": replies, "rendered": rendered }));
+        b.eval(&settings, &format!("({switch}.click(), true)"))?;
+        let disposed = b.until(&frame, plain, wait);
+        s.ok("Reset restores original controls and disabling removes the frame and restores Markdown", reset && disposed, json!([reset, disposed]));
+    }
+    b.detach(frame)?;
+    b.close(settings)?;
+
     // removed (Settings' Remove deletes its fragment): it leaves the
     // roster with no reload, and their other agent on the platform stays
     let removed = api.signed(op, "DELETE", &format!("/api/f/{agent}"), None)?;

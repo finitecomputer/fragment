@@ -641,7 +641,7 @@ export function createLauncher(shell) {
     let name = null;
     try {
       const same = pendingLaunch && pendingLaunch.text === text && pendingLaunch.identity === searchIdentity && pendingLaunch.files.length === files.length && pendingLaunch.files.every((f, i) => f === files[i]);
-      if (!same) pendingLaunch = { text, files, identity: searchIdentity, id: crypto.randomUUID(), chat: null };
+      if (!same) pendingLaunch = { text, files, identity: searchIdentity, id: crypto.randomUUID(), chat: null, visuals: shell.inlineVisuals() };
       pendingLaunch.chat ||= await newChat(searchIdentity, { quiet: true, open: false });
       if (!pendingLaunch.chat) throw new Error("Another new chat is being made; try again in a moment.");
       name = pendingLaunch.chat;
@@ -656,7 +656,8 @@ export function createLauncher(shell) {
       }
       // bounded: at most the platform's filesPerMessage (checked above), uploaded together
       const attachments = await Promise.all(files.map((f) => upload(name, f)));
-      await api("POST", `/api/f/${seg(name)}/channels/chat`, { id: pendingLaunch.id, body: { text, ...(attachments.length ? { attachments } : {}) } });
+      const body = { text, ...(attachments.length ? { attachments } : {}), ...(pendingLaunch.visuals ? { visuals: 1 } : {}) };
+      await api("POST", `/api/f/${seg(name)}/channels/chat`, { id: pendingLaunch.id, body });
       pendingLaunch = null;
       clearFiles();
     } catch (e) {

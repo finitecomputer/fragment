@@ -40,6 +40,8 @@ pub struct Message {
     pub text: String,
     pub asker: String,
     pub code: bool,
+    pub visuals: bool,
+    pub reply_to: Option<i64>,
 }
 
 /// The message `said` is for `me`, among `members`, or none. A person's
@@ -74,7 +76,13 @@ pub fn heard(me: &Me<'_>, members: &[Member<'_>], said: &Said<'_>) -> Option<Mes
             mentions(text).iter().any(named) || lead(members) == Some(me.identity)
         }
     };
-    answers.then(|| Message { text: text.to_string(), asker: said.principal.to_string(), code: said.author == Some("code") })
+    answers.then(|| Message {
+        text: text.to_string(),
+        asker: said.principal.to_string(),
+        code: said.author == Some("code"),
+        visuals: said.body.get("visuals").and_then(Value::as_u64) == Some(1),
+        reply_to: said.body.get("reply_to").and_then(Value::as_i64).filter(|&seq| seq > 0),
+    })
 }
 
 /// The chat's lead: its first agent added (by `added_at`, then principal).
@@ -166,7 +174,7 @@ mod tests {
     fn a_message_is_answered_by_whom_it_names_else_by_the_lead() {
         let plain = json!({ "text": " hi there " });
         let got = answered(true, &said(PERSON, Some("person"), &plain)).expect("the lead answers");
-        assert_eq!(got, Message { text: "hi there".into(), asker: PERSON.into(), code: false });
+        assert_eq!(got, Message { text: "hi there".into(), asker: PERSON.into(), code: false, visuals: false, reply_to: None });
         assert_eq!(answered(false, &said(PERSON, Some("person"), &plain)), None, "not the lead, not named");
         for text in ["hey @Juniper look", "@juniper", "(@JUNIPER)"] {
             let b = json!({ "text": text });
@@ -181,6 +189,20 @@ mod tests {
         assert!(answered(true, &said(PERSON, None, &bare)).is_some(), "a bare string is a message");
         let kind = json!({ "kind": "message", "text": "typed" });
         assert!(answered(true, &said(PERSON, None, &kind)).is_some());
+    }
+
+    #[test]
+    fn only_known_visuals_and_positive_quote_sequences_are_heard() {
+        let read = |body: Value| answered(true, &said(PERSON, None, &body)).unwrap();
+        let m = read(json!({"text":"change it", "visuals":1, "reply_to":123}));
+        assert!(m.visuals);
+        assert_eq!(m.reply_to, Some(123));
+        for bad in [json!(null), json!(true), json!("1"), json!(0), json!(-1), json!(1.5), json!(u64::MAX)] {
+            let m = read(json!({"text":"plain", "visuals":bad, "reply_to":bad}));
+            assert!(!m.visuals);
+            assert_eq!(m.reply_to, None);
+        }
+        assert!(!read(json!({"text":"future", "visuals":2})).visuals);
     }
 
     /// Goal: app code's words are heard as a message credited to no one.

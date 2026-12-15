@@ -10,7 +10,7 @@
 // everything in a frame is a fragment. Design: Skyler's handoff
 // (2026-10-02); what it did not draw is the older prototype's, in its look.
 // first, so the root says light or dark before anything is drawn
-import { THEMES, chooseTheme, themeChoice, themeMode, onThemeChange } from "./theme.js";
+import { THEMES, chooseTheme, themeChoice, themeMode, onThemeChange, inlineVisuals, chooseVisuals, onVisualsChange } from "./theme.js";
 import "./tooltips.js";
 import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
@@ -1221,6 +1221,13 @@ function dropFrame(name) {
   state.frames.delete(name);
   docks.delete(name);
 }
+// Only the chat's own origin gets this preference, never an app in the viewer.
+function tellVisuals(frame) {
+  const name = frame.dataset.fragment;
+  if (state.frames.get(name) === frame && isChat(name)) frame.contentWindow?.postMessage({ fragment: KIND.visuals, enabled: inlineVisuals() }, originAt(name));
+}
+onVisualsChange(() => { for (const frame of state.frames.values()) tellVisuals(frame); });
+
 // A chat's frame, made once and kept.
 function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
   if (state.frames.has(name)) return;
@@ -1228,6 +1235,7 @@ function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
   // only a row that says it is no chat (an app at `/?chat=`, a Session
   // Archive) withholds the microphone
   const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
+  frame.addEventListener("load", () => tellVisuals(frame));
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
@@ -2360,7 +2368,7 @@ const { retitle, rename } = createTitles({ $, api, seg, byName, titleOf, reload:
 
 // ---- the launcher (launcher.js): one input for starting a chat or finding one again ----
 const launcher = createLauncher({
-  $, el, api, seg, state, byName, isChat, titleOf, chatTitle, mark, faceOf, iconOf, primaryAgent, newChatAgent, agentsOwnChat, UNTITLED,
+  $, el, api, seg, state, byName, isChat, titleOf, chatTitle, mark, faceOf, iconOf, primaryAgent, newChatAgent, agentsOwnChat, UNTITLED, inlineVisuals,
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
@@ -2806,6 +2814,7 @@ const settings = createSettings({
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
+  visuals: { enabled: inlineVisuals, choose: chooseVisuals, listen: onVisualsChange },
   theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
 });
 function openSettings(push = true, failed = null) { return settings.openSettings(push, failed); }
@@ -2928,9 +2937,13 @@ async function load(changed = false) {
     reads.wait = Math.min(reads.wait * 2, 30_000);
   }
   const list = listRead.value, computers = computerRead.value;
-  const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
-  if (list) state.fragments = list.fragments ?? [];
-  if (list) relend();
+  const before = new Map(state.fragments.map((f) => [f.name, { kind: f.kind, snapshot: JSON.stringify(f) }]));
+  if (list) {
+    state.fragments = list.fragments ?? [];
+    relend();
+    // A frame may have loaded and asked before its row identified it as a chat.
+    for (const [name, frame] of state.frames) if (before.get(name)?.kind !== "chat") tellVisuals(frame);
+  }
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
     const f = byName(s.dataset.fragment);
@@ -2978,7 +2991,7 @@ async function load(changed = false) {
   // answered, it goes on with what a failure put off, whoever asked
   if (computers && unknown) reopenSettings().catch(() => {});
   if (list && computers && onboarding.putOff()) resumeFirstRun();
-  const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name) !== JSON.stringify(f)).map((f) => f.name)) : null;
+  const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name)?.snapshot !== JSON.stringify(f)).map((f) => f.name)) : null;
   cardsLoad.wait = 0;
   loadCards(touched).catch(() => {});
 }
@@ -3063,6 +3076,8 @@ addEventListener("message", (event) => {
   const frame = frameOfWindow(event.source);
   if (!frame) return;
   if (d.fragment === KIND.agentsAsk) {
+    if (event.origin !== originAt(frame.dataset.fragment)) return;
+    tellVisuals(frame);
     refresh.greet(frame);
   } else if (d.busy === true) {
     refresh.busy(frame, true);

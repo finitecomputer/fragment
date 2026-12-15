@@ -545,3 +545,16 @@ details.tools.rolling.advanced > .step:nth-last-child(4) { display: block; overf
   details.tools.rolling.advanced > .step:nth-last-child(4) { display: none; }
   .composer::before, .composer::after { transition: none; }
 }
+
+/* Keep the original code block until the sandbox has drawn. The same
+   dialog goes into the top layer when expanded, keeping its live frame. */
+.md .visual { display: block; position: absolute; visibility: hidden; width: 100%; max-width: 100%; padding: 0; margin: 0 0 .75rem; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-window); color: var(--text-primary); }
+.md .visual.ready { position: static; visibility: visible; }
+.md .visual[open] { position: fixed; inset: 0; margin: auto; width: min(96vw, 1120px); max-height: 96dvh; overflow: auto; }
+.visual::backdrop { background: #0008; }
+.visual strong { display: block; padding: 14px 16px 0; }
+.visual iframe { display: block; width: 100%; border: none; max-height: 65dvh; }
+.visual > div { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 10px; border-top: 1px solid var(--border); }
+.visual button { padding: 8px; border: none; background: none; color: var(--text-secondary); border-radius: 8px; font: 500 13px var(--font-sans); cursor: pointer; }
+.visual button:hover, .visual button:focus-visible { background: var(--bg-hover); color: var(--text-primary); }
+.md .visual pre { margin: 12px; max-height: 60dvh; white-space: pre-wrap; overflow-wrap: anywhere; }
