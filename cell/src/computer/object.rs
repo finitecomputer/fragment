@@ -277,6 +277,9 @@ const PORT_RETRY_MS: u64 = DESTROY_MS as u64;
 const SIMPLEX_PORT: u16 = 6080;
 /// Awake intervals one flush sends (one is made every five minutes awake).
 const METER_ROWS_MAX: u64 = 64;
+/// The batches of its awake time a wipe's call sends before it marks the
+/// computer (`settle_awake`); more, the next call goes on.
+const SETTLE_BATCHES_MAX: u32 = 8;
 /// Pages of its disk's objects (up to 1000 each) a count of what it keeps
 /// lists, in one pass (`Count`): 100,000 objects, far past a disk's live
 /// ones (FPAC's 16,384 live segments at most, 8 MiB each, and their map
@@ -2003,7 +2006,7 @@ impl ComputerCell {
         }
     }
 
-    async fn try_flush_awake(&self) -> CellResult<()> {
+    async fn try_flush_awake(&self) -> Result<(), crate::ledger::LedgerError> {
         let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
         let rows = self.rows("SELECT from_ms, to_ms FROM awake ORDER BY from_ms LIMIT ?", vec![(METER_ROWS_MAX as i64).into()])?;
         let intervals: Vec<(i64, i64)> = rows.iter().filter_map(|r| Some((r["from_ms"].as_i64()?, r["to_ms"].as_i64()?))).collect();
@@ -2011,7 +2014,7 @@ impl ComputerCell {
         let last = intervals.last().map_or(first, |(from, _)| *from);
         let (meter, too_long) = awake_batch(&id, &intervals);
         if let Some(meter) = meter.map(|m| self.clock().real(m)) {
-            let metered = crate::ledger::ask(&self.env, &owner, &meter).await.map_err(CellError::from)?;
+            let metered = crate::ledger::ask(&self.env, &owner, &meter).await?;
             for r in &metered.refused {
                 // a row the ledger refused changed nothing there: it is logged, not kept
                 console_error!("{}", json!({ "computer": id, "awake": meter.rows.get(r.index as usize).map(|m| &m.reference), "refused": r.why }));
@@ -4276,13 +4279,14 @@ impl ComputerCell {
     /// (`Lifecycle::metered_to_end`) and every interval its ledger has not
     /// taken, sent now. An agent's delete leaves its person's ledger, which
     /// would never be told otherwise; a person's wipe empties theirs after
-    /// its computers (`fragment_core::wipe::STEPS`) (Codex, FIN-1223). A
-    /// failed send fails the call, which its wipe asks again; a ledger
-    /// wiped already (404: cell/src/ledger.rs, "Wiped") is owed nothing.
+    /// its computers (`fragment_core::wipe::STEPS`) (Codex, FIN-1223). Sent a
+    /// batch at a time, at most `SETTLE_BATCHES_MAX` a call: any left, or a
+    /// send that failed, fails the call, which its wipe asks again, going on
+    /// from what was sent. The ledger's own refusal (its person wiped, or a
+    /// plan that takes no meter) is owed nowhere: asking again changes
+    /// nothing, so it is logged as never charged, and the wipe goes on.
     async fn settle_awake(&self) -> CellResult<()> {
-        if self.meta(MetaKey::Id)?.is_none() || self.meta(MetaKey::Owner)?.is_none() {
-            return Ok(());
-        }
+        let (Some(id), Some(owner)) = (self.meta(MetaKey::Id)?, self.meta(MetaKey::Owner)?) else { return Ok(()) };
         let mut life = self.lifecycle()?;
         let spans = life.metered_to_end(self.now());
         if !spans.is_empty() {
@@ -4291,9 +4295,23 @@ impl ComputerCell {
             }
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
         }
-        match self.try_flush_awake().await {
-            Err(e) if e.code == ErrorCode::NotFound => Ok(()),
-            done => done,
+        let left = || -> CellResult<bool> { Ok(!self.rows("SELECT from_ms FROM awake LIMIT 1", vec![])?.is_empty()) };
+        for _ in 0..SETTLE_BATCHES_MAX {
+            if !left()? {
+                return Ok(());
+            }
+            match self.try_flush_awake().await {
+                Ok(()) => {}
+                Err(e) if e.refused.is_some() => {
+                    console_error!("{}", json!({ "computer": id, "payer": owner, "awake_not_charged": { "refused": e.message } }));
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match left()? {
+            true => Err(CellError::host("its awake time is sent a batch at a time: the next call sends on")),
+            false => Ok(()),
         }
     }
 
@@ -4470,7 +4488,13 @@ impl ComputerCell {
             }
             calls::WakeUp::PATH => {
                 let b: calls::WakeUp = decode(&body)?;
-                self.must(MetaKey::Id)?;
+                let id = self.must(MetaKey::Id)?;
+                // an agent's own computer before its agent is assigned there
+                // (an Add cut short: runs_on.rs `own`) runs nothing, and a
+                // wake starts nothing its person would pay for (Codex, FIN-1223)
+                if id != fragment_core::computer::default_computer_of(&self.must(MetaKey::Owner)?) && self.agents()?.is_empty() {
+                    return reply::<calls::WakeUp>(self.view().await);
+                }
                 // its guest told first, before the bookkeeping below
                 if let Some(n) = &b.notice {
                     self.send_notice(n);

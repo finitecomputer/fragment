@@ -191,24 +191,27 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
             // on at the next, where a computer wiped already is quick to
             // wipe again
             let mut deleted = 0u64;
+            let all = fragment_core::computer::computers_of(person, &facts.agents);
             // an agent's own computer that holds nothing (never made: a
-            // Hermes agent's, on their own) is left as it is, unmarked
-            let mut computers = vec![];
+            // Hermes agent's, on their own) is left as it is, unmarked; each
+            // asked at once, as its wipe is begun below, so a person of many
+            // agents spends no call's time asking one after another (Codex,
+            // FIN-1223)
             // bounded: their agents are
-            for (i, computer) in fragment_core::computer::computers_of(person, &facts.agents).into_iter().enumerate() {
-                if i == 0 || holds_anything(&crate::computer::call(env, &computer, &crate::computer::calls::WipeView {}).await?) {
-                    computers.push(computer);
+            let views = futures_util::future::join_all(all.iter().skip(1).map(|c| crate::computer::call(env, c, &crate::computer::calls::WipeView {}))).await;
+            let mut computers = vec![all[0].clone()];
+            for (computer, view) in all.iter().skip(1).zip(views) {
+                if holds_anything(&view?) {
+                    computers.push(computer.clone());
                 }
             }
             // each one's wipe begun before any is waited on, so their disks
-            // settle at once, never one after another (Codex, FIN-1223: an
-            // operator's CLI stops after `WIPE_STALLED_MAX` calls that finish
-            // no step)
-            for computer in &computers {
-                if js::now_ms() >= deadline {
-                    return Ok(Did::going(deleted, format!("the call's time ran out before {computer}: the next call wipes on")));
-                }
-                let w = crate::computer::call(env, computer, &crate::computer::calls::Wipe {}).await?;
+            // settle at once, never one after another (an operator's CLI
+            // stops after `WIPE_STALLED_MAX` calls that finish no step); one
+            // that fails is asked again by the next call
+            let begun = futures_util::future::join_all(computers.iter().map(|c| crate::computer::call(env, c, &crate::computer::calls::Wipe {}))).await;
+            for w in begun {
+                let w = w?;
                 deleted += w.records + w.objects;
             }
             // bounded: their agents are, and COMPUTER_CALLS_MAX calls a computer
@@ -477,11 +480,13 @@ async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Fo
         more: c["more"] == true,
         snapshot: c["snapshot"] == true,
     };
-    // their agents' own computers, each as found
+    // their agents' own computers, each as found, all asked at once
     let mut computers = vec![];
     // bounded: their agents are
-    for computer in fragment_core::computer::computers_of(&facts.identity, &facts.agents).into_iter().skip(1) {
-        let c = crate::computer::call(env, &computer, &crate::computer::calls::WipeView {}).await?;
+    let theirs: Vec<String> = fragment_core::computer::computers_of(&facts.identity, &facts.agents).into_iter().skip(1).collect();
+    let views = futures_util::future::join_all(theirs.iter().map(|c| crate::computer::call(env, c, &crate::computer::calls::WipeView {}))).await;
+    for (computer, c) in theirs.into_iter().zip(views) {
+        let c = c?;
         if holds_anything(&c) {
             computers.push(found(computer, c));
         }

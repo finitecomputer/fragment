@@ -689,6 +689,13 @@ mod tests {
         assert!(s.actions.iter().any(|a| matches!(a, Action::Meter { from_ms, .. } if *from_ms == T + 95_000)), "its exit meters from its end's meter on: {s:?}");
         assert_eq!(l.metered_to_end(T + IDLE_MS + 60_000), vec![], "asleep, nothing");
         assert_eq!(Lifecycle::new().metered_to_end(T), vec![], "never started, nothing");
+        // its end heard past its silence (`ALARM_LATE_MS`, its alarms
+        // missed): metered to the last moment it was shown up, none since
+        let mut l = Lifecycle::new();
+        started(&mut l, T);
+        assert_eq!(l.metered_to_end(T + 60_000), vec![(T + 3_000, T + 60_000)]);
+        assert_eq!(l.metered_to_end(T + 60_000 + ALARM_LATE_MS + 1), vec![], "none of its silence");
+        assert_eq!(l.metered_to_end(T + 60_000 + ALARM_LATE_MS + 2), vec![(T + 60_000 + ALARM_LATE_MS + 1, T + 60_000 + ALARM_LATE_MS + 2)], "heard again in time, from then on");
     }
 
     /// Goal: a container that stops on its own is started again while it

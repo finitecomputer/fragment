@@ -483,6 +483,25 @@ impl Lifecycle {
         }
     }
 
+    /// Heard late (`ALARM_LATE_MS`) while its container runs: the last
+    /// moment it was shown up, to which it is metered, and none of the time
+    /// since (FIN-511); a sleep's try under way, which what is heard may
+    /// fail (its whole time free: `begin_unsaved`), no further than its
+    /// start. None when heard in time, or with no container running.
+    fn heard_late(&self, now_ms: i64) -> Option<i64> {
+        if !matches!(self.phase, Phase::Awake { .. } | Phase::Sleeping { .. }) {
+            return None;
+        }
+        let shown = self.shown_up_ms();
+        (now_ms > shown + ALARM_LATE_MS).then(|| {
+            let tried = match (&self.phase, self.saving) {
+                (Phase::Sleeping { .. }, Some(Saving::Hold { .. } | Saving::Save { .. })) => self.save_asked_ms,
+                _ => i64::MAX,
+            };
+            shown.min(tried)
+        })
+    }
+
     /// Awake time up to `now`, once, but what falls in the unsaved window
     /// (`unmetered`): its owner pays for none of it (at most two intervals,
     /// before the window and after it).
@@ -501,7 +520,12 @@ impl Lifecycle {
     /// its container runs (awake, or going to sleep).
     pub fn metered_to_end(&mut self, now_ms: i64) -> Vec<(i64, i64)> {
         let mut step = Step::default();
-        if matches!(self.phase, Phase::Awake { .. } | Phase::Sleeping { .. }) {
+        // heard late, as an event is (`heard_late`): none of its silence
+        // (Codex, FIN-1223)
+        if let Some(to) = self.heard_late(now_ms) {
+            self.meter(to, &mut step);
+            self.metered_to_ms = self.metered_to_ms.max(now_ms);
+        } else if matches!(self.phase, Phase::Awake { .. } | Phase::Sleeping { .. }) {
             self.meter(now_ms, &mut step);
         }
         let spans: Vec<(i64, i64)> = step.actions.into_iter().filter_map(|a| if let Action::Meter { from_ms, to_ms } = a { Some((from_ms, to_ms)) } else { None }).collect();
@@ -597,20 +621,9 @@ impl Lifecycle {
         let mut step = Step::default();
         // what was metered, or passed over as silence, as this event came
         let metered_before = self.metered_to_ms;
-        // heard late (`ALARM_LATE_MS`): metered to the last moment it was
-        // shown up, and none of the time since (FIN-511); a sleep's try
-        // under way, which this event may fail (its whole time free:
-        // `begin_unsaved`), no further than its start
-        if matches!(self.phase, Phase::Awake { .. } | Phase::Sleeping { .. }) {
-            let shown = self.shown_up_ms();
-            if now_ms > shown + ALARM_LATE_MS {
-                let tried = match (&self.phase, self.saving) {
-                    (Phase::Sleeping { .. }, Some(Saving::Hold { .. } | Saving::Save { .. })) => self.save_asked_ms,
-                    _ => i64::MAX,
-                };
-                self.meter(shown.min(tried), &mut step);
-                self.metered_to_ms = now_ms;
-            }
+        if let Some(to) = self.heard_late(now_ms) {
+            self.meter(to, &mut step);
+            self.metered_to_ms = now_ms;
         }
         // a job its agents keep it awake for may write at any moment: work
         // that changes its files, heard at each of its events (its meter's
