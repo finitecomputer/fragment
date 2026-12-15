@@ -217,6 +217,10 @@ impl RegistryCell {
         self.exec(&format!("DELETE FROM redemptions WHERE session IN (SELECT hash FROM sessions WHERE {THEIRS})"), theirs(identity))?;
         self.exec(&format!("DELETE FROM connection_signins WHERE session IN (SELECT hash FROM sessions WHERE {THEIRS})"), theirs(identity))?;
         self.exec(&format!("DELETE FROM sessions WHERE {THEIRS}"), theirs(identity))?;
+        // their connections' tokens and sealed keys (oauth.rs), and codes, with the keys
+        self.exec(&format!("DELETE FROM client_tokens WHERE key IN (SELECT key FROM keys WHERE {THEIRS})"), theirs(identity))?;
+        self.exec(&format!("DELETE FROM client_keys WHERE key IN (SELECT key FROM keys WHERE {THEIRS})"), theirs(identity))?;
+        self.exec("DELETE FROM oauth_codes WHERE identity = ?", vec![identity.into()])?;
         self.exec(&format!("DELETE FROM keys WHERE {THEIRS}"), theirs(identity))?;
         self.exec("DELETE FROM person_keys WHERE identity = ?", vec![identity.into()])?;
         Ok(())

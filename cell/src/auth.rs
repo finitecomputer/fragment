@@ -697,7 +697,7 @@ pub(crate) fn mail_key_added(ctx: &Context, env: &Env, email: Option<&str>, key:
 /// (`CF-Connecting-IP`, which it sets on every request and a client cannot
 /// keep), bounded: what a limit counts by. A request with none (a local
 /// fleet's test, which names one to be counted apart) counts as `unnamed`.
-fn client_address(req: &Request) -> CellResult<String> {
+pub(crate) fn client_address(req: &Request) -> CellResult<String> {
     let named = req.headers().get("cf-connecting-ip")?.map(|a| a.trim().to_string()).filter(|a| !a.is_empty() && a.len() <= calls::CliBegin::FROM_MAX_BYTES);
     Ok(named.unwrap_or_else(|| "unnamed".to_string()))
 }

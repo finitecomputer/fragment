@@ -250,9 +250,12 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       read("/api/connections"),
       read("/api/ledger/uses"),
       read("/api/vault"),
+      // its keys as they are now: an app connected in another tab since (Connected apps)
+      read("/api/identities/me"),
     ]), readConnectors()]);
     if (lost()) return;
-    const [ledger, mySeat, linked, uses, vault] = reads.map((r) => r.value ?? null);
+    const [ledger, mySeat, linked, uses, vault, me] = reads.map((r) => r.value ?? null);
+    if (me) setPerson(me);
     // what failed on its way is read again by itself once these render
     const settle = () => readAgain(ticket, reads.filter((r) => r.error));
     if (mySeat) setGuest(mySeat.guest);
@@ -363,7 +366,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };
     returnSaid(back);
-    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
+    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), appsSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
     // a home read that answered while these were built shown now they are in
     paintHomes();
@@ -543,6 +546,44 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const about = say("Paste this into your coding agent and finish the sentence: it sets up the `fragment` command line itself, and you approve it here once.");
     about.classList.add("muted");
     return section("Build with Claude Code or Codex", about, field, said, yourself);
+  }
+
+  // Connected apps: claude.ai, ChatGPT or any MCP client the person said yes
+  // to at /oauth/authorize (docs/api.md, "Connecting an MCP client"), each
+  // a key of theirs named by its client (`label`) and whether it may change
+  // things (`writes`); revoking the key cuts it off. Their own key, and a
+  // CLI's, carry no label, and are not listed here.
+  function appsSection() {
+    const url = `${location.origin}/mcp`;
+    const about = say(`Add \`${url}\` as a custom connector in claude.ai, ChatGPT or any MCP client, and sign in when it asks: it uses your fragments as you. You choose there whether it may change them.`);
+    about.classList.add("muted");
+    const apps = (person().keys ?? []).filter((k) => k.label && !k.revokedAt);
+    if (!apps.length) return section("Connected apps", about, el("p", "muted", "Nothing is connected yet."));
+    const rows = apps.map((k) => {
+      const said = el("span", "muted provider-detail");
+      said.setAttribute("role", "status");
+      const off = el("button", "quiet", "Revoke");
+      off.type = "button";
+      off.dataset.action = "revoke-app";
+      off.onclick = async () => {
+        off.disabled = true;
+        said.textContent = "";
+        try {
+          await api("DELETE", `/api/identities/me/keys/${encodeURIComponent(k.npub)}`);
+        } catch (e) {
+          said.textContent = e.message || "It was not revoked: try again";
+          off.disabled = false;
+          return;
+        }
+        // settings read its keys again as they reload
+        await reopenSettings().catch(() => {});
+      };
+      const since = new Date(k.addedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+      const value = el("span");
+      value.append(`${k.writes ? "Reads and changes" : "Reads"} your fragments · since ${since}`, said);
+      return line(k.label, value, off);
+    });
+    return section("Connected apps", about, ...rows);
   }
 
   // ---- skills (decision 17): the managed set, the person's skills fragment's

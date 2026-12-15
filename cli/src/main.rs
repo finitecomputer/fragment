@@ -1706,7 +1706,12 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        println!("  {}  {state}", k.npub);
+        // a connection's key (an MCP client's): what it is, and whether it changes things
+        match (&k.label, k.writes) {
+            (Some(label), Some(true)) => println!("  {}  {state}  {label}, reads and changes", k.npub),
+            (Some(label), _) => println!("  {}  {state}  {label}, reads", k.npub),
+            (None, _) => println!("  {}  {state}", k.npub),
+        }
     }
     for a in &v.agents {
         println!("  agent {a}");

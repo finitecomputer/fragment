@@ -22,6 +22,7 @@
 //! it serves, and says a refusal itself.
 
 use crate::mandate;
+use crate::mcp::{self, RpcError};
 use fragment_proto::search::{FoundAcross, Reached};
 use fragment_proto::{valid_fragment_name, valid_label, valid_op_id, valid_op_name, Created, FragmentKind, FragmentList, FragmentStatus, OpKind};
 use serde::de::DeserializeOwned;
@@ -150,6 +151,63 @@ pub fn offered(write: bool) -> Vec<Value> {
         }));
     }
     offered
+}
+
+/// A request to an MCP server of these tools (`fragment mcp` with no
+/// fragment, and the platform's `/mcp`), served: answered now, or a tool's
+/// call to run, whose words are then `mcp::said`, or `mcp::refused`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Served {
+    Answered(Result<Value, RpcError>),
+    Run(Call),
+}
+
+/// `method` with `params`, served by a server of `version`, read-only or
+/// with `write`; `only_reads` says, to a read-only server's caller, how
+/// it would serve the tools that change things too.
+pub fn serve(method: &str, params: &Value, write: bool, version: &str, only_reads: &str) -> Served {
+    let answered = |r| Served::Answered(r);
+    match method {
+        "initialize" => answered(Ok(mcp::initialized(params, "Your fragments", version, &instructions(write)))),
+        "ping" => answered(Ok(json!({}))),
+        "tools/list" => answered(Ok(json!({ "tools": offered(write) }))),
+        "tools/call" => match tool_call(params, write, only_reads) {
+            Ok(Ok(call)) => Served::Run(call),
+            // arguments it cannot take: the tool's error, which a model acts on
+            Ok(Err(why)) => answered(Ok(mcp::refused(why))),
+            Err(e) => answered(Err(e)),
+        },
+        other => answered(Err(RpcError::new(mcp::METHOD_NOT_FOUND, format!("no method {other:?}: this server serves tools alone")))),
+    }
+}
+
+/// `tools/call`'s call: a tool this server offers (else JSON-RPC's error,
+/// as MCP says), its arguments read (or why not, in words).
+fn tool_call(params: &Value, write: bool, only_reads: &str) -> Result<Result<Call, String>, RpcError> {
+    let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(mcp::INVALID_PARAMS, "tools/call names its tool (params.name)"))?;
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(args)) => args.clone(),
+        Some(_) => return Err(RpcError::new(mcp::INVALID_PARAMS, "a tool's arguments are an object")),
+    };
+    if !offered(write).iter().any(|t| t["name"] == name) {
+        let why = match write {
+            true => format!("no tool {name:?} (tools/list lists them)"),
+            false => format!("no tool {name:?} (tools/list lists them; {only_reads})"),
+        };
+        return Err(RpcError::new(mcp::INVALID_PARAMS, why));
+    }
+    Ok(Call::read(name, args, write))
+}
+
+/// A call's second ask that failed (`code`, `message`), in words: an
+/// operation's whose outcome is unknown may have run, and its id runs it
+/// once however often it is called again.
+pub fn failed_then(then: &Ask, code: &str, message: &str) -> String {
+    match (code, then.body.as_ref().and_then(|b| b["id"].as_str())) {
+        ("outcome_unknown", Some(id)) => format!("{code}: {message} It may have run: call it again with id {id}, which never runs it twice."),
+        _ => format!("{code}: {message}"),
+    }
 }
 
 /// A call of the platform's API: its method, its path with its query, and

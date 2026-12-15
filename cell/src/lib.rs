@@ -74,12 +74,14 @@ mod levers;
 mod listed;
 mod live;
 mod mail;
+mod mcp;
 mod members;
 mod meter;
 mod migrations;
 mod models;
 mod pipe;
 mod notices;
+mod oauth;
 mod ops;
 mod orgs;
 mod plane;
@@ -1483,7 +1485,7 @@ fn platform_origin(resp: Response, release: &str, cli_version: Option<&str>) -> 
 
 /// The platform's own routes, on its host (and a name under the suffix
 /// that is no fragment's).
-async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
+pub(crate) async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
     let path = url.path().to_string();
     let host = url.host_str().filter(|h| !cfg.is_platform_host(h));
     // the suffix's own (its name, its www), with the platform elsewhere, is the platform's
@@ -1529,6 +1531,12 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let segs = segments.clone();
             auth::platform(req, env, ctx, cfg, &url, &segs).await
         }
+        // MCP clients' OAuth (oauth.rs), and the MCP server their tokens reach (mcp.rs)
+        (_, [".well-known", "oauth-protected-resource", ..] | [".well-known", "oauth-authorization-server"] | ["oauth", ..]) => {
+            let segs = segments.clone();
+            oauth::route(req, env, ctx, cfg, &url, &segs).await
+        }
+        (_, ["mcp"]) => mcp::route(req, env, ctx, cfg).await,
         (_, ["share", _]) => {
             let segs = segments.clone();
             share::route(req, env, cfg, &url, &segs).await

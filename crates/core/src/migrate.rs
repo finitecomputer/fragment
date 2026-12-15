@@ -168,6 +168,7 @@ pub const REGISTRY: Class = Class {
         step!("site_signin_lives", "registry/0020_site_signin_lives.sql"),
         step!("vault_binds", "registry/0021_vault_binds.sql"),
         step!("announcements", "registry/0022_announcements.sql"),
+        step!("mcp_clients", "registry/0023_mcp_clients.sql"),
     ],
     variants: &[],
     kept: &[],

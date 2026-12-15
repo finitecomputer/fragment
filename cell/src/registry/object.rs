@@ -30,6 +30,7 @@ mod billing;
 mod connection_signin;
 mod content;
 mod invites;
+mod oauth;
 mod offers;
 mod orgs;
 mod seat_log;
@@ -228,13 +229,16 @@ impl KeyRow {
     }
 }
 
-/// `keys`, as an identity's view lists them.
+/// `keys`, as an identity's view lists them, with a connection's
+/// (oauth.rs) whether it writes while it lives.
 #[derive(Deserialize)]
 struct KeyViewRow {
     key: String,
     added_at: i64,
     added_by: String,
     revoked_at: Option<i64>,
+    label: Option<String>,
+    write: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -460,7 +464,7 @@ impl RegistryCell {
     fn view(&self, who: &Identity, created: Option<bool>) -> CellResult<IdentityView> {
         let mut keys = vec![];
         let key_rows = self.rows::<KeyViewRow>(
-            "SELECT key, added_at, added_by, revoked_at FROM keys WHERE identity = ? ORDER BY added_at, key",
+            "SELECT k.key, k.added_at, k.added_by, k.revoked_at, k.label, c.write FROM keys k LEFT JOIN client_keys c ON c.key = k.key WHERE k.identity = ? ORDER BY k.added_at, k.key",
             vec![who.id.as_str().into()],
         )?;
         // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
@@ -468,7 +472,7 @@ impl RegistryCell {
             if !npub::is_hex_key(&r.key) {
                 return Err(CellError::host(format!("keys.key {:?} is not 64 hex", r.key)));
             }
-            keys.push(KeyView { npub: npub::encode(&r.key), added_at: r.added_at, added_by: r.added_by, revoked_at: r.revoked_at });
+            keys.push(KeyView { npub: npub::encode(&r.key), added_at: r.added_at, added_by: r.added_by, revoked_at: r.revoked_at, label: r.label, writes: r.write.map(|w| w != 0) });
         }
         let agents = self
             .rows::<IdRow>("SELECT id FROM identities WHERE owner = ? AND kind = 'agent' ORDER BY created_at, id", vec![who.id.as_str().into()])?
@@ -652,6 +656,9 @@ impl RegistryCell {
             return Err(CellError::invalid("an agent keeps at least one key: add the new key before revoking the last"));
         }
         self.exec("UPDATE keys SET revoked_at = ? WHERE key = ?", vec![SqlStorageValue::Integer(js::now_ms()), b.key.as_str().into()])?;
+        // a connection's (oauth.rs): its tokens and its sealed secret go with it
+        self.exec("DELETE FROM client_tokens WHERE key = ?", vec![b.key.as_str().into()])?;
+        self.exec("DELETE FROM client_keys WHERE key = ?", vec![b.key.as_str().into()])?;
         self.view(&who, Some(true))
     }
 
@@ -836,6 +843,9 @@ impl RegistryCell {
             return answer;
         }
         if let Some(answer) = self.admin_route(&path, &bytes) {
+            return answer;
+        }
+        if let Some(answer) = self.oauth_route(&path, &bytes).await {
             return answer;
         }
         match path.as_str() {
