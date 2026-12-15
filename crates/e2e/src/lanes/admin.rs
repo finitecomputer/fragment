@@ -297,6 +297,7 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
 
     // ---- sign-in allowlist (`/api/admin/allowlist`)
     let guest_email = "allowlist-guest@e2e.test";
+    let guest_unrestricted_session = api.sign_in(guest_email)?;
     let al_before = get(&operator, "/allowlist")?;
     let al_bad = api.signed(&operator, "POST", "/api/admin/allowlist", Some(&json!({ "email": "not-an-email" })))?;
     let al_added = api.signed(&operator, "POST", "/api/admin/allowlist", Some(&json!({ "email": "  Allowlist-Guest@E2E.Test ", "note": "demo" })))?;
@@ -304,8 +305,15 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     let al_forbid = api.signed(&ivy, "GET", "/api/admin/allowlist", None)?;
     let al_removed = api.signed(&operator, "DELETE", &format!("/api/admin/allowlist?email={guest_email}"), None)?;
     let al_after = get(&operator, "/allowlist")?;
+    let guest_still_signed_in = api.call(Call {
+        method: "GET",
+        url: format!("{}/api/identities/me", api.base),
+        cookie: Some(format!("fragment_session={guest_unrestricted_session}")),
+        extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
+        ..Call::default()
+    })?;
     s.ok(
-        "operators can list, add (normalized), and remove sign-in allowlist guests, while invalid emails and non-operators are refused",
+        "operators can list, add (normalized), and remove sign-in allowlist guests without revoking sessions on unrestricted deployments, while invalid emails and non-operators are refused",
         al_before.status == 200
             && al_before.body["restricted"] == false
             && al_bad.status == 400
@@ -317,8 +325,10 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
             && al_forbid.status == 403
             && al_removed.status == 200
             && al_removed.body["removed"] == true
+            && al_removed.body["sessionsRevoked"] == 0
+            && guest_still_signed_in.status == 200
             && !al_after.body["added"].as_array().into_iter().flatten().any(|e| e["email"] == guest_email),
-        json!({ "before": al_before.body, "bad": al_bad.status, "added": al_added.body, "listed": al_listed.body, "forbid": al_forbid.status, "removed": al_removed.body, "after": al_after.body }),
+        json!({ "before": al_before.body, "bad": al_bad.status, "added": al_added.body, "listed": al_listed.body, "forbid": al_forbid.status, "removed": al_removed.body, "stillSignedIn": guest_still_signed_in.status, "after": al_after.body }),
     );
 
     // ---- its page, an operator's session's alone (shell.rs `admin_page`)
@@ -392,6 +402,19 @@ fn allowlist_restricted(s: &mut Suite, operator: &Keys) -> Result<()> {
                     extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
                     ..Call::default()
                 })?;
+                // Approve a device key for the guest and mint+redeem a fragment
+                // session so an existing device-key parent row is live before
+                // guest removal.
+                let guest_key = Keys::generate();
+                restricted.approve(&guest_session, &guest_key)?;
+                let guest_frag = s.named(&restricted, &guest_key, "allowlist-key")?;
+                let guest_made = restricted.create_with(&guest_key, json!({ "name": guest_frag, "template": "brain", "visibility": "members" }))?;
+                let mint_before = restricted.signed(&guest_key, "POST", &format!("/api/f/{guest_frag}/session"), Some(&json!({})))?;
+                let redeem_before = if let Some(u) = mint_before.body["url"].as_str() {
+                    Some(restricted.call(Call { method: "GET", url: u.to_string(), ..Call::default() })?)
+                } else {
+                    None
+                };
                 let removed = restricted.signed(operator, "DELETE", "/api/admin/allowlist?email=outsider@e2e.test", None)?;
                 let me_after = restricted.call(Call {
                     method: "GET",
@@ -401,18 +424,52 @@ fn allowlist_restricted(s: &mut Suite, operator: &Keys) -> Result<()> {
                     ..Call::default()
                 })?;
                 let guest_blocked_again = restricted.workos_callback("outsider@e2e.test")?;
+                let readded = restricted.signed(
+                    operator,
+                    "POST",
+                    "/api/admin/allowlist",
+                    Some(&json!({ "email": "outsider@e2e.test", "note": "guest demo back" })),
+                )?;
+                let mint_after = restricted.signed(&guest_key, "POST", &format!("/api/f/{guest_frag}/session"), Some(&json!({})))?;
+                let redeem_after = if let Some(u) = mint_after.body["url"].as_str() {
+                    Some(restricted.call(Call { method: "GET", url: u.to_string(), ..Call::default() })?)
+                } else {
+                    None
+                };
+                let redeemed_ok = |r: &Option<Reply>| {
+                    r.as_ref().is_some_and(|rep| rep.status == 302 && rep.cookies().iter().any(|c| c.starts_with("fragment_site=")))
+                };
                 s.ok(
-                    "adding a guest lets them sign in, and removing them immediately revokes their session and blocks re-login",
+                    "adding a guest lets them sign in, removing them immediately revokes their browser session and blocks re-login, and an existing approved device key still redeems after removal and re-addition",
                     added.status == 200
                         && guest_in.status == 302
                         && !guest_session.is_empty()
                         && me_before.status == 200
+                        && guest_made.status == 200
+                        && mint_before.status == 200
+                        && redeemed_ok(&redeem_before)
                         && removed.status == 200
                         && removed.body["removed"] == true
                         && removed.body["sessionsRevoked"].as_u64().unwrap_or(0) >= 1
                         && me_after.status == 401
-                        && guest_blocked_again.status == 403,
-                    json!({ "added": added.body, "guestIn": guest_in.status, "meBefore": me_before.status, "removed": removed.body, "meAfter": me_after.status, "blockedAgain": guest_blocked_again.status }),
+                        && guest_blocked_again.status == 403
+                        && readded.status == 200
+                        && mint_after.status == 200
+                        && redeemed_ok(&redeem_after),
+                    json!({
+                        "added": added.body,
+                        "guestIn": guest_in.status,
+                        "meBefore": me_before.status,
+                        "guestMade": guest_made.status,
+                        "mintBefore": mint_before.status,
+                        "redeemBefore": redeem_before.as_ref().map(|r| r.status),
+                        "removed": removed.body,
+                        "meAfter": me_after.status,
+                        "blockedAgain": guest_blocked_again.status,
+                        "readded": readded.body,
+                        "mintAfter": mint_after.status,
+                        "redeemAfter": redeem_after.as_ref().map(|r| r.status),
+                    }),
                 );
                 Ok(())
             })();
