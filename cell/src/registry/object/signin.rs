@@ -268,6 +268,8 @@ impl RegistryCell {
                 vec![SqlStorageValue::Integer(now - oauth::CODE_TTL_MS), batch.clone()],
             )?
             .len(),
+            // a connection whose refresh token expired ends first, as a revoke ends it
+            self.end_unused(now, SWEEP_BATCH as i64)?,
             self.rows::<IgnoredAny>(
                 "DELETE FROM client_tokens WHERE hash IN (SELECT hash FROM client_tokens WHERE expires_at <= ? LIMIT ?) RETURNING hash",
                 vec![SqlStorageValue::Integer(now), batch.clone()],
@@ -365,7 +367,7 @@ impl RegistryCell {
             SigninsHook::ExpireConnection(state) => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms()), sha(&state).into()])?;
             }
-            SigninsHook::ExpireAccess(token) => self.expire_access(&token)?,
+            SigninsHook::ExpireToken(token) => self.expire_token(&token)?,
             SigninsHook::ExpireConnectionIn { state, ms } => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms() + ms.clamp(0, 600_000)), sha(&state).into()])?;
             }

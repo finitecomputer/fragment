@@ -66,6 +66,9 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
     let query = authorize_query(&client, &challenged, "s-read");
     let r = page(api, &query, None)?;
     s.ok("signed out, the consent page sends its person to sign in first, and back", r.status == 302 && r.header("location").contains("/auth/login?return=%2Foauth%2Fauthorize"), &r);
+    let long = format!("{query}&scope={}", "a".repeat(fragment_core::site::RETURN_PATH_MAX_BYTES));
+    let r = page(api, &long, None)?;
+    s.ok("signed out, a link too long to come back through sign-in says so, rather than losing it there", r.status == 400 && r.text.contains("too long"), &r);
     let shown = page(api, &query, Some(&session))?;
     s.ok(
         "signed in, it names the client, the host it goes back to, and asks; unframed",
@@ -73,7 +76,9 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
         &shown,
     );
     let form = form_token(&shown.text).context("the consent page's form token")?;
-    // its button arms after a moment (`form::DELAY_MS`)
+    let r = consent(api, &query, &session, &form, "no", false, None)?;
+    s.ok("Cancel, pressed at once, goes back to the client as access_denied", r.status == 303 && field(&r.header("location"), "error").as_deref() == Some("access_denied"), &r);
+    // its Connect arms after a moment (`form::DELAY_MS`)
     std::thread::sleep(Duration::from_millis(fragment_core::form::DELAY_MS as u64 + 200));
     let r = consent(api, &query, &session, &form, "yes", false, Some("https://evil.example"))?;
     s.ok("a yes posted from another page is refused", r.status == 403, &r);
@@ -131,7 +136,7 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
     let r = consent(api, &wq, &session, &wform, "yes", true, None)?;
     let wcode = field(&r.header("location"), "code").unwrap_or_default();
     let r = token(api, &[("grant_type", "authorization_code"), ("code", &wcode), ("code_verifier", &wverifier), ("redirect_uri", REDIRECT), ("client_id", &client)])?;
-    let waccess = r.body["access_token"].as_str().unwrap_or_default().to_string();
+    let (waccess, wrefresh) = (r.body["access_token"].as_str().unwrap_or_default().to_string(), r.body["refresh_token"].as_str().unwrap_or_default().to_string());
     let r = mcp(api, Some(&waccess), &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))?;
     let wnames = tool_names(&r.body);
     s.ok("writing, it lists the tools that change things too", wnames.contains(&"fragment-call".to_string()) && wnames.contains(&"fragment-create".to_string()), format!("{wnames:?}"));
@@ -145,6 +150,12 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the read-only connection reads what the writing one wrote", r.body["result"]["isError"] == false && text(&r.body).contains("milk"), &r);
     let status = api.signed(&keys, "GET", &format!("/api/f/{name}/status"), None)?;
     s.ok("the fragment it made is its person's", status.status == 200 && status.body["role"] == "owner", &status);
+    // answers the platform makes itself (a refusal, here), read as an object's
+    let missing = format!("nothing-here--{}", name.rsplit_once("--").map(|(_, suffix)| suffix).unwrap_or_default());
+    let r = call(api, &access, "fragment-describe", json!({ "fragment": missing }))?;
+    s.ok("a fragment it can't reach is the tool's error, in words", r.status == 200 && r.body["result"]["isError"] == true && !text(&r.body).is_empty(), &r);
+    let r = call(api, &access, "fragment-quote", json!({ "items": [] }))?;
+    s.ok("a quote with no items is answered (the platform's own answer, read whole)", r.status == 200 && r.body["result"]["isError"].is_boolean() && !text(&r.body).is_empty(), &r);
 
     // the token reaches /mcp alone; GET has no stream
     let r = api.call(Call { method: "GET", url: format!("{base}/api/fragments"), extra: vec![("authorization", format!("Bearer {access}"))], ..Call::default() })?;
@@ -161,7 +172,7 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
     if s.hosted() {
         s.skip("an expired token is 401 invalid_token, which a client refreshes on", "a preview's registry levers are scoped (an hour's wait otherwise)");
     } else {
-        let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "expireAccess": access2 } })))?;
+        let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "expireToken": access2 } })))?;
         s.ok("(the lever expires its access token)", r.status == 200, &r);
         let r = mcp(api, Some(&access2), &json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }))?;
         s.ok("an expired token is 401 invalid_token, which a client refreshes on", r.status == 401 && r.header("www-authenticate").contains("error=\"invalid_token\""), &r);
@@ -191,6 +202,24 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
     let view = api.who(&session)?;
     let after = view["keys"].as_array().and_then(|k| k.iter().find(|k| k["npub"] == npub)).cloned().unwrap_or(Value::Null);
     s.ok("Settings' view says it was revoked", after["revokedAt"].is_i64() && after["writes"].is_null(), &after);
+
+    // unused for its refresh token's life: ended, as a revoke ends it
+    if s.hosted() {
+        s.skip("a connection unused for its refresh token's life is ended, and Settings says so", "a preview's registry levers are scoped");
+        return Ok(());
+    }
+    let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": { "expireToken": wrefresh } })))?;
+    s.ok("(the lever expires the writing connection's refresh token)", r.status == 200, &r);
+    let r = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "sweep" })))?;
+    s.ok("(the sweep runs)", r.status == 200, &r);
+    let writing = |view: &Value| view["keys"].as_array().and_then(|k| k.iter().find(|k| k["label"].is_string() && k["npub"] != npub)).cloned().unwrap_or(Value::Null);
+    let mut last = Value::Null;
+    let ended = s.eventually(Duration::from_secs(10), || {
+        last = api.who(&session).map(|v| writing(&v)).unwrap_or(Value::Null);
+        last["revokedAt"].is_i64()
+    });
+    let r = mcp(api, Some(&waccess), &json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/list" }))?;
+    s.ok("a connection unused for its refresh token's life is ended, and Settings says so", ended && r.status == 401, format!("{last} then {r}"));
     Ok(())
 }
 

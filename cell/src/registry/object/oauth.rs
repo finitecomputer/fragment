@@ -114,9 +114,13 @@ impl RegistryCell {
             )?
             .ok_or_else(|| CellError::host("a registration's insert answered no row"))?;
         // bounded: the newest `CLIENTS_MAX` no one said yes to (claude.ai
-        // registers at each connect), and every one someone did
+        // registers at each connect), and every one someone did. Each insert
+        // looks at the one row it pushes past the cap, by its rowid: a rowid
+        // is one more than the newest's, so every row is looked at once it
+        // is `CLIENTS_MAX` behind, and a registration costs one lookup
+        // however many connections were ever made.
         let cap = i64::try_from(oauth::CLIENTS_MAX).expect("the cap fits a rowid");
-        self.exec("DELETE FROM oauth_clients WHERE used_at IS NULL AND rowid <= ?", vec![SqlStorageValue::Integer(made.n.saturating_sub(cap))])?;
+        self.exec("DELETE FROM oauth_clients WHERE rowid = ? AND used_at IS NULL", vec![SqlStorageValue::Integer(made.n - cap)])?;
         Ok(OAuthRegistered { client_id: id, created_at: now })
     }
 
@@ -300,9 +304,33 @@ impl RegistryCell {
         Ok(Connection { identity: row.identity, key: row.key, secret, write: row.write != 0 })
     }
 
-    /// The test hook's: this access token expires now (its connection's
-    /// refresh token stays).
-    pub(super) fn expire_access(&self, token: &str) -> CellResult<()> {
-        self.exec("UPDATE client_tokens SET expires_at = ? WHERE hash = ? AND refresh = 0", vec![SqlStorageValue::Integer(js::now_ms()), sha(token).into()])
+    /// A key revoked, whatever revokes it (its person, in Settings or with
+    /// `fragment keys revoke`; or `end_unused`): a connection's tokens and
+    /// sealed secret go with it, and Settings shows it revoked.
+    pub(super) fn retire_key(&self, key: &str, now: i64) -> CellResult<()> {
+        self.exec("UPDATE keys SET revoked_at = ? WHERE key = ? AND revoked_at IS NULL", vec![SqlStorageValue::Integer(now), key.into()])?;
+        self.exec("DELETE FROM client_tokens WHERE key = ?", vec![key.into()])?;
+        self.exec("DELETE FROM client_keys WHERE key = ?", vec![key.into()])
+    }
+
+    /// The sweep's: connections whose refresh token expired, unused all its
+    /// life (each use replaces it), retired as a revoke would retire them
+    /// (at most `batch`), so Settings never lists one as live that can't
+    /// work again. How many.
+    pub(super) fn end_unused(&self, now: i64, batch: i64) -> CellResult<usize> {
+        let ended = self.rows::<SpentRow>(
+            "SELECT key, expires_at FROM client_tokens WHERE refresh = 1 AND expires_at <= ? LIMIT ?",
+            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(batch)],
+        )?;
+        for e in &ended {
+            self.retire_key(&e.key, now)?;
+        }
+        Ok(ended.len())
+    }
+
+    /// The test hook's: this token (access or refresh) expires now, its
+    /// connection's others as they were.
+    pub(super) fn expire_token(&self, token: &str) -> CellResult<()> {
+        self.exec("UPDATE client_tokens SET expires_at = ? WHERE hash = ?", vec![SqlStorageValue::Integer(js::now_ms()), sha(token).into()])
     }
 }

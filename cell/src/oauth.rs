@@ -159,6 +159,17 @@ fn host_of(redirect_uri: &str) -> String {
     Url::parse(redirect_uri).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
 }
 
+/// Signed out: to sign-in, and back to this request. One sign-in can't
+/// bring back (`site::return_path`: too long, say), which it would trade
+/// for its home, is a page that says what to do instead.
+fn sign_in_first(platform: &str, url: &Url) -> CellResult<Response> {
+    let back = format!("/oauth/authorize?{}", url.query().unwrap_or_default());
+    if fragment_core::site::return_path(Some(&back)) != back {
+        return notice("This app's link is too long to bring you back after you sign in. Sign in here first, then connect again from the app.");
+    }
+    auth::to_login(platform, &back)
+}
+
 /// `GET /oauth/authorize`: the person, signed in, asked whether this client
 /// may use their fragments, and whether it may change them.
 async fn authorize(req: &Request, env: &Env, platform: &str, url: &Url) -> CellResult<Response> {
@@ -166,9 +177,7 @@ async fn authorize(req: &Request, env: &Env, platform: &str, url: &Url) -> CellR
         Ok(asked) => asked,
         Err(page) => return Ok(page),
     };
-    let Some((session, live)) = auth::platform_session(req, env, url).await? else {
-        return auth::to_login(platform, &format!("/oauth/authorize?{}", url.query().unwrap_or_default()));
-    };
+    let Some((session, live)) = auth::platform_session(req, env, url).await? else { return sign_in_first(platform, url) };
     let you = match &live.email {
         Some(e) => esc(e),
         None => format!("<code>{}</code>", esc(&live.identity.id)),
@@ -200,18 +209,19 @@ async fn answered(req: &mut Request, env: &Env, platform: &str, url: &Url) -> Ce
         Err(page) => return Ok(page),
     };
     let field = |name: &str| url::form_urlencoded::parse(&bytes).find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
-    let again = || auth::to_login(platform, &format!("/oauth/authorize?{}", url.query().unwrap_or_default()));
-    let Some(session) = auth::platform_session_token(req, url)? else { return again() };
-    if let Err(refused) = form::check(&session, &purpose(&a), field("form").as_deref().unwrap_or_default(), crate::js::now_ms()) {
-        return auth::page(403, "Not sent", &format!("<p>{}</p><p>Connect again from the app that sent you.</p>", esc(refused.message())));
-    }
+    // a no needs no session or form token, whenever it is pressed: it
+    // gives nothing, and a page of another origin can't send it
     if field("answer").as_deref() != Some("yes") {
         return auth::redirect(&a.back(platform, Err(&Refused::new("access_denied", "the person said no"))), &[]).map(|r| r.with_status(303));
+    }
+    let Some(session) = auth::platform_session_token(req, url)? else { return sign_in_first(platform, url) };
+    if let Err(refused) = form::check(&session, &purpose(&a), field("form").as_deref().unwrap_or_default(), crate::js::now_ms()) {
+        return auth::page(403, "Not sent", &format!("<p>{}</p><p>Connect again from the app that sent you.</p>", esc(refused.message())));
     }
     let grant = calls::OAuthGrant { token: session, client_id: a.client_id.clone(), redirect_uri: a.redirect_uri.clone(), challenge: a.challenge.clone(), write: field("write").as_deref() == Some("1") };
     match ask_registry(env, &grant).await {
         Ok(granted) => Ok(auth::redirect(&a.back(platform, Ok(&granted.code)), &[])?.with_status(303)),
-        Err(e) if e.code == fragment_proto::ErrorCode::Unauthenticated => again(),
+        Err(e) if e.code == fragment_proto::ErrorCode::Unauthenticated => sign_in_first(platform, url),
         Err(e) if e.code == fragment_proto::ErrorCode::InvalidRequest || e.code == fragment_proto::ErrorCode::Forbidden => notice(&e.message),
         Err(e) => Err(e),
     }

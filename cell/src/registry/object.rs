@@ -655,10 +655,8 @@ impl RegistryCell {
         if active <= 1 && !signs_in {
             return Err(CellError::invalid("an agent keeps at least one key: add the new key before revoking the last"));
         }
-        self.exec("UPDATE keys SET revoked_at = ? WHERE key = ?", vec![SqlStorageValue::Integer(js::now_ms()), b.key.as_str().into()])?;
-        // a connection's (oauth.rs): its tokens and its sealed secret go with it
-        self.exec("DELETE FROM client_tokens WHERE key = ?", vec![b.key.as_str().into()])?;
-        self.exec("DELETE FROM client_keys WHERE key = ?", vec![b.key.as_str().into()])?;
+        // a connection's tokens and sealed secret go with it (oauth.rs)
+        self.retire_key(&b.key, js::now_ms())?;
         self.view(&who, Some(true))
     }
 

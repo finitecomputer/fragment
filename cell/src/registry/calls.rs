@@ -637,9 +637,9 @@ pub(crate) enum SigninsHook {
     ExpireSession(String),
     /// Expire just this local test's connection attempt (its nonce).
     ExpireConnection(String),
-    /// This MCP client's access token expires now; its refresh token
-    /// stays (registry/object/oauth.rs).
-    ExpireAccess(String),
+    /// This MCP client's token (access or refresh) expires now; its
+    /// connection's others stay (registry/object/oauth.rs).
+    ExpireToken(String),
     /// This local test's connection attempt (its nonce) expires `ms` from
     /// now: a callback taking it before then finds it past its time later.
     ExpireConnectionIn { state: String, ms: i64 },

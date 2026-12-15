@@ -579,9 +579,10 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
         await reopenSettings().catch(() => {});
       };
       const since = new Date(k.addedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-      const value = el("span");
-      value.append(`${k.writes ? "Reads and changes" : "Reads"} your fragments · since ${since}`, said);
-      return line(k.label, value, off);
+      const row = line(k.label, `${k.writes ? "Reads and changes" : "Reads"} your fragments · since ${since}`, off);
+      // a revoke that failed says why, beside what it can do
+      row.querySelector(".settings-value").append(" ", said);
+      return row;
     });
     return section("Connected apps", about, ...rows);
   }
