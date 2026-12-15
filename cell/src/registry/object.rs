@@ -24,6 +24,7 @@ use worker::*;
 
 mod addresses;
 mod admin;
+mod allowlist;
 mod announcements;
 mod asks;
 mod billing;
@@ -830,6 +831,9 @@ impl RegistryCell {
             return answer;
         }
         if let Some(answer) = self.announcements_route(&path, &bytes) {
+            return answer;
+        }
+        if let Some(answer) = self.allowlist_route(&path, &bytes) {
             return answer;
         }
         if let Some(answer) = self.content_route(&path, &bytes) {

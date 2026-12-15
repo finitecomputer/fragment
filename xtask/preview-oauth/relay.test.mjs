@@ -6,7 +6,7 @@ import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 const read = name => readFileSync(new URL(name, import.meta.url), "utf8");
 const origin = "https://branch-connections.finite.build";
 const callback = origin + "/api/connections/google/callback";
-const a = "sc-012345abcdef", b = "sc-fedcba543210";
+const a = "sc-012345abcdef", b = "sc-fedcba543210", pr = "pr-1894";
 const state = "a".repeat(64);
 const worker = { modules: true, compatibilityDate: "2026-01-01" };
 function options(script = read("relay.mjs")) {
@@ -16,7 +16,7 @@ function options(script = read("relay.mjs")) {
     logRequests: false,
     workers: [
       { ...worker, name: "relay", script, durableObjects: { RETURNS: { className: "Return", useSQLite: true } } },
-      ...[a, b, "preview", "sc-012345abcdef.other"].map((branch, i) => ({
+      ...[a, b, "preview", "sc-012345abcdef.other", pr, "pr-0", "pr-01894", "pr-1234567", "pr-1894.other"].map((branch, i) => ({
         ...worker,
         name: "caller" + i,
         script: "export default {fetch(r, env) {return env.SERVICE.fetch(r)}}",
@@ -43,6 +43,7 @@ test("only the private binding can issue a ticket for a managed preview", async 
   await invalid(await mf.dispatchFetch(callback,post));
   await invalid(await mint(2));
   await invalid(await mint(3));
+  for (const badPr of [5, 6, 7, 8]) await invalid(await mint(badPr));
   await invalid(await mint(0,callback+"?branch="+b));
   await invalid(await mint(0,callback.replace("branch-connections","untrusted")));
   const caller = await mf.getWorker("caller0");
@@ -95,6 +96,21 @@ test("another browser cannot burn the route, and restart preserves it only until
   } finally {
     await mf.setOptions(options());
   }
+});
+
+test("PR preview branches (pr-<number>) register and return to their own host", async () => {
+  const ticketRes = await mint(4);
+  assert.equal(ticketRes.status, 200);
+  const ticket = await ticketRes.text();
+  assert.match(ticket, /^[a-f0-9]{64}$/);
+  const back = await visit(callback + "?state=" + ticket + "&code=pr_ok_123");
+  assert.equal(back.status, 303);
+  assert.equal(
+    back.headers.get("location"),
+    "https://" + pr + ".finite.build/api/connections/google/callback?state=" + state + "&code=pr_ok_123",
+  );
+  assert.equal(back.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(back.headers.get("cache-control"), "no-store");
 });
 
 test("provider names follow the catalog", async () => {

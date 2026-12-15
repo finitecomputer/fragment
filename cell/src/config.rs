@@ -496,6 +496,12 @@ pub struct Registry {
     mail_url: Option<String>,
     host_label_suffix: Option<String>,
     platform_url: String,
+    /// `FRAGMENT_ALLOWED_EMAILS`: optional comma-separated list of verified
+    /// emails allowed to sign in (plus any guest emails operators add live to
+    /// `signin_allowlist`). Absent or empty: unrestricted (production's
+    /// default). Malformed: fails closed at sign-in.
+    #[cfg(feature = "registry")]
+    pub allowed_emails: Option<Result<Vec<String>, String>>,
     /// As `Config`'s.
     preview_callbacks: std::collections::BTreeMap<String, String>,
 }
@@ -546,6 +552,10 @@ impl Registry {
             mail_url: mail_url(env),
             host_label_suffix,
             platform_url: platform_url(env),
+            #[cfg(feature = "registry")]
+            allowed_emails: var(env, "FRAGMENT_ALLOWED_EMAILS")
+                .filter(|raw| !raw.trim().is_empty())
+                .map(|raw| fragment_core::registry::allowlist::parse_env_list(&raw)),
             preview_callbacks: preview_callbacks(env),
         };
         (registry, test_secret)

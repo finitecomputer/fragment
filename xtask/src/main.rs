@@ -478,6 +478,7 @@ fn dev(args: &[String]) -> Result<()> {
         // offline, and that install answers 404
         cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
+        allowed_emails: None,
         // dev runs no move (docs/migrations.md)
         migrations: None,
         signins_pending_max: None,
