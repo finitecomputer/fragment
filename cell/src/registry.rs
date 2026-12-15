@@ -37,6 +37,8 @@ use crate::error::CellError;
 pub(crate) const PROFILES_MAX: usize = 64;
 
 pub(crate) mod admin;
+pub(crate) mod allowlist;
+pub(crate) mod announcements;
 pub(crate) mod asks;
 pub(crate) mod billing;
 pub(crate) mod calls;
@@ -45,7 +47,6 @@ pub(crate) mod invites;
 pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
-pub(crate) mod announcements;
 pub(crate) mod trials;
 mod signin;
 pub(crate) mod wipe;

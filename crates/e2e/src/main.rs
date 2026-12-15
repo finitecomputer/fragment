@@ -114,6 +114,9 @@ enum Shape {
     /// As `Plain`, sharing nothing beyond its members, as a private home
     /// does (`FRAGMENT_SHARING=members`, FIN-1254 gap 6).
     MembersOnly,
+    /// As `Plain`, restricting browser sign-in to a configured email allowlist
+    /// (`FRAGMENT_ALLOWED_EMAILS=team@e2e.test`).
+    Allowlist,
 }
 
 /// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
@@ -1086,6 +1089,15 @@ impl Suite {
         started
     }
 
+    /// Starts the node with `FRAGMENT_ALLOWED_EMAILS=team@e2e.test`
+    /// (`Shape::Allowlist`).
+    pub fn start_allowlist(&mut self) -> Result<Api> {
+        self.shape = Shape::Allowlist;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with one operator key more in its catalog
     /// (`Shape::OneKeyMore`).
     pub fn start_with_a_key_more(&mut self) -> Result<Api> {
@@ -1139,7 +1151,7 @@ impl Suite {
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
                 Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly => Some(plain_models().to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
@@ -1197,7 +1209,7 @@ impl Suite {
             private_homes: self.private_home.as_ref().map(|h| h.vars(&self.operator)),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => format!("http://127.0.0.1:{}", self.port),
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
             embedded_by: self.embedder.clone(),
@@ -1210,6 +1222,7 @@ impl Suite {
             operators: Some(
                 std::iter::once(&self.operator).chain(self.wiper.as_ref()).map(|k| fragment_core::npub::encode(k.pubkey_hex())).collect::<Vec<_>>().join(","),
             ),
+            allowed_emails: (self.shape == Shape::Allowlist).then(|| "team@e2e.test".into()),
             // the move, its cutoff far off: the move lane moves its object's
             // clock past it. Off on celld, as on any self-hosted deployment
             // (needs.rs `Need::Move`)
@@ -1290,7 +1303,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => SUFFIX,
         }
     }
 

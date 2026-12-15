@@ -352,6 +352,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // the CLI release it was packed with: its `/cli/` install's
         cli_version: release.manifest.cli.clone(),
         operators: Some(operators.join(",")),
+        allowed_emails: None,
         migrations: None,
         signins_pending_max: None,
         cli_begins_per_ip_minute: None,
