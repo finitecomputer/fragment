@@ -49,7 +49,7 @@
 //!   answers as a computer never made: an event already under way (a save,
 //!   a start) fails at its next write.
 
-use fragment_proto::computer::{valid_computer_id, valid_port_path};
+use fragment_proto::computer::{valid_computer_id, valid_port_path, MakeComputer};
 use fragment_proto::{ErrorCode, IdentityKind};
 use serde_json::Value;
 use worker::wasm_bindgen::prelude::*;
@@ -178,21 +178,146 @@ pub(crate) fn image_named(body: &[u8]) -> CellResult<String> {
 }
 
 /// `/api/computers…` (the router has resolved the signer `who`): found
-/// and forwarded. The list and the making ask the person's own computer.
+/// and forwarded. The list asks each of the person's computers (`theirs`);
+/// a making names the agent fragment whose own computer it is, which says
+/// whose it is and what its agent will be (its key), or none, for the
+/// person's own.
 pub(crate) async fn route(env: &Env, who: &str, kind: IdentityKind, method: Method, rest: &[&str], body: &[u8]) -> CellResult<Response> {
     if kind != IdentityKind::Person {
         return Err(CellError::new(ErrorCode::Forbidden, "computers are people's: an agent runs on its owner's"));
     }
-    match rest {
-        [] => forward(env, who, method, &fragment_core::computer::default_computer_of(who), rest, body).await,
-        [id, ..] => forward(env, who, method, id, rest, body).await,
+    match (&method, rest) {
+        (Method::Get, []) => listed(env, who).await,
+        (Method::Post, []) => {
+            let asked: MakeComputer = if body.iter().all(u8::is_ascii_whitespace) { MakeComputer::default() } else { crate::json_body(body)? };
+            let Some(fragment) = asked.agent else { return forward(env, who, method, &fragment_core::computer::default_computer_of(who), rest, &[]).await };
+            if !fragment_proto::valid_fragment_name(&fragment) {
+                return Err(CellError::invalid("agent: an agent fragment of yours, by its name"));
+            }
+            // its fragment says it is theirs, and the key its agent will be:
+            // the computer's id is that key's, never a body's word
+            let own: OwnComputer = crate::routed::ask_object(env, "FRAGMENT", &fragment, "computer/own", &serde_json::json!({ "owner": who })).await?;
+            let id = fragment_core::computer::default_computer_of(&own.identity);
+            send_api(env, who, Method::Post, &id, format!("https://computer.internal/api/computers?agent={}", own.identity), &[]).await
+        }
+        (_, []) => forward(env, who, method, &fragment_core::computer::default_computer_of(who), rest, body).await,
+        (_, [id, ..]) => forward(env, who, method, id, rest, body).await,
     }
 }
 
-/// `GET /api/notices`, the computer's part (`notices::route`): handed to
-/// the person's own computer, which answers what it tells them.
-pub(crate) async fn notices_for(env: &Env, who: &str) -> CellResult<Response> {
-    send_api(env, who, Method::Get, &fragment_core::computer::default_computer_of(who), "https://computer.internal/api/notices".into(), &[]).await
+/// An agent fragment's answer to its own computer's making: the key its
+/// agent is named by.
+#[derive(serde::Deserialize)]
+struct OwnComputer {
+    identity: String,
+}
+
+/// The person's computers, the order their list shows them: their own
+/// (when made), then each of their agents' own that runs on no computer of
+/// theirs, in their agents' order (the registry's: the first made first).
+/// Stored nowhere (docs/computers.md, "What a computer is"): read from the
+/// registry and their own computer at once. An agent's own computer not
+/// made yet answers none where asked.
+pub(crate) async fn theirs(env: &Env, who: &str) -> CellResult<Vec<String>> {
+    let own = fragment_core::computer::default_computer_of(who);
+    let (agents, on_own) = futures_util::future::join(
+        crate::ask_registry(env, &crate::registry::calls::AgentsOf { person: who.to_string() }),
+        call(env, &own, &calls::AgentsRun { owner: who.to_string() }),
+    )
+    .await;
+    let on_own = match on_own {
+        Ok(r) => Some(r.agents),
+        Err(e) if e.code == ErrorCode::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let agents = agents?.agents;
+    assert!(agents.len() as u64 <= fragment_proto::limits::AGENTS_PER_OWNER_MAX, "a person's agents are bounded");
+    let elsewhere: Vec<String> = agents.into_iter().filter(|a| on_own.as_ref().is_none_or(|on| !on.contains(a))).collect();
+    let mut ids = fragment_core::computer::computers_of(who, &elsewhere);
+    if on_own.is_none() {
+        ids.remove(0);
+    }
+    Ok(ids)
+}
+
+/// Each of `who`'s computers' answer to a read of `path(id)` (`theirs`, in
+/// their order): their own is asked at once, beside the reads of which
+/// computers are theirs, so a person whose agents all run on it waits no
+/// longer than one read; each agent's own after those.
+async fn each_read(env: &Env, who: &str, path: impl Fn(&str) -> String) -> CellResult<Vec<Response>> {
+    let own = fragment_core::computer::default_computer_of(who);
+    let (ids, first) = futures_util::future::join(theirs(env, who), send_api(env, who, Method::Get, &own, path(&own), &[])).await;
+    let ids = ids?;
+    let rest = futures_util::future::join_all(ids.iter().filter(|id| **id != own).map(|id| send_api(env, who, Method::Get, id, path(id), &[]))).await;
+    let mut out = Vec::with_capacity(ids.len());
+    if ids.first() == Some(&own) {
+        out.push(first?);
+    }
+    for answer in rest {
+        out.push(answer?);
+    }
+    Ok(out)
+}
+
+/// `GET /api/computers`: each of the person's computers' own view as its
+/// owner reads it (`GET /api/computers/{id}`), passed on as it answered
+/// (`fragment_core::computer::views_joined`), with where they get help.
+/// One not made is left out; a refusal (a deploy under way) is the list's
+/// answer, as it came.
+async fn listed(env: &Env, who: &str) -> CellResult<Response> {
+    let asked = each_read(env, who, |id| format!("https://computer.internal/api/computers/{id}")).await?;
+    let mut views = Vec::with_capacity(asked.len());
+    for mut resp in asked {
+        match resp.status_code() {
+            200 => views.push(resp.bytes().await?),
+            404 => {}
+            _ => return Ok(resp),
+        }
+    }
+    let views: Vec<&[u8]> = views.iter().map(Vec::as_slice).collect();
+    let joined = fragment_core::computer::views_joined(&views, crate::config::support_url(env).as_deref());
+    Ok(Response::builder().with_header("content-type", "application/json")?.fixed(joined))
+}
+
+/// `GET /api/notices`, the computers' part (`notices::route`): each of the
+/// person's computers' notices in its own words, in their order; or a
+/// refusal (a deploy under way), as it came.
+pub(crate) async fn notices_for(env: &Env, who: &str) -> CellResult<Result<Vec<Vec<u8>>, Response>> {
+    let asked = each_read(env, who, |_| "https://computer.internal/api/notices".into()).await?;
+    let mut lists = Vec::with_capacity(asked.len());
+    for mut resp in asked {
+        if resp.status_code() != 200 {
+            return Ok(Err(resp));
+        }
+        lists.push(resp.bytes().await?);
+    }
+    Ok(Ok(lists))
+}
+
+/// Tells each of `person`'s computers what its guest reads changed where it
+/// is not kept (`view_changed`), all at once. Logged, never failed; a
+/// failed read of which computers they are tells their own alone.
+pub(crate) async fn each_view_changed(env: &Env, person: &str, from: &str) {
+    let ids = match theirs(env, person).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            console_log!("{}", serde_json::json!({ "view-changed": from, "person": person, "computers-unread": e.code }));
+            vec![fragment_core::computer::default_computer_of(person)]
+        }
+    };
+    futures_util::future::join_all(ids.iter().map(|id| view_changed(env, id, from))).await;
+}
+
+/// `connections_changed`, for each of `person`'s computers.
+pub(crate) async fn each_connections_changed(env: &Env, person: &str) {
+    let ids = match theirs(env, person).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            console_log!("{}", serde_json::json!({ "view-changed": "connections", "person": person, "computers-unread": e.code }));
+            vec![fragment_core::computer::default_computer_of(person)]
+        }
+    };
+    futures_util::future::join_all(ids.iter().map(|id| connections_changed(env, id))).await;
 }
 
 /// Hands `/api/computers/{rest}` to computer `id`, as `/api/f/{name}/…` is

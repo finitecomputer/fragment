@@ -2,6 +2,7 @@
 
 mod admin;
 mod agent_app;
+mod agent_own;
 mod agent_ask;
 mod agent_restart;
 mod agent_sharing;
@@ -204,6 +205,7 @@ const LANES: &[Lane] = &[
     computers::computers,
     computers::computer_room,
     computers::computer_damage,
+    agent_own::agent_own,
     awake::awake,
     disks::disks,
     box_connections::box_connections,
@@ -259,7 +261,7 @@ const LANES: &[Lane] = &[
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
     &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
-    &["shell-ui", "export", "computer-room", "computer-damage", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
+    &["shell-ui", "export", "computer-room", "computer-damage", "agent-own", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",

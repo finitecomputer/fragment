@@ -402,11 +402,48 @@ impl FragmentCell {
     pub(crate) async fn runs_on(&self, route: &str, body: &[u8]) -> CellResult<Value> {
         self.created()?;
         match route {
+            // its own computer's making: its owner's alone, named by its
+            // key, which its agent is named by (decision 45)
+            "own" => {
+                let body: Value = crate::json_body(body)?;
+                if self.must(MetaKey::Owner)? != body["owner"].as_str().unwrap_or("") {
+                    return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner makes its computer"));
+                }
+                let npub = self.must(MetaKey::Npub)?;
+                let own = fragment_core::computer::default_computer_of(&npub);
+                // named its host from its making, before its assign: an Add
+                // cut short between the two leaves no computer its end
+                // cannot find (ended.rs); one that runs elsewhere already
+                // stays there, never given a second
+                match self.meta(MetaKey::Host)? {
+                    Some(other) if other != own => return Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {other}: it is never given a computer of its own beside it", self.name()?))),
+                    Some(_) => {}
+                    None => {
+                        self.set_meta(MetaKey::Host, &own)?;
+                        self.event("host.own", &format!("its own computer is {own}"), json!({ "host": own }));
+                    }
+                }
+                Ok(json!({ "identity": npub }))
+            }
             "assign" => {
                 let b: Assign = crate::json_body(body)?;
                 let host = Host::parse(&b.host).ok_or_else(|| CellError::invalid("a host is a computer's id or the platform"))?;
                 if self.must(MetaKey::Owner)? != b.owner {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner chooses where it runs"));
+                }
+                // on a computer: its owner's own, or its own, never another
+                // agent's own (fragment_core::computer::may_run); and its own
+                // runs it for life, so it goes nowhere else from there, nor
+                // there from elsewhere
+                if host != Host::Platform {
+                    let npub = self.must(MetaKey::Npub)?;
+                    if fragment_core::computer::may_run(&b.host, &b.owner, &npub) == fragment_core::computer::Runs::Neither {
+                        return Err(CellError::new(ErrorCode::Forbidden, format!("{} runs on its owner's computer or its own, never {}", self.name()?, b.host)));
+                    }
+                    let own = fragment_core::computer::default_computer_of(&npub);
+                    if let Some(now) = self.meta(MetaKey::Host)?.filter(|now| *now != b.host && (*now == own || b.host == own)) {
+                        return Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {now}: an agent on its own computer runs there for life", self.name()?)));
+                    }
                 }
                 // the platform keeps what its agent has read (its runtime
                 // object's memory): an agent leaves one host before it

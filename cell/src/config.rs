@@ -416,10 +416,7 @@ impl Computer {
                 assert!(a.parse::<std::net::Ipv4Addr>().is_ok(), "FRAGMENT_COMPUTER_PIN is an IPv4 address, not {a:?}");
                 a
             }),
-            support_url: var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
-                assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
-                u
-            }),
+            support_url: support_url(env),
             changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
@@ -664,6 +661,16 @@ fn host_suffix(env: &Env) -> String {
 
 /// `FRAGMENT_HOST_LABEL_SUFFIX`, lower case: a branch deployment's
 /// fragments share its zone with other branches'.
+/// `FRAGMENT_SUPPORT_URL`: where a person whose computer will not start
+/// gets help (`Computer::support_url`), read by each computer and by the
+/// router's list of them (`crate::computer::listed`).
+pub fn support_url(env: &Env) -> Option<String> {
+    var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
+        assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
+        u
+    })
+}
+
 fn host_label_suffix(env: &Env) -> Option<String> {
     let host_label_suffix = var(env, "FRAGMENT_HOST_LABEL_SUFFIX").map(|s| s.to_ascii_lowercase());
     assert!(

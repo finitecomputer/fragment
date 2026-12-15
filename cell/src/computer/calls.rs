@@ -115,6 +115,26 @@ impl Call for WipeView {
     type Answer = Value;
 }
 
+/// The agents it runs, by identity, for its owner's list of their
+/// computers (computer.rs `theirs`): none made, or another's, 404.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentsRun {
+    pub owner: String,
+}
+
+/// Its agents' identities, the first added first (at most its
+/// `AGENTS_MAX`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Running {
+    pub agents: Vec<String>,
+}
+
+impl Call for AgentsRun {
+    const PATH: &'static str = "/computer/agents";
+    type Answer = Running;
+}
+
 /// Its owner's export (export.rs) asks for the save it copies: the newest
 /// that restores, and the newest set aside beside it.
 #[derive(Serialize, Deserialize)]

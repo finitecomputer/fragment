@@ -89,7 +89,9 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // me: the signed-in person; guest: whether they are a guest (`GET /api/seat`), who
 // makes nothing (decision 49); fragments: their list (name, role, kind,
 // title, agents, preview, sharing, archived: a chat's agents the lead
-// first, and its newest message); computer: theirs, with its agents;
+// first, and its newest message); computers: every computer of theirs as
+// `GET /api/computers` lists them, each with its agents (their own first,
+// then each agent's own: `computerFor`); computer: their own, of those;
 // agents: by identity; computerFailed: whether the last read of their computer
 // failed (what an earlier one said stays: a failure is not "none");
 // notices: what they are told, in the server's words (`GET /api/notices`):
@@ -97,7 +99,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computers: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -516,19 +518,19 @@ fitViewport();
 // template: any page of theirs may use it.
 const rosterTo = new Map(); // a frame's window -> its fragment's origin
 const roster = () => {
-  const phase = state.computer?.phase;
   return [...state.agents.values()].map((a) => {
     const picture = agentFace(a.fragment, a.identity).picture;
+    const phase = computerFor(a.fragment)?.phase;
     return { identity: a.identity, fragment: a.fragment, name: a.name || labelOf(a.fragment), title: titleOf(a.fragment), ...(picture ? { picture: new URL(picture, location.origin).href } : {}), ...(phase ? { phase } : {}), ...(a.modelProviders?.length ? { modelProviders: a.modelProviders } : {}) };
   });
 };
 // the answer to `name`'s frame
-const rosterFor = (name) => ({ fragment: KIND.agents, agents: roster(), ...(state.computer?.models ? { models: state.computer.models } : {}), setup: setupFor(name) });
+const rosterFor = (name) => ({ fragment: KIND.agents, agents: roster(), ...(modelsNow() ? { models: modelsNow() } : {}), setup: setupFor(name) });
 let rosterSent = "";
 function rosterChanged() {
   // the first run's chat named too: its steps are the same before it is
   // named, and a chat already open (`readAgain`) hears them only then
-  const now = JSON.stringify([roster(), state.computer?.models, onboarding.setupState()]);
+  const now = JSON.stringify([roster(), modelsNow(), onboarding.setupState()]);
   if (now === rosterSent) return;
   rosterSent = now;
   const live = new Set([...document.querySelectorAll("iframe[data-fragment]")].map((f) => f.contentWindow));
@@ -1086,7 +1088,7 @@ const listLive = () => watching.socket?.readyState === WebSocket.OPEN;
 const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain } = createChatList({
   api, ui: { $, el, patch, agentFace, mark, notice },
   data: { byName, own, chats, shown, titleOf, chatTitle: (name) => (byName(name)?.kind === "sessions" ? sessionArchive.title() : chatTitle(name)), homeMark: (f) => homeMark(f), isGroup, agentOfChat: (name) => agentOfChat(name), agentsOf,
-    agents: () => state.agents, allFragments: () => state.fragments, computer: () => state.computer, isGuest: () => state.guest, personId: () => state.me?.id,
+    agents: () => state.agents, allFragments: () => state.fragments, computerFor, isGuest: () => state.guest, personId: () => state.me?.id,
     isThread: (f) => threads.isPair(f), waitingOn: (name) => threads.waitingOn(name), renderThreads: () => threads.render(),
     offers: (agent, what) => offers(agent, what) },
   selection: { current: () => state.current, page: () => state.page, getFrame: (name) => state.frames.get(name), making: () => state.making,
@@ -1137,7 +1139,7 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
 const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
-  computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
+  computerFor, models: () => modelsNow(), computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
   primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
@@ -1872,14 +1874,15 @@ addEventListener("message", async (event) => {
       return;
     }
   }
-  const to = answerTo({ frame: name, role: name && byName(name)?.role, origin, sentFrom: event.origin, agent: d.agent, agents: state.agents, computer: state.computer });
+  const on = computerFor(state.agents.get(d.agent)?.fragment);
+  const to = answerTo({ frame: name, role: name && byName(name)?.role, origin, sentFrom: event.origin, agent: d.agent, agents: state.agents, computer: on });
   if (!to || frame.contentWindow !== event.source) return;
   const reply = (ok, error) => event.source.postMessage({ fragment: KIND.computerAnswered, nonce: d.nonce, ok, ...(error ? { error } : {}) }, origin);
   if (to.refused) return reply(false, to.refused);
   const agent = to.agent;
   let ticket;
   try {
-    ticket = await api("POST", `/api/computers/${seg(state.computer.computer)}/ports/6080/ticket`, { path: `/answer/?agent=${encodeURIComponent(agent)}` });
+    ticket = await api("POST", `/api/computers/${seg(on.computer)}/ports/6080/ticket`, { path: `/answer/?agent=${encodeURIComponent(agent)}` });
   } catch {
     return reply(false, "Your computer could not be reached: try again.");
   }
@@ -1915,9 +1918,10 @@ addEventListener("message", async (event) => {
 // ---- an agent's screen: its own desktop, a port of its computer's own
 // origin, through a ticket that lands on the agent's page (docs/computers.md, Ports) ----
 async function openScreen(agent) {
-  if (!state.computer || !agent) return;
+  const on = computerFor(agent);
+  if (!on || !agent) return;
   try {
-    const t = await api("POST", `/api/computers/${seg(state.computer.computer)}/ports/6080/ticket`, { path: `/?agent=${encodeURIComponent(agent)}` });
+    const t = await api("POST", `/api/computers/${seg(on.computer)}/ports/6080/ticket`, { path: `/?agent=${encodeURIComponent(agent)}` });
     const frame = frameOf(t.url, `${titleOf(agent)}'s screen`);
     frame.dataset.screen = agent;
     frame.addEventListener("load", () => nameScreen(frame));
@@ -1960,7 +1964,7 @@ const { computerRow, computerKey, nameSimplex } = createSimplex({
   titleOf, frameOf, pressSetup, openSetup, simplexChatOf, openChat, notice, setHome, markOffer, refresh: () => refreshConnectors(),
 });
 const { telegramSection, slackSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
-  api, el, section, actionLine, named, seg, computer: () => state.computer, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
+  api, el, section, actionLine, named, seg, computerAgents, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
   connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
   doorsRead: () => (forgetDoors(), renderChats()),
 });
@@ -2377,10 +2381,10 @@ const launcher = createLauncher({
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 let renderNotifications = () => {};
 const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
-  api, el, seg, named, section, line, actionLine, computer: () => state.computer,
-  notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
+  api, el, seg, named, section, line, actionLine, computer: () => state.computer, computers: () => state.computers, wakeTargets,
+  notices: () => state.notices, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
-  made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
+  made: (c) => { asks.ask("computer"); viewTaken(c); }, computerIs, reopenSettings, openScreen, markOffer,
   reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
   onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
@@ -2473,16 +2477,50 @@ const notificationsInbox = createNotifications({
 });
 renderNotifications = () => notificationsInbox.render();
 closeNotifications = () => notificationsInbox.close();
-// The computer as the platform last answered: shown at once.
+// A computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;
   asks.ask("computer");
-  state.computer = v;
+  viewTaken(v);
   renderComputer();
   renderChats();
   rosterChanged();
   refreshConnectors();
   renderDiagnose();
+}
+// Their computers as `GET /api/computers` listed them: their own, the one
+// without `agentsOwn`, is `state.computer`.
+function computersAre(list) {
+  state.computers = list;
+  state.computer = list.find((c) => !c.agentsOwn) ?? null;
+}
+// One computer's view taken in, in its place in the list (a new one last).
+function viewTaken(v) {
+  const known = state.computers.some((c) => c.computer === v.computer);
+  computersAre(known ? state.computers.map((c) => (c.computer === v.computer ? v : c)) : [...state.computers, v]);
+}
+// The computer that runs agent fragment `fragment`: its person's, or its
+// own (a computer per agent, FIN-1223); none while no computer of theirs
+// has it (not read yet, the platform's own runtime, another person's).
+function computerFor(fragment) {
+  return (fragment && state.computers.find((c) => (c.agents ?? []).some((a) => a.fragment === fragment))) || null;
+}
+// Every agent on a computer of theirs, their own computer's first.
+function computerAgents() {
+  return state.computers.flatMap((c) => c.agents ?? []);
+}
+// The deployment's model routes, as any computer of theirs lists them
+// (each lists the same).
+function modelsNow() {
+  return (state.computer ?? state.computers[0])?.models ?? null;
+}
+// What a sign of use wakes (computer.js `prewake`): the open chat's
+// agents' computers, else their own (else their first agent's).
+function wakeTargets() {
+  const name = !state.page ? state.current : null;
+  const of = name ? agentsOf(name).map((id) => computerFor(state.agents.get(id)?.fragment)).filter(Boolean) : [];
+  const first = state.computer ?? state.computers[0];
+  return [...new Map((of.length ? of : first ? [first] : []).map((c) => [c.computer, c])).values()];
 }
 
 // ---- where the page is: `/` its chats, `/settings` its settings, `/apps`
@@ -2803,7 +2841,7 @@ const settings = createSettings({
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
-  agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
+  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
   theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
@@ -2815,7 +2853,7 @@ function skillsFragment() { return settings.skillsFragment(); }
 $("settings").onclick = () => openSettings().catch((e) => notice("Settings did not open", e.message));
 
 const { connectionsSection } = createConnections({
-  api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
+  api, el, section, named, seg, computerAgents, computerFor, getAgents: () => state.agents,
   computerIs: (v) => {
     computerIs(v);
     state.agents = agentsNow();
@@ -2824,7 +2862,7 @@ const { connectionsSection } = createConnections({
 });
 
 const { secretsSection, secretsChanged } = createSecrets({
-  api, el, section, named, computer: () => state.computer,
+  api, el, section, named, computerAgents,
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
 
@@ -2834,7 +2872,7 @@ const onboarding = createOnboarding({
   fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
-  computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
+  computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
   navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
 });
@@ -2865,7 +2903,7 @@ async function shellRead(path) {
 // again. Until each is answered, their agents are unread (`platformUnread`).
 const platform = { agents: new Map(), answered: new Set(), reading: new Set() };
 const unhosted = () => {
-  const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
+  const onComputer = new Set(computerAgents().map((a) => a.fragment));
   return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name));
 };
 const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
@@ -2894,7 +2932,7 @@ function platformHosted(fragment, identity) {
   platform.answered.add(fragment);
   platform.agents.set(identity, { fragment, identity, label: labelOf(fragment), owner: state.me?.id });
 }
-const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents]);
+const agentsNow = () => new Map([...computerAgents().map((a) => [a.identity, a]), ...platform.agents]);
 async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
@@ -2941,13 +2979,13 @@ async function load(changed = false) {
   // a chat being made, made, opens once the list has it (making.js `listed`)
   if (list && stepMaking({ type: "listed", has: (name) => !!byName(name) })) leaveSidebar();
   // failed, it is not "no computer": what was read before stays, and is said to be old
-  const unknown = state.computerFailed && !state.computer;
+  const unknown = state.computerFailed && !state.computers.length;
   state.computerFailed = !computers;
   if (computers) {
     // a view taken in while this read was out (an action's answer) is
     // newer than the one it brings: the next read brings the computer on
     if (asks.current(taken)) {
-      state.computer = computers.computers?.[0] ?? null;
+      computersAre(computers.computers ?? []);
       await readPlatformAgents();
       state.agents = agentsNow();
       renderDiagnose();

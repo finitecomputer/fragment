@@ -75,8 +75,10 @@ impl Read {
                  UNION ALL SELECT 'cancel' AS queue, subscription AS target, tries, due FROM stripe_cancels WHERE tries > 0
                  ORDER BY tries DESC LIMIT 50"
             }
+            // each person, and each agent with a fragment (whose own computer
+            // is its owner's), with the person's email
             Read::Owners => {
-                "SELECT i.id, (SELECT email FROM subjects WHERE identity = i.id ORDER BY signed_in_at DESC LIMIT 1) AS email FROM identities i WHERE i.kind = 'person'"
+                "SELECT i.id, COALESCE(i.owner, i.id) AS person, (SELECT email FROM subjects WHERE identity = COALESCE(i.owner, i.id) ORDER BY signed_in_at DESC LIMIT 1) AS email FROM identities i WHERE i.kind = 'person' OR (i.kind = 'agent' AND i.owner IS NOT NULL AND EXISTS (SELECT 1 FROM agent_fragments a WHERE a.identity = i.id))"
             }
             Read::Log => "SELECT n, at, operator, action, target, detail FROM admin_log WHERE n < ? ORDER BY n DESC LIMIT ?",
         }
@@ -174,8 +176,10 @@ impl RegistryCell {
     }
 
     /// Whose each computer named is: a person's computer's id is its
-    /// owner's hash (`default_computer_of`), so each person is hashed (a
-    /// few thousand: microseconds each) when any computer is named.
+    /// owner's hash (`default_computer_of`), an agent's own its agent's, so
+    /// each person and agent is hashed (a few thousand: microseconds each)
+    /// when any computer is named. Each row found names its `computer`, and
+    /// the `person` it is theirs.
     fn owners(&self, computers: &[Value]) -> CellResult<JsValue> {
         if computers.len() > TROUBLE_MAX {
             return Err(CellError::invalid(format!("a read names at most {TROUBLE_MAX} computers")));
@@ -189,7 +193,9 @@ impl RegistryCell {
         seat_log::refuse(sql)?;
         for row in self.state.storage().sql().exec(sql, vec![])? {
             let row = row?;
-            if computers.contains(&fragment_core::computer::default_computer_of(&js::text_property(&row, "id")?).as_str()) {
+            let computer = fragment_core::computer::default_computer_of(&js::text_property(&row, "id")?);
+            if computers.contains(&computer.as_str()) {
+                js::set_property(&row, "computer", &JsValue::from_str(&computer))?;
                 found.push(&row);
             }
         }

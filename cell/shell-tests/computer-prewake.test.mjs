@@ -164,6 +164,34 @@ test("a wake refused (no credit, a deploy) is quiet, and the next is asked on th
   assert.equal(p.shell.computer.phase, "awake");
 });
 
+// A computer per agent (FIN-1223): a sign wakes the computers of the
+// agents the person is about to use (shell.js `wakeTargets`: the open
+// chat's), each on its own minute, and none that won't wake.
+test("a sign wakes each computer the open chat's agents run on, each on its own minute", (t) => {
+  const p = page(t);
+  const theirs = { computer: "computer:bb", agentsOwn: true, phase: "asleep", generation: 1, notices: [], agents: [] };
+  const broken = { computer: "computer:cc", agentsOwn: true, phase: "wont_wake", generation: 1, notices: [], agents: [] };
+  let targets = [p.shell.computer, theirs, broken];
+  const ui = createComputer({
+    api: (method, path) => { p.calls.push({ method, path, at: p.clock.now() }); return Promise.resolve({}); },
+    el: () => ({}), seg: (s) => s, named: (n) => n, section: () => ({}), line: () => ({}), actionLine: () => ({}),
+    computer: () => p.shell.computer, computers: () => [p.shell.computer, theirs, broken], wakeTargets: () => targets,
+    notices: () => [], computerFailed: () => false, setupPending: () => false,
+    made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => ({}), load: async () => {}, openPage: () => {},
+    timers: p.clock, now: p.clock.now,
+  });
+  t.after(() => ui.dispose());
+  ui.prewake();
+  assert.deepEqual(p.posted(), [WAKE, "/api/computers/computer:bb/wake"], "each, once; one that won't wake is its owner's to restart");
+  p.clock.tick(20_000);
+  targets = [theirs];
+  ui.prewake();
+  assert.equal(p.posted().length, 2, "within its minute, the same sign");
+  p.clock.tick(40_000);
+  ui.prewake();
+  assert.deepEqual(p.posted().slice(2), ["/api/computers/computer:bb/wake"], "a minute on, only the computer now asked for");
+});
+
 // The launcher as far as its pre-wake (review of #1351): the person's own
 // opening (its button, ⌘K in the shell) races their computer's start; a
 // framed page's ask (`openLauncher`, which a page's code may send on its

@@ -4150,9 +4150,11 @@ impl ComputerCell {
         };
         let images = self.images()?;
         let stored = self.stored_shown();
+        let owner = self.must(MetaKey::Owner)?;
+        let agents_own = id != fragment_core::computer::default_computer_of(&owner);
         Ok(Unasked(ComputerView {
             computer: id,
-            owner: self.must(MetaKey::Owner)?,
+            owner,
             image: self.must(MetaKey::Image)?,
             version: version_running(&life, &saves),
             latest: images.latest(),
@@ -4170,6 +4172,7 @@ impl ComputerCell {
             rollbacks: saves.rollbacks(),
             saves: saves.views(),
             always_on: life.always_on(),
+            agents_own,
             simplex: does_simplex(self.meta(MetaKey::Simplex)?.as_deref(), &life, &saves, &images),
             relay: None,
             relay_targets: None,
@@ -4209,6 +4212,12 @@ impl ComputerCell {
     /// Each part is idempotent: a wipe cut anywhere is done by the next call.
     async fn wipe(&self) -> CellResult<calls::Wiped> {
         let id = self.meta(MetaKey::Id)?;
+        // wiped already, to its end (its record emptied, the mark kept): done
+        // at once, so a wipe over a person's computers, or an agent's delete
+        // asked again, gets past one an earlier call finished
+        if self.wiped.get() && id.is_none() && self.saves()?.every_record().is_empty() {
+            return Ok(calls::Wiped { destroyed: true, records: 0, objects: 0, more: false, settle_ms: 0 });
+        }
         if !self.wiped.get() {
             self.sql().exec("INSERT INTO wiped (at) VALUES (?)", vec![self.now().into()])?;
             self.wiped.set(true);
@@ -4361,6 +4370,16 @@ impl ComputerCell {
                 reply::<calls::References>(Ok(calls::ImageReferences { running: image_running(&life, &saves).map(str::to_string), next: images.next().map(str::to_string) }))
             }
             calls::Wipe::PATH => reply::<calls::Wipe>(self.wipe().await),
+            // the agents it runs, for its owner's list of their computers
+            // (computer.rs `theirs`): none made, or another's, 404
+            calls::AgentsRun::PATH => {
+                let b: calls::AgentsRun = decode(&body)?;
+                self.owned_by(&b.owner)?;
+                let rows = self.rows("SELECT identity FROM agents ORDER BY added_at, fragment", vec![])?;
+                assert!(rows.len() as u64 <= AGENTS_MAX, "a computer runs at most AGENTS_MAX agents");
+                let agents = rows.iter().filter_map(|r| r["identity"].as_str().map(str::to_string)).collect();
+                reply::<calls::AgentsRun>(Ok(calls::Running { agents }))
+            }
             calls::WipeView::PATH => reply::<calls::WipeView>(self.wipe_view().await),
             // its owner's export (export.rs): the newest save that restores,
             // and a range of one of its records, read here so its saves have
@@ -4459,7 +4478,13 @@ impl ComputerCell {
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
             calls::AlwaysOn::PATH => {
                 let b: calls::AlwaysOn = decode(&body)?;
-                self.must(MetaKey::Id)?;
+                let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
+                // an agent's own always sleeps when idle: never pushed one
+                // (registry/object/orgs.rs pushes their own alone), and
+                // refused should one come
+                if b.on && !fragment_core::computer::may_be_always_on(&id, &owner) {
+                    return reply::<calls::AlwaysOn>(Err(CellError::new(ErrorCode::Conflict, "an agent's own computer always sleeps when idle: a seat keeps its person's own awake")));
+                }
                 if self.lifecycle()?.always_on() != b.on {
                     self.drive(Event::AlwaysOn { on: b.on }).await?;
                     // its owner's open pages read it again (Settings' SimpleX
@@ -4676,7 +4701,12 @@ impl ComputerCell {
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let rest = match (req.method(), segments.as_slice()) {
             // the person's own computer (the router found it by them): made
-            (Method::Post, ["api", "computers"]) => return self.make(&who).await,
+            // the person's own computer, or their agent's own (the router
+            // found it by them, or by the key its agent fragment named)
+            (Method::Post, ["api", "computers"]) => {
+                let agent = req.url()?.query_pairs().find(|(k, _)| k == "agent").map(|(_, v)| v.into_owned());
+                return self.make(&who, agent.as_deref()).await;
+            }
             // what its owner is told, in words (`notices::route`): theirs,
             // or none while it is not made, a deploy since its last look news
             (Method::Get, ["api", "notices"]) => {
@@ -4846,6 +4876,14 @@ impl ComputerCell {
                     "INSERT INTO agents (fragment, identity, owner, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (fragment) DO UPDATE SET identity = excluded.identity",
                     vec![(*fragment).into(), identity.into(), who.as_str().into(), self.now().into()],
                 )?;
+                let id = self.must(MetaKey::Id)?;
+                if id != fragment_core::computer::default_computer_of(&who) {
+                    // an agent's own computer runs that agent alone: its
+                    // fragment refused any other (runs_on.rs, `may_run`)
+                    assert_eq!(id, fragment_core::computer::default_computer_of(identity), "an agent's own computer runs its own agent");
+                    let n = self.rows("SELECT COUNT(*) AS n FROM agents", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
+                    assert!(n <= fragment_core::computer::AGENTS_ON_OWN_MAX, "an agent's own computer runs one agent");
+                }
                 self.view_changed();
                 let view = self.view().await?;
                 // it comes in where its person is (decision 64), once both the
@@ -4855,6 +4893,12 @@ impl ComputerCell {
                 json_response(&view)
             }
             (Method::Delete, ["agents", fragment]) => {
+                // an agent's own computer runs it for its whole life: its
+                // delete ends both (ended.rs), so no agent is left with no
+                // computer, nor a computer with no agent
+                if self.must(MetaKey::Id)? != fragment_core::computer::default_computer_of(&who) {
+                    return Err(CellError::new(ErrorCode::Conflict, "this is its agent's own computer: it runs that agent until the agent is deleted"));
+                }
                 // what it may use stays its fragment's: a row still owed from
                 // before the move is handed over before the agent goes
                 self.hand_over(fragment).await?;
@@ -5002,10 +5046,12 @@ impl ComputerCell {
         take_head(&self.sql(), epoch, line)
     }
 
-    /// Made, for `who`, whose computer this is (`default_computer_of`):
-    /// asleep on the deployment's image, its view; made again, the same.
-    async fn make(&self, who: &str) -> CellResult<Response> {
-        let id = fragment_core::computer::default_computer_of(who);
+    /// Made, for `who`, whose computer this is: their own
+    /// (`default_computer_of` of them), or their agent `agent`'s own (of its
+    /// key, which its fragment named to the router), asleep on the
+    /// deployment's image, its view; made again, the same.
+    async fn make(&self, who: &str, agent: Option<&str>) -> CellResult<Response> {
+        let id = fragment_core::computer::default_computer_of(agent.unwrap_or(who));
         match self.meta(MetaKey::Owner)? {
             Some(owner) if owner != who => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
             Some(_) => {}
@@ -5026,8 +5072,12 @@ impl ComputerCell {
             }
         }
         let made = self.view().await?;
-        // its seat's push asked for, or the making failed (made again, it asks again)
-        crate::orgs::computer_made(&self.env, who).await?;
+        // its seat's push asked for, or the making failed (made again, it
+        // asks again): their own computer's alone, as an agent's own is
+        // never always on (`may_be_always_on`)
+        if agent.is_none() {
+            crate::orgs::computer_made(&self.env, who).await?;
+        }
         json_response(&made)
     }
 
