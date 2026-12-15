@@ -182,6 +182,8 @@ const SHELL_PUBLISHED: &[(&str, &str)] = &[
     ("platform-landscape.jpg", "image/jpeg"),
     ("platform-pages.css", "text/css; charset=utf-8"),
     ("platform-pages.js", "text/javascript; charset=utf-8"),
+    // the share sheet's people as its owner types (share.rs `render`)
+    ("share-people.js", "text/javascript; charset=utf-8"),
     // the cell's server-rendered pages' base look (share.rs `sheet_html`),
     // on the platform's origin and, as /__sheet.css, on a fragment's
     ("sheet.css", "text/css; charset=utf-8"),

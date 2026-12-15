@@ -92,11 +92,12 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
         "paper-edge.svg",
         "sheet.css",
         "platform-pages.js",
+        "share-people.js",
     ]
         .iter()
         .map(|f| api.unsigned("GET", &format!("/__shell/{f}"), None).map(|r| (r.status, r.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string())))
         .collect::<Result<Vec<_>>>()?;
-    let types = ["text/css", "text/css", "text/css", "font/ttf", "font/ttf", "font/ttf", "font/ttf", "font/woff2", "font/woff2", "font/woff2", "image/svg+xml", "text/css", "text/javascript"];
+    let types = ["text/css", "text/css", "text/css", "font/ttf", "font/ttf", "font/ttf", "font/ttf", "font/woff2", "font/woff2", "font/woff2", "image/svg+xml", "text/css", "text/javascript", "text/javascript"];
     let typed = published.iter().zip(types).all(|((status, got), want)| *status == 200 && got.starts_with(want));
     s.ok(
         "Finite's about page (/about), privacy policy (/privacy) and terms (/terms) answer anyone, signed out: static pages with their titles, in the release's own type (their CSP allows its fonts), their stylesheets and paper published, never framed",

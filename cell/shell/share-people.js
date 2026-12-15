@@ -1,0 +1,143 @@
+// The share sheet's people as its owner types (FIN-1269, share.rs
+// `render`): the people they already share with, on the other things they
+// own (`GET /api/access`, the Apps page's), then their org's members when
+// they run it (`GET /api/org`, which answers its admins alone). Both are
+// the shell's own reads of what this person sees already, so a suggestion
+// shows no one new. Read once, when the field is first used; those on
+// this sheet already, and the owner, are never offered.
+const field = document.querySelector("main.share form.add input[type=email]");
+const MAX = 5;
+
+if (field) {
+  const me = field.dataset.me;
+  const here = decodeURIComponent(location.pathname.replace(/^\/share\//, ""));
+  const list = document.createElement("ul");
+  list.id = "people-suggest";
+  list.className = "suggest";
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", "People you share with");
+  list.hidden = true;
+  field.form.after(list);
+  field.setAttribute("role", "combobox");
+  field.setAttribute("aria-autocomplete", "list");
+  field.setAttribute("aria-controls", list.id);
+  field.setAttribute("aria-expanded", "false");
+
+  // the shell's reads: a refusal (no org, not its admin) or a failure is none
+  const read = (path) =>
+    fetch(path, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" })
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+  const gather = async () => {
+    const [access, org] = await Promise.all([read("/api/access"), read("/api/org")]);
+    const rows = access?.fragments ?? [];
+    const on = rows.find((f) => f.name === here);
+    const lower = (email) => (email ?? "").toLowerCase();
+    const skip = new Set([...(on?.members ?? []).map((m) => lower(m.email)), ...(on?.invites ?? []).map((i) => lower(i.email))]);
+    const found = new Map();
+    const add = (email, from) => {
+      const key = lower(email);
+      if (!key || skip.has(key) || found.has(key)) return;
+      found.set(key, { email: key, from });
+    };
+    // the list's order, newest first; a fragment's invites newest first,
+    // then its people (an agent is its person's)
+    for (const f of rows) {
+      if (f.name === here) continue;
+      const from = f.title || f.name.split("--")[0];
+      for (const i of [...(f.invites ?? [])].sort((a, b) => b.expiresAt - a.expiresAt)) add(i.email, from);
+      for (const m of f.members ?? []) if (m.kind !== "agent") add(m.email, from);
+    }
+    for (const m of [...(org?.members ?? [])].sort((a, b) => b.addedAt - a.addedAt)) {
+      if (m.person !== me) add(m.email, org.name);
+    }
+    return [...found.values()];
+  };
+  let people = null;
+  const load = () => (people ??= gather());
+
+  let shown = [];
+  let active = -1;
+  const close = () => {
+    list.hidden = true;
+    shown = [];
+    active = -1;
+    field.setAttribute("aria-expanded", "false");
+    field.removeAttribute("aria-activedescendant");
+  };
+  const mark = (n) => {
+    active = n;
+    for (const [i, li] of [...list.children].entries()) li.setAttribute("aria-selected", String(i === n));
+    if (n < 0) field.removeAttribute("aria-activedescendant");
+    else field.setAttribute("aria-activedescendant", list.children[n].id);
+  };
+  const pick = (p) => {
+    field.value = p.email;
+    close();
+    field.focus();
+  };
+  // an option: its letter, its email with what was typed in bold, and
+  // where they are already
+  const option = (p, n, q) => {
+    const li = document.createElement("li");
+    li.id = `people-suggest-${n}`;
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", "false");
+    const av = document.createElement("span");
+    av.className = "av";
+    av.setAttribute("aria-hidden", "true");
+    av.textContent = p.email[0].toUpperCase();
+    const at = p.email.indexOf(q);
+    const typed = document.createElement("b");
+    typed.textContent = p.email.slice(at, at + q.length);
+    const email = document.createElement("span");
+    email.append(p.email.slice(0, at), typed, p.email.slice(at + q.length));
+    const from = document.createElement("small");
+    from.textContent = p.from;
+    const who = document.createElement("span");
+    who.className = "who";
+    who.append(email, from);
+    li.append(av, who);
+    // a press keeps the field's focus; its click picks
+    li.addEventListener("pointerdown", (e) => e.preventDefault());
+    li.addEventListener("click", () => pick(p));
+    return li;
+  };
+  const show = async () => {
+    const q = field.value.trim().toLowerCase();
+    if (!q) return close();
+    const all = await load();
+    // what was typed may have changed while they were read
+    if (field.value.trim().toLowerCase() !== q || document.activeElement !== field) return;
+    // a word's start first: the address's, a name's after a dot, the domain's
+    const starts = (p) => p.email.startsWith(q) || p.email.includes(`.${q}`) || p.email.includes(`@${q}`);
+    shown = all.filter((p) => p.email.includes(q) && p.email !== q).sort((a, b) => starts(b) - starts(a)).slice(0, MAX);
+    if (!shown.length) return close();
+    list.replaceChildren(...shown.map((p, n) => option(p, n, q)));
+    list.hidden = false;
+    field.setAttribute("aria-expanded", "true");
+    mark(-1);
+  };
+
+  field.addEventListener("focus", () => void load(), { once: true });
+  field.addEventListener("input", () => void show());
+  field.addEventListener("blur", close);
+  field.addEventListener("keydown", (e) => {
+    if (list.hidden) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      // the options and the field itself, in a ring
+      e.preventDefault();
+      const ring = shown.length + 1;
+      const next = ((active < 0 ? shown.length : active) + (e.key === "ArrowDown" ? 1 : -1) + ring) % ring;
+      mark(next === shown.length ? -1 : next);
+    } else if (e.key === "Enter" && active >= 0) {
+      e.preventDefault();
+      pick(shown[active]);
+    } else if (e.key === "Escape") {
+      // the list closes first; the sheet's own Escape waits for the next
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    }
+  });
+}

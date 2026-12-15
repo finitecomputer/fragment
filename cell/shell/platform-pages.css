@@ -113,6 +113,17 @@
 .platform-page main.share .av .i{stroke-width:1.8}
 .platform-page main.share .who{flex:1;min-width:0;line-height:1.35}
 .platform-page main.share .who small{font-size:12px}
+/* who the owner might add, as they type (share-people.js): a menu's card
+   under the field, in the sheet's flow so the frame grows to hold it */
+.platform-page main.share .suggest{margin:-8px 0 0;padding:4px;list-style:none;border:1px solid var(--line-strong);border-radius:12px;background:var(--menu);box-shadow:0 10px 28px light-dark(rgba(0,0,0,.1),rgba(0,0,0,.35))}
+.platform-page main.share .suggest[hidden]{display:none}
+.platform-page main.share .suggest li{display:flex;align-items:center;gap:10px;min-height:44px;padding:4px 10px;box-sizing:border-box;border-radius:8px;cursor:pointer;font-size:13px}
+.platform-page main.share .suggest li[aria-selected=true]{background:var(--hover)}
+@media(hover:hover){.platform-page main.share .suggest li:hover{background:var(--hover)}}
+.platform-page main.share .suggest li:active{background:var(--press)}
+.platform-page main.share .suggest .who span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.platform-page main.share .suggest .who b{font-weight:600}
+.platform-page main.share .suggest .who small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .platform-page main.share .role{flex:none;padding-right:6px;font-size:13px;color:var(--muted)}
 .platform-page main.share .who .role{padding:0}
 .platform-page main.share button.text{min-height:32px;padding:0 6px;background:none;color:var(--muted);font-size:13px;font-weight:400}

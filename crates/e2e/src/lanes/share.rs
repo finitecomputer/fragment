@@ -966,6 +966,51 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         chrome.screenshot(&shown, &s.scratch.join(shot))?;
     }
     s.ok("the sheet fits a popup's width and a phone's, with no sideways scroll", fits.iter().all(|(_, fit)| *fit), format!("{fits:?}"));
+    // ---- the people the owner shares with appear as they type (FIN-1269):
+    // someone invited to another of theirs, by a part of their email, picked
+    // with the keyboard and not sent; no one already on this sheet, and not
+    // the owner, is offered
+    let near = email_of(&Keys::generate());
+    let r = api.signed(&owner, "POST", &format!("/api/f/{plain}/invites"), Some(&json!({ "email": near, "role": "viewer" })))?;
+    anyhow::ensure!(r.status == 200, "{near} invited to {plain}: {r}");
+    let access = || api.signed(&owner, "GET", "/api/access", None).map(|r| r.body);
+    let known = s.eventually(wait, || access().is_ok_and(|a| a.to_string().contains(&near)));
+    chrome.viewport(&shown, 480, 900, false)?;
+    chrome.reload(&shown)?;
+    let field = "main.share form.add input[type=email]";
+    let ready = chrome.until(&shown, &format!("document.querySelector({field:?})?.getAttribute('role') === 'combobox'"), wait);
+    let offered = "(() => { const l = document.getElementById('people-suggest'); return l && !l.hidden ? [...l.querySelectorAll('[role=option]')].map((o) => o.innerText).join(' | ') : '' })()";
+    let ask = |chrome: &mut Browser, typed: &str| -> Result<String> {
+        chrome.eval(&shown, &format!("(() => {{ const f = document.querySelector({field:?}); f.value = ''; f.focus(); return true }})()"))?;
+        chrome.type_text(&shown, typed)?;
+        chrome.until(&shown, &format!("{offered} !== ''"), Duration::from_secs(5));
+        Ok(chrome.eval(&shown, offered)?.as_str().unwrap_or_default().to_string())
+    };
+    // its own part of the address: them alone
+    let one = ask(&mut chrome, &near[2..10])?;
+    chrome.press(&shown, "ArrowDown", false)?;
+    let marked = chrome.eval(&shown, "document.querySelector('#people-suggest [aria-selected=true]')?.innerText ?? ''")?;
+    chrome.press(&shown, "Enter", false)?;
+    let picked = chrome.until(&shown, &format!("document.querySelector({field:?}).value === {near:?} && document.getElementById('people-suggest').hidden"), wait);
+    let unsent = invites_for(&near)?.is_empty() && chrome.eval(&shown, "!document.querySelector('.flash')")? == json!(true);
+    let value = chrome.eval(&shown, &format!("document.querySelector({field:?}).value"))?;
+    s.ok(
+        "as the owner types part of an email, someone invited to another of theirs is offered, with where; the arrow and Enter put them in the field, and nothing is sent",
+        known && ready && one.contains(&near) && !one.contains(" | ") && marked.as_str().is_some_and(|m| m.contains(&near)) && picked && unsent,
+        format!("offered {one:?}, marked {marked}, field {value}"),
+    );
+    // everyone's address here starts so: those on this sheet, and the
+    // owner, are never among them, and at most five are
+    let many = ask(&mut chrome, "p-")?;
+    let its = access()?["fragments"].as_array().into_iter().flatten().find(|f| f["name"] == chat.as_str()).cloned().unwrap_or_default();
+    let here: Vec<String> = its["members"].as_array().into_iter().flatten().chain(its["invites"].as_array().into_iter().flatten()).filter_map(|p| p["email"].as_str().map(str::to_string)).collect();
+    chrome.press(&shown, "Escape", false)?;
+    let shut = chrome.eval(&shown, "document.getElementById('people-suggest').hidden")? == json!(true);
+    s.ok(
+        "no one already on the sheet, nor its owner, is offered, five at most; Escape closes the list",
+        !many.is_empty() && many.split(" | ").count() <= 5 && !here.iter().any(|e| many.contains(e.as_str())) && !many.contains(&owner_name) && shut,
+        format!("offered {many:?}; here {here:?}"),
+    );
     // the lend card, on the sheet of a chat the owner's agent is in, in a
     // window of its own and at a phone's width, light and dark: no
     // sideways scroll, and its switches armed
