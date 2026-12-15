@@ -27,9 +27,10 @@
 //! changes the cell.
 //!
 //! `--secrets` holds what is given to the home from outside, owner-only:
-//! `model-key`, `aws/access-key-id` and `aws/secret-access-key` (the fleet
-//! bucket's), and `bucket-counter.json` (its counter's place and its own
-//! IAM user's keys, celld#30). Every secret of the home's own is made in
+//! `model-keys/<name>` for each key its models call with (by the name the
+//! deploy config gives it), `aws/access-key-id` and `aws/secret-access-key`
+//! (the fleet bucket's), and `bucket-counter.json` (its counter's place
+//! and its own IAM user's keys, celld#30). Every secret of the home's own is made in
 //! the home, never here (sandcastle's src/made.rs): the host secret, the
 //! code store's key, the cell's secret at the door, the door's own, and
 //! the bucket's seal key. A `--secrets` holding one an earlier render made
@@ -117,10 +118,20 @@ struct HomeConf {
     /// The platform's host; its fragments are `<name>.<fragment_suffix>`.
     platform_host: String,
     fragment_suffix: String,
-    /// A file holding a deployment's `models` block (deploy/example.jsonc's
-    /// shape), every slot named on an OpenAI-compatible API calling with
-    /// `--secrets`' `model-key`.
-    models_file: PathBuf,
+    /// The deploy config whose private models the home runs (fragment-deploy's
+    /// `preview.jsonc`): its `models`' private side (`private_side`), each
+    /// slot calling with the key that config names, given in `--secrets`'
+    /// `model-keys/<its name>`. Which models a private agent runs lives in
+    /// that config alone (Paul, 2026-12-15: "we should have the exact same
+    /// list of tinfoil models on preview and on TEE").
+    models_from: PathBuf,
+    /// A slot whose model the home takes from another private slot of that
+    /// config, by name (`"vision": "kimi_private"`): its model that slot's
+    /// (`UPSTREAM`), its own place and settings kept. Transitional
+    /// (docs/technical-debt-ledger.md, "A home's vision runs another of
+    /// preview's models").
+    #[serde(default)]
+    models_instead: BTreeMap<String, String>,
     #[serde(default)]
     default_plan: Option<String>,
     #[serde(default)]
@@ -196,7 +207,8 @@ fn checked_inputs(secrets: &Path) -> Result<()> {
             secrets.join(name).display()
         );
     }
-    for name in ["model-key", "aws/access-key-id", "aws/secret-access-key"] {
+    // the model keys are read once the models name them (`model_keys`)
+    for name in ["aws/access-key-id", "aws/secret-access-key"] {
         read_secret(secrets, name)?;
     }
     let counter: Value = serde_json::from_str(&read_secret(secrets, BUCKET_COUNTER)?).with_context(|| format!("{BUCKET_COUNTER} is JSON"))?;
@@ -207,6 +219,82 @@ fn checked_inputs(secrets: &Path) -> Result<()> {
         "{BUCKET_COUNTER}: {{bucket: s3://…, name, region, access_key_id, secret_access_key}}, each given, nothing else"
     );
     Ok(())
+}
+
+/// Where in `--secrets` a model key is given: `model-keys/<its name>`.
+const MODEL_KEYS: &str = "model-keys";
+
+/// What of a slot is its model, which `models_instead` takes from another
+/// slot: the rest (its fallback, its reasoning and its most tokens) is the
+/// slot's own place and settings.
+const UPSTREAM: [&str; 8] = ["provider", "base_url", "model", "key", "price", "images", "private", "body"];
+
+/// The models a home runs: the deploy config's `models`, private side
+/// alone. Its slots marked `"private": true` (`private_only` then checks
+/// each is on Tinfoil), and its routes on them as they are. A route on a
+/// slot that is not private keeps its name, unlabelled, on the default
+/// route's slots: what calls it by name (the model council calls
+/// `medium`) still runs, and runs a private model. Its default is
+/// private, else nothing is: refused. Its embeddings and transcription as
+/// they are, which `private_only` checks. `instead` gives a slot another
+/// private slot's model first (`HomeConf::models_instead`).
+fn private_side(config: &Value, instead: &BTreeMap<String, String>) -> Result<Value> {
+    let models = config.get("models").context("it names no `models`")?;
+    let mut models = fragment_core::models::legacy(models).map_err(|e| anyhow::anyhow!("models: {e}"))?;
+    let slots = models.get_mut("slots").and_then(Value::as_object_mut).context("models.slots: the slots, by name")?;
+    // (docs/technical-debt-ledger.md, "A home's vision runs another of
+    // preview's models")
+    for (slot, from) in instead {
+        let model = slots.get(from).filter(|s| s.get("private") == Some(&json!(true))).with_context(|| format!("models_instead.{slot}: {from} is none of the config's private slots"))?.clone();
+        let own = slots.get_mut(slot).and_then(Value::as_object_mut).with_context(|| format!("models_instead.{slot}: the config has no such slot"))?;
+        for field in UPSTREAM {
+            match model.get(field) {
+                Some(v) => own.insert(field.into(), v.clone()),
+                None => own.remove(field),
+            };
+        }
+    }
+    slots.retain(|_, s| s.get("private") == Some(&json!(true)));
+    anyhow::ensure!(!slots.is_empty(), "models.slots: none is private, and a home runs private models alone");
+    let private = slots.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    let default = models["default"].as_str().context("models.default: the route an agent runs on unless a person picks another")?.to_string();
+    let routes = models["routes"].as_array().context("models.routes")?;
+    let first = routes.iter().find(|r| r["name"] == default.as_str()).with_context(|| format!("models.default: {default} is none of its routes"))?;
+    let on = |r: &Value| r["slot"].as_str().is_some_and(|s| private.contains(s));
+    anyhow::ensure!(on(first), "models.default: the route {default} runs a model that is not private, and a home's default is private");
+    let stand_in = |r: &Value| {
+        let mut r2 = json!({ "name": r["name"] });
+        for k in ["slot", "vision", "deep"] {
+            if let Some(v) = first.get(k) {
+                r2[k] = v.clone();
+            }
+        }
+        r2
+    };
+    let routes: Vec<Value> = routes.iter().map(|r| if on(r) { r.clone() } else { stand_in(r) }).collect();
+    models["routes"] = Value::Array(routes);
+    Ok(models)
+}
+
+/// Each slot's key, given in `--secrets`' `model-keys/<name>` by the name
+/// the deploy config gives it: one secret a name, however many slots call
+/// with it; a key the models name and `--secrets` lacks is refused.
+fn model_keys(secrets: &Path, slot_keys: &[(String, String)]) -> Result<Vec<devstack::ModelKey>> {
+    let mut given = BTreeMap::new();
+    slot_keys
+        .iter()
+        .map(|(slot, name)| {
+            anyhow::ensure!(
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "models.slots.{slot}: its key's name {name:?} is a store name (letters, digits, - and _)"
+            );
+            if !given.contains_key(name) {
+                let value = read_secret(secrets, &format!("{MODEL_KEYS}/{name}")).with_context(|| format!("models.slots.{slot} calls with the key {name}: give it at {}", secrets.join(MODEL_KEYS).join(name).display()))?;
+                given.insert(name.clone(), value);
+            }
+            Ok(devstack::ModelKey { slot: slot.clone(), name: name.clone(), value: given[name].clone() })
+        })
+        .collect()
 }
 
 /// A home's every model is private (Paul: "a private model call must
@@ -332,7 +420,6 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
         );
     }
     checked_inputs(secrets)?;
-    let model_key = read_secret(secrets, "model-key")?;
     // the names the cell binds for what the home makes, as made.rs makes them
     let bound = devstack::store::Bound::conventional(true, false, &[], &[]);
     let workos_key = bound.workos.as_ref().map(|(_, key)| key.as_str());
@@ -340,13 +427,15 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
         [Some(bound.host_secret.as_str()), Some(bound.codestorage_key.as_str()), workos_key] == MADE_IN_HOME.map(Some),
         "the cell binds the home's own secrets by the names the home makes them under ({MADE_IN_HOME:?})"
     );
-    // the models, checked as a deploy checks them; their slots on an
-    // OpenAI-compatible API call with the one key
-    let models_text = fs::read_to_string(&c.models_file).with_context(|| format!("read {}", c.models_file.display()))?;
-    let models: Value = serde_json::from_str(&devstack::strip_comments(&models_text)).context("a deployment's `models` block")?;
+    // the models: the deploy config's private side, checked as a deploy
+    // checks them, each slot calling with the key the config names
+    let config_text = fs::read_to_string(&c.models_from).with_context(|| format!("read {}", c.models_from.display()))?;
+    let config: Value = serde_json::from_str(&devstack::strip_comments(&config_text)).with_context(|| format!("{}: a deploy config", c.models_from.display()))?;
+    let models = private_side(&config, &c.models_instead).with_context(|| format!("{}: the models a home runs", c.models_from.display()))?;
     let (models_cell, slot_keys) = crate::deploy::models_cell(&models, false)?;
     anyhow::ensure!(!slot_keys.is_empty(), "the home's models name no slot on an OpenAI-compatible API: celld has no Workers AI");
     private_only(&models_cell)?;
+    let model_keys = model_keys(secrets, &slot_keys)?;
 
     // the cell's release build, staged, and its deployment rendered into it
     let _ = fs::remove_dir_all(out);
@@ -388,7 +477,7 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
         ai_url: None,
         ai_gateway: None,
         models: Some(models_cell.to_string()),
-        model_keys: slot_keys.iter().map(|(slot, name)| devstack::ModelKey { slot: slot.clone(), name: name.clone(), value: model_key.clone() }).collect(),
+        model_keys,
         mail_url: None,
         mail_from: None,
         default_plan: c.default_plan.clone(),
@@ -779,6 +868,115 @@ mod tests {
         refused(&with(&|m| m["transcription"]["private"] = json!(false)), "models.transcription: ");
     }
 
+    // Goal: a home runs its deploy config's private models (Paul,
+    // 2026-12-15: "we should have the exact same list of tinfoil models on
+    // preview and on TEE"). Valid: preview's shape: its private slots and
+    // the routes on them as they are; its Standard route, on a slot that is
+    // not private, kept by name, unlabelled, on the default route's slots;
+    // vision given another private slot's model in its own place
+    // (`models_instead`), or left Finite Private's with its own key; the
+    // four slots of before 2026-11-17. Invalid: no models; no private slot;
+    // a default that is not private; an instead naming no slot, or a slot
+    // that is not private.
+    #[test]
+    fn a_home_runs_its_deployments_private_models() {
+        let tinfoil = |model: &str, fallback: Option<&str>| {
+            let mut s = json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "key": "tinfoil", "model": model, "price": { "input": 0.3, "output": 1 }, "images": true, "private": true });
+            if let Some(f) = fallback {
+                s["fallback"] = json!(f);
+            }
+            s
+        };
+        let standard = |model: &str| json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "key": "openrouter", "model": model, "images": true, "fallback": "cloudflare" });
+        let mut cheap = tinfoil("inkling-2-small", Some("vision"));
+        cheap["reasoning"] = json!("high");
+        cheap["max_tokens"] = json!(32768);
+        let finite_private = json!({ "provider": "openai", "base_url": "https://finite-private.finite.containers.tinfoil.dev/v1", "key": "finite-private", "model": "glm-5-3-flash", "images": true, "private": true, "fallback": "fallback" });
+        let config = json!({ "name": "preview", "models": {
+            "default": "cheap",
+            "routes": [
+                { "name": "cheap", "label": "Private (recommended)", "slot": "cheap", "vision": "vision", "deep": "private_deep" },
+                { "name": "medium", "label": "Standard", "slot": "medium", "vision": "cloudflare", "deep": "standard_deep" },
+                { "name": "kimi_private", "label": "Kimi K3.1 Pro (private)", "slot": "kimi_private" }
+            ],
+            "slots": {
+                "cheap": cheap,
+                "medium": standard("z-ai/glm-5.3-flash"),
+                "private_deep": tinfoil("deepseek-v4-1-flash", Some("cheap")),
+                "standard_deep": standard("deepseek/deepseek-v4.1-flash"),
+                "fallback": tinfoil("deepseek-v4-1-flash", None),
+                "vision": finite_private,
+                "cloudflare": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017", "images": true },
+                "kimi_private": tinfoil("kimi-k3-1-pro", Some("cheap"))
+            },
+            "embeddings": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "key": "tinfoil", "model": "nomic-embed-text", "dimensions": 768, "private": true, "price": { "input": 0.05, "output": 0 } },
+            "transcription": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "key": "tinfoil", "model": "whisper-large-v3-turbo", "private": true, "price": { "request": 0.01 } }
+        }});
+        let m = &config["models"];
+        let vision_kimi = BTreeMap::from([("vision".to_string(), "kimi_private".to_string())]);
+        let home = private_side(&config, &vision_kimi).unwrap();
+        assert_eq!(home["slots"].as_object().unwrap().keys().collect::<Vec<_>>(), ["cheap", "fallback", "kimi_private", "private_deep", "vision"], "its private slots alone");
+        assert_eq!(home["slots"]["cheap"], m["slots"]["cheap"], "a private slot as it is");
+        assert_eq!(home["routes"][0], m["routes"][0]);
+        assert_eq!(home["routes"][1], json!({ "name": "medium", "slot": "cheap", "vision": "vision", "deep": "private_deep" }), "Standard: by its name, unlabelled, on the default's slots");
+        assert_eq!(home["routes"][2], m["routes"][2]);
+        let mut vision = tinfoil("kimi-k3-1-pro", Some("fallback"));
+        vision["price"] = m["slots"]["kimi_private"]["price"].clone();
+        assert_eq!(home["slots"]["vision"], vision, "vision runs Kimi, in its own place");
+        assert_eq!((&home["default"], &home["embeddings"], &home["transcription"]), (&m["default"], &m["embeddings"], &m["transcription"]));
+        // the home's checks take it, every slot calling with the config's Tinfoil key
+        let (cell, keys) = crate::deploy::models_cell(&home, false).unwrap();
+        private_only(&cell).unwrap();
+        assert!(keys.iter().all(|(_, k)| k == "tinfoil"), "{keys:?}");
+        // without the instead, vision is Finite Private's, with its own key
+        let (_, keys) = crate::deploy::models_cell(&private_side(&config, &BTreeMap::new()).unwrap(), false).unwrap();
+        assert!(keys.contains(&("vision".to_string(), "finite-private".to_string())), "{keys:?}");
+        // the four slots of before 2026-11-17: medium, not private, runs cheap's
+        let four = json!({ "models": { "cheap": tinfoil("deepseek-v4-1-flash", None), "medium": standard("z-ai/glm-5.3-flash"), "fallback": tinfoil("deepseek-v4-1-flash", None), "vision": tinfoil("kimi-k3-1-pro", None), "embeddings": m["embeddings"] } });
+        let home = private_side(&four, &BTreeMap::new()).unwrap();
+        assert_eq!(home["routes"][1]["slot"], "cheap");
+        private_only(&crate::deploy::models_cell(&home, false).unwrap().0).unwrap();
+
+        let refused = |c: &Value, instead: &[(&str, &str)], says: &str| {
+            let instead = instead.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            let e = format!("{:#}", private_side(c, &instead).err().unwrap_or_else(|| panic!("taken: {c}")));
+            assert!(e.contains(says), "{says}: {e}");
+        };
+        refused(&json!({ "name": "preview" }), &[], "names no `models`");
+        let mut none = config.clone();
+        for s in none["models"]["slots"].as_object_mut().unwrap().values_mut() {
+            s.as_object_mut().unwrap().remove("private");
+        }
+        refused(&none, &[], "none is private");
+        let mut standard_first = config.clone();
+        standard_first["models"]["default"] = json!("medium");
+        refused(&standard_first, &[], "the route medium runs a model that is not private");
+        refused(&config, &[("vision", "medium")], "medium is none of the config's private slots");
+        refused(&config, &[("vision", "nowhere")], "nowhere is none of the config's private slots");
+        refused(&config, &[("sight", "kimi_private")], "models_instead.sight: the config has no such slot");
+    }
+
+    // Goal: each key a home's models call with is given once, by the name
+    // its deploy config gives it (`model-keys/<name>`), however many slots
+    // name it. Invalid: a key not given; one others may read; a name that
+    // is no store name (a path).
+    #[test]
+    fn a_home_calls_each_model_with_the_key_its_config_names() {
+        let d = std::env::temp_dir().join(format!("home-keys-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        write(&d.join("model-keys/tinfoil"), "t\n", true).unwrap();
+        let slot = |s: &str, k: &str| (s.to_string(), k.to_string());
+        let keys = model_keys(&d, &[slot("cheap", "tinfoil"), slot("vision", "tinfoil")]).unwrap();
+        assert_eq!(keys.iter().map(|k| (k.slot.as_str(), k.name.as_str(), k.value.as_str())).collect::<Vec<_>>(), [("cheap", "tinfoil", "t"), ("vision", "tinfoil", "t")]);
+        let e = format!("{:#}", model_keys(&d, &[slot("cheap", "tinfoil"), slot("vision", "finite-private")]).err().unwrap());
+        assert!(e.contains("models.slots.vision calls with the key finite-private: give it at") && e.contains("model-keys/finite-private"), "{e}");
+        assert!(model_keys(&d, &[slot("cheap", "../tinfoil")]).err().unwrap().to_string().contains("is a store name"));
+        write(&d.join("model-keys/open"), "o", false).unwrap();
+        assert!(format!("{:#}", model_keys(&d, &[slot("cheap", "open")]).err().unwrap()).contains("its owner's alone"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     // Goal: the home's inputs are what is given from outside, each checked;
     // invalid: a secret an earlier render made here (the home's own now),
     // the counter's file short a field or with one more, an input others
@@ -791,7 +989,6 @@ mod tests {
         let put = |name: &str, text: &str| write(&d.join(name), text, true).unwrap();
         fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
         let counter = json!({"bucket": "s3://c", "name": "homes/h/bucket", "region": "us-east-2", "access_key_id": "AKIA", "secret_access_key": "s"});
-        put("model-key", "k");
         put("aws/access-key-id", "AKIA");
         put("aws/secret-access-key", "s");
         put(BUCKET_COUNTER, &counter.to_string());
@@ -811,9 +1008,9 @@ mod tests {
             assert!(checked_inputs(&d).unwrap_err().to_string().contains(BUCKET_COUNTER), "{bad}");
         }
         put(BUCKET_COUNTER, &counter.to_string());
-        fs::set_permissions(d.join("model-key"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(d.join("aws/access-key-id"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(checked_inputs(&d).is_err());
-        fs::set_permissions(d.join("model-key"), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(d.join("aws/access-key-id"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(checked_inputs(&d).is_err());
         fs::remove_dir_all(&d).unwrap();
@@ -826,7 +1023,7 @@ mod tests {
     #[test]
     fn the_front_door_gets_its_own_certificates() {
         let c: HomeConf = serde_json::from_value(json!({
-            "platform_host": "home.example.com", "fragment_suffix": "home.example.com", "models_file": "/m.jsonc"
+            "platform_host": "home.example.com", "fragment_suffix": "home.example.com", "models_from": "/preview.jsonc"
         }))
         .unwrap();
         let f = caddyfile(&c);
@@ -850,7 +1047,7 @@ mod tests {
     #[test]
     fn a_wildcard_front_door_serves_the_issuers_certificate() {
         let conf = |extra: Value| -> serde_json::Result<HomeConf> {
-            let mut c = json!({ "platform_host": "home.example.com", "fragment_suffix": "home.example.com", "models_file": "/m.jsonc" });
+            let mut c = json!({ "platform_host": "home.example.com", "fragment_suffix": "home.example.com", "models_from": "/preview.jsonc" });
             c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             serde_json::from_value(c)
         };
@@ -894,7 +1091,7 @@ mod tests {
     #[test]
     fn behind_a_router_the_client_address_is_the_proxy_protocols() {
         let c: HomeConf = serde_json::from_value(json!({
-            "platform_host": "org.homes.example.com", "fragment_suffix": "org.homes.example.com", "models_file": "/m.jsonc", "proxy_from": "10.1.3.1"
+            "platform_host": "org.homes.example.com", "fragment_suffix": "org.homes.example.com", "models_from": "/preview.jsonc", "proxy_from": "10.1.3.1"
         }))
         .unwrap();
         let f = caddyfile(&c);
@@ -902,7 +1099,7 @@ mod tests {
         assert!(f.find("servers {").unwrap() < f.find("org.homes.example.com:443 {").unwrap(), "a global option");
         assert!(f.contains("header_up CF-Connecting-IP {remote_host}"));
         for bad in ["10.1.3.0/24", "host", "::1"] {
-            assert!(serde_json::from_value::<HomeConf>(json!({ "platform_host": "a", "fragment_suffix": "a", "models_file": "/m", "proxy_from": bad })).is_err(), "{bad}");
+            assert!(serde_json::from_value::<HomeConf>(json!({ "platform_host": "a", "fragment_suffix": "a", "models_from": "/p", "proxy_from": bad })).is_err(), "{bad}");
         }
     }
 }
