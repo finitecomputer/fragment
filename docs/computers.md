@@ -571,7 +571,10 @@ only to itself.
 ### What every image carries
 
 - `/usr/local/bin/sandbox-shim` from `cloudflare/sandbox:1.0.0`: the DO's
-  `DirectoryBackup` saves and restores `/data` through it.
+  `DirectoryBackup` saves and restores `/data` through it. The cell runs
+  the SDK at 1.0.3, whose `DirectoryBackup` is 1.0.0's: 1.0.1 to 1.0.3
+  changed the package's own `Files` reads and its zod, and the shim's
+  protocol (version 1) not at all (FIN-639).
 - `sh` (with its `test` and `printf`), `true`, `mkdir`, `touch`, `rm` and
   `cat`, with which the DO polls, marks and reads its markers; `df`, `du`
   and `cut`, with which it reads its disk (below, "Room to restore"). GNU's
