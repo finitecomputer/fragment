@@ -33,8 +33,13 @@ const SETTLE_POLL_MS = 2_500;
 const RPC_TIMEOUT_MS = 8_000;
 const GROUP_BATCH_SIZE = 5;
 const GROUP_BATCH_TIMEOUT_MS = 30_000;
-
-
+const DELIVERY_RETRIES = [1000, 3000, 8000, 20000, 45000];
+const retryDelay = ms => Number(process.env.SIGNAL_RETRY_MS) || ms;
+const deliveries = [];
+let deliveryTimer = null;
+let subscribed = false;
+let subscribing = false;
+let subscriptionTimer = null;
 
 let mode = "idle"; // idle | restoring | linking | qr | finishing | running | error
 let currentOffer = null;
@@ -116,7 +121,7 @@ function egress(pathname, method, body, type = "application/json") {
       res.on("error", reject);
       res.on("end", () => {
         if (pathname === "/save" && res.statusCode === 404 && method === "GET") return resolve(null);
-        if (res.statusCode >= 300) return reject(new Error("Signal callback refused: " + res.statusCode));
+        if (res.statusCode >= 300) return reject(Object.assign(new Error("Signal callback refused: " + res.statusCode), { status: res.statusCode }));
         resolve(Buffer.concat(chunks));
       });
     });
@@ -168,12 +173,16 @@ async function pushOffer(offer) {
   }
 }
 
-function resolveConversation(envelope, selfIds) {
-  const isSelf = (id) => Boolean(id && selfIds.has(String(id).toLowerCase()));
+function messageParts(envelope) {
   const dataMsg = envelope?.dataMessage || null;
   const syncSent = envelope?.syncMessage?.sentMessage || null;
-  const editMsg = envelope?.editMessage || null;
-  const payload = dataMsg || syncSent || editMsg?.dataMessage || null;
+  const editEnvelope = envelope?.editMessage || syncSent?.editMessage || null;
+  const payload = dataMsg || editEnvelope?.dataMessage || syncSent || null;
+  return { syncSent, editEnvelope, payload };
+}
+
+function resolveConversation(envelope, selfIds, syncSent, payload) {
+  const isSelf = (id) => Boolean(id && selfIds.has(String(id).toLowerCase()));
 
   const groupId = payload?.groupInfo?.groupId || payload?.groupV2?.id || null;
   if (groupId) {
@@ -199,11 +208,8 @@ function makeMsgId(authorId, tsMs) {
 }
 
 export function normalizeEnvelope(envelope, { selfIds, allowlist, nameMap, attachmentDir = path.join(DATA_DIR, "attachments") }) {
-  const conv = resolveConversation(envelope, selfIds);
-
-  const dataMsg = envelope?.dataMessage || envelope?.syncMessage?.sentMessage || null;
-  const editEnvelope = envelope?.editMessage || null;
-  const activeMsg = editEnvelope?.dataMessage || dataMsg;
+  const { syncSent, editEnvelope, payload: activeMsg } = messageParts(envelope);
+  const conv = resolveConversation(envelope, selfIds, syncSent, activeMsg);
   if (!activeMsg) return { dropped: "empty", events: [], files: [] };
 
   const rawAtts = Array.isArray(activeMsg.attachments) ? activeMsg.attachments : [];
@@ -226,7 +232,7 @@ export function normalizeEnvelope(envelope, { selfIds, allowlist, nameMap, attac
   const senderName = conv.fromMe
     ? "You"
     : (envelope?.sourceName || nameMap.get(senderId) || envelope?.sourceNumber || senderId);
-  const tsMs = Number(activeMsg.timestamp || envelope?.timestamp || Date.now());
+  const tsMs = Number(activeMsg.timestamp || syncSent?.timestamp || envelope?.timestamp || Date.now());
   const events = [];
 
   if (activeMsg.reaction && typeof activeMsg.reaction === "object") {
@@ -307,7 +313,7 @@ export function normalizeEnvelope(envelope, { selfIds, allowlist, nameMap, attac
       sizeBytes,
       width: a.width ?? null,
       height: a.height ?? null,
-      voiceNote: Boolean(a.voiceNote),
+      voiceNote: Boolean(a.isVoiceNote ?? a.voiceNote),
       caption: a.caption || null,
       sha256: sha,
       totalChunks: chunks.length,
@@ -565,6 +571,10 @@ function lostLink(message = "This device was unlinked in Signal.") {
   if (mode === "revoked") return;
   mode = "revoked";
   linkedAccount = null;
+  subscribed = false;
+  clearTimeout(subscriptionTimer);
+  clearTimeout(deliveryTimer);
+  deliveries.length = 0;
   allowlist.clear();
   knownGroups.clear();
   published.clear();
@@ -690,6 +700,35 @@ function setAllowed(chats) {
   allowlist = new Map(chats.map(c => [c.chatId, c]));
 }
 
+// Only the head batch drains. A retry resumes at its first unconfirmed event.
+async function deliver(attempt = 0) {
+  while (linkedAccount && deliveries.length) {
+    const batch = deliveries[0];
+    const event = batch[0];
+    if (allowlist.get(event.chatId)?.epoch !== event.epoch) {
+      deliveries.shift();
+      continue;
+    }
+    try {
+      await egressJson("/events", { events: [event] });
+      batch.shift();
+      attempt = 0;
+    } catch (error) {
+      if (!linkedAccount) return;
+      const transient = !error.status || [408, 429].includes(error.status) || error.status >= 500;
+      if (transient && attempt < DELIVERY_RETRIES.length) {
+        deliveryTimer = setTimeout(() => deliver(attempt + 1), retryDelay(DELIVERY_RETRIES[attempt]));
+        return;
+      }
+      log("events.failed");
+      deliveries.shift();
+      attempt = 0;
+      continue;
+    }
+    if (!batch.length) deliveries.shift();
+  }
+}
+
 async function receive(params) {
   const { account, envelope, error } = params?.result || params || {};
   if (error && revoked(JSON.stringify(error))) return lostLink();
@@ -697,13 +736,12 @@ async function receive(params) {
   dirtyState = true;
   if (envelope.syncMessage) refreshSoon();
   const { events, files } = normalizeEnvelope(envelope, { selfIds, allowlist, nameMap });
-  try {
-    for (const event of events) await egressJson("/events", { events: [event] });
-  } catch {
-    log("events.failed");
-  } finally {
-    for (const file of files) try { fs.unlinkSync(file); } catch { /* already removed */ }
-  }
+  // Normalization has already read the bytes. Retries need no files.
+  for (const file of files) try { fs.unlinkSync(file); } catch { /* already removed */ }
+  if (!events.length) return;
+  if (deliveries.length >= 128) return log("events.queue_full");
+  deliveries.push(events);
+  if (deliveries.length === 1) await deliver();
 }
 
 function spawnRpc() {
@@ -750,6 +788,30 @@ function spawnRpc() {
   });
 }
 
+async function ensureSubscribed() {
+  if (!linkedAccount || subscribed || subscribing) return;
+  subscribing = true;
+  clearTimeout(subscriptionTimer);
+  try {
+    for (let i = 0; i < 3 && linkedAccount; i++) {
+      try {
+        await sendRpc("subscribeReceive", { account: linkedAccount });
+        if (linkedAccount) subscribed = true;
+        return;
+      } catch (error) {
+        if (revoked(error)) return lostLink();
+        if (i < 2) await new Promise(resolve => setTimeout(resolve, retryDelay(250 * (i + 1))));
+      }
+    }
+    if (linkedAccount) {
+      log("subscribe.failed");
+      subscriptionTimer = setTimeout(ensureSubscribed, retryDelay(5000));
+    }
+  } finally {
+    subscribing = false;
+  }
+}
+
 async function connected({ number, aci, uuid }, { freshLink = false, allowlistReady = Promise.resolve() } = {}) {
   const account = number || aci || uuid;
   if (!account) throw new Error("Signal returned no account");
@@ -777,10 +839,7 @@ async function connected({ number, aci, uuid }, { freshLink = false, allowlistRe
   if (!linkedAccount) return;
   // Subscribe before requesting sync so the primary phone's contact/group
   // response arrives on the open receiver and isn't missed.
-  await sendRpc("subscribeReceive", { account }).catch(err => {
-    if (revoked(err)) lostLink();
-    else log("subscribe.failed");
-  });
+  await ensureSubscribed();
   if (!linkedAccount) return;
   mode = "running";
   void persistSave(true);
@@ -788,6 +847,7 @@ async function connected({ number, aci, uuid }, { freshLink = false, allowlistRe
   settleDirectory(45_000, { requestSyncNow: !freshLink && !findAccountDb(account), freshLink });
   saveTimer = setInterval(() => persistSave(), SAVE_INTERVAL_MS);
   dirTimer = setInterval(() => {
+    void ensureSubscribed();
     syncDirectory(true);
     void poll("listDevices");
     const before = allowlist;
@@ -866,6 +926,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.url === "/refresh") {
       req.resume();
+      if (mode === "running") void ensureSubscribed();
       groupBackoff.clear();
       settleDirectory(15_000, { requestSyncNow: true });
       return json(200, { chatsCount: (published.get("dm")?.count ?? 0) + (published.get("group")?.count ?? 0) });

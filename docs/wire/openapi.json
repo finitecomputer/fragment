@@ -4524,6 +4524,14 @@
               }
             ],
             "default": null
+          },
+          "warning": {
+            "default": null,
+            "description": "Disconnect succeeded, but the archive could not be wiped.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

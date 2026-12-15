@@ -1562,7 +1562,7 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
   let visit = 0;
   let timer, warming, painting, busy = false;
   let fastUntil = 0;
-  let search = "", brainOpen = false, draft;
+  let search = "", brainOpen = false, draft, pendingRevoke;
   const alert = el("p", "provider-said signal-error");
   alert.setAttribute("role", "alert");
   const call = (action, body = {}) => action === "state" ? api("GET", "/api/signal/state") : api("POST", "/api/signal/" + action, body);
@@ -1590,16 +1590,40 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
     const name = state.fragment;
     const previous = state.brain.brain;
     const grants = archivePath(name) + "/grants";
-    // PUT also renews an existing grant against the current target life.
-    if (input.brain) await api("PUT", grants, { target: input.brain, op: "ingest" });
-    await operation(name, "configure", input);
-    if (previous && previous !== input.brain) {
+    async function revoke(target) {
       try {
-        await api("DELETE", `${grants}/${seg(previous)}/ingest`);
+        await api("DELETE", `${grants}/${seg(target)}/ingest`);
       } catch (error) {
-        if (error.status !== 404) throw error;
+        if (error.status !== 404) {
+          const message = `Couldn’t revoke access to ${target}. ${error.message} Save again to retry.`;
+          pendingRevoke = { name, target, message };
+          throw new Error(message);
+        }
       }
+      pendingRevoke = null;
     }
+    // A poll may already show the new destination after the old DELETE failed.
+    if (pendingRevoke?.name === name && pendingRevoke.target !== previous && pendingRevoke.target !== input.brain) {
+      await revoke(pendingRevoke.target);
+    }
+    if (!input.brain) {
+      if (previous) await revoke(previous);
+      await operation(name, "configure", { brain: null, wiki: null });
+    } else {
+      // PUT also renews an existing grant against the current target life.
+      await api("PUT", grants, { target: input.brain, op: "ingest" });
+      try {
+        await operation(name, "configure", input);
+      } catch (error) {
+        if (input.brain !== previous) {
+          try { await revoke(input.brain); }
+          catch (rollback) { throw new Error(`${error.message} ${rollback.message}`); }
+        }
+        throw error;
+      }
+      if (previous && previous !== input.brain) await revoke(previous);
+    }
+    pendingRevoke = null;
     return call("state");
   }
 
@@ -1642,7 +1666,7 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
   function schedule(id) {
     clearTimeout(timer);
     const linked = state.offer?.state === "linked";
-    if (["revoked", "expired", "error"].includes(state.offer?.state)) return;
+    if (state.warning || ["revoked", "expired", "error"].includes(state.offer?.state)) return;
     const fast = Date.now() < fastUntil || !state.chats.length;
     timer = setTimeout(() => read(id, "state"), linked ? (fast ? 800 : 6000) : 600);
   }
@@ -1655,7 +1679,7 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
       if (!active(id) || busy) return;
       if (!wasLinked && next.offer?.state === "linked") fastUntil = Math.max(fastUntil, Date.now() + 45_000);
       state = next;
-      alert.textContent = "";
+      alert.textContent = pendingRevoke && pendingRevoke.name === state.fragment ? pendingRevoke.message : "";
       render();
     } catch (error) {
       if (!active(id)) return;
@@ -1725,7 +1749,13 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
       state = await withArchive(next);
       update(state);
       if (!active(id)) return;
-      if (action === "unlink") return sheet.close();
+      if (action === "unlink") {
+        pendingRevoke = null;
+        if (!next.warning) return sheet.close();
+        alert.textContent = next.warning;
+        inner.replaceChildren(alert, button("Done", () => sheet.close()));
+        return;
+      }
       if (action === "destination") draft = null;
       render();
     } catch (error) {
@@ -1801,7 +1831,7 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
     if (saved) chatList(chats, true);
     function showFields() {
       folder.hidden = !select.value;
-      save.disabled = select.value === saved && (!saved || wiki.value === state.brain.wiki);
+      save.disabled = pendingRevoke?.name !== state.fragment && select.value === saved && (!saved || wiki.value === state.brain.wiki);
       // Chat switches write immediately, so never send to an unsaved destination.
       chats.hidden = !saved || !save.disabled;
     }

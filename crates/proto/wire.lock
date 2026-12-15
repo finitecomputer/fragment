@@ -226,6 +226,7 @@ bound SignalState.accountHint default null
 bound SignalState.confirm default false
 bound SignalState.fragment default null
 bound SignalState.offer default null
+bound SignalState.warning default null
 bound Sizes.cache range u64
 bound Sizes.history range u64
 bound Sizes.move range u64
@@ -731,6 +732,7 @@ field SignalState.chats required array<SignalChat>
 field SignalState.confirm optional boolean
 field SignalState.fragment required string|null
 field SignalState.offer required SignalOffer|null
+field SignalState.warning optional string|null
 field Sizes.cache required integer
 field Sizes.history required integer
 field Sizes.move required integer

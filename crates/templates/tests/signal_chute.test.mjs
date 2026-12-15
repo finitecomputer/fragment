@@ -36,9 +36,10 @@ function makeApp(Type = App) {
   const db = new DatabaseSync(":memory:");
   const sql = {
     exec(q, ...args) {
+      assert.ok(args.length <= 100, "SQLite bind limit exceeded: " + args.length);
       const st = db.prepare(q);
       const rows = st.columns().length ? st.all(...args) : (st.run(...args), []);
-      return { toArray: () => rows, one: () => rows[0] };
+      return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows.values() };
     },
   };
   class Storage {
@@ -401,7 +402,7 @@ test("the archive pages large attachments within the platform result size", () =
       attachments: [{ id: "img", sizeBytes: bytes.length, contentType: "image/jpeg", totalChunks: chunks.length }] },
     ...chunks.map((dataB64, chunkIndex) => ({ kind: "attachment_chunk", chatId, epoch, attachmentId: "img", dataB64, chunkIndex, totalChunks: chunks.length })),
   ] });
-  const first = app.read_attachment({ attachmentId: "img", startChunk: 0 });
+  const first = app.read_attachment({ attachmentId: "img" });
   assert.ok(first.nextChunk > 0);
   assert.ok(JSON.stringify(first).length < 1024 * 1024);
   const second = app.read_attachment({ attachmentId: "img", startChunk: first.nextChunk });
@@ -433,4 +434,149 @@ test("late Brain receipts cannot clear newer messages or a changed destination",
     const row = db.prepare("SELECT * FROM brain_day_state").get();
     for (const key of ["last_hash", "last_commit", "last_path", "last_synced_at"]) assert.equal(row[key], null);
   }
+});
+
+function conversation(app, chatId = "dm:a") {
+  app.configure({ brain: "brain--abcd", wiki: "home" });
+  const { epoch } = share(app, { chatId, optedIn: true, sendToBrain: true });
+  return { chatId, epoch, kind: "message", tsMs: 1700000000000, msgId: "1", body: "original" };
+}
+
+const created = items => ({ rejected: 0, commit: "abc", items: items.map(() => ({ status: "created" })) });
+
+test("each Brain batch rechecks consent and destination after planning", async () => {
+  for (const change of [
+    app => share(app, { chatId: "dm:a", optedIn: false }),
+    app => share(app, { chatId: "dm:a", optedIn: true, sendToBrain: false }),
+    app => app.configure({ paused: true }),
+    app => app.configure({ brain: "other--abcd" }),
+    app => app.configure({ wiki: "work" }),
+    app => app.disconnect_wipe(),
+  ]) {
+    const { app } = makeApp();
+    const message = conversation(app);
+    ingest(app, { events: [message] });
+    const sent = [];
+    const job = makeJob(app, async (_, op, { items }) => { sent.push(...items); return created(items); });
+    const call = job.call;
+    job.call = async (op, input) => {
+      const result = await call(op, input);
+      if (op === "brain_sync_plan") change(app);
+      return result;
+    };
+    await app.sync_brain({}, job);
+    assert.equal(sent.length, 0, String(change));
+  }
+});
+
+test("a later Brain batch can lose consent or fail without losing earlier receipts", async () => {
+  for (const withdraw of [false, true]) {
+    const { app } = makeApp();
+    const message = conversation(app);
+    ingest(app, { events: [0, 1].map(i => ({ ...message, msgId: String(i), tsMs: message.tsMs + i * 86400000, body: "a".repeat(110000) })) });
+    let calls = 0;
+    const job = makeJob(app, async (_, op, { items }) => {
+      if (++calls === 2) throw Error("offline");
+      if (withdraw) app.configure({ paused: true });
+      return created(items);
+    });
+    if (withdraw) {
+      assert.equal((await app.sync_brain({}, job)).sent, 1);
+      assert.equal(calls, 1);
+    } else {
+      await assert.rejects(app.sync_brain({}, job), /offline/);
+      assert.equal(app.brain_sync_plan().snapshots.length, 1);
+      assert.match(app.owner_state().config.lastBrainError, /offline/);
+    }
+  }
+});
+
+test("120 messages hydrate with reactions and attachments inside SQLite's bind limit", () => {
+  const { app } = makeApp();
+  const message = conversation(app);
+  ingest(app, { events: Array.from({ length: 120 }, (_, i) => [
+    { ...message, msgId: String(i), tsMs: message.tsMs + i, attachments: [{ id: "a" + i }] },
+    { ...message, kind: "reaction", targetMsgId: String(i), reactorId: "me", emoji: "👍" },
+  ]).flat() });
+  const { messages } = app.read_chat({ chatId: message.chatId, limit: 120 });
+  assert.equal(messages.length, 120);
+  assert.ok(messages.every(m => m.attachments[0].id === "a" + m.msgId && m.reactions[0].emoji === "👍"));
+  assert.match(app.brain_sync_plan().snapshots[0].item.markdown, /Attachments:\*\* 120 .*Reactions:\*\* 120/);
+});
+
+for (const kind of ["attachment_chunk", "edit", "delete"]) {
+  test(kind + " reconciles when the inbox schedules it before the original", () => {
+    const { app, db } = makeApp();
+    const message = { ...conversation(app), attachments: [{ id: "file", totalChunks: 1 }] };
+    const send = ev => ingest(app, { events: [{ ...message, ...ev }] });
+    const chunk = { kind: "attachment_chunk", attachmentId: "file", chunkIndex: 0, totalChunks: 1, dataB64: "YWJj" };
+    if (kind !== "edit") send(chunk);
+    if (kind !== "attachment_chunk") send({ kind, targetMsgId: "1", tsMs: message.tsMs + 2, body: "latest" });
+    if (kind === "edit") send({ kind, targetMsgId: "1", tsMs: message.tsMs + 1, body: "older" });
+    send(message);
+    send(message);
+    const [m] = app.read_chat({ chatId: message.chatId }).messages;
+    if (kind === "attachment_chunk") {
+      assert.equal(m.attachments[0].ready, true);
+      assert.equal(app.read_attachment({ attachmentId: "file" }).dataB64, "YWJj");
+    } else if (kind === "edit") {
+      assert.equal(m.body, "latest");
+      assert.equal(m.editedAt, message.tsMs + 2);
+    } else {
+      assert.ok(m.deleted);
+      assert.equal(m.body, "");
+      assert.deepEqual(m.attachments, []);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM attachment_chunks").get().n, 0);
+    }
+    const pending = () => db.prepare("SELECT COUNT(*) n FROM pending_mutations").get().n;
+    assert.equal(pending(), 0);
+    send({ kind: "edit", targetMsgId: "missing" });
+    assert.equal(pending(), 1);
+    share(app, { chatId: message.chatId, optedIn: false });
+    assert.equal(pending(), 0);
+  });
+}
+
+test("the inline budget evicts oldest bytes, leaving metadata, messages and newest data", async () => {
+  const { app, db } = makeApp();
+  const message = conversation(app);
+  for (const id of ["first", "second", "third"]) {
+    const bytes = Buffer.alloc(3 * 1024 * 1024, id.charCodeAt(0));
+    const chunks = chunkBufferB64(bytes, 33000);
+    ingest(app, { events: [
+      { ...message, msgId: id, attachments: [{ id, sizeBytes: bytes.length, totalChunks: chunks.length }] },
+      ...chunks.map((dataB64, chunkIndex) => ({ ...message, kind: "attachment_chunk", attachmentId: id, chunkIndex, totalChunks: chunks.length, dataB64 })),
+    ] });
+  }
+  const used = db.prepare("SELECT SUM(LENGTH(data_b64)) n FROM attachment_chunks").get().n;
+  assert.equal(used, 8 * 1024 * 1024);
+  assert.equal(used, (await import(archive)).ATTACHMENT_STORAGE_BUDGET_B64);
+  const messages = app.read_chat({ chatId: message.chatId }).messages;
+  assert.equal(messages.length, 3);
+  assert.ok(messages.every(m => m.attachments.length === 1));
+  const first = app.read_attachment({ attachmentId: "first" });
+  assert.equal(first.ready, false);
+  assert.equal(first.dataB64, "");
+  for (const attachmentId of ["second", "third"]) {
+    const page = app.read_attachment({ attachmentId });
+    assert.ok(page.ready && page.nextChunk > 0);
+    assert.equal(Buffer.from(page.dataB64, "base64")[0], attachmentId.charCodeAt(0));
+  }
+});
+
+for (const chatId of ["dm:alice", "group:team"]) {
+  test("outgoing phone edit targets the original in " + chatId, () => {
+    const dataMessage = { message: "corrected", ...(chatId.startsWith("group:") && { groupInfo: { groupId: "team" } }) };
+    const sentMessage = { destinationUuid: "alice", timestamp: 4321, editMessage: { targetSentTimestamp: 1234, dataMessage } };
+    const { events } = normalizeEnvelope({ syncMessage: { sentMessage } }, {
+      selfIds: new Set(["me"]), allowlist: new Map([[chatId, { epoch: 7 }]]), nameMap: new Map(),
+    });
+    assert.deepEqual(events, [{ chatId, epoch: 7, kind: "edit", targetMsgId: "me:1234", body: "corrected", tsMs: 4321 }]);
+  });
+}
+
+test("signal-cli isVoiceNote is preserved", () => {
+  const { events } = normalizeEnvelope({ sourceUuid: "alice", dataMessage: { attachments: [{ id: "note", isVoiceNote: true }] } },
+    { selfIds: new Set(), allowlist: new Map([["dm:alice", { epoch: 1 }]]), nameMap: new Map() });
+  assert.equal(events[0].attachments[0].voiceNote, true);
 });

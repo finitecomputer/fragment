@@ -15,6 +15,7 @@ export const INGEST_BATCH_MAX = 16;
 export const INGEST_BATCH_MAX_BYTES = 200_000;
 export const ITEM_MARKDOWN_MAX_BYTES = 160_000;
 export const TITLE_MAX_CHARS = 200;
+export const ATTACHMENT_STORAGE_BUDGET_B64 = 8 * 1024 * 1024;
 export const ATTACHMENT_MAX_BYTES = 4 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_MAX_B64 = 360_000;
 export const ATTACHMENTS_PER_MSG_MAX = 16;
@@ -309,6 +310,14 @@ export class App extends DurableObject {
       PRIMARY KEY (chat_id, target_msg_id, reactor_id)
     )`);
     sql.exec(`CREATE INDEX IF NOT EXISTS idx_reactions_chat_msg ON reactions (chat_id, target_msg_id)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS pending_mutations (
+      chat_id TEXT NOT NULL,
+      target_msg_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      body TEXT,
+      ts_ms INTEGER NOT NULL,
+      PRIMARY KEY (chat_id, target_msg_id, kind)
+    )`);
     sql.exec(`CREATE TABLE IF NOT EXISTS attachments (
       id TEXT PRIMARY KEY,
       chat_id TEXT NOT NULL,
@@ -383,6 +392,7 @@ export class App extends DurableObject {
     sql.exec("DELETE FROM attachment_chunks WHERE chat_id = ?", chatId);
     sql.exec("DELETE FROM attachments WHERE chat_id = ?", chatId);
     sql.exec("DELETE FROM reactions WHERE chat_id = ?", chatId);
+    sql.exec("DELETE FROM pending_mutations WHERE chat_id = ?", chatId);
     sql.exec("DELETE FROM messages WHERE chat_id = ?", chatId);
     sql.exec("DELETE FROM brain_day_state WHERE chat_id = ?", chatId);
     return { purgedMessages: Number(msgCount), purgedAttachments: Number(attCount), purgedReactions: Number(rxCount) };
@@ -399,6 +409,12 @@ export class App extends DurableObject {
   }
 
   #hydrateMessages(chatId, rawRows) {
+    // Leave room for the chat binding under SQLite's 100-parameter limit.
+    if (rawRows.length > 50) {
+      const messages = [];
+      for (let i = 0; i < rawRows.length; i += 50) messages.push(...this.#hydrateMessages(chatId, rawRows.slice(i, i + 50)));
+      return messages;
+    }
     if (rawRows.length === 0) return [];
     const sql = this.ctx.storage.sql;
     const msgIds = rawRows.map((r) => r.msg_id);
@@ -598,6 +614,7 @@ export class App extends DurableObject {
     sql.exec("DELETE FROM attachment_chunks");
     sql.exec("DELETE FROM attachments");
     sql.exec("DELETE FROM reactions");
+    sql.exec("DELETE FROM pending_mutations");
     sql.exec("DELETE FROM messages");
     sql.exec("DELETE FROM brain_day_state");
     sql.exec("DELETE FROM chats");
@@ -641,6 +658,42 @@ export class App extends DurableObject {
     }
     this.#set("last_brain_error", null);
     return { ok: true, config: this.#config() };
+  }
+
+  #applyMutation(chatId, msgId, kind, body, tsMs, now) {
+    const sql = this.ctx.storage.sql;
+    if (kind === "delete") {
+      sql.exec("UPDATE messages SET deleted = 1, body = '', updated_at = ? WHERE chat_id = ? AND msg_id = ?", now, chatId, msgId);
+      sql.exec(`DELETE FROM attachment_chunks WHERE chat_id = ? AND attachment_id IN
+        (SELECT id FROM attachments WHERE chat_id = ? AND msg_id = ?)`, chatId, chatId, msgId);
+      sql.exec("DELETE FROM attachments WHERE chat_id = ? AND msg_id = ?", chatId, msgId);
+    } else {
+      sql.exec(`UPDATE messages SET body = ?, edited_at = ?, updated_at = ?
+        WHERE chat_id = ? AND msg_id = ? AND deleted = 0 AND (edited_at IS NULL OR edited_at < ?)`,
+        body, tsMs, now, chatId, msgId, tsMs);
+    }
+  }
+
+  #countChunks(chatId, id, total = 0) {
+    this.ctx.storage.sql.exec(`UPDATE attachments SET total_chunks = MAX(total_chunks, ?),
+      received_chunks = (SELECT COUNT(*) FROM attachment_chunks WHERE attachment_id = ? AND chat_id = ?)
+      WHERE id = ? AND chat_id = ?`, total, id, chatId, id, chatId);
+  }
+
+  #reserveChunk(id, bytes) {
+    const sql = this.ctx.storage.sql;
+    let stored = sql.exec("SELECT COALESCE(SUM(LENGTH(data_b64)), 0) AS bytes FROM attachment_chunks").one().bytes;
+    while (stored + bytes > ATTACHMENT_STORAGE_BUDGET_B64) {
+      // Orphans have no creation date and go first. Never evict the upload in progress.
+      const oldest = sql.exec(`SELECT c.attachment_id, SUM(LENGTH(c.data_b64)) AS bytes
+        FROM attachment_chunks c LEFT JOIN attachments a ON a.id = c.attachment_id
+        WHERE c.attachment_id != ? GROUP BY c.attachment_id ORDER BY a.created_at, MIN(c.rowid) LIMIT 1`, id).toArray()[0];
+      if (!oldest) return false;
+      sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", oldest.attachment_id);
+      sql.exec("UPDATE attachments SET received_chunks = 0 WHERE id = ?", oldest.attachment_id);
+      stored -= oldest.bytes;
+    }
+    return true;
   }
 
   bridge_ingest_events(input = {}, call) {
@@ -687,7 +740,7 @@ export class App extends DurableObject {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
            ON CONFLICT (chat_id, msg_id) DO UPDATE SET
              sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-             body = CASE WHEN messages.deleted = 0 THEN excluded.body ELSE messages.body END,
+             body = CASE WHEN messages.deleted = 0 AND messages.edited_at IS NULL THEN excluded.body ELSE messages.body END,
              quote_msg_id = COALESCE(excluded.quote_msg_id, messages.quote_msg_id),
              updated_at = excluded.updated_at`,
           ev.chatId,
@@ -702,9 +755,20 @@ export class App extends DurableObject {
           now,
         );
 
+        // Inbox jobs can run before their original message or replay it.
+        const pending = sql.exec("DELETE FROM pending_mutations WHERE chat_id = ? AND target_msg_id = ? RETURNING kind, body, ts_ms",
+          ev.chatId, msgId).toArray();
+        for (const mutation of pending) {
+          this.#applyMutation(ev.chatId, msgId, mutation.kind, mutation.body, mutation.ts_ms, now);
+        }
         if (Array.isArray(ev.attachments)) {
+          const deleted = sql.exec("SELECT deleted FROM messages WHERE chat_id = ? AND msg_id = ?", ev.chatId, msgId).one().deleted;
           for (const a of ev.attachments.slice(0, ATTACHMENTS_PER_MSG_MAX)) {
             if (!a || !a.id || a.sizeBytes > ATTACHMENT_MAX_BYTES) continue;
+            if (deleted) {
+              sql.exec("DELETE FROM attachment_chunks WHERE chat_id = ? AND attachment_id = ?", ev.chatId, a.id);
+              continue;
+            }
             sql.exec(
               `INSERT INTO attachments (id, chat_id, msg_id, filename, content_type, size_bytes, width, height, voice_note, caption, sha256, total_chunks, received_chunks, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
@@ -712,7 +776,8 @@ export class App extends DurableObject {
                  filename = COALESCE(excluded.filename, attachments.filename),
                  caption = COALESCE(excluded.caption, attachments.caption),
                  sha256 = COALESCE(excluded.sha256, attachments.sha256),
-                 total_chunks = CASE WHEN excluded.total_chunks > 0 THEN excluded.total_chunks ELSE attachments.total_chunks END`,
+                 total_chunks = CASE WHEN excluded.total_chunks > 0 THEN excluded.total_chunks ELSE attachments.total_chunks END
+               WHERE attachments.chat_id = excluded.chat_id AND attachments.msg_id = excluded.msg_id`,
               a.id,
               ev.chatId,
               msgId,
@@ -727,6 +792,7 @@ export class App extends DurableObject {
               Number(a.totalChunks || 0),
               now,
             );
+            this.#countChunks(ev.chatId, a.id);
           }
         }
 
@@ -738,42 +804,21 @@ export class App extends DurableObject {
         );
         if (chat.send_to_brain === 1) this.#markDayDirty(ev.chatId, day);
         accepted++;
-      } else if (ev.kind === "edit") {
-        const targetMsgId = String(ev.targetMsgId || ev.msgId || "").trim();
-        if (!targetMsgId) continue;
-        const existing = sql
-          .exec("SELECT day, deleted FROM messages WHERE chat_id = ? AND msg_id = ?", ev.chatId, targetMsgId)
-          .toArray()[0];
-        if (!existing || existing.deleted === 1) continue;
-        sql.exec(
-          "UPDATE messages SET body = ?, edited_at = ?, updated_at = ? WHERE chat_id = ? AND msg_id = ?",
-          String(ev.body ?? ""),
-          Number(ev.tsMs || now),
-          now,
-          ev.chatId,
-          targetMsgId,
-        );
-        if (chat.send_to_brain === 1) this.#markDayDirty(ev.chatId, existing.day);
-        accepted++;
-      } else if (ev.kind === "delete") {
-        const targetMsgId = String(ev.targetMsgId || ev.msgId || "").trim();
-        if (!targetMsgId) continue;
-        const existing = sql
-          .exec("SELECT day FROM messages WHERE chat_id = ? AND msg_id = ?", ev.chatId, targetMsgId)
-          .toArray()[0];
-        if (!existing) continue;
-        sql.exec(
-          "UPDATE messages SET deleted = 1, body = '', updated_at = ? WHERE chat_id = ? AND msg_id = ?",
-          now,
-          ev.chatId,
-          targetMsgId,
-        );
-        const atts = sql.exec("SELECT id FROM attachments WHERE chat_id = ? AND msg_id = ?", ev.chatId, targetMsgId).toArray();
-        for (const a of atts) {
-          sql.exec("DELETE FROM attachment_chunks WHERE attachment_id = ?", a.id);
+      } else if (ev.kind === "edit" || ev.kind === "delete") {
+        const target = String(ev.targetMsgId || ev.msgId || "").trim();
+        if (!target) continue;
+        const existing = sql.exec("SELECT day, deleted FROM messages WHERE chat_id = ? AND msg_id = ?", ev.chatId, target).toArray()[0];
+        if (existing?.deleted) continue;
+        const body = ev.kind === "edit" ? String(ev.body ?? "") : null;
+        const ts = Number(ev.tsMs || now);
+        if (!existing) {
+          sql.exec(`INSERT INTO pending_mutations (chat_id, target_msg_id, kind, body, ts_ms) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (chat_id, target_msg_id, kind) DO UPDATE SET body = excluded.body, ts_ms = excluded.ts_ms
+            WHERE excluded.ts_ms > pending_mutations.ts_ms`, ev.chatId, target, ev.kind, body, ts);
+        } else {
+          this.#applyMutation(ev.chatId, target, ev.kind, body, ts, now);
+          if (chat.send_to_brain === 1) this.#markDayDirty(ev.chatId, existing.day);
         }
-        sql.exec("DELETE FROM attachments WHERE chat_id = ? AND msg_id = ?", ev.chatId, targetMsgId);
-        if (chat.send_to_brain === 1) this.#markDayDirty(ev.chatId, existing.day);
         accepted++;
       } else if (ev.kind === "reaction") {
         const targetMsgId = String(ev.targetMsgId || "").trim();
@@ -817,28 +862,20 @@ export class App extends DurableObject {
         if (!attachmentId || !Number.isInteger(idx) || idx < 0 || !dataB64 || dataB64.length > ATTACHMENT_CHUNK_MAX_B64) {
           continue;
         }
-        const att = sql
-          .exec("SELECT id, chat_id, total_chunks FROM attachments WHERE id = ? AND chat_id = ?", attachmentId, ev.chatId)
-          .toArray()[0];
-        if (!att) continue;
+        if (!Number.isInteger(total) || idx >= total) continue;
+        const att = sql.exec("SELECT chat_id FROM attachments WHERE id = ?", attachmentId).toArray()[0];
+        if (att && att.chat_id !== ev.chatId) continue;
+        const prior = sql.exec("SELECT chat_id, LENGTH(data_b64) AS bytes FROM attachment_chunks WHERE attachment_id = ? AND chunk_index = ?",
+          attachmentId, idx).toArray()[0];
+        if (prior && prior.chat_id !== ev.chatId) continue;
+        if (!this.#reserveChunk(attachmentId, dataB64.length - (prior?.bytes ?? 0))) continue;
         sql.exec(
           `INSERT INTO attachment_chunks (attachment_id, chat_id, chunk_index, data_b64)
            VALUES (?, ?, ?, ?)
            ON CONFLICT (attachment_id, chunk_index) DO UPDATE SET data_b64 = excluded.data_b64`,
-          attachmentId,
-          ev.chatId,
-          idx,
-          dataB64,
+          attachmentId, ev.chatId, idx, dataB64,
         );
-        const cnt = sql
-          .exec("SELECT COUNT(*) AS n FROM attachment_chunks WHERE attachment_id = ?", attachmentId)
-          .toArray()[0]?.n ?? 0;
-        sql.exec(
-          "UPDATE attachments SET received_chunks = ?, total_chunks = MAX(total_chunks, ?) WHERE id = ?",
-          Number(cnt),
-          total,
-          attachmentId,
-        );
+        if (att) this.#countChunks(ev.chatId, attachmentId, total);
         accepted++;
       }
     }
@@ -1032,22 +1069,23 @@ export class App extends DurableObject {
     if (!att) {
       throw new Error("attachment not found or conversation is not opted in");
     }
-    const chunks = sql.exec(
-      "SELECT chunk_index, data_b64 FROM attachment_chunks WHERE attachment_id = ? AND chunk_index >= ? ORDER BY chunk_index ASC",
-      attachmentId, input.startChunk ?? 0,
-    ).toArray();
-    // A result fits 1 MiB (fragment_proto::limits::RESULT_MAX_BYTES).
-    // Small files fit in one response.
+    const ready = att.total_chunks > 0 && att.received_chunks === att.total_chunks;
+    const chunks = [];
     let nextChunk = null;
-    if (input.startChunk !== undefined) {
+    if (ready) {
+      // Leave room for metadata under the platform's 1 MiB result limit.
       let bytes = 0;
-      for (const [i, chunk] of chunks.entries()) {
+      const rows = sql.exec(
+        "SELECT chunk_index, data_b64 FROM attachment_chunks WHERE attachment_id = ? AND chat_id = ? AND chunk_index >= ? ORDER BY chunk_index",
+        attachmentId, att.chat_id, input.startChunk ?? 0,
+      );
+      for (const chunk of rows) {
         bytes += chunk.data_b64.length;
         if (bytes > 1024 * 1024 - 4096) {
           nextChunk = chunk.chunk_index;
-          chunks.length = i;
           break;
         }
+        chunks.push(chunk);
       }
     }
     let dataB64 = "";
@@ -1086,9 +1124,9 @@ export class App extends DurableObject {
       voiceNote: att.voice_note === 1,
       caption: att.caption || null,
       sha256: att.sha256 || null,
-      ready: att.total_chunks > 0 && att.received_chunks >= att.total_chunks,
+      ready,
       dataB64,
-      ...(input.startChunk !== undefined ? { nextChunk } : {}),
+      nextChunk,
     };
   }
 
@@ -1149,14 +1187,25 @@ export class App extends DurableObject {
     };
   }
 
+  brain_sync_check({ brain, wiki, items }) {
+    const cfg = this.#config();
+    if (cfg.paused || !brain || !wiki || cfg.brain !== brain || cfg.wiki !== wiki) return { allowed: [] };
+    const allowed = items.filter(item => this.ctx.storage.sql.exec(
+      `SELECT 1 FROM chats c JOIN brain_day_state b ON b.chat_id = c.chat_id
+       WHERE c.chat_id = ? AND c.opted_in = 1 AND c.send_to_brain = 1 AND c.epoch = ?
+       AND b.day = ? AND b.revision = ? AND b.dirty = 1`, item.chatId, item.epoch, item.day, item.revision,
+    ).toArray().length);
+    return { allowed };
+  }
+
   record_brain_sync(input = {}, call) {
     if (!call?.selfJob) throw new Error("Only the archive’s own job may acknowledge delivery");
     const cfg = this.#config();
     if (input.brain !== cfg.brain || input.wiki !== cfg.wiki) return { ok: true, updated: 0 };
     const now = Date.now();
     const sql = this.ctx.storage.sql;
-    if (input.error !== undefined) {
-      this.#set("last_brain_error", input.error ? cleanLine(input.error).slice(0, 400) : null);
+    if (input.error) {
+      this.#set("last_brain_error", cleanLine(input.error).slice(0, 400));
     }
     const synced = Array.isArray(input.synced) ? input.synced : [];
     let updated = 0;
@@ -1181,7 +1230,7 @@ export class App extends DurableObject {
     }
     if (updated > 0) {
       this.#set("last_brain_sync_at", String(now));
-      this.#set("last_brain_error", null);
+      if (!input.error) this.#set("last_brain_error", null);
     }
     return { ok: true, updated };
   }
@@ -1222,7 +1271,12 @@ export class App extends DurableObject {
     let totalDup = 0;
     const synced = [];
 
-    for (const batch of batches) {
+    for (const planned of batches) {
+      const items = planned.map(({ chatId, day, epoch, revision }) => ({ chatId, day, epoch, revision }));
+      const { allowed } = await job.call("brain_sync_check", { brain: plan.brain, wiki: plan.wiki, items });
+      const batch = planned.filter(s => allowed.some(a =>
+        a.chatId === s.chatId && a.day === s.day && a.epoch === s.epoch && a.revision === s.revision));
+      if (!batch.length) continue;
       let res;
       try {
         res = await job.invoke(

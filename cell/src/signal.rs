@@ -3,7 +3,7 @@
 //! archive credential. Its archive is an ordinary private fragment.
 use fragment_core::permit;
 use fragment_proto::signal::{SignalAction, SignalChatChange, SignalState};
-use fragment_proto::{CreateFragment, ErrorCode, Identity, IdentityKind, Visibility};
+use fragment_proto::{CallGrantList, CreateFragment, ErrorCode, Identity, IdentityKind, Visibility};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::wasm_bindgen::{self, prelude::*};
@@ -131,6 +131,19 @@ async fn archive(env: &Env, person: String, action: &str, data: String) -> CellR
     let ArchiveCall { archive: target, input } = crate::json_text(&data).map_err(|_| CellError::host("missing Signal archive binding"))?;
     let route = Routed { name: target.fragment, url, signed: (action != "inbox").then_some(owner), credential: None };
     let mut headers = vec![(crate::jobs::EXPECTED_LIFE_HEADER, target.life.as_str()), (PRIVATE_CODE, target.code.as_str())];
+    if action == "disconnect_wipe" {
+        // Grants live in the supervisor. Revoke them even if the pinned app
+        // has changed and its code may no longer run on the reader's behalf.
+        let response = route.ask_with(env, Method::Get, "/api/grants", None, None, &headers).await?;
+        let list: CallGrantList = serde_json::from_value(answer(response).await?).map_err(|_| CellError::host("invalid archive grant list"))?;
+        for grant in list.grants.into_iter().filter(|g| g.op == "ingest") {
+            let path = format!("/api/grants/{}/ingest", grant.target);
+            let response = route.ask_with(env, Method::Delete, &path, None, None, &headers).await?;
+            if response.status_code() != 404 {
+                answer(response).await?;
+            }
+        }
+    }
     let (method, path, body) = match action {
         "secret" => (Method::Put, "/api/secrets/SIGNAL_BRIDGE_SECRET".to_string(), json!({"value": input, "hosts": ["signal.fragment.internal"]}).to_string()),
         "share_chat" | "disconnect_wipe" => (Method::Post, format!("/api/ops/{action}"), json!({"id": hex::encode(js::random_bytes::<16>()), "input": input}).to_string()),

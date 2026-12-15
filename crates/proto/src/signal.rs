@@ -33,6 +33,10 @@ pub struct SignalState {
     pub chats: Vec<SignalChat>,
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub fragment: Option<String>,
+    /// Disconnect succeeded, but the archive could not be wiped.
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// True when unsharing would erase messages. Repeat with confirm.
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     #[serde(default, skip_serializing_if = "crate::is_default")]

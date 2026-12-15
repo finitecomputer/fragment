@@ -210,6 +210,8 @@ fn linked(s: &mut Suite, api: &Api, owner: &Keys, session: &str) -> Result<()> {
         && ignored && read.body["result"]["messages"] == json!([]), format!("{again} {replay} {read} {:?}", intake()));
 
     let unlink = device.post("unlink", json!({}))?;
+    let grants = api.signed(owner, "GET", &format!("/api/f/{name}/grants"), None)?;
+    s.ok("unlink revokes the archive's Brain grant", grants.status == 200 && grants.body["grants"] == json!([]), &grants);
     let wiped = api.op(owner, name, "owner_state", "gone", json!({}))?;
     let survey = device.phone("survey", Value::Null)?;
     s.ok("unlink disconnects the phone, deletes the save and empties the archive", unlink.status == 200 && unlink.body["fragment"].is_null()
@@ -227,6 +229,23 @@ fn linked(s: &mut Suite, api: &Api, owner: &Keys, session: &str) -> Result<()> {
     let stopped = send(&event)?;
     s.ok("a new live commit fences reader control and delivery even on a private archive",
         blocked.status == 409 && stopped.status == 409 && jobs::records(api, owner, changed, "inbox").is_empty(), format!("{blocked} {stopped}"));
+
+    let unlink = device.post("unlink", json!({}))?;
+    let untouched = api.op(owner, changed, "owner_state", "untouched", json!({}))?;
+    s.ok("unlink warns and clears the binding without executing a changed archive's wipe",
+        unlink.status == 200 && unlink.body["fragment"].is_null() && unlink.body["chats"] == json!([])
+        && unlink.body["warning"].as_str().is_some_and(|w| w.contains(changed))
+        && untouched.body["result"]["chats"][0]["chatId"] == CHAT, format!("{unlink} {untouched}"));
+
+    device.pair(s)?;
+    let next = device.post("chat", json!({"chatId":CHAT,"optedIn":true}))?;
+    let gone = next.body["fragment"].as_str().context("archive to delete")?;
+    let deleted = api.signed(owner, "DELETE", &format!("/api/f/{gone}"), None)?;
+    ensure!(deleted.status == 200, "delete archive: {deleted}");
+    let unlink = device.post("unlink", json!({}))?;
+    s.ok("unlink releases a deleted archive", unlink.status == 200 && unlink.body["fragment"].is_null()
+        && unlink.body["chats"] == json!([]) && unlink.body["offer"].is_null(), &unlink);
+    device.pair(s)?;
 
     let wiper = s.wiper.clone().context("operator key")?;
     let survey = device.phone("survey", Value::Null)?;
@@ -266,7 +285,7 @@ fn sync(s: &mut Suite, device: &Device<'_>, owner: &Keys, name: &str) -> Result<
     s.ok("the cron job commits the daily Signal transcript to the selected Brain and acknowledges it",
         path.starts_with("garden/raw/signal/") && file.status == 200 && file.text.contains(TEXT) && file.text.contains("2026-01-01")
         && after.body["result"]["chats"][0]["dirtyDays"] == 0 && after.body["result"]["config"]["lastBrainSyncAt"].is_number(), path);
-    let revoke = shell_with(api, device.session, "DELETE", &format!("/api/f/{name}/grants/{brain}/ingest"), None)?;
-    ensure!(revoke.status == 200, "revoke: {revoke}");
+    let grants = api.signed(owner, "GET", &format!("/api/f/{name}/grants"), None)?;
+    ensure!(grants.body["grants"][0]["target"] == brain, "expected Brain grant before unlink: {grants}");
     Ok(())
 }

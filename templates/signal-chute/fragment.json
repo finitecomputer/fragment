@@ -119,6 +119,35 @@
         }
       }
     },
+    "brain_sync_check": {
+      "kind": "query",
+      "role": "editor",
+      "description": "Recheck consent and the current revision before delivering each Brain batch.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["brain", "wiki", "items"],
+        "properties": {
+          "brain": { "type": "string" },
+          "wiki": { "type": "string" },
+          "items": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["chatId", "day", "epoch", "revision"],
+              "properties": {
+                "chatId": { "type": "string", "minLength": 1, "maxLength": 160 },
+                "day": { "type": "string", "minLength": 10, "maxLength": 10 },
+                "epoch": { "type": "integer", "minimum": 1 },
+                "revision": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        }
+      }
+    },
     "record_brain_sync": {
       "kind": "mutation",
       "role": "editor",

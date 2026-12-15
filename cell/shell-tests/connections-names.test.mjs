@@ -284,8 +284,8 @@ test("Signal reads the archive, grants ingest before configuring, then revokes t
   select().onchange();
   await save().onclick();
   assert.deepEqual(writes, [
-    ["POST", "/api/f/archive--abcd/ops/configure", { brain: null, wiki: null }],
     ["DELETE", "/api/f/archive--abcd/grants/new--abcd/ingest", undefined],
+    ["POST", "/api/f/archive--abcd/ops/configure", { brain: null, wiki: null }],
   ]);
   assert.equal(switches().length, 0);
   find("provider-sheet").close();
@@ -410,4 +410,92 @@ test("Signal reconnects a revoked device and retries expired or failed offers", 
     assert.ok(walk(section).some(n => n.attrs.class === "signal-qr"));
     walk(section).find(n => n.className === "provider-sheet").close();
   }
+});
+
+async function signalControls(t, write, config = { brain: "old--abcd", wiki: "notes" }) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = { fragment: "archive--abcd", offer: { state: "linked" }, chats: [{ name: "Alice", chatId: "dm:a", optedIn: true }] };
+  const api = async (method, path, body) => {
+    if (path.endsWith("/owner_state")) return { result: { config: { ...config }, chats: [] } };
+    if (method === "GET") return state;
+    return write(method, path, body);
+  };
+  const signal = { brains: () => [{ name: "new--abcd" }], titleOf: name => name };
+  const section = connections({ api, signal }).connectionsSection({ providers: [], signalReader: true });
+  const find = predicate => walk(section).find(predicate);
+  await new Promise(resolve => setImmediate(resolve));
+  find(n => n.className === "provider-open").onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  const sheet = find(n => n.className === "provider-sheet");
+  t.after(() => sheet.close());
+  return {
+    sheet, find,
+    alert: () => find(n => n.attrs.role === "alert").textContent,
+    save(value) {
+      const select = find(n => n.tag === "select");
+      select.value = value;
+      select.onchange();
+      return find(n => n.textContent === "Save").onclick();
+    },
+  };
+}
+
+test("Signal rolls back a new grant after configuration fails", async t => {
+  const writes = [];
+  const ui = await signalControls(t, (method, path) => {
+    writes.push([method, path]);
+    if (path.endsWith("/configure")) throw Error("invalid wiki");
+  });
+  await ui.save("new--abcd");
+  assert.match(ui.alert(), /invalid wiki/);
+  assert.deepEqual(writes.at(-1), ["DELETE", "/api/f/archive--abcd/grants/new--abcd/ingest"]);
+});
+
+for (const value of ["", "new--abcd"]) {
+  test("Signal reports failed grant removal when " + (value ? "switching" : "clearing"), async t => {
+    const writes = [];
+    const ui = await signalControls(t, method => {
+      writes.push(method);
+      if (method === "DELETE") throw Error("offline");
+      return {};
+    });
+    await ui.save(value);
+    assert.deepEqual(writes, value ? ["PUT", "POST", "DELETE"] : ["DELETE"]);
+    assert.match(ui.alert(), /old--abcd.*offline/);
+  });
+}
+
+test("Signal keeps the disconnect warning visible after the next poll interval", async t => {
+  globalThis.confirm = () => true;
+  t.after(() => { delete globalThis.confirm; });
+  const warning = "Archive was modified and left untouched.";
+  const ui = await signalControls(t, () => ({ chats: [], offer: null, warning }));
+  const disconnect = ui.find(n => n.textContent === "Disconnect");
+  await disconnect.onclick({ currentTarget: disconnect });
+  t.mock.timers.tick(6000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(ui.sheet.open);
+  assert.equal(ui.alert(), warning);
+});
+
+test("Signal retains a failed old grant removal across a settings refresh", async t => {
+  const config = { brain: "old--abcd", wiki: "notes" };
+  const removed = [];
+  const ui = await signalControls(t, (method, path, body) => {
+    if (path.endsWith("/configure")) Object.assign(config, body.input);
+    if (method === "DELETE") {
+      removed.push(path);
+      if (removed.length === 1) throw Error("offline");
+    }
+    return {};
+  }, config);
+  await ui.save("new--abcd");
+  t.mock.timers.tick(6000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.alert(), /old--abcd.*offline/);
+  const retry = ui.find(n => n.textContent === "Save");
+  assert.equal(retry.disabled, false);
+  await retry.onclick();
+  assert.deepEqual(removed, Array(2).fill("/api/f/archive--abcd/grants/old--abcd/ingest"));
+  assert.equal(ui.alert(), "");
 });

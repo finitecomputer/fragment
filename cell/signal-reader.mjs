@@ -52,13 +52,13 @@ export class SignalReader extends DurableObject {
     return this.sql.exec("SELECT id AS chatId, epoch FROM directory WHERE key IS NOT NULL").toArray();
   }
 
-  #state(confirm = false) {
+  #state(confirm = false, warning) {
     const row = this.#row();
     const offer = JSON.parse(row?.offer || "null");
     const chats = this.sql.exec("SELECT details, epoch, key IS NOT NULL AS shared FROM directory").toArray()
       .map(c => ({ ...JSON.parse(c.details), optedIn: !!c.shared, epoch: c.epoch }));
     return json({ offer, accountHint: offer?.accountHint || null, chats,
-      fragment: JSON.parse(row?.archive || "null")?.fragment || null, confirm });
+      fragment: JSON.parse(row?.archive || "null")?.fragment || null, confirm, warning });
   }
 
   async #op(action, input) {
@@ -206,10 +206,21 @@ export class SignalReader extends DurableObject {
       this.sql.exec("UPDATE connection SET life = ?, offer = NULL", crypto.randomUUID());
       return this.#owner(person, "start", {});
     }
-    if (row.archive) await this.#op("disconnect_wipe", {});
+    let warning;
+    if (row.archive) {
+      try {
+        await this.#op("disconnect_wipe", {});
+      } catch (error) {
+        // Missing archives need no wipe. A changed life, code or sharing
+        // must never run a replacement app or prevent a fresh pairing.
+        if (error.status === 409) {
+          warning = `Signal disconnected, but archive ${JSON.parse(row.archive).fragment} was modified and its contents were left untouched.`;
+        } else if (error.status !== 404) throw error;
+      }
+    }
     this.sql.exec("DELETE FROM directory");
     this.sql.exec("DELETE FROM connection");
-    return this.#state();
+    return this.#state(false, warning);
   }
 
   async #owner(person, action, input) {
@@ -219,7 +230,8 @@ export class SignalReader extends DurableObject {
         ON CONFLICT(id) DO UPDATE SET touched = excluded.touched`, person, crypto.randomUUID(), Date.now());
       const offer = JSON.parse(this.#row().offer);
       if (offer?.state === "revoked") return this.#state();
-      if (action === "start" && ["expired", "error"].includes(offer?.state)) this.#offer(null);
+      const interrupted = offer?.state === "linking" && !this.ctx.container?.running && !this.#starting;
+      if (action === "start" && (interrupted || ["expired", "error"].includes(offer?.state))) this.#offer(null);
       this.#start(action === "start");
       await this.ctx.storage.setAlarm(Date.now() + WATCH_MS);
       return this.#state();
@@ -345,8 +357,14 @@ export class SignalReader extends DurableObject {
     const state = JSON.parse(row.offer)?.state;
     // The CLI waits 120s for a scan. After one watch interval of grace,
     // release a hover-only or abandoned guest, never a linked one.
-    if (state !== "linked" && !this.#starting && Date.now() - row.touched > 120_000 + WATCH_MS) {
-      this.sql.exec("UPDATE connection SET generation = NULL, offer = ?", state === "qr" || !state ? JSON.stringify({ state: "expired" }) : row.offer);
+    const expired = Date.now() - row.touched > 120_000 + WATCH_MS;
+    const interrupted = state === "linking" && !this.ctx.container.running;
+    if (state !== "linked" && !this.#starting && (expired || interrupted)) {
+      const offer = ["revoked", "error"].includes(state) ? row.offer : JSON.stringify({
+        state: expired ? "expired" : "error",
+        message: state === "linking" ? "Linking was interrupted. Try again." : undefined,
+      });
+      this.sql.exec("UPDATE connection SET generation = NULL, offer = ?", offer);
       if (this.ctx.container?.running) await this.ctx.container.destroy();
       return;
     }

@@ -1255,6 +1255,13 @@ impl FragmentCell {
         let private_code = req.headers().get(crate::signal::PRIVATE_CODE)?;
         if let Some(expected_life) = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)? {
             if self.meta(MetaKey::Npub)?.as_deref() != Some(expected_life.as_str()) || self.meta(MetaKey::CreatedAt)?.is_none() {
+                if private_code.is_some() {
+                    return if self.meta(MetaKey::CreatedAt)?.is_none() {
+                        Err(CellError::new(ErrorCode::NotFound, "The private archive was deleted"))
+                    } else {
+                        Err(CellError::new(ErrorCode::Conflict, "The private archive was replaced"))
+                    };
+                }
                 return Err(CellError::new(ErrorCode::Forbidden, "this target fragment was recreated since the grant was made; re-grant access to it"));
             }
         }

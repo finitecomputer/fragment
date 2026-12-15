@@ -16,7 +16,7 @@ function reader() {
   const sql = { exec(query, ...args) {
     const st = db.prepare(query);
     const rows = st.columns().length ? st.all(...args) : (st.run(...args), []);
-    return { toArray: () => rows, one: () => rows[0] };
+    return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows.values() };
   } };
   const tasks = [];
   const ctx = {
@@ -242,7 +242,7 @@ test("a cold refresh wakes the reader and preserves cached conversations", async
   assert.ok(ctx.container.running);
 });
 
-async function daemon(t, scenario = "") {
+async function daemon(t, scenario = "", onEvent) {
   const { spawn } = await import("node:child_process");
   const { createServer } = await import("node:http");
   const { once } = await import("node:events");
@@ -275,8 +275,8 @@ async function daemon(t, scenario = "") {
       else if (method === "startLink" && step++ === 1) result = { deviceLinkUri: "sgnl://test" };
       else if (method === "finishLink" && step++ === 2 && params.deviceLinkUri === "sgnl://test") result = { number: null, aci: "self" };
       else if (params.account !== "self") process.exit(3);
-      else if (method === "subscribeReceive") { subscribed = true; result = 0; }
       ${scenario}
+      else if (method === "subscribeReceive") { subscribed = true; result = 0; }
       else if (method === "sendSyncRequest") { if (!subscribed) process.exit(4); syncRequested = true; result = {}; }
       else if (method === "listContacts") result = syncRequested ? [{ uuid: "alice", name: "Alice" }] : [];
       else result = [];
@@ -289,6 +289,11 @@ async function daemon(t, scenario = "") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     if (req.url === "/save" && req.method === "GET") return res.writeHead(404).end();
+    if (req.url === "/allowlist") return res.end(JSON.stringify({ chats: [{ chatId: chat.chatId, epoch: 1 }] }));
+    if (req.url === "/events") {
+      const { events: [event] } = JSON.parse(Buffer.concat(chunks));
+      return res.writeHead(onEvent(event)).end("{}");
+    }
     if (req.url === "/save") seen.push("save");
     if (req.url === "/link-offer") {
       const offer = JSON.parse(Buffer.concat(chunks));
@@ -306,7 +311,7 @@ async function daemon(t, scenario = "") {
   t.after(() => { mock.closeAllConnections(); mock.close(); });
   child = spawn(process.execPath, ["images/signal-reader/server.mjs"], {
     detached: true, env: { ...process.env, PATH: dir + ":" + process.env.PATH, SIGNAL_DATA_DIR: resolve(dir, "data"),
-      SIGNAL_PORT: "0", SIGNAL_EGRESS: "http://signal.fragment.internal:" + mock.address().port, SIGNAL_INTERNAL_PIN: "127.0.0.1" },
+      SIGNAL_RETRY_MS: "15", SIGNAL_PORT: "0", SIGNAL_EGRESS: "http://signal.fragment.internal:" + mock.address().port, SIGNAL_INTERNAL_PIN: "127.0.0.1" },
   });
   const stop = new Promise((_, reject) => {
     child.on("exit", () => reject(new Error("Daemon exited")));
@@ -527,4 +532,90 @@ test("daemon emits linking state on scan, reads contacts from account.db without
   // First group resolved individually (1), then 5, then 1 = 3 incremental posts totaling 7 rows (no rewrites!).
   assert.equal(groupPosts, 3);
   assert.equal(totalGroupRowsSent, 7);
+});
+
+for (const status of [404, 409]) {
+  test("unlink releases a missing or changed archive after " + status, async () => {
+    const { call, env, restart } = reader();
+    const binding = { fragment: "archive--abcd", life: "original", code: "seed" };
+    env.archive = async (_, action, { archive }) => {
+      if (action === "create") return { result: binding };
+      assert.deepEqual(archive, binding);
+      if (action === "disconnect_wipe") return { status, error: "refused" };
+      return { result: { epoch: 1 } };
+    };
+    await call("start");
+    await call("egress/link-offer", { state: "linked" });
+    await call("egress/directory", { chats: [chat] });
+    assert.equal((await call("chat", { chatId: chat.chatId, optedIn: true })).fragment, binding.fragment);
+    const result = await call("unlink");
+    assert.equal(result.status, 200);
+    if (status === 409) assert.match(result.warning, /archive--abcd.*untouched/);
+    restart();
+    const state = await call("state");
+    assert.deepEqual(state.chats, []);
+    assert.equal(state.fragment, null);
+    assert.equal(state.offer, null);
+    assert.equal((await call("start")).status, 200);
+  });
+}
+
+for (const phase of ["expired", "error"]) {
+  test("interrupted linking becomes retryable after " + phase, async () => {
+    const { call, ctx, alarm } = reader();
+    await call("start");
+    const generation = ctx.container.props.generation;
+    await call("egress/link-offer", { state: "linking" });
+    if (phase === "error") await ctx.container.destroy();
+    else ctx.storage.sql.exec("UPDATE connection SET touched = 0");
+    await alarm();
+    const { offer } = await call("state");
+    assert.equal(offer.state, phase);
+    assert.match(offer.message, /interrupted/);
+    assert.equal((await call("egress/link-offer", { state: "linked" }, generation)).status, 409);
+    assert.equal((await call("start")).offer, null);
+    assert.notEqual(ctx.container.props.generation, generation);
+  });
+}
+
+test("a failed receive subscription heals and delivers a subsequent message", async t => {
+  const received = [];
+  const { calls } = await daemon(t, `
+    else if (method === "subscribeReceive" && ++groups <= 3)
+      return console.log(JSON.stringify({ id, error: { message: "temporarily unavailable" } }));
+    else if (method === "subscribeReceive") {
+      subscribed = true;
+      result = 0;
+      console.log(JSON.stringify({ method: "receive", params: { envelope: { sourceUuid: "alice", dataMessage: { message: "recovered" } } } }));
+    }
+    else if (method === "listContacts") result = [{ uuid: "alice", name: "Alice" }];
+  `, event => { received.push(event); return 200; });
+  await t.waitFor(() => assert.equal(received[0]?.body, "recovered"), { timeout: 2000 });
+  assert.equal(calls().filter(m => m === "subscribeReceive").length, 4);
+});
+
+test("delivery retries only the failed chunk in order and stops on a consent refusal", async t => {
+  const attempts = [], chunks = [];
+  await daemon(t, `
+    else if (method === "listContacts" && !groups++) {
+      result = [{ uuid: "alice", name: "Alice" }];
+      const dir = process.env.SIGNAL_DATA_DIR + "/attachments";
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(dir + "/file", Buffer.alloc(66001, 42));
+      for (const dataMessage of [
+        { timestamp: 1, message: "file", attachments: [{ id: "file" }] },
+        { timestamp: 2, message: "refused" },
+        { timestamp: 3, message: "after" },
+      ]) console.log(JSON.stringify({ method: "receive", params: { envelope: { sourceUuid: "alice", dataMessage } } }));
+    }
+  `, event => {
+    attempts.push(event.body ?? event.chunkIndex);
+    if (event.body === "refused") return 409;
+    if (event.chunkIndex === 1 && attempts.filter(i => i === 1).length <= 2) return attempts.length === 3 ? 503 : 429;
+    if (event.dataB64) chunks.push(Buffer.from(event.dataB64, "base64"));
+    return 200;
+  });
+  await t.waitFor(() => assert.ok(attempts.includes("after")), { timeout: 2000 });
+  assert.deepEqual(attempts, ["file", 0, 1, 1, 1, 2, "refused", "after"]);
+  assert.deepEqual(Buffer.concat(chunks), Buffer.alloc(66001, 42));
 });

@@ -1903,6 +1903,7 @@ out. The current device and its discovery results. No keys or archived content.
 | `confirm` | `boolean` | optional | True when unsharing would erase messages. Repeat with confirm. |
 | `fragment` | `string` or `null` | required |  |
 | `offer` | [`SignalOffer`](#signaloffer) or `null` | required |  |
+| `warning` | `string` or `null` | optional | Disconnect succeeded, but the archive could not be wiped. |
 
 ### `Sizes`
 

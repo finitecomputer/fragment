@@ -2674,7 +2674,7 @@ use `/api/signal/`. Responses are `no-store`.
 | `POST /api/signal/refresh` | `{}` | Request a directory refresh. New entries appear incrementally |
 | `POST /api/signal/chat` | `{chatId, optedIn, sendToBrain?, confirm?}` | Set sharing and forwarding (default false). A response with `confirm: true` leaves history intact. Repeat with `confirm: true` only after the person agrees to erase it |
 | `POST /api/signal/reconnect` | `{}` | Pair a revoked device again with the same account |
-| `POST /api/signal/unlink` | `{}` | Drop the device and erase the archive's conversations and settings |
+| `POST /api/signal/unlink` | `{}` | Drop the device, revoke its archive’s outgoing `ingest` grants and erase conversations and settings. A deleted archive needs no wipe. If the archive was replaced, modified or shared, disconnect returns a `warning` and leaves its contents untouched |
 
 Each answers `SignalState` (see [the wire](wire/README.md)). The first
 opt-in creates a private archive. The reader checks its life, live code
