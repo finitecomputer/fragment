@@ -107,14 +107,18 @@ impl RegistryCell {
             vec![email.as_str().into()],
         )?;
         let removed = !deleted.is_empty();
-        let in_configured = self
-            .configured_allowlist()?
-            .is_some_and(|list| list.iter().any(|allowed| allowed == &email));
-        let sessions_revoked = if removed && !in_configured {
+        let configured = self.configured_allowlist()?;
+        let restricted = configured.is_some();
+        let in_configured = configured.is_some_and(|list| list.iter().any(|allowed| allowed == &email));
+        let sessions_revoked = if removed && restricted && !in_configured {
             let now = js::now_ms();
+            // Exclude key-owned parent sessions (`device_key IS NOT NULL`) so
+            // approved CLI/native device keys keep their separate lifecycle
+            // instead of leaving a revoked parent behind for `key_parent()`.
             let revoked = self.rows::<IgnoredAny>(
                 "UPDATE sessions SET revoked_at = ?
                  WHERE revoked_at IS NULL
+                   AND device_key IS NULL
                    AND identity IN (SELECT identity FROM subjects WHERE email = ?)
                  RETURNING hash",
                 vec![SqlStorageValue::Integer(now), email.as_str().into()],

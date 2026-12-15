@@ -840,9 +840,11 @@ impl RegistryCell {
             return Err(CellError::new(ErrorCode::Forbidden, "only a person's key signs in to a fragment's pages"));
         }
         let now = js::now_ms();
-        // an expired parent (its site sessions expired with it) makes way
-        // for a new one: one a key (`sessions_device_key`)
-        self.exec("DELETE FROM sessions WHERE device_key = ? AND expires_at <= ?", vec![key.into(), SqlStorageValue::Integer(now)])?;
+        // an expired or revoked parent makes way for a new one: one a key (`sessions_device_key`)
+        self.exec(
+            "DELETE FROM sessions WHERE device_key = ? AND (expires_at <= ? OR revoked_at IS NOT NULL)",
+            vec![key.into(), SqlStorageValue::Integer(now)],
+        )?;
         let hash = match self.row::<IdRow>("SELECT hash AS id FROM sessions WHERE device_key = ?", vec![key.into()])? {
             Some(parent) => parent.id,
             None => {
