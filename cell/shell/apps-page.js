@@ -1302,7 +1302,7 @@ export function createAppsPage(page, h, shelf = "apps") {
       box.append(addressRow(
         "Clean team address",
         info.address,
-        "Brain members can send directly from their verified Fragment email.",
+        "Brain editors can send directly from their verified Fragment email.",
       ));
     }
 
