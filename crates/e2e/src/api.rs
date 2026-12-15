@@ -671,23 +671,30 @@ impl Api {
 
     pub fn e2e_sign_in(&self, email: &str, paid_calls: u64) -> Result<(String, String)> {
         self.run.lend(paid_calls)?;
-        self.levers_sign_in(email, Some(paid_calls))
+        self.levers_sign_in(email, Some(paid_calls), false)
     }
 
     /// Another session for an e2e person (a new one's: a seat lent
     /// nothing), leaving the paid calls they were lent as they are: a
     /// sweep's, which signs in every e2e person beside runs still spending.
     pub fn e2e_session(&self, email: &str) -> Result<(String, String)> {
-        self.levers_sign_in(email, None)
+        self.levers_sign_in(email, None, false)
     }
 
-    fn levers_sign_in(&self, email: &str, paid_calls: Option<u64>) -> Result<(String, String)> {
+    /// A world may put even an empty person's computers to sleep, so it
+    /// must never adopt an existing person (even on an email collision).
+    pub fn fresh_e2e_session(&self, email: &str) -> Result<(String, String)> {
+        self.levers_sign_in(email, None, true)
+    }
+
+    fn levers_sign_in(&self, email: &str, paid_calls: Option<u64>, fresh: bool) -> Result<(String, String)> {
         let asked = match paid_calls {
             Some(n) => json!({ "email": email, "paidCalls": n }),
             None => json!({ "email": email }),
         };
         let r = self.unsigned("POST", "/api/test/signin", Some(&asked))?;
         anyhow::ensure!(r.status == 200, "the e2e sign-in of {email}: {r}");
+        anyhow::ensure!(!fresh || r.body["created"] == true, "expected a fresh scenario identity");
         let session = r.body["session"].as_str().context("an e2e sign-in answers a session")?.to_string();
         let identity = r.body["identity"].as_str().context("an e2e sign-in answers an identity")?.to_string();
         if let Some(n) = paid_calls {

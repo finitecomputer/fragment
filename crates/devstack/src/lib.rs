@@ -34,6 +34,7 @@ pub mod openbao;
 mod openbao_release;
 pub mod public_inbox;
 pub mod rows;
+pub mod scenario;
 pub mod shm;
 pub mod signals;
 pub mod store;
