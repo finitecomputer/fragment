@@ -493,6 +493,22 @@ impl Lifecycle {
         }
     }
 
+    /// Its life ended by its end (a wipe: its agent's delete, or its
+    /// person's wipe, whose ledger step comes after its computers'): the
+    /// awake time its owner owes metered to `now_ms`, as its container's
+    /// going meters it (`gone`), but what falls in its unsaved window, and
+    /// none after. The intervals metered (`Action::Meter`'s); none unless
+    /// its container runs (awake, or going to sleep).
+    pub fn metered_to_end(&mut self, now_ms: i64) -> Vec<(i64, i64)> {
+        let mut step = Step::default();
+        if matches!(self.phase, Phase::Awake { .. } | Phase::Sleeping { .. }) {
+            self.meter(now_ms, &mut step);
+        }
+        let spans: Vec<(i64, i64)> = step.actions.into_iter().filter_map(|a| if let Action::Meter { from_ms, to_ms } = a { Some((from_ms, to_ms)) } else { None }).collect();
+        assert!(spans.len() <= 2, "at most two intervals, either side of its unsaved window");
+        spans
+    }
+
     /// A disk's stop's time is the platform's, never its owner's: its final
     /// flush awaited, kept while its storage is unreachable (FIN-783), for
     /// as long as the start that runs was told, whatever the deployment says

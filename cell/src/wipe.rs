@@ -187,19 +187,34 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
     let person = facts.identity.as_str();
     match step {
         Step::Computer => {
-            // their own and each of their agents' own, one after another; a
-            // call cut short goes on at the next, where a computer wiped
-            // already is quick to wipe again
+            // their own and each of their agents' own; a call cut short goes
+            // on at the next, where a computer wiped already is quick to
+            // wipe again
             let mut deleted = 0u64;
-            // bounded: their agents are, and COMPUTER_CALLS_MAX calls a computer
+            // an agent's own computer that holds nothing (never made: a
+            // Hermes agent's, on their own) is left as it is, unmarked
+            let mut computers = vec![];
+            // bounded: their agents are
             for (i, computer) in fragment_core::computer::computers_of(person, &facts.agents).into_iter().enumerate() {
-                if i > 0 && js::now_ms() >= deadline {
+                if i == 0 || holds_anything(&crate::computer::call(env, &computer, &crate::computer::calls::WipeView {}).await?) {
+                    computers.push(computer);
+                }
+            }
+            // each one's wipe begun before any is waited on, so their disks
+            // settle at once, never one after another (Codex, FIN-1223: an
+            // operator's CLI stops after `WIPE_STALLED_MAX` calls that finish
+            // no step)
+            for computer in &computers {
+                if js::now_ms() >= deadline {
                     return Ok(Did::going(deleted, format!("the call's time ran out before {computer}: the next call wipes on")));
                 }
-                // an agent's own computer that holds nothing (never made: a
-                // Hermes agent's, on their own) is left as it is, unmarked
-                if i > 0 && !holds_anything(&crate::computer::call(env, &computer, &crate::computer::calls::WipeView {}).await?) {
-                    continue;
+                let w = crate::computer::call(env, computer, &crate::computer::calls::Wipe {}).await?;
+                deleted += w.records + w.objects;
+            }
+            // bounded: their agents are, and COMPUTER_CALLS_MAX calls a computer
+            for computer in computers {
+                if js::now_ms() >= deadline {
+                    return Ok(Did::going(deleted, format!("the call's time ran out before {computer}: the next call wipes on")));
                 }
                 // when its disk is settled, as its last answer said
                 let mut settled_at = None;

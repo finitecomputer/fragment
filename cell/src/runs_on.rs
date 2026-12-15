@@ -398,6 +398,36 @@ impl FragmentCell {
         Ok(Some(lent))
     }
 
+    /// Its agent's identity (its key's), the registry asked to name it the
+    /// first time: made an agent, it is its owner's alone from then
+    /// (alone.rs), refused before the registry is asked and again in the
+    /// write's own turn.
+    async fn agent_identity(&self, owner: &str) -> CellResult<String> {
+        if let Some(id) = self.meta(MetaKey::AgentIdentity)? {
+            return Ok(id);
+        }
+        self.alone_while_shared()?;
+        let npub = self.must(MetaKey::Npub)?;
+        let key = npub::parse(&npub).ok_or_else(|| CellError::host("the fragment's npub does not decode"))?;
+        // the agent is named for its fragment (a page shows it so: `__people`)
+        let register = calls::RegisterAgent { owner: By::Identity(owner.to_string()), key, fragment: Some(self.name()?) };
+        let agent = crate::ask_registry(&self.env, &register).await?;
+        self.alone_while_shared()?;
+        self.set_meta(MetaKey::AgentIdentity, &agent.id)?;
+        Ok(agent.id)
+    }
+
+    /// That its agent may go to computer `to` as it runs now: an agent on
+    /// its own computer runs there for life, so it goes nowhere else from
+    /// there, nor there from elsewhere (409).
+    fn for_life(&self, to: &str) -> CellResult<()> {
+        let own = fragment_core::computer::default_computer_of(&self.must(MetaKey::Npub)?);
+        match self.meta(MetaKey::Host)?.filter(|now| now != to && (*now == own || to == own)) {
+            Some(now) => Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {now}: an agent runs on a computer of its own for its whole life, or never", self.name()?))),
+            None => Ok(()),
+        }
+    }
+
     /// `computer/…`: the internal calls a computer's routes and egress make.
     pub(crate) async fn runs_on(&self, route: &str, body: &[u8]) -> CellResult<Value> {
         self.created()?;
@@ -409,19 +439,22 @@ impl FragmentCell {
                 if self.must(MetaKey::Owner)? != body["owner"].as_str().unwrap_or("") {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner makes its computer"));
                 }
-                let npub = self.must(MetaKey::Npub)?;
+                let (owner, npub) = (self.must(MetaKey::Owner)?, self.must(MetaKey::Npub)?);
                 let own = fragment_core::computer::default_computer_of(&npub);
-                // named its host from its making, before its assign: an Add
-                // cut short between the two leaves no computer its end
-                // cannot find (ended.rs); one that runs elsewhere already
-                // stays there, never given a second
-                match self.meta(MetaKey::Host)? {
-                    Some(other) if other != own => return Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {other}: it is never given a computer of its own beside it", self.name()?))),
-                    Some(_) => {}
-                    None => {
-                        self.set_meta(MetaKey::Host, &own)?;
-                        self.event("host.own", &format!("its own computer is {own}"), json!({ "host": own }));
-                    }
+                // one that runs elsewhere already stays there, never given a
+                // second; asked again past the registry's await, where an
+                // assign elsewhere may have landed (Codex, FIN-1223)
+                self.for_life(&own)?;
+                // its agent named as its assign names it: their computers are
+                // read from the registry's agents (computer.rs `theirs`), so
+                // an Add cut short before its assign leaves none unlisted
+                self.agent_identity(&owner).await?;
+                self.for_life(&own)?;
+                // named its host from its making, before its assign: its end
+                // finds it however its Add ended (ended.rs)
+                if self.meta(MetaKey::Host)?.is_none() {
+                    self.set_meta(MetaKey::Host, &own)?;
+                    self.event("host.own", &format!("its own computer is {own}"), json!({ "host": own }));
                 }
                 Ok(json!({ "identity": npub }))
             }
@@ -440,10 +473,7 @@ impl FragmentCell {
                     if fragment_core::computer::may_run(&b.host, &b.owner, &npub) == fragment_core::computer::Runs::Neither {
                         return Err(CellError::new(ErrorCode::Forbidden, format!("{} runs on its owner's computer or its own, never {}", self.name()?, b.host)));
                     }
-                    let own = fragment_core::computer::default_computer_of(&npub);
-                    if let Some(now) = self.meta(MetaKey::Host)?.filter(|now| *now != b.host && (*now == own || b.host == own)) {
-                        return Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {now}: an agent on its own computer runs there for life", self.name()?)));
-                    }
+                    self.for_life(&b.host)?;
                 }
                 // the platform keeps what its agent has read (its runtime
                 // object's memory): an agent leaves one host before it
@@ -453,23 +483,12 @@ impl FragmentCell {
                         return Err(CellError::new(ErrorCode::Conflict, format!("it runs on {now}: take it off there first")));
                     }
                 }
-                let identity = match self.meta(MetaKey::AgentIdentity)? {
-                    Some(id) => id,
-                    None => {
-                        // made an agent: its owner's alone from now (alone.rs),
-                        // refused before the registry is asked and again in
-                        // the write's own turn
-                        self.alone_while_shared()?;
-                        let npub = self.must(MetaKey::Npub)?;
-                        let key = npub::parse(&npub).ok_or_else(|| CellError::host("the fragment's npub does not decode"))?;
-                        // the agent is named for its fragment (a page shows it so: `__people`)
-                        let register = calls::RegisterAgent { owner: By::Identity(b.owner.clone()), key, fragment: Some(self.name()?) };
-                        let agent = crate::ask_registry(&self.env, &register).await?;
-                        self.alone_while_shared()?;
-                        self.set_meta(MetaKey::AgentIdentity, &agent.id)?;
-                        agent.id
-                    }
-                };
+                let identity = self.agent_identity(&b.owner).await?;
+                // its own computer's making may have landed while the
+                // registry was asked (Codex, FIN-1223)
+                if host != Host::Platform {
+                    self.for_life(&b.host)?;
+                }
                 self.set_meta(MetaKey::Host, host.text())?;
                 // the agent keeps its own state here (its SOUL.md, memories,
                 // skills, routines): it is an editor of its own fragment

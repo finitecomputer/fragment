@@ -281,15 +281,18 @@ async fn listed(env: &Env, who: &str) -> CellResult<Response> {
 
 /// `GET /api/notices`, the computers' part (`notices::route`): each of the
 /// person's computers' notices in its own words, in their order; or a
-/// refusal (a deploy under way), as it came.
+/// refusal (a deploy under way), as it came. One not made, or ended (an
+/// agent's own while its delete wipes it), tells nothing, as the list
+/// leaves it out (`listed`).
 pub(crate) async fn notices_for(env: &Env, who: &str) -> CellResult<Result<Vec<Vec<u8>>, Response>> {
     let asked = each_read(env, who, |_| "https://computer.internal/api/notices".into()).await?;
     let mut lists = Vec::with_capacity(asked.len());
     for mut resp in asked {
-        if resp.status_code() != 200 {
-            return Ok(Err(resp));
+        match resp.status_code() {
+            200 => lists.push(resp.bytes().await?),
+            404 => {}
+            _ => return Ok(Err(resp)),
         }
-        lists.push(resp.bytes().await?);
     }
     Ok(Ok(lists))
 }

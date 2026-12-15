@@ -81,14 +81,16 @@ export function platformImage(img, path) {
 export function createComputer({ api, el, seg, named, section, line, actionLine, computer, computers = () => (computer() ? [computer()] : []), wakeTargets = () => (computer() ? [computer()] : []), notices, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computers: each awake while the person uses its agent, and
   // their updates ----
-  // The person's own computer (`agent` none), or an agent's own, by its
-  // agent fragment's name: each made once (making it again is the same
-  // one: docs/api.md).
+  // The person's own computer (`agent` none), made once (making it again is
+  // the same one: docs/api.md); or an agent's own, by its agent fragment's
+  // name, one making at a time: a name deleted and made again is another
+  // agent, with another computer (Codex, FIN-1223), so none is kept.
   const making = new Map();
   function computerOf(agent = null) {
     if (!making.has(agent)) {
       const m = api("POST", "/api/computers", agent ? { agent } : {}).then((c) => { made(c); return c; });
-      m.catch(() => making.delete(agent));
+      const done = () => making.get(agent) === m && making.delete(agent);
+      m.then(() => agent && done(), done);
       making.set(agent, m);
     }
     return making.get(agent);

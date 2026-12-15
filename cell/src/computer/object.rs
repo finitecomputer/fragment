@@ -1494,7 +1494,8 @@ impl ComputerCell {
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
         let changelog = self.cfg.changelog_url();
-        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), changelog: changelog.as_deref(), now_ms: self.now() };
+        let agents_own = id != fragment_core::computer::default_computer_of(&self.must(MetaKey::Owner)?);
+        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), changelog: changelog.as_deref(), now_ms: self.now(), agents_own };
         Ok(said::said(&self.told(&life, &self.saves()?, &self.images()?)?, &facts))
     }
 
@@ -4219,6 +4220,7 @@ impl ComputerCell {
             return Ok(calls::Wiped { destroyed: true, records: 0, objects: 0, more: false, settle_ms: 0 });
         }
         if !self.wiped.get() {
+            self.settle_awake().await?;
             self.sql().exec("INSERT INTO wiped (at) VALUES (?)", vec![self.now().into()])?;
             self.wiped.set(true);
             console_log!("{}", json!({ "computer": id, "wipe": "marked" }));
@@ -4268,6 +4270,27 @@ impl ComputerCell {
         }
         console_log!("{}", json!({ "computer": id, "wipe": if more { "partly" } else { "done" }, "records": records.len(), "objects": objects }));
         Ok(calls::Wiped { destroyed, records: records.len() as u64, objects, more, settle_ms })
+    }
+
+    /// What it owes its owner, before a wipe marks it: its awake time to now
+    /// (`Lifecycle::metered_to_end`) and every interval its ledger has not
+    /// taken, sent now. An agent's delete leaves its person's ledger, which
+    /// would never be told otherwise; a person's wipe empties theirs after
+    /// its computers (`fragment_core::wipe::STEPS`) (Codex, FIN-1223). A
+    /// failed send fails the call, which its wipe asks again.
+    async fn settle_awake(&self) -> CellResult<()> {
+        if self.meta(MetaKey::Id)?.is_none() || self.meta(MetaKey::Owner)?.is_none() {
+            return Ok(());
+        }
+        let mut life = self.lifecycle()?;
+        let spans = life.metered_to_end(self.now());
+        if !spans.is_empty() {
+            for (from_ms, to_ms) in &spans {
+                self.exec("INSERT INTO awake (from_ms, to_ms) VALUES (?, ?) ON CONFLICT (from_ms) DO NOTHING", vec![(*from_ms).into(), (*to_ms).into()])?;
+            }
+            self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
+        }
+        self.try_flush_awake().await
     }
 
     /// That `owner` owns it (an export's reads: anyone else finds none).

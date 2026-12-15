@@ -497,7 +497,9 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     // Finish both before offering Retry: no previous create is left in flight.
     for (const result of prepared) if (result.status === "rejected") throw result.reason;
     const agent = await agentWritten();
-    const computer = alone ? await computerOf(agent) : prepared[1].value;
+    // one already on a computer (an Add a release before began, gone on
+    // with after a reload: Codex, FIN-1223) stays there
+    const computer = alone ? (computerFor(agent) ?? (await computerOf(agent))) : prepared[1].value;
     let id;
     if (onPlatform) {
       id = (await api("PUT", `/api/platform/agents/${seg(agent)}`, {})).identity;

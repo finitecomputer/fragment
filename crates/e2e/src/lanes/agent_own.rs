@@ -101,7 +101,7 @@ fn settings_show(s: &mut Suite, api: &Api, email: &str, id: &str) -> Result<()> 
 }
 
 pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
-    if !s.section(SECTION, &[Need::Computers, Need::Operator]) {
+    if !s.section(SECTION, &[Need::Computers, Need::Operator, Need::Levers]) {
         return Ok(());
     }
     let wiper = s.wiper.clone().context("Need::Operator lends an operator key")?;
@@ -128,6 +128,12 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
         bad.status == 400 && unknown.status == 400 && theirs.status == 403 && listed(api, &someone).is_empty(),
         json!({ "bad": bad.to_string(), "unknown": unknown.to_string(), "theirs": theirs.to_string() }),
     );
+
+    // ---- made, before its agent's assign, it is theirs to see: its agent is
+    // named as its computer is made, so an Add cut short there leaves no
+    // computer unlisted (Codex, FIN-1223)
+    let early = listed(api, &person);
+    s.ok("made, before its agent is assigned there, their list holds it", early == vec![(id.clone(), true)], json!(early));
 
     // ---- its agent assigned there: the computer its key names
     let r = assign(api, &person, &id, &clio)?;
@@ -197,6 +203,11 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     let rooks = own_computer(api, &person, &rook)?.body["computer"].as_str().unwrap_or("").to_string();
     let r = assign(api, &person, &rooks, &rook)?;
     let had = listed(api, &person).iter().any(|(c, _)| *c == rooks);
+    // deleted awake, within its first meter's interval: its awake time
+    // since is its person's still (Codex, FIN-1223)
+    let woke = api.signed(&person, "POST", &format!("/api/computers/{rooks}/wake"), Some(&json!({})))?;
+    let awake = woke.status == 200 && s.eventually(WAKE, || phase(api, &person, &rooks) == "awake");
+    std::thread::sleep(Duration::from_secs(2));
     let gone = api.signed(&person, "DELETE", &format!("/api/f/{rook}"), None)?;
     let ended = s.eventually(ENDED, || view(api, &person, &rooks).0 == 404);
     let after = listed(api, &person);
@@ -205,6 +216,12 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
         "its agent deleted, its own computer ends with it: its view 404, gone from their list; a making named by it now is 404",
         r.status == 200 && had && gone.status == 200 && ended && !after.iter().any(|(c, _)| *c == rooks) && remade.status == 404,
         json!({ "deleted": gone.status, "list": after, "remade": remade.to_string() }),
+    );
+    let metered = super::ledger::entries(api, &person_id, &format!("awake:{rooks}:"));
+    s.ok(
+        "deleted awake, its own computer's awake time to its end reaches its person's ledger (charged as their plan says: their $200 seat's, nothing)",
+        awake && !metered.is_empty() && metered.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms >= 2_000) && e["entry"]["charge"].is_i64()),
+        json!({ "awake": awake, "entries": metered }),
     );
 
     // ---- its person wiped, it is wiped too

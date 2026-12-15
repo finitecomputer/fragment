@@ -276,3 +276,21 @@ test("shell.js: Continue's chats are picks (`pickChat`); the chat its start open
   assert.match(start, /else if \(pick\) openChat\(pick, !state\.focusAsk\);/, "start opens its chat as a load, not a pick");
   assert.doesNotMatch(start, /\b(pickChat|prewake)\(/, "nothing in start wakes the computer");
 });
+
+// Codex on FIN-1223: an agent's own computer is named by its agent's key,
+// and a name deleted and made again is another agent, with another
+// computer: no making of one is kept past its answer. Their own is made
+// once. Asks at once share one making.
+test("an agent's own computer is asked for again at each making, asks at once sharing one; their own is made once", async (t) => {
+  const p = page(t);
+  const agentMakings = () => p.calls.filter((x) => x.method === "POST" && x.path === "/api/computers").length;
+  const [a, b] = [p.ui.computerOf("rook--abcd"), p.ui.computerOf("rook--abcd")];
+  assert.equal(a, b, "asks at once share one making");
+  await a;
+  await settle();
+  await p.ui.computerOf("rook--abcd");
+  assert.equal(agentMakings(), 2, "its agent deleted and made again under its name: asked again");
+  await p.ui.computerOf();
+  await p.ui.computerOf();
+  assert.equal(agentMakings(), 3, "their own, once");
+});
