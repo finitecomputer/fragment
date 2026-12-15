@@ -956,6 +956,7 @@ pub(super) fn configured(d: &Deployment, platform: Option<&str>) -> Result<Value
         "shared_callbacks":d.preview_oauth.iter().map(|name| shared_callback(name)).collect::<Vec<_>>(),
         "computers":d.computers.is_some(), "doors":d.doors.is_some(),
         "models":d.ai_gateway.is_some(), "platform_agents":d.platform_agents,
+        "signin_restricted":!d.allowed_emails.is_empty(),
         "outgoing_mail":d.mail_from.is_some(), "connections":connections,
         "connections_without_oauth":without_oauth, "own_key_signins":own_signins,
         "connectors":connectors.iter().map(|c| &c.id).collect::<Vec<_>>(),

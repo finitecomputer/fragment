@@ -24,7 +24,7 @@ use crate::{Need, Suite};
 
 pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     // its operator's pin of a person's computer, where the run makes them
-    if !s.section_using("admin", &[Need::Deployment, Need::Operator], &[Need::Computers]) {
+    if !s.section_using("admin", &[Need::Deployment, Need::Operator], &[Need::Computers, Need::Node, Need::Fakes]) {
         return Ok(());
     }
     let op_session = api.sign_in("operator@e2e.test")?;
@@ -295,6 +295,32 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "read": ivy_read_hit, "dismiss": dismiss_r.status, "retracted": retracted.body, "cli": format!("{cli_notify:?} / {cli_retract:?}") }),
     );
 
+    // ---- sign-in allowlist (`/api/admin/allowlist`)
+    let guest_email = "allowlist-guest@e2e.test";
+    let al_before = get(&operator, "/allowlist")?;
+    let al_bad = api.signed(&operator, "POST", "/api/admin/allowlist", Some(&json!({ "email": "not-an-email" })))?;
+    let al_added = api.signed(&operator, "POST", "/api/admin/allowlist", Some(&json!({ "email": "  Allowlist-Guest@E2E.Test ", "note": "demo" })))?;
+    let al_listed = get(&operator, "/allowlist")?;
+    let al_forbid = api.signed(&ivy, "GET", "/api/admin/allowlist", None)?;
+    let al_removed = api.signed(&operator, "DELETE", &format!("/api/admin/allowlist?email={guest_email}"), None)?;
+    let al_after = get(&operator, "/allowlist")?;
+    s.ok(
+        "operators can list, add (normalized), and remove sign-in allowlist guests, while invalid emails and non-operators are refused",
+        al_before.status == 200
+            && al_before.body["restricted"] == false
+            && al_bad.status == 400
+            && al_added.status == 200
+            && al_added.body["email"] == guest_email
+            && al_added.body["note"] == "demo"
+            && al_listed.status == 200
+            && al_listed.body["added"].as_array().into_iter().flatten().any(|e| e["email"] == guest_email)
+            && al_forbid.status == 403
+            && al_removed.status == 200
+            && al_removed.body["removed"] == true
+            && !al_after.body["added"].as_array().into_iter().flatten().any(|e| e["email"] == guest_email),
+        json!({ "before": al_before.body, "bad": al_bad.status, "added": al_added.body, "listed": al_listed.body, "forbid": al_forbid.status, "removed": al_removed.body, "after": al_after.body }),
+    );
+
     // ---- its page, an operator's session's alone (shell.rs `admin_page`)
     let page = |path: &str, session: Option<&str>| api.call(Call { method: "GET", url: format!("{}{path}", api.base), cookie: session.map(|t| format!("fragment_session={t}")), ..Call::default() });
     let missing = page("/no-such-page", None)?;
@@ -318,7 +344,85 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
             && theirs.header("x-frame-options") == "DENY",
         &theirs,
     );
+    if s.runs("admin", &[Need::Node, Need::Fakes]) {
+        allowlist_restricted(s, &operator)?;
+    }
     Ok(())
+}
+
+/// Live enforcement of `FRAGMENT_ALLOWED_EMAILS`: configured emails sign in,
+/// unlisted emails are refused (403) before creating an identity/session,
+/// operator-added guests can sign in, and removing a guest revokes their
+/// active session immediately and blocks future sign-ins.
+fn allowlist_restricted(s: &mut Suite, operator: &Keys) -> Result<()> {
+    s.stop()?;
+    let checked = match s.start_allowlist() {
+        Ok(restricted) => {
+            let run = (|| -> Result<()> {
+                let list = restricted.signed(operator, "GET", "/api/admin/allowlist", None)?;
+                let team = restricted.workos_callback("team@e2e.test")?;
+                let outsider_blocked = restricted.workos_callback("outsider@e2e.test")?;
+                s.ok(
+                    "FRAGMENT_ALLOWED_EMAILS lets configured emails sign in and refuses unlisted emails with 403",
+                    list.status == 200
+                        && list.body["restricted"] == true
+                        && list.body["configured"] == json!(["team@e2e.test"])
+                        && team.status == 302
+                        && team.cookies().iter().any(|c| c.starts_with("fragment_session="))
+                        && outsider_blocked.status == 403
+                        && outsider_blocked.text.contains("not on this deployment"),
+                    json!({ "list": list.body, "team": team.status, "outsider": outsider_blocked.status, "outsiderText": outsider_blocked.text }),
+                );
+                let added = restricted.signed(
+                    operator,
+                    "POST",
+                    "/api/admin/allowlist",
+                    Some(&json!({ "email": "outsider@e2e.test", "note": "guest demo" })),
+                )?;
+                let guest_in = restricted.workos_callback("outsider@e2e.test")?;
+                let guest_session = guest_in
+                    .cookies()
+                    .into_iter()
+                    .find_map(|c| c.strip_prefix("fragment_session=").map(str::to_string))
+                    .unwrap_or_default();
+                let me_before = restricted.call(Call {
+                    method: "GET",
+                    url: format!("{}/api/identities/me", restricted.base),
+                    cookie: Some(format!("fragment_session={guest_session}")),
+                    extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
+                    ..Call::default()
+                })?;
+                let removed = restricted.signed(operator, "DELETE", "/api/admin/allowlist?email=outsider@e2e.test", None)?;
+                let me_after = restricted.call(Call {
+                    method: "GET",
+                    url: format!("{}/api/identities/me", restricted.base),
+                    cookie: Some(format!("fragment_session={guest_session}")),
+                    extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
+                    ..Call::default()
+                })?;
+                let guest_blocked_again = restricted.workos_callback("outsider@e2e.test")?;
+                s.ok(
+                    "adding a guest lets them sign in, and removing them immediately revokes their session and blocks re-login",
+                    added.status == 200
+                        && guest_in.status == 302
+                        && !guest_session.is_empty()
+                        && me_before.status == 200
+                        && removed.status == 200
+                        && removed.body["removed"] == true
+                        && removed.body["sessionsRevoked"].as_u64().unwrap_or(0) >= 1
+                        && me_after.status == 401
+                        && guest_blocked_again.status == 403,
+                    json!({ "added": added.body, "guestIn": guest_in.status, "meBefore": me_before.status, "removed": removed.body, "meAfter": me_after.status, "blockedAgain": guest_blocked_again.status }),
+                );
+                Ok(())
+            })();
+            s.stop()?;
+            run
+        }
+        Err(e) => Err(e.context("starting the node with FRAGMENT_ALLOWED_EMAILS")),
+    };
+    let _ = s.start(false)?;
+    checked
 }
 
 const START_FROM_CHECKS: [&str; 7] = [

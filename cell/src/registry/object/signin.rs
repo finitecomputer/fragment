@@ -476,6 +476,7 @@ impl RegistryCell {
         let Some(email) = email_of(&raw).filter(|_| signed_in.user.email_verified) else {
             return Err(CellError::new(ErrorCode::Forbidden, format!("WorkOS has not verified the email {raw:?}: verify it there, then sign in again")));
         };
+        self.check_signin_allowed(&email)?;
         let key = PersonKey::make(&self.env).await?;
         self.sweep_by(js::now_ms() + SESSION_TTL_MS).await?;
         let done = self.finish(&b.state, &b.issuer, &signed_in.user.id, &email, claims.sid.as_deref(), key)?;
