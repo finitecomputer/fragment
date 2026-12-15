@@ -1016,6 +1016,9 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         !many.is_empty() && many.split(" | ").count() <= 5 && !here.iter().any(|e| many.contains(e.as_str()) || theirs.contains(e.as_str())) && !many.contains(&owner_name) && shut,
         format!("offered {many:?}, then {theirs:?}; here {here:?}"),
     );
+    // (the member's invites are counted below: theirs to the other is withdrawn)
+    let r = api.signed(&owner, "DELETE", &format!("/api/f/{plain}/invites/{}", here[0]), None)?;
+    anyhow::ensure!(r.status == 200, "{} uninvited from {plain}: {r}", here[0]);
     // the lend card, on the sheet of a chat the owner's agent is in, in a
     // window of its own and at a phone's width, light and dark: no
     // sideways scroll, and its switches armed
