@@ -68,6 +68,14 @@ pub fn load_state(dir: &Path, name: &str) -> Result<SyncState> {
     Ok(read_state(dir, name)?.0)
 }
 
+/// A sync can rebuild a bad journal. An offline recovery check cannot
+/// infer anything about local edits without a valid baseline.
+pub(super) fn decode(bytes: &[u8]) -> Result<SyncState> {
+    let state: SyncState = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(state.schema_version == 3, "unknown sync journal version");
+    Ok(state)
+}
+
 /// The journal, and the bytes it was read from (`None` when there was
 /// none, or it was unreadable and starts fresh).
 pub(super) fn read_state(dir: &Path, name: &str) -> Result<(SyncState, Option<Vec<u8>>)> {
@@ -77,8 +85,8 @@ pub(super) fn read_state(dir: &Path, name: &str) -> Result<(SyncState, Option<Ve
         return Ok((fresh(), None));
     }
     let bytes = fs::read(&p)?;
-    match serde_json::from_slice::<SyncState>(&bytes) {
-        Ok(mut s) if s.schema_version == 3 => {
+    match decode(&bytes) {
+        Ok(mut s) => {
             // a journal a sync named by its bare label wrote (`todo`, before
             // a sync resolved it) is the same fragment's, named in full now
             let bare = fragment_proto::split_fragment_name(name).is_some_and(|(label, _)| label == s.name);

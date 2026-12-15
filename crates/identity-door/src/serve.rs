@@ -27,7 +27,8 @@ use url::Url;
 
 use crate::codes::{random_code, Codes};
 use crate::config::{Client, Config, SignIn, CALLBACK_PATH};
-use crate::passkeys::{pages, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
+use crate::passkeys::backup::Offered;
+use crate::passkeys::{pages, Act, Done, Invited, PasskeyError, Passkeys, FLOW_BYTES_MAX, INVITES_PATH};
 use crate::oidc::{self, Authorize, OidcError, Refusal, SignInSecrets, CODE_MAX};
 use crate::person::{person_of, EMAIL_BYTES_MAX};
 use crate::provider::{ClientError, ProviderClient};
@@ -300,8 +301,10 @@ async fn authorize(shared: &Shared, req: &Request<Incoming>) -> Response<Full<By
     };
     let hint = param(&pairs, "login_hint").filter(|h| !h.is_empty() && h.len() <= LOGIN_HINT_BYTES_MAX && h.bytes().all(|b| b.is_ascii_graphic()));
     let Some(client_of_provider) = shared.provider.as_ref() else {
-        // a passkey door: its own page signs the person in
-        return html(StatusCode::OK, pages::signin(&base_path(shared), &sealed, hint));
+        // a passkey door: its own page signs the person in, in its
+        // embedder's frame too
+        let shown = shared.passkeys.as_ref().and_then(Passkeys::embedded_by);
+        return html(StatusCode::OK, pages::signin(&base_path(shared), &sealed, hint), shown);
     };
     let provider = match client_of_provider.provider().await {
         Ok(provider) => provider,
@@ -391,7 +394,8 @@ fn base_path(shared: &Shared) -> String {
 }
 
 /// A passkey door's pages and script: `GET /passkeys.js`, `GET
-/// /passkeys` (add one), `GET /invite/<token>`.
+/// /passkeys` (add one, or new backup words), `GET /passkeys/recover` (a
+/// lost passkey, by the backup key), `GET /invite/<token>`.
 fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &str, _req: &Request<Incoming>) -> Option<Response<Full<Bytes>>> {
     if method != Method::GET {
         return None;
@@ -403,14 +407,15 @@ fn passkey_route(shared: &Shared, passkeys: &Passkeys, method: &Method, path: &s
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8"));
             Some(resp)
         }
-        "/passkeys" => Some(html(StatusCode::OK, pages::manage(&base))),
+        "/passkeys" => Some(html(StatusCode::OK, pages::manage(&base), None)),
+        "/passkeys/recover" => Some(html(StatusCode::OK, pages::recover(&base), None)),
         _ => {
             let invite = path.strip_prefix("/invite/")?;
             if invite.len() != INVITE_BYTES || !invite.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Some(page(StatusCode::NOT_FOUND, "No such invite", "This invite is used, expired, or not this home's."));
             }
             Some(match passkeys.invite_email(invite, now_s()) {
-                Ok(email) => html(StatusCode::OK, pages::enroll(&base, invite, &email)),
+                Ok(email) => html(StatusCode::OK, pages::enroll(&base, invite, &email), None),
                 Err(_) => page(StatusCode::NOT_FOUND, "No such invite", "This invite is used, expired, or not this home's."),
             })
         }
@@ -431,6 +436,16 @@ struct Step {
     flow: Option<String>,
     #[serde(default)]
     credential: Option<serde_json::Value>,
+    /// The backup key's part (passkeys/backup.rs `Offered`).
+    #[serde(default)]
+    backup: Option<serde_json::Value>,
+    /// Whom the home's owner invites.
+    #[serde(default)]
+    invitee: Option<String>,
+    /// Whom the home's owner removes: their account's id, as the owner's
+    /// list showed it.
+    #[serde(default)]
+    person: Option<String>,
 }
 
 fn refused(e: PasskeyError) -> Response<Full<Bytes>> {
@@ -450,6 +465,11 @@ fn need<'a>(v: &'a Option<String>, what: &'static str) -> Result<&'a str, Passke
 /// (passkeys.rs `FLOW_BYTES_MAX`).
 fn flow(v: &Option<String>) -> Result<&str, PasskeyError> {
     v.as_deref().filter(|s| !s.is_empty() && s.len() <= FLOW_BYTES_MAX).ok_or(PasskeyError::Refused("no flow"))
+}
+
+fn offered(v: &Option<serde_json::Value>) -> Result<Offered, PasskeyError> {
+    let v = v.clone().ok_or(PasskeyError::Refused("no backup key: save your words first"))?;
+    serde_json::from_value(v).map_err(|_| PasskeyError::Refused("that is not a backup key's answer"))
 }
 
 fn credential<T: serde::de::DeserializeOwned>(v: &Option<serde_json::Value>) -> Result<T, PasskeyError> {
@@ -480,7 +500,7 @@ async fn asked_invite(shared: &Shared, passkeys: &Passkeys, req: Request<Incomin
     match passkeys.asked_invite(authorization.as_deref(), &format!("{public}{INVITES_PATH}"), &body, now_s()) {
         Ok(Invited::New(token)) => {
             eprintln!("identity-door: an invite for a new account, asked by the inviter");
-            json(StatusCode::OK, json!({ "invite": format!("{public}/invite/{token}") }))
+            json(StatusCode::OK, json!({ "invite": invite_link(shared, &token) }))
         }
         Ok(Invited::HasAccount) => json(StatusCode::OK, json!({ "signIn": passkeys.config.origin.as_str() })),
         Err(PasskeyError::NotAsked(why)) => {
@@ -530,9 +550,28 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 json!({ "flow": flow, "options": options })
             }
             "/passkeys/enroll/finish" => {
-                passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
-                let next = shared.config.clients.first().and_then(|c| c.redirect_uris.first()).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
-                json!({ "continue": next })
+                passkeys.enroll_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?, now)?;
+                json!({ "continue": platform(shared) })
+            }
+            "/passkeys/recover/begin" => {
+                let (flow, options) = passkeys.recover_begin(need(&step.email, "an email")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/recover/check" => {
+                passkeys.recover_check(flow(&step.flow)?, &offered(&step.backup)?.signature, now)?;
+                json!({ "ok": true })
+            }
+            "/passkeys/recover/finish" => {
+                passkeys.recover_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?.signature, now)?;
+                json!({ "continue": platform(shared) })
+            }
+            "/passkeys/backup/begin" => {
+                let (flow, options) = passkeys.replace_begin(need(&step.email, "an email")?, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/backup/finish" => {
+                passkeys.replace_finish(flow(&step.flow)?, &credential(&step.credential)?, &offered(&step.backup)?, now)?;
+                json!({ "ok": true })
             }
             "/passkeys/add/begin" => {
                 let (flow, options) = passkeys.add_begin(need(&step.email, "an email")?, now)?;
@@ -546,6 +585,21 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
                 passkeys.add_finish(flow(&step.flow)?, &credential(&step.credential)?, now)?;
                 json!({ "ok": true })
             }
+            "/passkeys/invite/begin" | "/passkeys/people/begin" | "/passkeys/remove/begin" => {
+                let act = match path {
+                    "/passkeys/invite/begin" => Act::Invite { invitee: need(&step.invitee, "whom to invite")?.to_string() },
+                    "/passkeys/people/begin" => Act::People,
+                    _ => Act::Remove { account: need(&step.person, "whom to remove")?.parse().map_err(|_| PasskeyError::Refused("whom to remove is not one of the home's people"))? },
+                };
+                let (flow, options) = passkeys.owner_begin(need(&step.email, "your email")?, act, now)?;
+                json!({ "flow": flow, "options": options })
+            }
+            "/passkeys/owner/finish" => match passkeys.owner_finish(flow(&step.flow)?, &credential(&step.credential)?, now)? {
+                Done::Invited(token) => json!({ "invite": invite_link(shared, &token) }),
+                Done::Back(person) => json!({ "back": person.email }),
+                Done::People(people) => json!({ "people": people }),
+                Done::Removed(person) => json!({ "removed": person.email }),
+            },
             _ => return Err(PasskeyError::Refused("no such step")),
         })
     })();
@@ -553,6 +607,16 @@ async fn ceremony(shared: &Shared, passkeys: &Passkeys, path: &str, req: Request
         Ok(v) => json(StatusCode::OK, v),
         Err(e) => refused(e),
     }
+}
+
+/// An invite's link: its page at the door.
+fn invite_link(shared: &Shared, token: &str) -> String {
+    format!("{}/invite/{token}", shared.config.public_url.as_str().trim_end_matches('/'))
+}
+
+/// The platform a person goes on to: its first client's origin.
+fn platform(shared: &Shared) -> String {
+    shared.config.clients.first().and_then(|c| c.redirect_uris.first()).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default()
 }
 
 /// A redirect to `to`.
@@ -623,6 +687,18 @@ async fn authenticate(shared: &Shared, req: Request<Incoming>) -> Response<Full<
     match taken {
         Ok(person) => {
             assert!(!person.subject.is_empty() && !person.email.is_empty(), "a code stands for someone");
+            // someone removed since their code was issued signs in no more
+            match shared.passkeys.as_ref().map(|p| p.holds(&person)) {
+                Some(Ok(false)) => {
+                    eprintln!("identity-door: an exchange for {} refused: {} was removed since", client.id, person.subject);
+                    return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "this person is no longer here");
+                }
+                Some(Err(e)) => {
+                    eprintln!("identity-door: an exchange for {} failed: {e}", client.id);
+                    return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "the door could not read its accounts");
+                }
+                Some(Ok(true)) | None => {}
+            }
             json(StatusCode::OK, json!({ "user": { "object": "user", "id": person.subject, "email": person.email, "email_verified": true } }))
         }
         Err(refusal) => {
@@ -667,13 +743,22 @@ fn json(status: StatusCode, value: serde_json::Value) -> Response<Full<Bytes>> {
 }
 
 /// A passkey page: the door's own script alone, its ceremonies to the
-/// door's own origin alone.
-fn html(status: StatusCode, html: String) -> Response<Full<Bytes>> {
+/// door's own origin alone. Shown in no frame, or in `embedder`'s page
+/// alone (`PasskeysConfig::embedded_by`), which `X-Frame-Options` cannot
+/// name.
+fn html(status: StatusCode, html: String, embedder: Option<&str>) -> Response<Full<Bytes>> {
+    assert!(embedder.is_none_or(fragment_core::frames::is_origin), "an embedder is an origin");
     let mut resp = bare(status, Bytes::from(html));
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
-    h.insert("content-security-policy", HeaderValue::from_static("default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"));
-    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    let policy = format!(
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors {}",
+        embedder.unwrap_or("'none'")
+    );
+    h.insert("content-security-policy", HeaderValue::from_str(&policy).expect("an origin is a header's text"));
+    if embedder.is_none() {
+        h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    }
     resp
 }
 

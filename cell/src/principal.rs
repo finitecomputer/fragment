@@ -290,9 +290,10 @@ impl PrincipalCell {
             List::PATH => {
                 let list: List = decode(&body)?;
                 let rows: Vec<Listed> = self.typed(&format!("{LISTED} ORDER BY fragment"), listed_binds())?;
-                let fragments = rows.into_iter().map(listed).collect::<CellResult<Vec<_>>>()?;
+                let cfg = crate::config::Config::from_env(&self.env);
+                let fragments = rows.into_iter().map(|r| listed(cfg.shareable, r)).collect::<CellResult<Vec<_>>>()?;
                 let kind = if list.agent { fragment_proto::IdentityKind::Agent } else { fragment_proto::IdentityKind::Person };
-                reply::<List>(Ok(FragmentList { fragments, limits: Some(crate::config::Config::from_env(&self.env).uploads_for(kind)) }))
+                reply::<List>(Ok(FragmentList { fragments, limits: Some(cfg.uploads_for(kind)) }))
             }
             SetOwn::PATH => {
                 self.set_own(decode(&body)?)?;
@@ -550,12 +551,15 @@ impl PrincipalCell {
             return Err(CellError::invalid(format!("invalid notice id {:?}", call.id)));
         }
         let now = crate::js::now_ms();
+        // a dismissal moves on: one notice back as news under its old id
+        // (the hour's spending, FIN-1245) is put away by the newer, which a
+        // first one's time would not (`notice::finalize`, `FreshSince`)
         let rows = self.rows(
             "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
-               read_at = COALESCE(notice_acks.read_at, excluded.read_at),
-               dismissed_at = COALESCE(notice_acks.dismissed_at, excluded.dismissed_at)
-             WHERE notice_acks.dismissed_at IS NULL RETURNING id",
+               read_at = MAX(COALESCE(notice_acks.read_at, excluded.read_at), excluded.read_at),
+               dismissed_at = excluded.dismissed_at
+             WHERE notice_acks.dismissed_at IS NULL OR notice_acks.dismissed_at < excluded.dismissed_at RETURNING id",
             vec![call.id.as_str().into(), SqlStorageValue::Integer(now), SqlStorageValue::Integer(now)],
         )?;
         if !rows.is_empty() {
@@ -821,7 +825,8 @@ impl PrincipalCell {
                 let mut binds = listed_binds();
                 binds.push(serde_json::to_string(&named).expect("names serialize").into());
                 let rows: Vec<Listed> = self.typed(&format!("{LISTED} AND fragment IN (SELECT value FROM json_each(?)) ORDER BY fragment"), binds)?;
-                rows.into_iter().map(listed).collect::<CellResult<Vec<_>>>()?
+                let shareable = crate::config::Config::from_env(&self.env).shareable;
+                rows.into_iter().map(|r| listed(shareable, r)).collect::<CellResult<Vec<_>>>()?
             }
         };
         assert!(fragments.len() <= limits::SEARCH_FRAGMENTS_MAX, "a search answers a bounded page");
@@ -930,10 +935,12 @@ fn listed_binds() -> Vec<SqlStorageValue> {
     vec![SqlStorageValue::Integer(i64::from(limits::LISTED_UNREAD_MAX))]
 }
 
-/// A row as a list shows it.
-fn listed(r: Listed) -> CellResult<ListedFragment> {
+/// A row as a list shows it, its sharing's visibility as the deployment
+/// serves it (`shareable`: a private home's is members only, whatever its
+/// owner set, which the row keeps).
+fn listed(shareable: fragment_core::permit::Shareable, r: Listed) -> CellResult<ListedFragment> {
     let sharing = match r.sharing.as_deref().map(crate::json_text::<Sharing>) {
-        Some(Ok(s)) => Some(s),
+        Some(Ok(s)) => Some(Sharing { visibility: shareable.served(s.visibility), ..s }),
         Some(Err(e)) => return Err(CellError::host(format!("{}'s stored sharing: {e}", r.name))),
         None => None,
     };

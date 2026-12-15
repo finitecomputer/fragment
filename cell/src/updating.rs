@@ -59,7 +59,8 @@ pub(crate) async fn answer(mut resp: Response, env: &worker::Env, platform: bool
     // The shell frames the platform's /auth/frame and /share pages too.
     // This notice carries no private data; any original policy stays and
     // still restricts framing independently of this appended policy.
-    let ancestors = if platform { "'self'".into() } else { format!("'self' {}", Config::from_env(env).platform()) };
+    let shown = Config::from_env(env).shown();
+    let ancestors = if platform { shown.at_home() } else { format!("'self' {}", shown.elsewhere()) };
     h.append("content-security-policy", &format!("default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}"))?;
     Ok(Response::from_html(html.replace("{{sheet}}", &sheet))?.with_status(503).with_headers(h))
 }

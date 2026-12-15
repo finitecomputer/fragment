@@ -573,6 +573,7 @@ pub(crate) struct E2ePeople {
 }
 
 /// One e2e person, as the sweep finds them.
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct E2ePerson {
     pub identity: String,
@@ -581,6 +582,7 @@ pub(crate) struct E2ePerson {
 
 /// A page of e2e people (at most `E2E_PEOPLE_PAGE`), and the identity to
 /// ask after for the next (`None`: this was the last).
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct E2ePeopleAnswer {
     pub people: Vec<E2ePerson>,
@@ -588,9 +590,11 @@ pub(crate) struct E2ePeopleAnswer {
 }
 
 /// The e2e people one page lists.
+#[cfg(feature = "registry")]
 pub(crate) const E2E_PEOPLE_PAGE: u32 = 100;
 
 /// The longest `TestHook::Hold`.
+#[cfg(feature = "registry")]
 pub(crate) const TEST_HOLD_MAX_MS: u32 = 10_000;
 
 /// `TestHook::DownFor`: which call (a `Call`'s path), and how many times.
@@ -602,10 +606,12 @@ pub(crate) struct DownFor {
 }
 
 /// The most calls one `TestHook::DownFor` fails (or `SkewFor` refuses).
+#[cfg(feature = "registry")]
 pub(crate) const TEST_DOWN_FOR_MAX: u32 = 100;
 
 /// The release `TestHook::SkewFor` answers its calls as: no deploy's
 /// (`FRAGMENT_DEPLOY_ID` is a commit, or `dev`).
+#[cfg(feature = "registry")]
 pub(crate) const SKEWED: &str = "another-release-a-test-hook";
 
 /// `TestHook::SkewFor`: which call (a `Call`'s path), and how many times.
@@ -647,6 +653,7 @@ pub(crate) enum SigninsHook {
     AsBeforeLives(String),
 }
 
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SigninCounts {
     pub logins: u64,
@@ -706,6 +713,7 @@ impl FinishConnection {
     }
 }
 
+#[cfg(feature = "registry")]
 #[derive(Deserialize)]
 pub(in crate::registry) struct FinishConnectionIn {
     pub state: String,
@@ -900,6 +908,7 @@ impl Exchange {
 }
 
 /// `Exchange`'s body as the Registry decodes it.
+#[cfg(feature = "registry")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::registry) struct ExchangeIn {

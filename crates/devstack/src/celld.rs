@@ -161,9 +161,17 @@ impl Engine {
     /// stopped engine or a socket this user may not open stops the run at
     /// once, naming it, and not at a computer's first start.
     pub fn check(&self) -> Result<()> {
-        let Engine::Krun(socket) = self else { return Ok(()) };
+        self.health().map(|_| ())
+    }
+
+    /// The engine's health (`GET /v1/health`), as it answers it: none for
+    /// a node with no engine. A placer in front of several machines'
+    /// engines answers the sum, and each one's in `placer.engines`
+    /// (sandcastle's docs/placer.md).
+    pub fn health(&self) -> Result<Option<serde_json::Value>> {
+        let Engine::Krun(socket) = self else { return Ok(None) };
         match engine_call(socket, "GET", "/v1/health") {
-            Ok((200, _)) => Ok(()),
+            Ok((200, body)) => serde_json::from_slice(&body).map(Some).with_context(|| format!("the krun engine at {} answers its health with no JSON", socket.display())),
             Ok((status, body)) => bail!("the krun engine at {} answers its health with {status}: {}", socket.display(), String::from_utf8_lossy(&body)),
             Err(e) => bail!("the krun engine at {} ({}): {e:#} (is its service running, and is this user its client?)", socket.display(), Self::VAR),
         }
@@ -313,6 +321,17 @@ fn dev_node_of(canonical: &Path) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(canonical.as_os_str().as_encoded_bytes());
     format!("dev-{}", &format!("{digest:x}")[..12])
+}
+
+/// The name celld's node on `project` gives object `scope`'s container
+/// (the fork's container.rs `container_name`): `container_prefix`, then
+/// the SHA-256 of the node's name and the scope, 30 characters in all.
+/// Leans on celld's naming as `container_prefix` does.
+pub fn container_name(project: &Path, scope: &str) -> Result<String> {
+    use sha2::Digest as _;
+    let node = dev_node(project)?;
+    let digest = sha2::Sha256::digest(format!("{node}\n{scope}").as_bytes());
+    Ok(format!("{}{digest:x}", container_prefix(&node))[..30].to_string())
 }
 
 /// The start of the name of every container of celld's node `node` (the

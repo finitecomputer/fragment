@@ -719,8 +719,11 @@ pub enum ErrorCode {
     /// 507: the app's database is at its cap (`limits::APP_DB_MAX_BYTES`);
     /// the mutation was rolled back.
     StorageFull,
-    /// 503: the app is answering as many calls at once as the runtime lets
-    /// it (a dynamic worker's concurrency limit); try again shortly.
+    /// 503: the runtime takes on no more work just now: the app is
+    /// answering as many calls at once as the runtime lets it (a dynamic
+    /// worker's concurrency limit), or the server has no room to run one
+    /// of the platform's objects (an overloaded Durable Object, a
+    /// self-hosted box out of memory). Nothing ran; try again shortly.
     NodeFull,
     /// 503: the computer won't wake (its starts kept failing); its owner
     /// can wake it to try again.
@@ -867,10 +870,14 @@ pub enum Reason {
     /// The org pays by invoice, and its prepaid seats are all held or
     /// offered: an operator raises them.
     PrepaidSeatsTaken,
+    /// The deployment shares nothing beyond its members (a private home,
+    /// `FRAGMENT_SHARING=members`; FragmentStatus `membersOnlyHere`): no
+    /// fragment here is given its link or made public.
+    MembersOnlyHere,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 29] = [
+    pub const ALL: [Reason; 30] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -900,6 +907,7 @@ impl Reason {
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
+        Reason::MembersOnlyHere,
     ];
 
     /// Its name on the wire.
@@ -934,6 +942,7 @@ impl Reason {
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
+            Reason::MembersOnlyHere => "members_only_here",
         }
     }
 
@@ -959,7 +968,7 @@ impl schemars::JsonSchema for Reason {
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.",
+            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
             "type": "string",
             "enum": Reason::ALL.map(Reason::as_str),
             "x-fragment-open": true,
@@ -1261,6 +1270,14 @@ pub struct FragmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub link_shut: Option<LinkShut>,
+    /// This deployment shares nothing beyond its members
+    /// (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its
+    /// `visibility` is `members` whatever its owner set before, and link
+    /// and public are refused (`Reason::MembersOnlyHere`), so a client
+    /// offers neither. Add-only: left out when false.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub members_only_here: bool,
     /// Editors and up see the inbox token.
     pub inbox_token: Option<String>,
     pub urls: Urls,
@@ -1966,6 +1983,30 @@ pub struct IdentityView {
     /// the deployment's operators, while it runs agents there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_agents: Option<bool>,
+    /// On a person's own `GET /api/identities/me`, their private home,
+    /// when the deployment lists one for them (docs/api.md, "A private
+    /// agent"): where the shell frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_home: Option<PrivateHome>,
+}
+
+/// A person's private home, as their own view names it: its origin, which
+/// the shell frames (and its page lets frame it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateHome {
+    pub origin: String,
+}
+
+/// `POST /api/admin/private-agent`'s answer (docs/api.md, "A private
+/// agent"): where the browser goes, the person's own invite at their home
+/// (`invited`), or, for an email with an account there, the home itself,
+/// to sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateAgent {
+    pub url: String,
+    pub invited: bool,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)
@@ -3586,6 +3627,7 @@ mod tests {
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
+            (MembersOnlyHere, "members_only_here"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

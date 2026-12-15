@@ -77,7 +77,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | Binding or API | On celld | Class | How the cell runs |
 |---|---|---|---|
 | `durable_objects`: Fragment, Principal, Registry, Ledger, SearchIndex, Vault | yes | works | |
-| Wasm modules of their own in the cell's Worker (SearchIndex's, `cell/build/search-index`; the Computer's, `cell/build/computer`), each imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
+| Wasm modules of their own in the cell's Worker (SearchIndex's, `cell/build/search-index`; the Computer's, `cell/build/computer`; the Registry's, `cell/build/registry`), each imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
 | `durable_objects`: Computer | yes; with no engine, its `ctx.container` not running | works on the krun engine | seam 2. With no engine, no computers: `FRAGMENT_COMPUTER_IMAGE` unset, so a computer is refused, typed ("this deployment makes no computers"); its container host finds no container running, so a person's wipe still empties their computer's rows |
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
@@ -179,7 +179,12 @@ during a start.
 - **Capacity:** the engine admits a VM by its instance's memory, up to its
   `memory_mib_max`; a computer is 2 vCPU and 6 GiB (decision 13), so this
   box's 32 GiB admits five awake at once, and a start past it is refused
-  (429) and tried again by the cell. The whole e2e keeps more awake than
+  (429) and tried again by the cell; after three tries, its owner is told
+  there's no room for another computer right now. The node never counts
+  the computers: it draws its own memory lines in its share of the box
+  (`CELLD_MEMORY_MB`: the box's memory less the budget and 2 GiB for the
+  system, `fragment-box`'s `Split`), so busy computers never close the
+  box to chats and pages (FIN-1237). The whole e2e keeps more awake than
   that, so its later computer sections on celld meet refusals; each runs
   alone within it. A box sizes the budget for the computers it keeps awake
   (a stub guest uses about 250 MB of its 6 GiB).

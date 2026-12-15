@@ -84,12 +84,14 @@ pub(crate) fn property(obj: &JsValue, key: &str) -> CellResult<JsValue> {
 }
 
 /// `obj[key]` as text: a row's text column.
+#[cfg(feature = "registry")]
 pub(crate) fn text_property(obj: &JsValue, key: &str) -> CellResult<String> {
     get(obj, key)?.as_string().ok_or_else(|| CellError::host(format!("{key} is not text")))
 }
 
 /// `obj[key] = value`, on an object the cell reads and passes on (a row
 /// the storage answered).
+#[cfg(feature = "registry")]
 pub(crate) fn set_property(obj: &JsValue, key: &str, value: &JsValue) -> CellResult<()> {
     match Reflect::set(obj, &JsValue::from_str(key), value) {
         Ok(true) => Ok(()),
@@ -99,6 +101,7 @@ pub(crate) fn set_property(obj: &JsValue, key: &str, value: &JsValue) -> CellRes
 }
 
 /// `JSON.stringify(v)`: what the storage answered, written as JSON as it is.
+#[cfg(feature = "registry")]
 pub(crate) fn json_of(v: &JsValue) -> CellResult<String> {
     js_sys::JSON::stringify(v).map(String::from).map_err(|e| CellError::host(format!("not JSON: {}", js_message(&e))))
 }

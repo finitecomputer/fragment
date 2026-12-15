@@ -112,7 +112,7 @@ impl Sql for DoSql {
     fn atomically(&self, body: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         let f: Box<dyn FnOnce() -> CellResult<()> + '_> = Box::new(move || body().map_err(|e| CellError::host(e.to_string())));
         // SAFETY: `transaction_sync` runs its callback synchronously, before
-        // it returns, and drops it then (registry/seat_log.rs `transacted`):
+        // it returns, and drops it then (registry/object/seat_log.rs `transacted`):
         // `body`, which it borrows, outlives this call.
         let f: Box<dyn FnOnce() -> CellResult<()> + 'static> = unsafe { std::mem::transmute(f) };
         js::transaction_sync(&self.raw, f).map_err(|e| anyhow::anyhow!(e.message))
