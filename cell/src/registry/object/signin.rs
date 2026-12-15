@@ -170,6 +170,9 @@ pub(super) struct Live {
 struct ParentRow {
     identity: String,
     expires_at: i64,
+    kind: Option<IdentityKind>,
+    owner: Option<String>,
+    held: Option<fragment_proto::Role>,
 }
 
 #[derive(Deserialize)]
@@ -908,12 +911,15 @@ impl RegistryCell {
         let p = self
             .row::<ParentRow>(
                 concat!(
-                    "SELECT s.identity, s.expires_at FROM sessions s LEFT JOIN keys k ON k.key = s.device_key AND k.identity = s.identity AND k.revoked_at IS NULL ",
+                    "SELECT s.identity, s.expires_at, i.kind, i.owner, i.held FROM sessions s ",
+                    "LEFT JOIN keys k ON k.key = s.device_key AND k.identity = s.identity AND k.revoked_at IS NULL ",
+                    "LEFT JOIN identities i ON i.id = s.identity ",
                     "WHERE s.hash = ? AND s.fragment IS NULL AND s.revoked_at IS NULL AND s.expires_at > ? AND (s.device_key IS NULL OR k.key IS NOT NULL)"
                 ),
                 vec![parent.into(), SqlStorageValue::Integer(js::now_ms())],
             )?
             .ok_or_else(refused)?;
+        let identity = joined_identity(p.identity.clone(), p.kind, p.owner, p.held, "a redemption's session")?;
         let token = self.new_session(&p.identity, Some((&b.fragment, row.life.as_deref())), Some(parent), None, row.embedder.as_deref(), p.expires_at)?;
         // bounded: this session and the newest others of its kind on this
         // fragment are kept, the oldest end (a browser holds one cookie of
@@ -929,7 +935,7 @@ impl RegistryCell {
                 SqlStorageValue::Integer(limits::SITE_SESSIONS_PER_FRAGMENT_MAX as i64 - 1),
             ],
         )?;
-        Ok(Redeemed { token, return_to: row.return_to })
+        Ok(Redeemed { token, return_to: row.return_to, identity: Some(identity), embedder: row.embedder, life: row.life })
     }
 
     /// A CLI's new key asks for the code its person types (the router
