@@ -392,7 +392,7 @@ jobs:
           retention-days: 30
 
   # Master follows each image preview runs (xtask/src/image.rs, `IMAGES`:
-  # Hermes and the SimpleX door), each keyed by its own inputs rather than
+  # Hermes, the SimpleX door and the Signal reader), each keyed by its own inputs rather than
   # its commit. A registry tag preserves each digest across cache eviction
   # and re-runs; a changed cell or shell never builds a new image. Prepare
   # them before deploy can start, beside the e2e, which takes about as long
@@ -452,8 +452,7 @@ jobs:
       # (build.rs's host test). This cache saves its unchanged stage, the
       # bridge's, and the large base. One master-only scope (~3 GB), not
       # one entry per commit. Registry input tags, not this evictable
-      # cache, preserve identity. The door's image is small, and builds in
-      # the next step without one.
+      # cache, preserve identity. The door and reader build in the next step without one.
       - if: steps.probe.outputs.hermes == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:

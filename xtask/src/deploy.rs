@@ -166,7 +166,9 @@ struct Deployment {
     /// image. Without it, no door's container is deployed, and a door's
     /// object says this deployment runs none.
     #[serde(default)]
-    doors: Option<Doors>,
+    doors: Option<SingleImage>,
+    /// The linked-device container. Absent deployments keep only the object for erasure.
+    signal_reader: Option<SingleImage>,
     /// The connectors its people may link, and the exact endpoints a
     /// computer's relay carries for them (`FRAGMENT_CONNECTORS`;
     /// docs/computers.md, "Connector policy"). Without it, the cell's
@@ -246,11 +248,10 @@ enum Image {
     Pinned(Pinned),
 }
 
-/// A deployment's SimpleX doors: their image, built from the tree at every
-/// deploy (`images/simplex-door/Dockerfile`, `.`) or kept at a digest.
+/// A container running a single image built from the tree or kept at a digest.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Doors {
+struct SingleImage {
     image: Image,
 }
 
@@ -288,7 +289,7 @@ struct Pinned {
 /// anything (prepare.rs). One built from the tree wrangler pushes and
 /// prepares itself, before it uploads the Worker.
 fn pinned_images(d: &Deployment) -> Vec<&str> {
-    let images = d.computers.iter().flat_map(|c| c.images.values()).chain(d.doors.iter().map(|doors| &doors.image));
+    let images = d.computers.iter().flat_map(|c| c.images.values()).chain(d.doors.iter().chain(&d.signal_reader).map(|one| &one.image));
     images
         .filter_map(|i| match i {
             Image::Pinned(p) => Some(p.image.as_str()),
@@ -827,8 +828,8 @@ fn checked(d: Deployment) -> Result<Deployment> {
         if let Some(d) = c.disks.iter().find(|d| !c.images.contains_key(*d)) {
             bail!("computers: the disk image {d:?} is not one of its images");
         }
-        if c.images.len() + usize::from(d.doors.is_some()) > crate::prepare::IMAGES_MAX {
-            bail!("computers: {} images (and the doors' {}), more than the {} a deploy prepares", c.images.len(), usize::from(d.doors.is_some()), crate::prepare::IMAGES_MAX);
+        if c.images.len() + usize::from(d.doors.is_some()) + usize::from(d.signal_reader.is_some()) > crate::prepare::IMAGES_MAX {
+            bail!("computers: {} images (plus {} doors and readers), more than the {} a deploy prepares", c.images.len(), usize::from(d.doors.is_some()) + usize::from(d.signal_reader.is_some()), crate::prepare::IMAGES_MAX);
         }
         for (name, image) in &c.images {
             if let Image::Pinned(p) = image {
@@ -838,9 +839,10 @@ fn checked(d: Deployment) -> Result<Deployment> {
             }
         }
     }
-    if let Some(Image::Pinned(p)) = d.doors.as_ref().map(|doors| &doors.image) {
+    for (name, one) in [("doors", &d.doors), ("signal_reader", &d.signal_reader)] {
+        let Some(Image::Pinned(p)) = one.as_ref().map(|one| &one.image) else { continue };
         if !pinned_ok(&p.image, &d.account_id) {
-            bail!("doors: the image is {:?}, not one pinned by digest in this account's registry ({REGISTRY}/{}/<repository>@sha256:<64 hex>)", p.image, d.account_id);
+            bail!("{name}: the image is {:?}, not one pinned by digest in this account's registry ({REGISTRY}/{}/<repository>@sha256:<64 hex>)", p.image, d.account_id);
         }
     }
     if let Some(u) = d.support_url.as_deref().filter(|u| !fragment_core::computer::support_url_ok(u)) {
@@ -1002,6 +1004,10 @@ fn preview_image(d: &mut Deployment, name: &str, digest: &str) -> Result<()> {
             computers.default_image = name.into();
             computers.images.insert(name.into(), pinned);
         }
+        crate::image::Runs::SignalReader => match d.signal_reader.as_mut() {
+            Some(reader) => reader.image = pinned,
+            None => return Ok(()),
+        },
         crate::image::Runs::Doors => match d.doors.as_mut() {
             Some(doors) => doors.image = pinned,
             None => {
@@ -1024,7 +1030,8 @@ fn preview_image(d: &mut Deployment, name: &str, digest: &str) -> Result<()> {
 fn pinned_only(d: &Deployment) -> Result<()> {
     let computers = d.computers.iter().flat_map(|c| &c.images).filter(|(_, i)| matches!(i, Image::Built(_))).map(|(name, _)| name.as_str());
     let doors = d.doors.iter().filter(|doors| matches!(doors.image, Image::Built(_))).map(|_| "the SimpleX door's");
-    let built: Vec<&str> = computers.chain(doors).collect();
+    let readers = d.signal_reader.iter().filter(|reader| matches!(reader.image, Image::Built(_))).map(|_| "the Signal reader's");
+    let built: Vec<&str> = computers.chain(doors).chain(readers).collect();
     if !built.is_empty() {
         bail!(
             "--pinned-only builds no image, and this config builds {} from the tree: pin each at a digest this account's registry holds ({REGISTRY}/{}/<repository>@sha256:<64 hex>; docs/computers.md, \"Preview and production\"), or deploy it without --pinned-only where Docker runs",
@@ -1763,51 +1770,38 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
             }
         }
     }
-    // the SimpleX door's container, taken out to be put back with the
-    // deployment's own image, or left out: the computers' is the first
-    let containers = c["containers"].as_array_mut().context("cell/wrangler.jsonc lists its containers")?;
-    let door = containers.iter().position(|x| x["class_name"] == DOOR_CLASS).map(|i| containers.remove(i)).context("cell/wrangler.jsonc names the SimpleX door's container")?;
-    // the deployment's own images in place of the e2e's stubs, or none: one
-    // built from the tree, or kept at its digest
-    match &d.computers {
-        Some(computers) => {
-            let container = &mut c["containers"][0];
-            let mut images = serde_json::Map::new();
-            for (name, image) in &computers.images {
-                let mut i = json!(image);
-                if let Image::Built(b) = image {
-                    i["dockerfile"] = json!(root.join(&b.dockerfile));
-                    i["build_context"] = json!(root.join(&b.build_context));
-                }
-                images.insert(name.clone(), i);
-            }
-            container["images"] = Value::Object(images);
-            // no setting wrangler applies to its container application after
-            // the Worker's upload (observability, ssh, flags): a deploy
-            // whose Worker is live finishes without them (rollout.rs)
-            let keys: Vec<&String> = container.as_object().context("the container is an object")?.keys().collect();
-            anyhow::ensure!(keys.iter().all(|k| ["class_name", "scheduling_policy", "images"].contains(&k.as_str())), "cell/wrangler.jsonc's container names {keys:?}: one with settings wrangler applies after the upload is no deploy rollout.rs finishes");
+    // Render only configured classes. Keep the declared scheduling policy and
+    // reject settings wrangler would apply after upload (rollout.rs).
+    let classes = c.remove("containers").context("cell/wrangler.jsonc lists its containers")?;
+    let classes = classes.as_array().context("containers is an array")?;
+    let mut rendered = Vec::new();
+    let image = |image: &Image| {
+        let mut value = json!(image);
+        if let Image::Built(b) = image {
+            value["dockerfile"] = json!(root.join(&b.dockerfile));
+            value["build_context"] = json!(root.join(&b.build_context));
         }
-        None => {
-            c.remove("containers");
-        }
+        value
+    };
+    let mut add = |class: &str, images: Value| -> Result<()> {
+        let mut container = classes.iter().find(|x| x["class_name"] == class).with_context(|| format!("cell/wrangler.jsonc names {class}"))?.clone();
+        let keys: Vec<&String> = container.as_object().context("the container is an object")?.keys().collect();
+        anyhow::ensure!(keys.iter().all(|k| ["class_name", "scheduling_policy", "images"].contains(&k.as_str())), "cell/wrangler.jsonc's {class} container names {keys:?}: one with settings wrangler applies after the upload is no deploy rollout.rs finishes");
+        container["images"] = images;
+        rendered.push(container);
+        Ok(())
+    };
+    if let Some(computers) = &d.computers {
+        add(devstack::COMPUTER_CLASS, Value::Object(computers.images.iter().map(|(name, i)| (name.clone(), image(i))).collect()))?;
     }
     if let Some(doors) = &d.doors {
-        let mut door = door;
-        let mut image = json!(doors.image);
-        if let Image::Built(b) = &doors.image {
-            image["dockerfile"] = json!(root.join(&b.dockerfile));
-            image["build_context"] = json!(root.join(&b.build_context));
-        }
-        door["images"] = json!({ "door": image });
-        let keys: Vec<&String> = door.as_object().context("the door's container is an object")?.keys().collect();
-        anyhow::ensure!(keys.iter().all(|k| ["class_name", "scheduling_policy", "images"].contains(&k.as_str())), "cell/wrangler.jsonc's door container names {keys:?}: one with settings wrangler applies after the upload is no deploy rollout.rs finishes");
-        match c.get_mut("containers").and_then(|x| x.as_array_mut()) {
-            Some(containers) => containers.push(door),
-            None => {
-                c.insert("containers".into(), json!([door]));
-            }
-        }
+        add(DOOR_CLASS, json!({ "door": image(&doors.image) }))?;
+    }
+    if let Some(reader) = &d.signal_reader {
+        add(devstack::SIGNAL_CLASS, json!({ "signal": image(&reader.image) }))?;
+    }
+    if !rendered.is_empty() {
+        c.insert("containers".into(), Value::Array(rendered));
     }
     let mut vars = json!({
         "FRAGMENT_DEPLOY_ID": release.id,
@@ -1907,9 +1901,14 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if let (Some(models), _) = models_of(d)? {
         v.insert("FRAGMENT_MODELS".into(), Value::String(models.to_string()));
     }
+    if d.signal_reader.is_some() {
+        v.insert("FRAGMENT_SIGNAL_READER".into(), json!("on"));
+    }
+    if d.signal_reader.is_some() || d.computers.is_some() {
+        v.insert("FRAGMENT_COMPUTER_PIN".into(), json!(CLOUDFLARE_PIN));
+    }
     if let Some(computers) = &d.computers {
         v.insert("FRAGMENT_COMPUTER_IMAGE".into(), json!(computers.default_image));
-        v.insert("FRAGMENT_COMPUTER_PIN".into(), json!(CLOUDFLARE_PIN));
         if let Some(ms) = computers.unsaved_max_ms {
             v.insert("FRAGMENT_COMPUTER_UNSAVED_MAX_MS".into(), json!(ms.to_string()));
         }
@@ -2376,6 +2375,7 @@ mod tests {
             mail_from: None,
             computers: None,
             doors: None,
+            signal_reader: None,
             connectors: None,
             providers: vec![],
             price_book_version: None,
@@ -3282,6 +3282,46 @@ mod tests {
         assert!(refused.contains(&format!("providers: they catch {} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}", CATALOG_HOSTS_MAX + 1)), "{refused}");
     }
 
+    #[test]
+    fn reader_is_opt_in_and_independent_of_other_containers() {
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let built = |dir| SingleImage { image: Image::Built(Built { dockerfile: format!("images/{dir}/Dockerfile"), build_context: ".".into(), build_vars: BTreeMap::new() }) };
+        for mask in 0..8 {
+            let mut d = deployment(None, None);
+            let mut classes = Vec::new();
+            if mask & 1 != 0 {
+                d.computers = Some(Computers { default_image: "stub".into(), images: BTreeMap::from([("stub".into(), built("stub").image)]), unsaved_max_ms: None, disks: vec![], disk_cleaner: None });
+                classes.push(devstack::COMPUTER_CLASS);
+            }
+            if mask & 2 != 0 {
+                d.doors = Some(built("simplex-door"));
+                classes.push(DOOR_CLASS);
+            }
+            let reader = mask & 4 != 0;
+            if reader {
+                d.signal_reader = Some(built("signal-reader"));
+                classes.push(devstack::SIGNAL_CLASS);
+                assert!(pinned_only(&d).unwrap_err().to_string().contains("Signal reader"));
+            }
+            let render = |d: &Deployment| worker_config(d, &names(d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+            let worker = render(&d);
+            assert_eq!(container_classes(&worker), classes);
+            assert_eq!(worker["vars"]["FRAGMENT_SIGNAL_READER"] == "on", reader);
+            assert_eq!(worker["vars"]["FRAGMENT_COMPUTER_PIN"] == CLOUDFLARE_PIN, reader || mask & 1 != 0);
+            preview_image(&mut d, "signal-reader", &digest).unwrap();
+            assert_eq!(container_classes(&render(&d)), classes);
+            if reader {
+                let pin = format!("{REGISTRY}/{}/fragment-preview-signal-reader@{digest}", d.account_id);
+                assert_eq!(pinned_images(&d), [pin.as_str()]);
+                assert_eq!(render(&d)["containers"][classes.len()-1]["images"]["signal"]["image"], pin);
+                assert_eq!(pinned_only(&d).is_ok(), mask == 4);
+            }
+        }
+        let mut d = deployment(None, None);
+        d.signal_reader = Some(SingleImage { image: Image::Pinned(Pinned { image: format!("{REGISTRY}/other/fragment-signal-reader@{digest}") }) });
+        assert!(checked(d).is_err());
+    }
+
     /// A deployment's SimpleX doors (cell/door.mjs): none named, no door
     /// container deployed; the door's image built from the tree, its paths
     /// made the repo's, beside the computers' or alone; kept at a digest,
@@ -3294,17 +3334,17 @@ mod tests {
         let plain = worker_config(&deployment(None, None), &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
         assert!(classes(&plain).is_empty(), "no computers and no doors: no container");
         let mut d = deployment(None, None);
-        d.doors = Some(Doors { image: Image::Built(Built { dockerfile: "images/simplex-door/Dockerfile".into(), build_context: ".".into(), build_vars: BTreeMap::new() }) });
+        d.doors = Some(SingleImage { image: Image::Built(Built { dockerfile: "images/simplex-door/Dockerfile".into(), build_context: ".".into(), build_vars: BTreeMap::new() }) });
         let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
         assert_eq!(classes(&cell), vec![DOOR_CLASS.to_string()], "doors alone");
         assert_eq!(cell["containers"][0]["images"]["door"]["dockerfile"], json!(devstack::repo_root().join("images/simplex-door/Dockerfile")));
         let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         let pinned = format!("registry.cloudflare.com/acct/fragment-preview-door@sha256:{digest}");
-        d.doors = Some(Doors { image: Image::Pinned(Pinned { image: pinned.clone() }) });
+        d.doors = Some(SingleImage { image: Image::Pinned(Pinned { image: pinned.clone() }) });
         assert_eq!(pinned_images(&d), vec![pinned.as_str()], "waited for as a computer's pinned image is");
         assert!(checked(d).is_ok());
         let mut other = deployment(None, None);
-        other.doors = Some(Doors { image: Image::Pinned(Pinned { image: format!("docker.io/x/door@sha256:{digest}") }) });
+        other.doors = Some(SingleImage { image: Image::Pinned(Pinned { image: format!("docker.io/x/door@sha256:{digest}") }) });
         assert!(checked(other).is_err(), "a door's image pinned elsewhere");
         // beside the computers': both classes, the computers' first
         let text = fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc")).unwrap();
@@ -3324,7 +3364,7 @@ mod tests {
         let mut with_door = deployment(None, None);
         with_door.computers = computers();
         assert!(checked(full).is_ok(), "{} computer images alone", crate::prepare::IMAGES_MAX);
-        with_door.doors = Some(Doors { image: Image::Pinned(Pinned { image: pinned.clone() }) });
+        with_door.doors = Some(SingleImage { image: Image::Pinned(Pinned { image: pinned.clone() }) });
         let why = checked(with_door).err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(why.contains(&format!("more than the {} a deploy prepares", crate::prepare::IMAGES_MAX)), "{why}");
     }
@@ -3571,7 +3611,7 @@ mod tests {
         d.computers = Some(serde_json::from_value(v["computers"].clone()).unwrap());
         // the door pinned by hand in the config, as preview's was before master's job owned it
         let by_hand = format!("{REGISTRY}/{}/fragment-preview-door@sha256:{}", d.account_id, "01".repeat(32));
-        d.doors = Some(Doors { image: Image::Pinned(Pinned { image: by_hand }) });
+        d.doors = Some(SingleImage { image: Image::Pinned(Pinned { image: by_hand }) });
         let old = serde_json::to_value(&d.computers.as_ref().unwrap().images).unwrap();
         let production = parse(&["--config", "production.jsonc", "--pinned-only"]).unwrap();
         assert!(production.preview_images.is_empty());

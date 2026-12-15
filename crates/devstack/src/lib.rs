@@ -256,7 +256,7 @@ const ADMIN_BUCKET: &str = "STAGE";
 /// it imports from beside it, and theirs (a deploy runs it from the source
 /// tree, so only a staged copy can miss one:
 /// `the_staged_shim_holds_what_it_imports`).
-pub const SHIM_FILES: [&str; 8] = ["entry.mjs", "backups.mjs", "clock.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"];
+pub const SHIM_FILES: [&str; 9] = ["entry.mjs", "backups.mjs", "clock.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs", "signal-reader.mjs"];
 
 /// A copy of the built cell project at `dir`: its config (without its
 /// `build` step: a staged copy has no source to build), its shim, and its
@@ -331,6 +331,8 @@ pub const COMPUTER_CLASS: &str = "Computer";
 /// core and its runner, built from source) would be every stack's cost; a
 /// node without it still has the door's object, which says it runs none.
 pub const DOOR_CLASS: &str = "SimplexDoor";
+/// Hosted only. Keep its object available for probes and account erasure.
+pub const SIGNAL_CLASS: &str = "SignalReader";
 
 /// `config` less the container class `class`: a node's that runs none of
 /// its containers (`COMPUTER_CLASS`, `DOOR_CLASS`) builds none of its images.
@@ -378,7 +380,7 @@ pub fn cleaner_local_config(project: &Path) -> PathBuf {
 /// engine loads again and keeps (docs/self-host.md, seam 2).
 fn write_local_config(project: &Path, secrets: &[(String, &str)], admin_secrets: &[(String, &str)], images: &[(String, serde_json::Value)], computers: bool, doors: bool, own_images: bool) -> Result<PathBuf> {
     let mut config = read_config(project)?;
-    for (runs, class) in [(computers, COMPUTER_CLASS), (doors, DOOR_CLASS)] {
+    for (runs, class) in [(computers, COMPUTER_CLASS), (doors, DOOR_CLASS), (false, SIGNAL_CLASS)] {
         if !runs {
             without_class(&mut config, class)?;
         }

@@ -231,6 +231,7 @@ lists their templates:
 - `inbox`: webhook deliveries start a job that fetches and records.
 - `notes`: a folder of markdown as a live site; the files are the state.
 - `calories`: a food log you tell what you ate; a text step logs it.
+- `signal-chute`: read-only, per-chat opt-in Signal reader and optional Brain Chute (`raw/signal/`).
 - `doc`: a page of writing its readers leave notes on, paragraph by
   paragraph, in the margin (Notes on a page, below).
 - `board`: an agent's designs side by side on one live canvas: pages at
@@ -244,7 +245,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `signal-chute` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the

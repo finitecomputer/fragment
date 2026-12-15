@@ -698,7 +698,7 @@ fn ahead(mut config: serde_json::Value, cell: &Path, classes: &[String], env: im
     let all = || containers.iter().flat_map(|c| c["images"].as_object().into_iter().flatten());
     // the cache's Dockerfile: the config's first image's (the stub's), whichever classes run
     let cached = all().next().map(|(_, image)| image["dockerfile"].clone());
-    let runs = |c: &&serde_json::Value| classes.iter().any(|class| c["class_name"] == class.as_str());
+    let runs = |c: &&serde_json::Value| c["class_name"] != devstack::SIGNAL_CLASS && classes.iter().any(|class| c["class_name"] == class.as_str());
     // bounded: the images one config names
     let images: Vec<_> = containers.iter().filter(runs).flat_map(|c| c["images"].as_object().into_iter().flatten()).collect();
     let cache = |n: usize, image: &serde_json::Value| match Some(&image["dockerfile"]) == cached.as_ref() {
@@ -940,6 +940,7 @@ mod tests {
         let (reads, writes) = (format!("--cache-from {gha}"), format!("--cache-from {gha} --cache-to {gha},mode=max,ignore-error=true"));
         let stubs = [("stub".to_string(), writes), ("stub-next".to_string(), reads)];
         assert_eq!(shown(std::slice::from_ref(&computers)), stubs, "no door's image for a run without its lane");
+        assert_eq!(shown(&[computers.clone(), fragment_devstack::SIGNAL_CLASS.to_string()]), stubs, "ordinary stacks never build the hosted reader");
         let with_door: Vec<_> = stubs.iter().cloned().chain([("door".to_string(), String::new())]).collect();
         assert_eq!(shown(&[computers.clone(), doors.clone()]), with_door, "the door's image for its lane's run, with no cache flags");
         assert!(shown(&[]).is_empty(), "no image for a run that makes no computer");
