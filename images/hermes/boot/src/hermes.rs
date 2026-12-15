@@ -687,7 +687,7 @@ pub fn profile_config(agent: &Agent, name: &str, role: Option<&str>, home: Home,
     // Memory and skill reviews are on. The image plugin forks our external
     // skills into the active profile before writes; Hermes retains its guards.
     y.push_str(&format!(
-        "plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask]\nauxiliary:\n  background_review: {{ enabled: true }}\n  vision:\n    provider: \"custom\"\n    base_url: {}\n    model: {}\n    api_key: \"fragment-model\"\n",
+        "plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask, fragment-checkout]\nauxiliary:\n  background_review: {{ enabled: true }}\n  vision:\n    provider: \"custom\"\n    base_url: {}\n    model: {}\n    api_key: \"fragment-model\"\n",
         q(&format!("{base}/v1")),
         q(VISION_MODEL)
     ));
@@ -1889,7 +1889,7 @@ mod tests {
         for (name, config) in [("medium", &p), ("cheap", &c)] {
             assert!(config.contains(vision), "the {name} route's screenshots go to the route's vision model: {config}");
             assert!(config.contains(ears), "the {name} route's voice memos go to the route's whisper: {config}");
-            assert!(config.contains("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask]\nauxiliary:\n  background_review: { enabled: true }\n"), "the {name} route reviews memory, forks external skills, waits for deployment preflight, holds delegated work and asks its teammates: {config}");
+            assert!(config.contains("plugins:\n  enabled: [fragment-skill-fork, fragment-deploy-wait, fragment-activity, fragment-native-images, fragment-ask, fragment-checkout]\nauxiliary:\n  background_review: { enabled: true }\n"), "the {name} route reviews memory, forks external skills, waits for deployment preflight, holds delegated work and asks its teammates: {config}");
             assert!(!config.contains("curator:"), "the separate periodic curator keeps Hermes' defaults: {config}");
         }
         assert!(!m.contains("auxiliary:"), "each profile's own, beside the headers that name its agent: {m}");

@@ -23,6 +23,10 @@ Any route may answer:
   `Retry-After: 3` and `no-store`, reloading itself after three seconds.
 - 500 `schema_refused`: a platform object refuses its code's schema
   (docs/MODEL.md, Schemas); the message names the object and why.
+- 503 `node_full`, "the server is busy right now; try again shortly": the
+  runtime would not run one of the platform's objects the request needed
+  (Cloudflare's overloaded Durable Object, a self-hosted box with no room
+  left for it). Nothing ran in it; ask again shortly.
 
 ## Configuration
 
@@ -339,7 +343,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -511,8 +515,43 @@ same routes.
 | `GET /api/admin/log?before=` | the same | → `AdminLog {entries: [{n, at, operator, action, target, detail}], next}`, newest first: every comp, trial code, pin and ledger command; the newest 10,000 kept |
 | `POST /api/admin/objects/{class}/wake` | the same | `{id}` → `{class, id, ready: true}`: starts the platform object `id` (as Cloudflare lists it) of `class` (Registry, Principal, Ledger, Fragment, Computer) as a call would, its schema made current, and answers as a deploy's probe; refused, its `schema_refused`. An id of another class 400. Not logged: it changes nothing a call would not |
 | `POST /api/admin/trials/{id}/send` | the same | `{email}` → `{sent, to}`: mails the code and `/welcome?trial=<code>`; an ended code 400 |
+| `POST /api/admin/private-agent` | the same, a person signed in with an email | no body read → `PrivateAgent {url, invited}`: where their browser goes, at their own private home (below). Logged (`private-agent`). No home listed for them 404; no email 400; the home refusing or not answering 502 `upstream_failed`, its words passed on |
 
 Comps, orgs and trial codes are under Seats and orgs.
+
+### A private agent
+
+A deployment may list **private homes** (the deploy config's
+`private_homes`: `FRAGMENT_PRIVATE_HOMES`, whose home is where, each
+`{npub, door}`, its identity door's public URL; and a nostr key in the
+store, `PRIVATE_HOME_KEY`, the admin Worker's alone): each a Fragment of a
+person's own in a confidential VM (FIN-622), where they sign in with their
+own passkeys. A person is listed by an npub of a key they hold or their
+identity's, as an operator is (`fragment_core::private_home::home_for`).
+While homes are new, a deployment lists its operators' alone. A listed
+person's own `GET /api/identities/me` names their home's origin
+(`privateHome: {origin}`, the door's); the shell's New agent dialog
+offers New private agent (the one way in; New agent shows for a listed
+person even before their first agent), and its sidebar a row that frames
+the home's own page,
+straight from its origin (the shell's `frame-src` names each listed home).
+The shell can neither read nor change that frame: whether the home lets
+the platform frame it, and what it runs there, is the home's to decide.
+Home names are random, so the list names no one.
+
+Asked (`POST /api/admin/private-agent`), the admin asks the person's home's
+door (`POST <door>/passkeys/invites`, NIP-98 signed with that key, the body
+`{"email": …, "nonce": …}`: the person's own email, as their sign-in here
+verified it, never the request's, and a nonce that makes each ask its own;
+`fragment_core::private_home`). The door trusts that key's npub alone. For
+an email with no account there it makes a one-time invite, good for an
+hour, and the person's browser goes to it to make their first passkey
+(`invited: true`). For an email with an account there it makes nothing, and
+the browser goes to the home to sign in (`invited: false`). So this
+deployment, and whoever runs it, can start new accounts at a home and never
+get into one: every later passkey there needs one of the account's own.
+The answer is held to the door: an invite under its URL, or a sign-in on
+its origin; anything else is a 502.
 
 ## Operators: wiping a person
 
@@ -733,8 +772,9 @@ Every navigation's answer carries `Vary: Sec-Fetch-Dest`. A frame's
 navigation is answered `Cache-Control: private, no-cache` and
 `frame-ancestors`: signed in by a frame session, `'self' <platform>`;
 from the fragment's own page, `'self'`; any other frame (a stranger's
-answer), `'self' <platform>`. A signed request carries no cookies and is
-unchanged.
+answer), `'self' <platform>`. On an embedded platform (Embedded, below)
+`<platform>` is followed by its embedder's origin. A signed request
+carries no cookies and is unchanged.
 
 ### Frame sessions
 
@@ -770,6 +810,44 @@ partitioned cookie (`fragment_core::frames`):
   page; without it, a page that posts `{fragment: "signin-blocked", name,
   why: "cookies"}` to its parent. Nothing in a request's URL changes which.
 - `fragment_frame` counts only in frames and on the fragment's own page.
+
+### Embedded
+
+A platform may be shown in one other site's page: a private home's, in
+finite.chat's. `FRAGMENT_EMBEDDED_BY` names that page's origin
+(`cell/src/config.rs`); without it, nothing below changes.
+
+- The shell's page may be framed by the embedder alone
+  (`frame-ancestors <embedder>`, no `X-Frame-Options`), and every policy
+  that lets the platform's pages frame an answer names the embedder too,
+  since a browser checks each ancestor (`fragment_core::frames::Shown`).
+  The embedder can lay those pages under a click of its own and steer a
+  press, so nothing that grants access is pressed in its frame: each
+  such answer is pressed in the home's own tab. The share sheet keeps
+  `frame-ancestors 'self'` (no embedder), so the shell opens it in a tab
+  of its own there, and the Apps page's Sharing is a link to it. The
+  shell reads its notices without `field=1`, so a Vault ask's card is
+  Open (its page, in the home's own tab) and Decline, and any notice
+  answer the server marks `grants` (an ask for access's Share) is one
+  link to the home's own tab (`cell/shell/embedded.js`). Settings'
+  Secrets reads there, with a link to the home's own tab.
+- A frame signs in as a page does: the same `/auth/login`, provider and
+  `/auth/callback`, in the frame. A sign-in begun in a frame's navigation
+  (`Sec-Fetch-Dest: iframe` or `frame`) keeps its round trip's state and
+  then its session in cookies partitioned under the embedder
+  (`SameSite=None; Partitioned`, `auth::Jar`); `/auth/logout` and
+  `/auth/switch` in a frame clear them there. The platform's own pages,
+  top-level, keep theirs apart.
+- Such a cookie rides on every request to the platform made under the
+  embedder's page, its own included, so no write counts it by SameSite:
+  the shell's API counts the session only with the shell's header,
+  `Sec-Fetch-Site: same-origin`, and a write's exact `Origin`, and every
+  sign-in form needs that `Origin`.
+- A passkey door (`crates/identity-door`, `passkeys.embedded_by`) shows
+  its sign-in in that page too, and its other pages in none: adding a
+  passkey, the owner's invites and removals, recovery and an invite's
+  page each refuse every frame. The embedder's frame lets passkeys in
+  (`allow="publickey-credentials-get"`).
 
 ### Asking first
 
@@ -875,6 +953,19 @@ come to one answer, the fragment's own (`link_shut` in cell/src/reach.rs):
 `alone` for an agent's own, else `reach`, else none. Its visibility
 refuses `link` and `public` with it, its status says it (`linkShut`), and
 the sheet shows it, never deciding for itself.
+
+**A private home shares nothing beyond its members** (FIN-1254, gap 6;
+Paul, 2026-12-11: "Public apps shouldn't be on the home they should be on
+finite.place"). A deployment with `FRAGMENT_SHARING=members` (a home's
+release sets it) serves every fragment as `members`, whatever its owner
+set, at every address (`fragment_core::permit::Shareable::served`, read
+where the cell reads its visibility), so no link opens one and none is
+public. A new app is made `members`; `link` and `public` are 403 `reason:
+members_only_here` from its visibility, a create that asks for one (which
+makes nothing) and the sheet's form. Its status says `membersOnlyHere`,
+the sheet has no switch and says why, and the app and the CLI offer no
+link. What its owner set is kept, not rewritten: without the setting,
+each is served as its owner last set it.
 
 **"Only you" or "Shared"** (FIN-615 PR 18). Each fragment says which,
 derived as it is read and never kept. It's "Only you" when its owner's

@@ -47,6 +47,7 @@
 //!   e2e fragment at least an hour old and puts their people's computers
 //!   to sleep. Either says what it kept, and why (sweep.rs).
 
+pub mod scenario;
 pub mod sweep;
 
 use std::path::{Path, PathBuf};
@@ -357,6 +358,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         mail: Fake::absent("mail"),
         stripe: Fake::absent("Stripe"),
         observability: Fake::absent("Workers Observability"),
+        private_home: None,
         org_key: String::new(),
         host_secret: String::new(),
         test_secret: String::new(),
@@ -374,6 +376,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         ram: None,
         shape: Shape::Plain,
         door_url: None,
+        embedder: None,
         secrets: devstack::Secrets::Store,
         containers_removed: false,
         node_computers: false,

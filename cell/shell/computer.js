@@ -330,12 +330,15 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
           external = false;
         }
       }
+      // in another site's page, a page where a grant is pressed opens in
+      // this home's own tab (embedded.js `framedNotice`)
+      if (a.ownTab) external = true;
       if (external) {
         link.target = "_blank";
         link.rel = "noopener";
       }
       link.onclick = (e) => {
-        if (openNoticeLink(a.open)) e.preventDefault();
+        if (!a.ownTab && openNoticeLink(a.open)) e.preventDefault();
       };
       link.dataset.answer = `open ${a.open}`;
       return link;
@@ -809,7 +812,9 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       if (target) {
         autoFocused = want;
         target.scrollIntoView?.({ block: "nearest" });
-        const hit = target.querySelector("input") ?? target.querySelector("button");
+        // its field, else its first answer: in another site's frame a
+        // Vault ask's Open is a link to the home's own tab (embedded.js)
+        const hit = target.querySelector("input") ?? target.querySelectorAll("a, button")[0];
         hit?.focus?.();
       }
     } else if (rising && card && (!document.activeElement || document.activeElement === document.body)) {
@@ -835,7 +840,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const here = globalThis.location;
     if (!here) return false;
     return (n.actions ?? []).some((a) => {
-      if (!a.open) return false;
+      // a link out to the home's own tab (embedded.js) is answered there
+      if (!a.open || a.ownTab) return false;
       const to = new URL(a.open, here.href);
       return to.origin === here.origin && to.pathname === here.pathname;
     });

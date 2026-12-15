@@ -233,10 +233,12 @@ impl Call for AwakeStop {
 /// Its owner's seat, as the registry pushes it (registry/orgs.rs).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(any(feature = "computer", feature = "registry"))]
 pub(crate) struct AlwaysOn {
     pub on: bool,
 }
 
+#[cfg(any(feature = "computer", feature = "registry"))]
 impl Call for AlwaysOn {
     const PATH: &'static str = "/computer/always-on";
     type Answer = ComputerView;
@@ -542,10 +544,13 @@ impl Call for DiskHead {
 }
 
 /// The runtime's own report that start `generation`'s container exited
-/// (entry.mjs, which adds why; a test fleet's lever sends it as it does).
+/// (entry.mjs; a test fleet's lever sends it as it does), and `why` when
+/// the runtime said (its `monitor()`'s rejection: a start it refused).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Exited {
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 impl Call for Exited {

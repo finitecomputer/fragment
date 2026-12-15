@@ -119,10 +119,18 @@ pub enum Event {
     /// not have shipped (FPAC's crash bound, about a second). Its life ends
     /// unsaved, saying so (Codex on #1552).
     AsleepUnshipped { generation: u64 },
-    /// The container stopped on its own (a crash, the runtime's idle stop).
+    /// The container stopped on its own (a crash, the runtime's idle stop,
+    /// a start the runtime refused). `no_room`: the runtime refused its
+    /// start for want of room (`refused_for_room`); its words go to the
+    /// logs, never into a reason its owner reads (FIN-1237). Absent in
+    /// rows written before it, read as false.
     /// Heard during a sleep's stop, which signalled it, it is nothing: that
     /// stop reports its end itself (`Asleep`).
-    Exited { generation: u64 },
+    Exited {
+        generation: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_room: bool,
+    },
     /// The start `generation` failed, and destroys what it started next:
     /// that container's exit is no crash (`Phase::Starting`'s
     /// `destroying`), and the start's own report follows. Kept with the
@@ -180,6 +188,17 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since: Option<i64>,
     },
+}
+
+/// What a start refused for want of room adds to its failure's reason;
+/// `said::wont_start` puts it in its owner's words.
+pub const NO_ROOM: &str = "its server had no room for it";
+
+/// Whether the runtime's word on a container's exit (its `monitor()`'s
+/// rejection, cell/entry.mjs) is a start refused for want of room: a box's
+/// engine answers 429 once its memory for computers is spent (FIN-1237).
+pub fn refused_for_room(said: &str) -> bool {
+    said.contains("[429]")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

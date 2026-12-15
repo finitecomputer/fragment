@@ -1000,6 +1000,8 @@ label.settings-line { cursor: pointer; }
 .provider-details { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 0 2px; }
 .provider-detail { font: var(--type-body-sm); }
 .provider-said:empty { display: none; }
+.provider-said a { color: inherit; }
+.secret-own-tab a, .app-sharing-own-tab a { color: inherit; }
 .provider-manage { font: var(--type-body-sm); color: var(--text-secondary); }
 .provider-key { display: flex; gap: 8px; flex-wrap: wrap; }
 .provider-key input { font: var(--type-field); height: 32px; min-width: 0; width: 220px; max-width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
@@ -1134,6 +1136,12 @@ label.settings-line { cursor: pointer; }
 .agent-dialog .agent-fields { grid-template-columns: 1fr; gap: 16px; margin-top: 20px; }
 .agent-dialog .quiet { font: var(--type-control); min-height: 36px; padding: 0 15px; background: var(--bg-active); }
 .agent-dialog .quiet:hover { background: var(--bg-hover); }
+/* New agent's private one, under the form's fields, a line between */
+.agent-dialog .agent-add-private { display: grid; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.agent-dialog .agent-fields[hidden] + .agent-add-private { border-top: 0; padding-top: 0; }
+.agent-dialog .agent-add-private p { margin: 0; }
+.agent-add-private-open { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.agent-add-private-open svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; }
 /* a picture's chooser is a label (its file input inside): a button like the
    dialog's others, not `.rename-agent label`'s field label, beside its avatar */
 .agent-dialog label.quiet { display: inline-flex; align-items: center; justify-content: center; margin: 0; cursor: pointer; }

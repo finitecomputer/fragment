@@ -106,7 +106,7 @@ fn simulated_interleavings_keep_the_invariants() {
                     3 => Event::Opened { socket: if rng(&mut seed).is_multiple_of(2) { Socket::Tab } else { Socket::Keepalive } },
                     4 => Event::Closed { socket: if rng(&mut seed).is_multiple_of(2) { Socket::Tab } else { Socket::Keepalive } },
                     5 => Event::Asleep { generation: g },
-                    6 => Event::Exited { generation: g },
+                    6 => Event::Exited { generation: g, no_room: false },
                     7 => Event::AlwaysOn { on: rng(&mut seed).is_multiple_of(4) },
                     8 if rng(&mut seed).is_multiple_of(3) => Event::Sleep,
                     9 => Event::SnapshotFailed { generation: g, why: "sim".into() },
@@ -152,15 +152,15 @@ fn simulated_interleavings_keep_the_invariants() {
                 last_tab_work_ms = now;
             }
             // a crash of the running start while its guest holds a keepalive
-            let busy_crash = matches!(&event, Event::Exited { generation: e } if matches!(l.phase, Phase::Awake { generation, .. } if generation == *e)) && l.keepalives > 0;
+            let busy_crash = matches!(&event, Event::Exited { generation: e, .. } if matches!(l.phase, Phase::Awake { generation, .. } if generation == *e)) && l.keepalives > 0;
             // a start that failed, however it was heard (its report, or its container's end)
             // (its own destroy's exit is no failure of its own: its report is)
-            let own_destroy = matches!(&event, Event::Exited { generation: e } if matches!(l.phase, Phase::Starting { generation, destroying: true, .. } if generation == *e));
-            let start_failed = !own_destroy && matches!(&event, Event::Exited { generation: e } | Event::StartFailed { generation: e, .. } if matches!(l.phase, Phase::Starting { generation, .. } if generation == *e));
+            let own_destroy = matches!(&event, Event::Exited { generation: e, .. } if matches!(l.phase, Phase::Starting { generation, destroying: true, .. } if generation == *e));
+            let start_failed = !own_destroy && matches!(&event, Event::Exited { generation: e, .. } | Event::StartFailed { generation: e, .. } if matches!(l.phase, Phase::Starting { generation, .. } if generation == *e));
             let failures_before = l.failures;
             let blocked = matches!(&event, Event::StartBlocked { generation: e } if matches!(l.phase, Phase::Starting { generation, .. } if generation == *e));
             // an exit nothing asked for, of an idle life whose work is kept
-            let unasked_sleep = matches!(&event, Event::Exited { generation: e } if matches!(l.phase, Phase::Awake { generation, .. } if generation == *e)) && l.idle_and_kept(now);
+            let unasked_sleep = matches!(&event, Event::Exited { generation: e, .. } if matches!(l.phase, Phase::Awake { generation, .. } if generation == *e)) && l.idle_and_kept(now);
             let coming_up = matches!(&event, Event::Ready { generation: e } if matches!(l.phase, Phase::Starting { generation, .. } if generation == *e));
             let kept = match &event {
                 Event::Saved { generation: e, seq } if l.running() == Some(*e) => matches!(l.saving, Some(Saving::Save { seq: s, .. }) if s == *seq).then_some(*seq),
@@ -359,7 +359,7 @@ fn simulated_interleavings_keep_the_invariants() {
                         // a report of its own, may come before it or after
                         pending.push(Event::Asleep { generation: *g });
                         if rng(&mut seed).is_multiple_of(2) {
-                            pending.push(Event::Exited { generation: *g });
+                            pending.push(Event::Exited { generation: *g, no_room: false });
                         }
                     }
                     Action::Look { generation: g } => {

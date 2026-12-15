@@ -73,6 +73,38 @@ export function cardsFor(roster, kept, make) {
 // a read or a save of a retired card that answers after (`whileLive`) never
 // does: nothing of an agent removed, in another tab, says it was saved or
 // can be edited again.
+// New private agent's ask (`newAgentDialog`): one at a time, and its
+// answer goes somewhere only while the dialog that asked still wants it
+// (`still`: open, its form shown) and has not dropped it since (`drop`:
+// dismissed, or its form sent for another agent). A dropped ask still out
+// holds the next one back until it settles: the door's next invite for the
+// person replaces the one before, so an older ask reaching the door after a
+// newer one would leave the newer's link dead. Once it goes (`go`), it
+// stays asked: the page is leaving.
+export function privateAsker(ask, go, said) {
+  let asking = null;
+  let wanted = null;
+  return {
+    pending: () => asking !== null,
+    drop() {
+      wanted = null;
+    },
+    async press(still) {
+      if (asking) return;
+      const attempt = (asking = wanted = {});
+      const ours = () => wanted === attempt && still();
+      try {
+        const { url } = await ask();
+        if (ours()) return go(url);
+      } catch (e) {
+        if (ours()) said(e.message);
+      }
+      asking = null;
+      if (wanted === attempt) wanted = null;
+    },
+  };
+}
+
 export function editTenancy(current) {
   let tenant = null;
   const gone = new WeakSet();
@@ -433,7 +465,13 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
   // steps. Asked, the dialog says it is on its way and closes as that chat
   // opens (Settings hidden), a moment after it said so at the least; a
   // making that fails before its chat brings the form back, saying why.
-  // None past what one computer runs. ----
+  // None past what one computer runs. To a person whose own view names
+  // their private home (`privateHome`; docs/api.md, "A private agent"), it
+  // offers New private agent too, the one way in to it: asked, the
+  // platform asks the home for the person's own invite, and the browser
+  // goes there, a page of its own (the home's door shows in no frame), to
+  // make their passkey; one with an account there already goes there to
+  // sign in. ----
   const CONFIRMED_MS = 1200;
   let newAgent = null;
   function newAgentDialog() {
@@ -463,6 +501,29 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     const error = el("p", "form-error");
     error.setAttribute("role", "alert");
     error.hidden = true;
+    // the private one: its own button, never the form's submit
+    const privately = el("div", "agent-add-private");
+    const goPrivate = el("button", "quiet agent-add-private-open");
+    goPrivate.type = "button";
+    goPrivate.append(icon("lock"), "New private agent");
+    privately.append(goPrivate, el("p", "muted", "It runs in your own private home, and you make its passkey there."));
+    const asker = privateAsker(() => api("POST", "/api/admin/private-agent"), (url) => location.assign(url), (words) => {
+      error.textContent = words;
+      error.hidden = false;
+    });
+    goPrivate.onclick = async () => {
+      if (asker.pending()) return;
+      goPrivate.disabled = true;
+      error.hidden = true;
+      await asker.press(() => dialog.open && !form.hidden);
+      goPrivate.disabled = asker.pending();
+    };
+    // dismissed, an ask still out is dropped: its answer goes nowhere, and
+    // the button waits for it to settle (its press's end enables it)
+    dialog.addEventListener("close", () => {
+      asker.drop();
+      goPrivate.disabled = asker.pending();
+    });
     const cancel = el("button", null, "Cancel");
     cancel.type = "button";
     cancel.onclick = () => dialog.close();
@@ -470,7 +531,15 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     add.type = "submit";
     const buttons = el("div", "rename-actions");
     buttons.append(cancel, add);
-    form.append(title, fields, error, buttons);
+    form.append(title, fields, privately, error, buttons);
+    // what it offers, read as it opens: another agent while the computer
+    // takes one, and the private one while the person's view names a home
+    dialog.offer = () => {
+      const more = agents().size > 0 && agents().size < AGENTS_MAX;
+      fields.hidden = add.hidden = !more;
+      privately.hidden = !me()?.privateHome;
+      return more;
+    };
     // its confirmation, in the form's place
     const done = el("div", "agent-dialog-done");
     done.setAttribute("role", "status");
@@ -493,6 +562,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       event.preventDefault();
       const called = name.value.trim();
       if (!called) return name.focus();
+      // another agent asked for: a private ask still out goes nowhere, even
+      // once a failed making brings this form back
+      asker.drop();
       const asked = { name: called, role: role.value.trim(), runtime: runs?.value ?? offered[0][0] };
       error.hidden = true;
       form.hidden = true;
@@ -523,15 +595,19 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     newAgent = dialog;
     return dialog;
   }
+  // New agent, in Settings under the agents: there while the computer
+  // takes another, or the person's view names their private home
   function addAgentForm() {
-    if (agents().size >= AGENTS_MAX) return [];
+    const more = agents().size > 0 && agents().size < AGENTS_MAX;
+    if (!more && !me()?.privateHome) return [];
     const open = el("button", "quiet agent-add-open");
     open.type = "button";
     open.append(icon("plus"), "New agent");
     open.onclick = () => {
       const dialog = newAgentDialog();
+      const named = dialog.offer();
       dialog.showModal();
-      dialog.querySelector(".agent-add-name").focus();
+      dialog.querySelector(named ? ".agent-add-name" : ".agent-add-private-open").focus();
     };
     return [open];
   }

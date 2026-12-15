@@ -84,6 +84,86 @@ way, from CI ([AGENTS.md](AGENTS.md)).
 To run Fragment on Macs of your own instead, for people on a Tailscale
 tailnet, start at [docs/self-host/](docs/self-host/README.md).
 
+## Branch previews
+
+Before opening a PR, use a trusted worktree to deploy your edits to a
+dedicated Cloudflare branch. No scenario or template is required.
+
+```sh
+cargo xtask preview plan --config ~/dev.jsonc
+cargo xtask preview up --config ~/dev.jsonc
+cargo xtask preview open
+# After editing this worktree, including uncommitted changes
+cargo xtask preview sync
+cargo xtask preview status
+```
+
+Use a private branch config with a dev zone and pinned container images.
+Leave out Stripe, migrations and DNS credentials. Set
+`CLOUDFLARE_API_TOKEN` for deploys and `CHROME_BIN` to an isolated browser
+launcher for `open`. You can also open the printed URL yourself. Add
+`--checkout <path>` to target a different trusted worktree of this repo.
+Its deployer runs with the dev token.
+
+`plan` reads the config offline. It lists configured connections and
+connectors. Once `up` verifies the release, register the reported
+`configured.callbacks` URLs with the dev WorkOS environment and each
+OAuth provider that needs them. Test sign-in and the connections on
+the new host. The release check only verifies Workers and Durable Objects.
+`up` and `sync` use incremental dev Wasm by default (older checkouts
+predating incremental previews automatically fall back to the release
+profile). For benchmarking, run `cargo xtask preview sync --release` or
+add `--release` to `up`.
+Both commands reuse a verified deployment only when the checkout and
+profile match. Omit the flag to switch back to dev. `status` shows the
+last verified profile offline. `open` checks the deployed release and
+opens the platform home without publishing edits.
+
+Each worktree keeps its own deployment and data. Cloudflare resources
+can incur charges until retired. On builds with Calendar, the optional
+`cargo xtask scenario up calendar` uses the same deployment. An existing
+attached preview stays read-only. Use a separate worktree to deploy
+changes while keeping that attachment.
+
+For a multi-person fixture, start a world on the preview. No Calendar
+template is required.
+
+```sh
+cargo xtask scenario up world --roles owner,lead,dev --exec ./seed
+cargo xtask scenario open --role lead --path /apps --capture apps.png
+cargo xtask scenario reset --run <id> --exec ./seed
+cargo xtask scenario run world --roles lead,dev --exec ./evaluate
+```
+
+`up` reuses the active run without repeating the callback. `reset` replaces
+its people with the same roles and budget. Pass `--exec` again to seed them.
+`run` creates a separate world and cleans it up on exit. Both commands
+include `owner` automatically (16 roles total). Only the owner receives
+`--max-paid-calls N` (default 0, maximum 200), once per new world.
+
+Give only trusted programs these files. `FRAGMENT_SCENARIO` names the v1
+manifest with `people[role].id`, `providers.paid_calls`, `label_prefix` and
+`label_room`. Start every fragment label with the prefix and keep the
+entire label within that byte count. `FRAGMENT_SCENARIO_PATHS` names the
+private `people[role].cli_home` and `storage_state` map, also available via
+`scenario paths`. The callback may write public JSON to
+`FRAGMENT_SCENARIO_RECEIPT`, for example
+`{"landing_path":"/apps","fragments":{},"world":{"fixture":"demo"}}`.
+All fields are optional. Keep credentials and personal data out.
+`open` defaults to the owner and the landing path (otherwise `/`).
+Use `scenario status` to find the run ID and `scenario clean` to retry
+interrupted cleanup. Cleanup deletes every fragment owned by the world's fresh
+accounts (including ones created while clicking around the UI), while refusing
+to touch any other run's `e2e-` fragments.
+
+To inspect retirement, run `cargo xtask preview down --branch <name> --dry-run`
+with the name from `status`. Removing `--dry-run` permanently deletes the
+owned Cloudflare resources. First retire active scenario runs with
+`cargo xtask scenario down --run <id>`, remove test data and disconnect
+linked accounts. Remove the host's callback registrations. External
+repositories in code.storage survive teardown. Check for repositories
+with the `<branch>--` prefix and retire them separately.
+
 ## Try it locally
 
 One-time setup:

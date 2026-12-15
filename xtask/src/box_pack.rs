@@ -11,8 +11,10 @@
 //!   github.com/finitecomputer/celld's default branch (`selfhost`) for
 //!   this machine's architecture, whose `--version` it records, and which
 //!   must open a box's own services beside public-only egress
-//!   (`CELLD_EGRESS_SERVICES`) and keep its computers across restarts
-//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on);
+//!   (`CELLD_EGRESS_SERVICES`), keep its computers across restarts
+//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on), and hold each
+//!   awake computer through a restart of the placer in front of its
+//!   engines (finitecomputer/celld#58 on);
 //! - `bin/esbuild`, the one devstack's celld bundles with here
 //!   (`devstack::celld::esbuild`), and `bin/openbao`, the pinned one;
 //! - `cell/`: the release's build of the cell (`cargo xtask build`, its
@@ -117,12 +119,14 @@ pub fn run(argv: &[String]) -> Result<()> {
     };
     // the box runs it with public-only egress and its own services opened
     // (fragment_box::stack::egress_settings), keeping its computers across
-    // restarts (`KEEP_VAR`): a celld from before either is refused here,
+    // restarts (`KEEP_VAR`), in its share of the machine's memory
+    // (`MEMORY_VAR`, FIN-1237): a celld from before any is refused here,
     // not at the box's first start
     let sample = [
         (fragment_box::stack::PUBLIC_ONLY_VAR.to_string(), "1".to_string()),
         (fragment_box::stack::SERVICES_VAR.to_string(), "127.0.0.1:8792".to_string()),
         (fragment_box::stack::KEEP_VAR.to_string(), "1".to_string()),
+        (fragment_box::stack::MEMORY_VAR.to_string(), fragment_box::stack::NODE_MIN_MIB.to_string()),
     ];
     fragment_box::stack::takes_box_settings(&a.celld, &sample)?;
     // the release's cell, its Wasm held to the budget, and the box's binary

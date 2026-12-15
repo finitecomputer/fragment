@@ -109,6 +109,18 @@ pub struct Config {
     /// (finite_agent.rs). Off, its route is none, and its class and module
     /// are deployed and never used (Paul, 2026-12-09: dark in production).
     pub platform_agents: bool,
+    /// `FRAGMENT_PRIVATE_HOMES` (the deploy config's `private_homes.homes`):
+    /// whose private home is where (docs/api.md, "A private agent";
+    /// `fragment_core::private_home`). Empty: no one has one, and nothing
+    /// of it shows.
+    pub private_homes: Vec<fragment_core::private_home::Home>,
+    /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
+    /// here is shared beyond its members. Every fragment is served as
+    /// members only, whatever its owner set before, a new app is made so,
+    /// and its link and public are refused (`fragment_core::permit::
+    /// Shareable`; reach.rs `beyond_members`). Unset, each is shared as its
+    /// owner sets it; any other value is a broken deploy.
+    pub shareable: fragment_core::permit::Shareable,
     /// `FRAGMENT_EGRESS_ALLOW` (the deploy config's `egress_allow`, comma
     /// separated): the local hosts an operator opens to jobs, push
     /// endpoints and subscriptions (a self-hosted org's intranet), never
@@ -138,7 +150,9 @@ pub struct Config {
     /// boundary, which never sends it.
     pub mail_url: Option<String>,
     workos: Option<WorkOsConfig>,
-    stripe: Option<StripeConfig>,
+    /// Stripe, when the deployment sells seats (`stripe()` says why not);
+    /// `stripe::client` takes it as it is.
+    pub stripe: Option<StripeConfig>,
     /// The logs the glance reads; none: not configured.
     pub observability: Option<ObservabilityConfig>,
     /// `FRAGMENT_PLATFORM_URL` (required): the platform's own origin, where
@@ -147,6 +161,8 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// Only the managed dev branch deployer supplies these provider URIs.
+    preview_callbacks: std::collections::BTreeMap<String, String>,
     /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
     /// changelog fragment, as a local fragment name or external `https://` URL.
     pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
@@ -156,6 +172,13 @@ pub struct Config {
     /// it opens to the internet (crates/devstack/src/public_inbox.rs).
     /// Absent, senders use the platform's.
     pub inbox_url: Option<String>,
+    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other site's origin whose
+    /// page may frame this platform's own (a private home's, framed by
+    /// finite.chat: docs/api.md, "Embedded"): the shell's page names it in
+    /// `frame-ancestors`, as do the frames inside it (`shown`), and a
+    /// sign-in in its frame keeps its cookies in its partition
+    /// (`auth::Jar`). Absent, no other site's page frames the platform's.
+    pub embedded_by: Option<String>,
     /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
     /// `guest`, the default and production's, or `seat` or
     /// `seat_always_on` (dev and the e2e: `seat`).
@@ -168,13 +191,6 @@ pub struct Config {
     /// finite.computer move (docs/migrations.md). Without it, none of its
     /// routes answer.
     pub migrations: Option<MigrationsConfig>,
-    /// `FRAGMENT_SIGNINS_PENDING_MAX`: sign-ins begun and not finished that
-    /// the Registry keeps before it lets the oldest go (default
-    /// `SIGNINS_PENDING_MAX_DEFAULT`).
-    pub signins_pending_max: u64,
-    /// `FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`: CLI codes one address may ask
-    /// for a minute (default `CLI_BEGINS_PER_IP_MINUTE_DEFAULT`).
-    pub cli_begins_per_ip_minute: u32,
     /// `FRAGMENT_TEST_SECRET` (a Worker secret): the test levers
     /// (`/api/test/*`) answer requests that carry it, on a local fleet or a
     /// branch deployment only (`fragment_core::levers`). Without it they
@@ -384,7 +400,7 @@ impl Computer {
         Computer {
             deploy_id: deploy_id(env),
             test_hooks: test_secret.is_some(),
-            levers_scoped: test_secret.is_some() && levers_fleet == fragment_core::levers::Fleet::Branch,
+            levers_scoped: levers_scoped(test_secret.as_ref(), levers_fleet),
             book: configured_book(&providers, &models, book_version(env), prices(env)),
             providers,
             models,
@@ -447,11 +463,141 @@ impl Computer {
     }
 }
 
+/// What the Registry's own Wasm module reads of its deployment (lib.rs,
+/// "One Worker, several Wasm modules"; FIN-983): its release (`Release`),
+/// the two caps no one else reads (in its build alone), and the settings
+/// it shares with the router, which `Config`'s build takes from this one's,
+/// so the two never differ and each build parses them with one code. Not the
+/// models, the connectors, the egress list, the uploads or the operators,
+/// which it never reads.
+pub struct Registry {
+    #[cfg(feature = "registry")]
+    pub release: &'static Release,
+    pub test_hooks: bool,
+    pub levers_scoped: bool,
+    pub providers: fragment_core::catalog::Catalog,
+    /// `FRAGMENT_SIGNINS_PENDING_MAX`: sign-ins begun and not finished that
+    /// the Registry keeps before it lets the oldest go (default
+    /// `SIGNINS_PENDING_MAX_DEFAULT`).
+    #[cfg(feature = "registry")]
+    pub signins_pending_max: u64,
+    /// `FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`: CLI codes one address may ask
+    /// for a minute (default `CLI_BEGINS_PER_IP_MINUTE_DEFAULT`).
+    #[cfg(feature = "registry")]
+    pub cli_begins_per_ip_minute: u32,
+    /// `FRAGMENT_EGRESS_LOCAL=allow`, as `Config`'s: a connection's token
+    /// exchange may reach a local endpoint (dev's and the e2e's fleets).
+    #[cfg(feature = "registry")]
+    pub egress_local: bool,
+    workos: Option<WorkOsConfig>,
+    /// As `Config`'s.
+    pub stripe: Option<StripeConfig>,
+    mail_from: Option<fragment_core::mail::Sender>,
+    mail_url: Option<String>,
+    host_label_suffix: Option<String>,
+    platform_url: String,
+    /// As `Config`'s.
+    preview_callbacks: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(feature = "registry")]
+static REGISTRY: OnceLock<Registry> = OnceLock::new();
+
+impl Registry {
+    #[cfg(feature = "registry")]
+    /// The isolate's (`REGISTRY`): built once, from `env`'s variables, as
+    /// `Config::from_env` keeps its own.
+    pub fn from_env(env: &Env) -> &'static Registry {
+        let cfg = REGISTRY.get_or_init(|| Registry::build(env).0);
+        assert_eq!(deploy_id(env), cfg.release.deploy_id, "a Worker variable changed under a running isolate");
+        cfg
+    }
+
+    /// Its settings, and the test secret its levers' are derived from
+    /// (which `Config` keeps, and it does not).
+    fn build(env: &Env) -> (Registry, Option<fragment_core::levers::TestSecret>) {
+        let host_label_suffix = host_label_suffix(env);
+        let local = egress_local(env);
+        let levers_fleet = levers_fleet(local, host_label_suffix.is_some());
+        let test_secret = test_secret(env, levers_fleet);
+        let registry = Registry {
+            #[cfg(feature = "registry")]
+            release: Release::from_env(env),
+            test_hooks: test_secret.is_some(),
+            levers_scoped: levers_scoped(test_secret.as_ref(), levers_fleet),
+            providers: providers(env),
+            #[cfg(feature = "registry")]
+            signins_pending_max: var(env, "FRAGMENT_SIGNINS_PENDING_MAX")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n >= 1)
+                // the registry counts rows as i64; a larger setting means "no cap to speak of"
+                .map(|n| n.min(i64::MAX as u64))
+                .unwrap_or(fragment_proto::limits::SIGNINS_PENDING_MAX_DEFAULT),
+            #[cfg(feature = "registry")]
+            cli_begins_per_ip_minute: var(env, "FRAGMENT_CLI_BEGINS_PER_IP_MINUTE")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| *n >= 1)
+                .unwrap_or(fragment_proto::limits::CLI_BEGINS_PER_IP_MINUTE_DEFAULT),
+            #[cfg(feature = "registry")]
+            egress_local: local,
+            workos: workos(env),
+            stripe: stripe(env),
+            mail_from: mail_from(env),
+            mail_url: mail_url(env),
+            host_label_suffix,
+            platform_url: platform_url(env),
+            preview_callbacks: preview_callbacks(env),
+        };
+        (registry, test_secret)
+    }
+
+    #[cfg(feature = "registry")]
+    /// As `Config::host_label_suffix`.
+    pub fn host_label_suffix(&self) -> &str {
+        self.host_label_suffix.as_deref().unwrap_or("")
+    }
+
+    #[cfg(feature = "registry")]
+    /// As `Config::stripe`.
+    pub fn stripe(&self) -> CellResult<&StripeConfig> {
+        configured_stripe(&self.stripe)
+    }
+
+    #[cfg(feature = "registry")]
+    /// As `Config::stripe_deployment`.
+    pub fn stripe_deployment(&self) -> &str {
+        &self.platform_url
+    }
+
+    #[cfg(feature = "registry")]
+    pub fn workos(&self) -> CellResult<&WorkOsConfig> {
+        configured_workos(&self.workos)
+    }
+
+    /// As `Config::connection_callback`.
+    #[cfg(feature = "registry")]
+    pub fn connection_callback(&self, provider: &str) -> fragment_core::connection_signin::Callback {
+        fragment_core::connection_signin::Callback::new(&self.platform_url, provider, self.preview_callbacks.get(provider).map(String::as_str))
+    }
+
+    #[cfg(feature = "registry")]
+    /// As `Config::platform`.
+    pub fn platform(&self) -> String {
+        self.platform_url.clone()
+    }
+
+    #[cfg(feature = "registry")]
+    /// As `Config::mailing`.
+    pub fn mailing(&self) -> Mailing<'_> {
+        Mailing { from: self.mail_from.as_ref(), url: self.mail_url.as_deref(), test_hooks: self.test_hooks }
+    }
+}
+
 /// What reads a person's connections (connections.rs, `keys::workos`): the
 /// catalog's providers, the deployment's WorkOS, and the platform's origin
-/// (a sign-in's callback). The cell's `Config` and the Computer's own
-/// (`Computer`) each answer it, so one code serves both builds and neither
-/// carries the other's settings (each build has one of the two).
+/// (a sign-in's callback). The cell's `Config`, the Computer's own
+/// (`Computer`) and the Registry's (`Registry`) each answer it, so one code
+/// serves every build and none carries another's settings.
 pub trait Connecting {
     fn catalog(&self) -> &fragment_core::catalog::Catalog;
     fn workos(&self) -> CellResult<&WorkOsConfig>;
@@ -481,6 +627,31 @@ impl Connecting for Computer {
     fn platform(&self) -> String {
         self.platform_url.clone()
     }
+}
+
+#[cfg(feature = "registry")]
+impl Connecting for Registry {
+    fn catalog(&self) -> &fragment_core::catalog::Catalog {
+        &self.providers
+    }
+    fn workos(&self) -> CellResult<&WorkOsConfig> {
+        Registry::workos(self)
+    }
+    fn platform(&self) -> String {
+        Registry::platform(self)
+    }
+}
+
+/// The deployment's mail settings, as mail.rs sends with them: its
+/// sender, the mail fake's address (dev and the e2e), and whether it has
+/// test levers (an e2e person's mail goes nowhere on a preview). Borrowed
+/// from the cell's `Config` or the Registry's own (`Registry`), so mail.rs
+/// is one code for both.
+#[derive(Clone, Copy)]
+pub struct Mailing<'a> {
+    pub from: Option<&'a fragment_core::mail::Sender>,
+    pub url: Option<&'a str>,
+    pub test_hooks: bool,
 }
 
 /// `FRAGMENT_HOST_SUFFIX`, without a leading dot, lower case: where
@@ -516,6 +687,17 @@ fn platform_url(env: &Env) -> String {
 fn inbox_url(env: &Env) -> Option<String> {
     let url = var(env, "FRAGMENT_INBOX_URL")?.trim_end_matches('/').to_string();
     assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_INBOX_URL is an origin (scheme://host[:port], lower case, no path)");
+    Some(url)
+}
+
+/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, over https and
+/// another site than `platform`'s (`frames::embedder_refused`), or none.
+fn embedded_by(env: &Env, platform: &str) -> Option<String> {
+    let url = var(env, "FRAGMENT_EMBEDDED_BY")?.trim_end_matches('/').to_string();
+    assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_EMBEDDED_BY is an origin (scheme://host[:port], lower case, no path)");
+    if let Some(why) = fragment_core::frames::embedder_refused(&url, platform) {
+        panic!("FRAGMENT_EMBEDDED_BY: {why}");
+    }
     Some(url)
 }
 
@@ -566,6 +748,42 @@ fn workos(env: &Env) -> Option<WorkOsConfig> {
 /// `workos`'s, or why sign-in can't be asked of it.
 fn configured_workos(workos: &Option<WorkOsConfig>) -> CellResult<&WorkOsConfig> {
     workos.as_ref().ok_or_else(|| CellError::new(ErrorCode::HostFailed, format!("sign-in is not configured on this fleet (no {} binding)", fragment_core::secrets_store::WORKOS_CLIENT)))
+}
+
+/// The deployment's Stripe, when its key is bound.
+fn stripe(env: &Env) -> Option<StripeConfig> {
+    crate::keys::bound(env, fragment_core::secrets_store::STRIPE_KEY).then(|| StripeConfig {
+        api: var(env, "STRIPE_API_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| "https://api.stripe.com".into()),
+        portal: var(env, "FRAGMENT_STRIPE_PORTAL").filter(|p| !p.is_empty()),
+        tax: match var(env, "FRAGMENT_STRIPE_TAX").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(other) => panic!("FRAGMENT_STRIPE_TAX is on or off, not {other:?}"),
+        },
+    })
+}
+
+/// `stripe`'s, when this deployment sells seats: else a 400 that says so.
+pub(crate) fn configured_stripe(stripe: &Option<StripeConfig>) -> CellResult<&StripeConfig> {
+    stripe
+        .as_ref()
+        .ok_or_else(|| CellError::invalid(format!("this deployment sells no seats (no {} binding): an operator comps them", fragment_core::secrets_store::STRIPE_KEY)).because(fragment_proto::Reason::NotSold))
+}
+
+/// `FRAGMENT_MAIL_FROM`, the deployment's sender, or none.
+fn mail_from(env: &Env) -> Option<fragment_core::mail::Sender> {
+    env.var("FRAGMENT_MAIL_FROM").ok().map(|f| fragment_core::mail::Sender::parse(&f.to_string()).unwrap_or_else(|e| panic!("FRAGMENT_MAIL_FROM: {e}")))
+}
+
+/// `FRAGMENT_MAIL_URL`: the mail fake's (dev and the e2e).
+fn mail_url(env: &Env) -> Option<String> {
+    var(env, "FRAGMENT_MAIL_URL").map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// Whether a fleet's levers reach the e2e's own things alone: a branch
+/// deployment's, when it has levers.
+fn levers_scoped(test_secret: Option<&fragment_core::levers::TestSecret>, fleet: fragment_core::levers::Fleet) -> bool {
+    test_secret.is_some() && fleet == fragment_core::levers::Fleet::Branch
 }
 
 /// `FRAGMENT_TEST_SECRET`, as this fleet honours it: a local fleet's or a
@@ -658,8 +876,11 @@ impl Config {
     }
 
     fn build(env: &Env) -> Config {
+        // the settings the router shares with the Registry, built as its own are
+        let (Registry { test_hooks, levers_scoped, providers, workos, stripe, mail_from, mail_url, host_label_suffix, platform_url, preview_callbacks, .. }, test_secret) =
+            Registry::build(env);
         let pinned_retry_s = var(env, "FRAGMENT_DELIVERY_RETRY_S").and_then(|s| s.parse::<u32>().ok()).filter(|s| *s >= 1);
-        let (host_suffix, host_label_suffix, platform_url) = (host_suffix(env), host_label_suffix(env), platform_url(env));
+        let host_suffix = host_suffix(env);
         let egress_local = egress_local(env);
         // its raw value, read whole by the core (`Allow::from_var`: absent or
         // blank, none); the deploy checked it: one out of shape is a broken deploy
@@ -668,10 +889,8 @@ impl Config {
             let raw = env.var("FRAGMENT_EGRESS_ALLOW").ok().map(|v| v.to_string());
             fragment_core::egress::Allow::from_var(raw.as_deref(), &platform, &host_suffix).unwrap_or_else(|e| panic!("FRAGMENT_EGRESS_ALLOW: {e}"))
         };
-        let providers = providers(env);
         let models = models(env, egress_local);
-        let levers_fleet = levers_fleet(egress_local, host_label_suffix.is_some());
-        let test_secret = test_secret(env, levers_fleet);
+        let embedded_by = embedded_by(env, &platform_url);
         Config {
             connectors: connectors(env),
             codestorage: codestorage(env),
@@ -690,10 +909,12 @@ impl Config {
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,
             platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
+            private_homes: var(env, "FRAGMENT_PRIVATE_HOMES").map_or_else(Vec::new, |l| fragment_core::private_home::parse_homes(&l).unwrap_or_else(|e| panic!("FRAGMENT_PRIVATE_HOMES: {e}"))),
+            shareable: fragment_core::permit::Shareable::parse(var(env, "FRAGMENT_SHARING").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
             delivery_retry_max_s: pinned_retry_s.unwrap_or(3600),
-            workos: workos(env),
+            workos,
             observability: var(env, "FRAGMENT_ACCOUNT_ID")
                 .filter(|a| !a.is_empty() && crate::keys::bound(env, fragment_core::secrets_store::OBSERVABILITY_READ))
                 .zip(var(env, "FRAGMENT_WORKER_NAME").filter(|w| fragment_core::glance::valid_script(w)))
@@ -702,45 +923,27 @@ impl Config {
                 script,
                 api: var(env, "CLOUDFLARE_API_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| "https://api.cloudflare.com/client/v4".into()),
             }),
-            stripe: crate::keys::bound(env, fragment_core::secrets_store::STRIPE_KEY).then(|| StripeConfig {
-                api: var(env, "STRIPE_API_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| "https://api.stripe.com".into()),
-                portal: var(env, "FRAGMENT_STRIPE_PORTAL").filter(|p| !p.is_empty()),
-                tax: match var(env, "FRAGMENT_STRIPE_TAX").as_deref() {
-                    None | Some("on") => true,
-                    Some("off") => false,
-                    Some(other) => panic!("FRAGMENT_STRIPE_TAX is on or off, not {other:?}"),
-                },
-            }),
+            stripe,
             platform_url,
+            preview_callbacks,
             changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
+            embedded_by,
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
                 assert!(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)");
             }),
             ai_url: var(env, "FRAGMENT_AI_URL").map(|u| u.trim_end_matches('/').to_string()),
-            mail_from: env.var("FRAGMENT_MAIL_FROM").ok().map(|f| {
-                fragment_core::mail::Sender::parse(&f.to_string()).unwrap_or_else(|e| panic!("FRAGMENT_MAIL_FROM: {e}"))
-            }),
-            mail_url: var(env, "FRAGMENT_MAIL_URL").map(|u| u.trim_end_matches('/').to_string()),
+            mail_from,
+            mail_url,
             operators: var(env, "FRAGMENT_OPERATORS").map(|l| fragment_core::npub::parse_list(&l)),
             // deploy checked both: a value that is not one is a broken deploy
             migrations: var(env, "FRAGMENT_MIGRATIONS_MOVER").map(|m| MigrationsConfig {
                 mover: fragment_core::npub::parse(&m).unwrap_or_else(|| panic!("FRAGMENT_MIGRATIONS_MOVER is an npub, not {m:?}")),
                 cutoff_ms: var(env, "FRAGMENT_MIGRATIONS_CUTOFF_MS").map(|c| c.parse::<i64>().ok().filter(|c| *c > 0).unwrap_or_else(|| panic!("FRAGMENT_MIGRATIONS_CUTOFF_MS is ms since the epoch, not {c:?}"))),
             }),
-            signins_pending_max: var(env, "FRAGMENT_SIGNINS_PENDING_MAX")
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|n| *n >= 1)
-                // the registry counts rows as i64; a larger setting means "no cap to speak of"
-                .map(|n| n.min(i64::MAX as u64))
-                .unwrap_or(fragment_proto::limits::SIGNINS_PENDING_MAX_DEFAULT),
-            cli_begins_per_ip_minute: var(env, "FRAGMENT_CLI_BEGINS_PER_IP_MINUTE")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|n| *n >= 1)
-                .unwrap_or(fragment_proto::limits::CLI_BEGINS_PER_IP_MINUTE_DEFAULT),
-            test_hooks: test_secret.is_some(),
-            levers_scoped: test_secret.is_some() && levers_fleet == fragment_core::levers::Fleet::Branch,
+            test_hooks,
+            levers_scoped,
             test_secret,
             deploy_id: deploy_id(env),
             cli_version: var(env, "FRAGMENT_CLI_VERSION").filter(|v| fragment_core::release::cli_version(v).is_some()),
@@ -770,9 +973,7 @@ impl Config {
 
     /// Stripe, when this deployment sells seats: else a 400 that says so.
     pub fn stripe(&self) -> CellResult<&StripeConfig> {
-        self.stripe
-            .as_ref()
-            .ok_or_else(|| CellError::invalid(format!("this deployment sells no seats (no {} binding): an operator comps them", fragment_core::secrets_store::STRIPE_KEY)).because(fragment_proto::Reason::NotSold))
+        configured_stripe(&self.stripe)
     }
 
     /// The deployment as Stripe's metadata names it: its platform's origin.
@@ -784,9 +985,24 @@ impl Config {
         configured_workos(&self.workos)
     }
 
+    pub fn connection_callback(&self, provider: &str) -> fragment_core::connection_signin::Callback {
+        fragment_core::connection_signin::Callback::new(&self.platform_url, provider, self.preview_callbacks.get(provider).map(String::as_str))
+    }
+
     /// The platform's origin (`FRAGMENT_PLATFORM_URL`).
     pub fn platform(&self) -> String {
         self.platform_url.clone()
+    }
+
+    /// Its mail settings, as mail.rs sends with them.
+    pub fn mailing(&self) -> Mailing<'_> {
+        Mailing { from: self.mail_from.as_ref(), url: self.mail_url.as_deref(), test_hooks: self.test_hooks }
+    }
+
+    /// Where the platform's own pages show: its origin and its embedder's
+    /// page (`embedded_by`), the pages every framing policy names.
+    pub fn shown(&self) -> fragment_core::frames::Shown {
+        fragment_core::frames::Shown::new(&self.platform_url, self.embedded_by.as_deref())
     }
 
     /// Where outside senders reach apps' inboxes, when not the platform's
@@ -909,6 +1125,14 @@ impl Config {
     pub fn changelog_url(&self, arrived: &url::Url) -> Option<String> {
         self.changelog_fragment.as_ref().map(|target| target.resolve(|name| self.origin(arrived, name)))
     }
+}
+
+/// `FRAGMENT_PREVIEW_CALLBACKS`, optional: the shared callback URL of each
+/// connection a managed dev branch's deployer routes through one (FIN-1137).
+fn preview_callbacks(env: &Env) -> std::collections::BTreeMap<String, String> {
+    var(env, "FRAGMENT_PREVIEW_CALLBACKS")
+        .map(|v| crate::json_text(&v).expect("FRAGMENT_PREVIEW_CALLBACKS maps connection names to shared callback URLs"))
+        .unwrap_or_default()
 }
 
 /// `FRAGMENT_CHANGELOG_FRAGMENT`, optional: a local fragment name or external `https://` URL.

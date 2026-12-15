@@ -673,7 +673,7 @@ pub fn ask_notice(
                 format!("{agent} asks for {}", ask.name),
                 goes,
                 Some(NoticeField { placeholder: "Paste it here".into() }),
-                vec![NoticeAction::post_field("Save to Vault", route, serde_json::json!({ "held": revision })).done(format!("{} saved to your Vault", ask.name)), decline],
+                vec![NoticeAction::post_field("Save to Vault", route, serde_json::json!({ "held": revision })).done(format!("{} saved to your Vault", ask.name)).grants(), decline],
             )
         }
         (Some(secret), revision) => {
@@ -709,7 +709,7 @@ pub fn ask_notice(
                     _ => "",
                 };
                 let field = Some(NoticeField { placeholder: "Paste a new value".into() });
-                let replace = NoticeAction::post_field("Replace", route.clone(), serde_json::json!({ "replace": true, "held": revision })).done(format!("{} replaced in your Vault", ask.name));
+                let replace = NoticeAction::post_field("Replace", route.clone(), serde_json::json!({ "replace": true, "held": revision })).done(format!("{} replaced in your Vault", ask.name)).grants();
                 if ask.replace {
                     let swaps = match grants.is_empty() {
                         true => "Replacing it swaps its saved value.".to_string(),
@@ -729,7 +729,7 @@ pub fn ask_notice(
                         false => format!("Allowing {}.", grants.join(" and ")),
                     };
                     let detail = format!("{kept} {does}{others} {agent} gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace.");
-                    let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision })).done(format!("{} allowed", ask.name));
+                    let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision })).done(format!("{} allowed", ask.name)).grants();
                     (title, detail, field, vec![allow, replace, decline])
                 }
             }
@@ -760,12 +760,13 @@ pub fn ask_notice(
 /// hide a card's words behind its main action (`GET /api/notices` without
 /// `field=1`: iOS today): no field, and in place of Save or Allow, Open,
 /// the ask's own page (`ask_url`), which draws the whole card. A grant is
-/// never pressed from a card that may not show what it grants.
+/// never pressed from a card that may not show what it grants. Open is
+/// where the grant is pressed, so it is marked as one (`grants`).
 pub fn linked(mut notice: Notice, url: &str) -> Notice {
     let decline = notice.actions.pop();
     assert!(decline.as_ref().is_some_and(|d| d.label == "Decline"), "an ask's card ends with its Decline");
     notice.field = None;
-    notice.actions = std::iter::once(NoticeAction::open("Open", url)).chain(decline).collect();
+    notice.actions = std::iter::once(NoticeAction::open("Open", url).grants()).chain(decline).collect();
     notice
 }
 #[cfg(test)]
@@ -1471,6 +1472,11 @@ mod tests {
         let open = linked(n.clone(), "https://finite.chat/vault/ask/a1");
         assert!(open.field.is_none() && open.title == n.title && open.detail == n.detail && open.agent == n.agent, "{open:?}");
         assert_eq!(open.actions.iter().map(|a| (a.label.as_str(), a.open.as_deref(), a.post.is_some())).collect::<Vec<_>>(), [("Open", Some("https://finite.chat/vault/ask/a1"), false), ("Decline", None, true)]);
+        // what lets the secret in, and the page where that is pressed, grant
+        // (NoticeAction::grants: a client in another site's page takes them
+        // in the platform's own tab alone); Decline grants nothing
+        assert_eq!(n.actions.iter().map(|a| a.grants).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(open.actions.iter().map(|a| a.grants).collect::<Vec<_>>(), [true, false]);
         let parked = ask_notice(id, &ask("github", "Kept for later", &[]), AGENT, "Juniper", None, 9, (None, "none"));
         assert_eq!(parked.detail.as_deref(), Some("It goes nowhere until you say where, and Juniper never sees it."));
 
@@ -1488,6 +1494,7 @@ mod tests {
         assert_eq!(share.actions[1].body, Some(serde_json::json!({ "replace": true, "held": "rev1" })));
         assert_eq!(share.actions[1].done.as_deref(), Some("github replaced in your Vault"));
         assert!(!share.actions[2].field);
+        assert_eq!(share.actions.iter().map(|a| a.grants).collect::<Vec<_>>(), [true, true, false], "Allow and Replace grant; Decline does not");
         assert_eq!(share.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea. Bea gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace."));
 
         // Another agent asking for an existing secret + new host: calls out new host & other agents

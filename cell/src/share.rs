@@ -350,6 +350,8 @@ struct SheetStatus {
     view_token: Option<String>,
     reach: Option<bool>,
     link_shut: Option<LinkShut>,
+    #[serde(default)]
+    members_only_here: bool,
 }
 
 /// Emails and pictures for identities, asked of the registry
@@ -491,6 +493,10 @@ struct Sheet {
     /// saying why, and its Copy link is its address, never the share link.
     /// An agent's own (`Alone`) also adds no one.
     shut: Option<LinkShut>,
+    /// Nothing here is shared beyond its members (a private home's: its
+    /// status's `membersOnlyHere`): the sheet offers no link and no public,
+    /// and says so.
+    members_only_here: bool,
     profiles: BTreeMap<String, Profile>,
     /// The page's form token.
     form: String,
@@ -570,6 +576,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         canonical,
         reach: status.reach == Some(true),
         shut: status.link_shut,
+        members_only_here: status.members_only_here,
         profiles,
         form: form::issue(session, &purpose("share", name), js::now_ms()),
     })
@@ -654,6 +661,11 @@ fn role_menu(sheet: &Sheet, m: &Member, who: &str) -> String {
 /// (reach.rs): the access switch's note, and a refused change's flash.
 const REACH_LINE: &str = "Apps that can reach your accounts can't be shared by link or made public for now.";
 
+/// Why the sheet offers no link and no public where nothing is shared
+/// beyond its members (a private home's): the access line's note, and a
+/// refused change's flash.
+const HOME_LINE: &str = "Only the people here can open it. Nothing here is shared by link or made public.";
+
 /// What its owner is told once, under the invite form, of a fragment with
 /// reach (Paul, 2026-11-11: "allow it and say so once").
 const KEYS_LINE: &str = "People you add can use this app's keys.";
@@ -705,7 +717,9 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     let alone_now = alone && sheet.visibility == Visibility::Members;
     let locked = |v: Visibility| sheet.shut.is_some() && v != Visibility::Members;
     let why = if alone { crate::alone::AGENT } else { REACH_LINE };
-    if sheet.owner() && !alone_now {
+    // where nothing is shared beyond its members, there is no switch: no
+    // link and no public to offer (reach.rs `beyond_members`)
+    if sheet.owner() && !alone_now && !sheet.members_only_here {
         let option = |v: Visibility| {
             let (path, named, _) = general(v);
             let face = format!("{}{named}", svg("i", path));
@@ -720,7 +734,13 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     } else {
         out += &format!("<div class=\"access-now\">{}<span>{named}</span></div>", svg("i", path));
     }
-    let note = if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) { why } else { means };
+    let note = if sheet.members_only_here {
+        HOME_LINE
+    } else if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) {
+        why
+    } else {
+        means
+    };
     out += &format!("<p class=\"hint\" data-link-note>{note}</p>");
     // the share link: its owner's, while it is what opens it. With reach,
     // Copy link never gives it, though one from before the rule still
@@ -981,6 +1001,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             // sharing refused while it has reach says so in the sheet's words
             let why = match e.reason {
                 Some(fragment_proto::Reason::PrivateWhileReaching) => REACH_LINE.to_string(),
+                Some(fragment_proto::Reason::MembersOnlyHere) => HOME_LINE.to_string(),
                 _ => e.message,
             };
             shown(env, cfg, url, name, &who, &session, Some(Flash::Refused(why)), status).await
