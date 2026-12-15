@@ -42,11 +42,21 @@ export interface Directory {
 // sent: a segment encoded as `seg` in shell.js encodes it).
 const ITEM = /^\/api\/(?:f|fragments|platform\/agents)\/([^/?#]+)/;
 
+// Grouping chats, reading their status and routing each call all look up
+// a row by its name. Each list is indexed once, as it is read. The ordered
+// rows and the index share the same objects, including local changes such
+// as clearing an unread count.
+interface List {
+  rows: ListedFragment[];
+  byName: Map<string, ListedFragment>;
+}
+const listOf = (rows: ListedFragment[]): List => ({ rows, byName: new Map(rows.map((f) => [f.name, f])) });
+
 export function createDirectory(here: Place): Directory {
-  const lists = new Map<Place, ListedFragment[]>([[here, []]]);
+  const lists = new Map<Place, List>([[here, listOf([])]]);
   const find = (name: string) => {
-    for (const [place, rows] of lists) {
-      const f = rows.find((r) => r.name === name);
+    for (const [place, list] of lists) {
+      const f = list.byName.get(name);
       if (f) return { place, f };
     }
     return undefined;
@@ -66,10 +76,10 @@ export function createDirectory(here: Place): Directory {
     here,
     places: () => [...lists.keys()],
     listed(place, rows) {
-      lists.set(place, rows);
+      lists.set(place, listOf(rows));
     },
     // one place's rows are its list itself, as `listed` was given them
-    all: () => (lists.size === 1 ? (lists.get(here) ?? []) : [...lists.values()].flat()),
+    all: () => (lists.size === 1 ? (lists.get(here)?.rows ?? []) : [...lists.values()].flatMap((l) => l.rows)),
     find: (name) => find(name)?.f,
     of,
     for: placeFor,

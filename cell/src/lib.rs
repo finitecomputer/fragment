@@ -582,7 +582,10 @@ fn bound(resp: Response, ancestors: Option<&str>) -> CellResult<Response> {
     h.append("vary", "sec-fetch-dest")?;
     if let Some(ancestors) = ancestors {
         h.append("content-security-policy", &format!("frame-ancestors {ancestors}"))?;
-        h.set("cache-control", "private, no-cache")?;
+        // A private page may already forbid storage (the chat's first page).
+        if h.get("cache-control")?.as_deref() != Some("no-store") {
+            h.set("cache-control", "private, no-cache")?;
+        }
     }
     Ok(resp.with_headers(h))
 }
@@ -1211,8 +1214,66 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     if let Some(font) = shell::fragment_font(rest).filter(|_| matches!(req.method(), Method::Get | Method::Head)) {
         return shell::fragment_font_asset(&req, env, font).await;
     }
+    // content-hashed built assets of blessed templates (chat.<hash>.js/css,
+    // agent.<hash>.png) served directly from Static Assets without waking DOs
+    if matches!(req.method(), Method::Get | Method::Head) {
+        if let Some(resp) = shell::blessed_hashed_asset(&req, env, rest).await? {
+            return Ok(resp);
+        }
+    }
     if auth::is_fragment_route(rest) {
-        return auth::fragment(&req, env, cfg, url, name, rest, fetched).await;
+        match auth::fragment(&req, env, cfg, url, name, rest, fetched).await? {
+            auth::FragmentAuth::Response(resp) => return Ok(resp),
+            auth::FragmentAuth::DirectServe { signed, return_to, cookie, laps } => {
+                let target_url = Url::parse(&format!("{}{}", cfg.origin(url, name), return_to))
+                    .map_err(|e| CellError::host(format!("direct-serve return url: {e}")))?;
+                let target_rest = target_url.path().trim_start_matches('/').to_string();
+                let extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
+                let mut resp = forward(
+                    env,
+                    &req,
+                    None,
+                    Forward { routed: Routed { name: name.to_string(), url: target_url.clone(), signed: Some(signed), credential: None }, inner: format!("/serve/{target_rest}"), extra },
+                )
+                .await?;
+                if resp.headers().has(serve::REFUSAL)? {
+                    resp = match page {
+                        true => {
+                            let e: ErrorBody = resp.read_json().await?;
+                            auth::refused_by_fragment(&req, env, cfg, &target_url, name, &target_rest, fetched.framed, &CellError::new(e.error, e.message)).await?
+                        }
+                        false => unmarked(resp)?,
+                    };
+                    let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
+                    return bound(laps.stamp(resp)?, Some(&frames::ancestors(Framed::Session, &cfg.shown())));
+                }
+                if resp.status_code() == 200 && resp.headers().get("content-type")?.is_some_and(|ct| ct.starts_with("text/html")) {
+                    let h = resp.headers().clone();
+                    let mut html = resp.text().await?;
+                    let escaped = serde_json::to_string(&return_to)
+                        .unwrap_or_else(|_| "\"/\"".to_string())
+                        .replace('<', "\\u003c");
+                    let fix_url = format!("<script>try{{history.replaceState(null,\"\",{escaped})}}catch{{}}</script>");
+                    if let Some(at) = html.find("<head>") {
+                        html.insert_str(at + "<head>".len(), &fix_url);
+                    } else {
+                        html.insert_str(0, &fix_url);
+                    }
+                    h.set("cache-control", "no-store")?;
+                    h.set("referrer-policy", "no-referrer")?;
+                    h.append("set-cookie", &cookie)?;
+                    resp = Response::from_html(html)?.with_headers(h);
+                } else if resp.status_code() < 400 {
+                    let h = resp.headers().clone();
+                    h.set("cache-control", "no-store")?;
+                    h.set("referrer-policy", "no-referrer")?;
+                    h.append("set-cookie", &cookie)?;
+                    resp = resp.with_headers(h);
+                }
+                let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
+                return bound(laps.stamp(resp)?, Some(&frames::ancestors(Framed::Session, &cfg.shown())));
+            }
+        }
     }
     own_page_socket(&req, cfg, url, name)?;
     // a page's blob upload streams through, as the API's does: the router
