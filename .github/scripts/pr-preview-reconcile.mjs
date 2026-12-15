@@ -11,6 +11,7 @@
 //    jobs") can never publish stale code or tear down a restored preview.
 
 export const STICKY_MARKER = "<!-- fragment-pr-preview -->";
+export const TEARING_DOWN_HEADING = "### Branch Preview Tearing Down";
 export const TORN_DOWN_HEADING = "### Branch Preview Torn Down";
 export const PREVIEW_LABEL = "preview";
 export const BOT_LOGIN = "github-actions[bot]";

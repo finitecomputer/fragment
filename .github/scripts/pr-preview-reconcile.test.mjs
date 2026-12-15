@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   BOT_LOGIN,
   STICKY_MARKER,
+  TEARING_DOWN_HEADING,
   TORN_DOWN_HEADING,
   concurrencyGroupForEvent,
   decidePreviewAction,
@@ -20,6 +21,7 @@ const SHA_B = "2747a8cfce2e8d8b3fe9db88f10284c5072c4940";
 const READY_COMMENT_A = `${STICKY_MARKER}\n### Branch Preview Ready\n\n- **URL:** https://pr-1894.finite.build\n- **Commit:** \`${SHA_A.slice(0, 12)}\`\n`;
 const READY_COMMENT_B = `${STICKY_MARKER}\n### Branch Preview Ready\n\n- **URL:** https://pr-1894.finite.build\n- **Commit:** \`${SHA_B.slice(0, 12)}\`\n`;
 const DEPLOYING_COMMENT_A = `${STICKY_MARKER}\n### Branch Preview Deploying\n\n- **URL:** https://pr-1894.finite.build\n- **Commit:** \`${SHA_A.slice(0, 12)}\`\n`;
+const TEARING_DOWN_COMMENT = `${STICKY_MARKER}\n${TEARING_DOWN_HEADING}\n\n- **Branch:** \`pr-1894\`\n`;
 const TORN_DOWN_COMMENT = `${STICKY_MARKER}\n${TORN_DOWN_HEADING}\n\n- **Branch:** \`pr-1894\`\n`;
 
 const pr = (overrides = {}) => ({
@@ -31,9 +33,17 @@ const pr = (overrides = {}) => ({
   ...overrides,
 });
 
-// Minimal model of GitHub Actions `concurrency: { group, cancel-in-progress: false }`:
-// each group holds at most one running and one pending entry; a new arrival in
-// the same group replaces only the pending entry.
+// Minimal model of GitHub Actions `concurrency: { group, cancel-in-progress: false, queue: max }`:
+// each group runs one active entry and keeps a FIFO queue of pending entries
+// (up to 100) so later arrivals never evict earlier pending work.
+function enqueueFifo(groups, item) {
+  const g = groups.get(item.group) ?? { running: null, queue: [] };
+  if (!g.running) g.running = item;
+  else g.queue.push(item);
+  groups.set(item.group, g);
+}
+
+// Single-pending-slot model for testing unrelated-label group isolation.
 function enqueue(groups, item) {
   const g = groups.get(item.group) ?? { running: null, pending: null };
   if (!g.running) g.running = item;
@@ -53,14 +63,116 @@ test("findStickyPreviewComment requires github-actions[bot] authorship", () => {
   assert.equal(findStickyPreviewComment([spoofed, real])?.id, 2);
 });
 
-test("comment helpers distinguish active ready/deploying comments from torn down", () => {
+test("comment helpers distinguish active ready/deploying/tearing-down comments from torn down", () => {
   assert.equal(hasActivePreviewComment(READY_COMMENT_A), true);
   assert.equal(hasActivePreviewComment(DEPLOYING_COMMENT_A), true);
+  assert.equal(hasActivePreviewComment(TEARING_DOWN_COMMENT), true);
   assert.equal(hasActivePreviewComment(TORN_DOWN_COMMENT), false);
   assert.equal(hasActivePreviewComment(null), false);
   assert.equal(deployedShaFromComment(READY_COMMENT_A), SHA_A.slice(0, 12));
   assert.equal(deployedShaFromComment(DEPLOYING_COMMENT_A), null);
+  assert.equal(deployedShaFromComment(TEARING_DOWN_COMMENT), null);
   assert.equal(deployedShaFromComment(TORN_DOWN_COMMENT), null);
+});
+
+test("partial teardown or failed final comment update followed by relabel at same SHA redeploys", () => {
+  // Teardown marks `Branch Preview Tearing Down` before deleting resources,
+  // invalidating `Branch Preview Ready` even if deletion fails partway or the
+  // final `Torn Down` comment update fails.
+  const relabeled = decidePreviewAction({
+    eventName: "pull_request",
+    eventAction: "labeled",
+    eventLabel: "preview",
+    repository: REPO,
+    pr: pr({ headSha: SHA_A, labels: ["preview"] }),
+    stickyCommentBody: TEARING_DOWN_COMMENT,
+  });
+  assert.equal(relabeled.action, "deploy");
+  assert.equal(relabeled.deploySha, SHA_A);
+
+  const reverify = reverifyDeployTarget({
+    deploySha: SHA_A,
+    repository: REPO,
+    pr: pr({ headSha: SHA_A, labels: ["preview"] }),
+    stickyCommentBody: TEARING_DOWN_COMMENT,
+  });
+  assert.equal(reverify.proceed, true);
+
+  // If the PR stays unlabeled after a partial teardown, the active
+  // Tearing Down marker still triggers cleanup on subsequent reconciliation.
+  const finishTeardown = decidePreviewAction({
+    eventName: "pull_request",
+    eventAction: "synchronize",
+    repository: REPO,
+    pr: pr({ headSha: SHA_A, labels: [] }),
+    stickyCommentBody: TEARING_DOWN_COMMENT,
+  });
+  assert.equal(finishTeardown.action, "teardown");
+});
+
+test("FIFO queue: cleanup rerun behind queued push B does not evict B, and stays trusted cleanup only", () => {
+  const groups = new Map();
+  const deployA = {
+    id: "deploy-A",
+    group: concurrencyGroupForEvent({
+      eventName: "pull_request",
+      eventAction: "labeled",
+      eventLabel: "preview",
+      prNumber: 1894,
+      runId: 300,
+    }),
+  };
+  const pushB = {
+    id: "push-B",
+    group: concurrencyGroupForEvent({
+      eventName: "pull_request",
+      eventAction: "synchronize",
+      prNumber: 1894,
+      runId: 301,
+    }),
+  };
+  const cleanupRerun = {
+    id: "target-unlabel-rerun",
+    group: concurrencyGroupForEvent({
+      eventName: "pull_request_target",
+      eventAction: "unlabeled",
+      eventLabel: "preview",
+      prNumber: 1894,
+      runId: 299,
+    }),
+  };
+
+  enqueueFifo(groups, deployA);
+  enqueueFifo(groups, pushB);
+  enqueueFifo(groups, cleanupRerun);
+
+  // With `queue: max`, both pushB and cleanupRerun stay queued in FIFO order.
+  assert.deepEqual(
+    groups.get("pr-preview-1894").queue.map((x) => x.id),
+    ["push-B", "target-unlabel-rerun"],
+  );
+
+  // 1) pushB runs next and deploys live head B.
+  const decisionB = decidePreviewAction({
+    eventName: "pull_request",
+    eventAction: "synchronize",
+    repository: REPO,
+    pr: pr({ headSha: SHA_B, labels: ["preview"] }),
+    stickyCommentBody: READY_COMMENT_A,
+  });
+  assert.equal(decisionB.action, "deploy");
+  assert.equal(decisionB.deploySha, SHA_B);
+
+  // 2) cleanupRerun runs after B, sees preview is active, and no-ops without deploying.
+  const decisionCleanup = decidePreviewAction({
+    eventName: "pull_request_target",
+    eventAction: "unlabeled",
+    eventLabel: "preview",
+    repository: REPO,
+    pr: pr({ headSha: SHA_B, labels: ["preview"] }),
+    stickyCommentBody: READY_COMMENT_B,
+  });
+  assert.equal(decisionCleanup.action, "noop");
 });
 
 test("open same-repo PR with preview label deploys at exact live head SHA", () => {
