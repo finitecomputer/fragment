@@ -224,13 +224,22 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "awake": awake, "entries": metered }),
     );
 
-    // ---- its person wiped, it is wiped too
-    let dry = api.signed(&wiper, "GET", &format!("/api/people/{email}/wipe"), None)?;
-    let found: Vec<&str> = dry.body["found"]["computers"].as_array().into_iter().flatten().filter_map(|c| c["computer"].as_str()).collect();
+    // ---- its person wiped, it is wiped too: their dry run first, once the
+    // deleted agent's computer is wiped to its end (its view is 404 from its
+    // wipe's mark on, its saves and objects deleted after)
+    let mut dry = None;
+    let found = |r: &Value| -> Vec<String> { r["found"]["computers"].as_array().into_iter().flatten().filter_map(|c| c["computer"].as_str().map(str::to_string)).collect() };
+    let only = s.eventually(ENDED, || {
+        let r = api.signed(&wiper, "GET", &format!("/api/people/{email}/wipe"), None).ok();
+        let done = r.as_ref().is_some_and(|r| r.status == 200 && found(&r.body) == [id.clone()]);
+        dry = r;
+        done
+    });
+    let dry = dry.context("the dry run answered")?;
     s.ok(
-        "their dry run finds their agent's own computer beside their own",
-        dry.status == 200 && found == [id.as_str()] && dry.body["found"]["computer"]["computer"] == own.as_str(),
-        &dry,
+        "their dry run finds their agent's own computer beside their own (their deleted agent's, once its end is done, not)",
+        only && dry.body["found"]["computer"]["computer"] == own.as_str(),
+        json!({ "computers": found(&dry.body), "computer": dry.body["found"]["computer"] }),
     );
     let mut last = Value::Null;
     for _ in 0..20 {
