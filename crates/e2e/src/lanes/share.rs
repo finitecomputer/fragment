@@ -319,7 +319,12 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         mailed.first().map(|m| format!("{} / {}", m.subject, m.text)).unwrap_or_default(),
     );
     let r = with_session(api, "GET", &sheet, &owner_session)?;
-    s.ok("it waits on the owner's sheet, by email, with its role", r.text.contains(&guest_name) && r.text.contains("Invited as an editor"), &r);
+    let waiting_row = r.text.split("<li>").find(|li| li.contains(&format!("value=\"{guest_name}\""))).unwrap_or_default();
+    s.ok(
+        "it waits on the owner's sheet, by email, its role its menu's (Editor held, Viewer a change, Revoke)",
+        waiting_row.contains("Invited · ") && waiting_row.contains("aria-label=\"") && waiting_row.contains("Editor<svg") && waiting_row.contains("name=\"role\" value=\"viewer\"") && waiting_row.contains("value=\"uninvite\""),
+        waiting_row,
+    );
     let listed = |name: &str| -> Result<Value> {
         let r = api.signed(&owner, "GET", "/api/fragments", None)?;
         Ok(r.body["fragments"].as_array().into_iter().flatten().find(|f| f["name"] == name).cloned().unwrap_or_default())
@@ -1013,6 +1018,36 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("and the second removes them", gone, "");
     let r = api.signed(&owner, "POST", &format!("/api/f/{chat}/invites"), Some(&json!({ "email": member_name, "role": "viewer" })))?;
     anyhow::ensure!(r.status == 200 && !r.body["invited"].is_null(), "{member_name} invited again: {r}");
+    // ---- an invite's role changes in place, as a member's (FIN-1269):
+    // its row's menu sends it again at the other role, and what they are
+    // told of it (their invites, the mail) says that role
+    let invited = format!("details.menu:has(input[name=email][value={member_name:?}])");
+    // (a fresh sheet each time: the last change's answer was a POST's)
+    let to = |chrome: &mut crate::browser::Browser, role: &str| -> Result<bool> {
+        chrome.navigate(&shown, &format!("{platform}{sheet}"))?;
+        let ready = chrome.until(&shown, &format!("!!document.querySelector({invited:?}) && ![...document.querySelectorAll('[data-arm]')].some(b => b.disabled)"), wait);
+        if ready {
+            chrome.click(&shown, &format!("{invited} summary"))?;
+            chrome.click(&shown, &format!("{invited} button[value={role}]"))?;
+        }
+        Ok(ready)
+    };
+    let theirs_as = |role: &str| {
+        let r = api.signed(&member, "GET", "/api/invites", None)?;
+        Ok::<bool, anyhow::Error>(r.body["invites"].as_array().into_iter().flatten().any(|i| i["fragment"] == chat.as_str() && i["role"] == role))
+    };
+    let mails = s.mail.sent_to(&member_name).len();
+    let menu = to(&mut chrome, "editor")?;
+    let raised = s.eventually(wait, || invites_for(&member_name).is_ok_and(|i| i.len() == 1 && i[0]["role"] == "editor"));
+    let said = chrome.until(&shown, "document.querySelector('.flash')?.textContent.includes('again, as an editor')", wait);
+    s.ok(
+        "an invite waiting has its role as a menu on its row, as a member's: Editor in it sends the invite again as an editor, mailed anew, and they are told it as an editor's",
+        menu && raised && said && theirs_as("editor")? && s.mail.sent_to(&member_name).len() == mails + 1,
+        format!("{:?}", invites_for(&member_name)?),
+    );
+    let menu = to(&mut chrome, "viewer")?;
+    let lowered = s.eventually(wait, || invites_for(&member_name).is_ok_and(|i| i.len() == 1 && i[0]["role"] == "viewer"));
+    s.ok("and Viewer back again, as a viewer's", menu && lowered && theirs_as("viewer")?, format!("{:?}", invites_for(&member_name)?));
     chrome.close(shown)?;
 
     // ---- the member's shell: the invite is told them as a notice, with
