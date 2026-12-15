@@ -120,6 +120,11 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::pr-preview environment has no CLOUDFLARE_API_TOKEN"; exit 1; }
+          PLAN=$(cargo xtask preview plan --config "deploy-config/$CONFIG_FILE")
+          if ! printf '%s\n' "$PLAN" | jq -e '.configured.signin_restricted == true' >/dev/null; then
+            echo "::error::Refusing to deploy PR preview: deploy-config/$CONFIG_FILE does not enforce allowed_emails (signin_restricted is not true)"
+            exit 1
+          fi
           BRANCH="pr-${PR_NUMBER}"
           cargo xtask deploy --config "deploy-config/$CONFIG_FILE" --branch "$BRANCH" --pinned-only --no-build
           SHORT_SHA=$(git rev-parse --short=12 HEAD)
