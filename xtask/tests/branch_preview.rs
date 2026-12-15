@@ -53,6 +53,7 @@ fn a_bare_checkout_can_plan_and_reach_deployment_without_creating_a_scenario() {
     };
     refuses(&["preview", "up"], "CLOUDFLARE_API_TOKEN is not set");
     refuses(&["scenario", "up", "calendar"], "lacks Calendar");
+    refuses(&["scenario", "up", "world"], "CLOUDFLARE_API_TOKEN is not set");
     assert!(!root.join("target").exists());
     d["dns_token_file"] = json!("do-not-read");
     fs::write(&config, d.to_string()).unwrap();
