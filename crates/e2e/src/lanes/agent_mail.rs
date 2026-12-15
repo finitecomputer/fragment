@@ -39,7 +39,7 @@ pub fn agent_mail(s: &mut Suite, api: &Api) -> Result<()> {
         api.unsigned("POST", "/api/test/inbound-email", Some(&json!({"from":from,"to":addr,"raw":raw})))
     };
     let other = api.person()?;
-    let (sibling, _) = api.own_agent(&owner)?;
+    let (sibling, sibling_id) = api.own_agent(&owner)?;
     let off = deliver(email, "pass", "off")?;
     let denied = api.signed(&sibling, "PUT", &format!("{path}?for={owner_id}"), Some(&settings(true)))?;
     let other_id = api.identity(&other)?;
@@ -47,10 +47,20 @@ pub fn agent_mail(s: &mut Suite, api: &Api) -> Result<()> {
     let shared = api.share(chat, &other_id, "viewer")?;
     let blocked = configure(true)?;
     let removed = api.signed(&owner, "DELETE", &member, None)?;
+    // A second agent owned by the same person also breaks `heard::owner_alone`!
+    let sib_member = format!("/api/f/{chat}/members/{sibling_id}");
+    let sib_added = api.share(chat, &sibling_id, "editor")?;
+    let sib_blocked = configure(true)?;
+    let sib_removed = api.signed(&owner, "DELETE", &sib_member, None)?;
     s.ok(
-        "a shared chat cannot receive email routines",
-        shared.status == 200 && blocked.status == 400 && removed.status == 200,
-        json!([shared.status, blocked.body, removed.status]),
+        "a shared chat or a chat with another of the owner's agents cannot receive email routines",
+        shared.status == 200
+            && blocked.status == 400
+            && removed.status == 200
+            && sib_added.status == 200
+            && sib_blocked.status == 400
+            && sib_removed.status == 200,
+        json!([shared.status, blocked.body, removed.status, sib_added.status, sib_blocked.body, sib_removed.status]),
     );
     let on = configure(true)?;
     let spoof = deliver(email, "fail", "spoof")?;
