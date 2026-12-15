@@ -64,9 +64,10 @@ input and reduced motion.
 Use the browser pass in `apps-finite`. Keep the first reveal quick. When
 checking the finished app, cover these together.
 
-- **Layout.** Inspect desktop and phone in both themes. Check real text
-  contrast (4.5:1 including muted labels), wrapping and reachable controls
-  while scrolling. Look for errors rendered on the page as well as in the console.
+- **Layout.** Inspect desktop (1280px) and phone (390px) in both themes. Check
+  real text contrast (4.5:1 including muted labels), wrapping without clipped or
+  overflowing text, and reachable controls while scrolling. Look for errors
+  rendered on the page as well as in the console.
 - **Behavior.** Perform the main action and verify its visible result. For
   saved data, reload and find the same values in the list or history. Use
   disposable entries and clean up. On failure, keep the input and explain how to recover.
