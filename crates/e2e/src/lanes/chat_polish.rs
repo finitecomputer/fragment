@@ -579,6 +579,46 @@ fn fill(api: &Api, name: &str, by: &str, channel: &str, posts: impl IntoIterator
     Ok(())
 }
 
+/// Pause the subscriptions themselves. The first page should already be on
+/// screen, and a post between that page and subscribing must come exactly once.
+pub(super) fn first_page(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrome: &mut Browser) -> Result<()> {
+    let name = s.named(api, owner, "chat-first-page")?;
+    let made = api.create_with(owner, json!({ "name": name, "template": "chat" }))?;
+    anyhow::ensure!(made.status == 200, "making the chat: {made}");
+    s.owned(&made.body, owner);
+    let who = api.identity(owner)?;
+    let text = "</script><i id=escaped>hello</i> & <";
+    fill(api, &name, &who, "chat", [("first".into(), json!({ "text": text }))])?;
+    let cookie = format!("fragment_site={}", super::site_cookie(api, session, &name)?);
+    let page = api.page(&name, "", Some(&cookie))?;
+    let guest = api.page(&name, "", None)?;
+    s.ok(
+        "only a member gets the first page, never reusable as the template or as markup from a post",
+        page.status == 200 && page.header("cache-control") == "no-store" && page.header("etag").is_empty()
+            && page.text.contains("chat-bootstrap") && !page.text.contains(text) && guest.status == 401 && !guest.text.contains("chat-bootstrap"),
+        json!({ "member": page.status, "guest": guest.status, "cache": page.header("cache-control") }),
+    );
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let hold = r#"const send = WebSocket.prototype.send, held = [];
+        WebSocket.prototype.send = function(data) {
+          const m = JSON.parse(data);
+          if (m.type === "subscribe") held.push(() => send.call(this, data));
+          else send.call(this, data);
+        };
+        window.subscriptions = held;
+        window.resumeLive = () => { WebSocket.prototype.send = send; held.forEach(sendIt => sendIt()); };"#;
+    let page = chrome.open_with_script(&api.site_url(&name, "__signin?return=/"), hold)?;
+    let held = super::shows(chrome, &page, "window.subscriptions?.length === 2");
+    let visible = chrome.eval(&page, "document.querySelector('.msg.mine[data-seq=\"1\"]')?.textContent ?? ''")?;
+    s.ok("the first message is text and already drawn before either subscription", held && visible.as_str().is_some_and(|v| v.contains(text)), &visible);
+    fill(api, &name, &who, "chat", [("second".into(), json!({ "text": "while subscribing" }))])?;
+    chrome.eval(&page, "window.resumeLive(); true")?;
+    let caught = super::shows(chrome, &page, "[...document.querySelectorAll('.msg.mine[data-seq]')].map(m => m.dataset.seq).join() === '1,2'");
+    s.ok("the live chat picks up where the page ended, without a gap or duplicate", caught, "");
+    chrome.close(page)?;
+    Ok(())
+}
+
 /// Audit M7: an editor once re-posted an agent's pending approval card
 /// with its own words, and the chat's owner read the forger's text on
 /// the agent's card. Goal: no person posts on `work`, and on the page a
