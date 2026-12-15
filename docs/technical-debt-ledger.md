@@ -1620,21 +1620,3 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   agents' image built natively for each, pushed to a public registry by
   digest with its provenance attested, and the install steps download it
   from there.
-
-## A home's vision runs another of preview's models
-
-- **Shortcut:** a private home runs its deploy config's private models
-  (`cargo xtask home render`, `models_from`), but its conf may give one
-  slot another private slot's model (`models_instead`, xtask/src/home.rs
-  `private_side`). The preview homes give `vision` Kimi K3.1 Pro's
-  (`"vision": "kimi_private"`), because preview's vision is Finite
-  Private's container, whose key the homes do not hold.
-- **Why:** Finite Private is being wound down (2026-12-10), so nothing new
-  is built on its container; preview's vision moves to a model on Tinfoil's
-  own API once Paul says so, a fragment-deploy change.
-- **Risk:** while it stands, a home's vision is not preview's, the one
-  difference between their lists.
-- **Delete when:** preview's vision slot is on Tinfoil's API
-  (`inference.tinfoil.sh`) and the homes render from it without
-  `models_instead`: the field, `UPSTREAM` and their test go.
-- **Retire by:** 2027-01-31.

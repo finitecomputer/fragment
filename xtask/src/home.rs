@@ -125,13 +125,6 @@ struct HomeConf {
     /// that config alone (Paul, 2026-12-15: "we should have the exact same
     /// list of tinfoil models on preview and on TEE").
     models_from: PathBuf,
-    /// A slot whose model the home takes from another private slot of that
-    /// config, by name (`"vision": "kimi_private"`): its model that slot's
-    /// (`UPSTREAM`), its own place and settings kept. Transitional
-    /// (docs/technical-debt-ledger.md, "A home's vision runs another of
-    /// preview's models").
-    #[serde(default)]
-    models_instead: BTreeMap<String, String>,
     #[serde(default)]
     default_plan: Option<String>,
     #[serde(default)]
@@ -224,11 +217,6 @@ fn checked_inputs(secrets: &Path) -> Result<()> {
 /// Where in `--secrets` a model key is given: `model-keys/<its name>`.
 const MODEL_KEYS: &str = "model-keys";
 
-/// What of a slot is its model, which `models_instead` takes from another
-/// slot: the rest (its fallback, its reasoning and its most tokens) is the
-/// slot's own place and settings.
-const UPSTREAM: [&str; 8] = ["provider", "base_url", "model", "key", "price", "images", "private", "body"];
-
 /// The models a home runs: the deploy config's `models`, private side
 /// alone. Its slots marked `"private": true` (`private_only` then checks
 /// each is on Tinfoil), and its routes on them as they are. A route on a
@@ -236,26 +224,11 @@ const UPSTREAM: [&str; 8] = ["provider", "base_url", "model", "key", "price", "i
 /// route's slots: what calls it by name (the model council calls
 /// `medium`) still runs, and runs a private model. Its default is
 /// private, else nothing is: refused. Its embeddings and transcription as
-/// they are, which `private_only` checks. `instead` gives a slot another
-/// private slot's model first (`HomeConf::models_instead`).
-fn private_side(config: &Value, instead: &BTreeMap<String, String>) -> Result<Value> {
+/// they are, which `private_only` checks.
+fn private_side(config: &Value) -> Result<Value> {
     let models = config.get("models").context("it names no `models`")?;
     let mut models = fragment_core::models::legacy(models).map_err(|e| anyhow::anyhow!("models: {e}"))?;
     let slots = models.get_mut("slots").and_then(Value::as_object_mut).context("models.slots: the slots, by name")?;
-    // (docs/technical-debt-ledger.md, "A home's vision runs another of
-    // preview's models"); each from the config's slots as written, not as
-    // another instead left them
-    let written = slots.clone();
-    for (slot, from) in instead {
-        let model = written.get(from).filter(|s| s.get("private") == Some(&json!(true))).with_context(|| format!("models_instead.{slot}: {from} is none of the config's private slots"))?;
-        let own = slots.get_mut(slot).and_then(Value::as_object_mut).with_context(|| format!("models_instead.{slot}: the config has no such slot"))?;
-        for field in UPSTREAM {
-            match model.get(field) {
-                Some(v) => own.insert(field.into(), v.clone()),
-                None => own.remove(field),
-            };
-        }
-    }
     slots.retain(|_, s| s.get("private") == Some(&json!(true)));
     anyhow::ensure!(!slots.is_empty(), "models.slots: none is private, and a home runs private models alone");
     let private = slots.keys().cloned().collect::<std::collections::BTreeSet<_>>();
@@ -439,7 +412,7 @@ fn render(c: &HomeConf, secrets: &Path, out: &Path) -> Result<()> {
     // checks them, each slot calling with the key the config names
     let config_text = fs::read_to_string(&c.models_from).with_context(|| format!("read {}", c.models_from.display()))?;
     let config: Value = serde_json::from_str(&devstack::strip_comments(&config_text)).with_context(|| format!("{}: a deploy config", c.models_from.display()))?;
-    let models = private_side(&config, &c.models_instead).with_context(|| format!("{}: the models a home runs", c.models_from.display()))?;
+    let models = private_side(&config).with_context(|| format!("{}: the models a home runs", c.models_from.display()))?;
     let (models_cell, slot_keys) = crate::deploy::models_cell(&models, false)?;
     anyhow::ensure!(!slot_keys.is_empty(), "the home's models name no slot on an OpenAI-compatible API: celld has no Workers AI");
     private_only(&models_cell)?;
@@ -881,11 +854,9 @@ mod tests {
     // preview and on TEE"). Valid: preview's shape: its private slots and
     // the routes on them as they are; its Standard route, on a slot that is
     // not private, kept by name, unlabelled, on the default route's slots;
-    // vision given another private slot's model in its own place
-    // (`models_instead`), or left Finite Private's with its own key; the
-    // four slots of before 2026-11-17. Invalid: no models; no private slot;
-    // a default that is not private; an instead naming no slot, or a slot
-    // that is not private.
+    // a slot on Finite Private's container kept, with its own key; the four
+    // slots of before 2026-11-17. Invalid: no models; no private slot; a
+    // default that is not private.
     #[test]
     fn a_home_runs_its_deployments_private_models() {
         let tinfoil = |model: &str, fallback: Option<&str>| {
@@ -899,7 +870,8 @@ mod tests {
         let mut cheap = tinfoil("inkling-2-small", Some("vision"));
         cheap["reasoning"] = json!("high");
         cheap["max_tokens"] = json!(32768);
-        let finite_private = json!({ "provider": "openai", "base_url": "https://finite-private.finite.containers.tinfoil.dev/v1", "key": "finite-private", "model": "glm-5-3-flash", "images": true, "private": true, "fallback": "fallback" });
+        // vision on Kimi, kimi_private's model at its price (one row of the price book)
+        let vision = tinfoil("kimi-k3-1-pro", Some("fallback"));
         let config = json!({ "name": "preview", "models": {
             "default": "cheap",
             "routes": [
@@ -913,7 +885,7 @@ mod tests {
                 "private_deep": tinfoil("deepseek-v4-1-flash", Some("cheap")),
                 "standard_deep": standard("deepseek/deepseek-v4.1-flash"),
                 "fallback": tinfoil("deepseek-v4-1-flash", None),
-                "vision": finite_private,
+                "vision": vision,
                 "cloudflare": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017", "images": true },
                 "kimi_private": tinfoil("kimi-k3-1-pro", Some("cheap"))
             },
@@ -921,51 +893,44 @@ mod tests {
             "transcription": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "key": "tinfoil", "model": "whisper-large-v3-turbo", "private": true, "price": { "request": 0.01 } }
         }});
         let m = &config["models"];
-        let vision_kimi = BTreeMap::from([("vision".to_string(), "kimi_private".to_string())]);
-        let home = private_side(&config, &vision_kimi).unwrap();
+        let home = private_side(&config).unwrap();
         assert_eq!(home["slots"].as_object().unwrap().keys().collect::<Vec<_>>(), ["cheap", "fallback", "kimi_private", "private_deep", "vision"], "its private slots alone");
         assert_eq!(home["slots"]["cheap"], m["slots"]["cheap"], "a private slot as it is");
         assert_eq!(home["routes"][0], m["routes"][0]);
         assert_eq!(home["routes"][1], json!({ "name": "medium", "slot": "cheap", "vision": "vision", "deep": "private_deep" }), "Standard: by its name, unlabelled, on the default's slots");
         assert_eq!(home["routes"][2], m["routes"][2]);
-        let mut vision = tinfoil("kimi-k3-1-pro", Some("fallback"));
-        vision["price"] = m["slots"]["kimi_private"]["price"].clone();
-        assert_eq!(home["slots"]["vision"], vision, "vision runs Kimi, in its own place");
+        assert_eq!(home["slots"]["vision"], m["slots"]["vision"], "vision as the config has it");
         assert_eq!((&home["default"], &home["embeddings"], &home["transcription"]), (&m["default"], &m["embeddings"], &m["transcription"]));
         // the home's checks take it, every slot calling with the config's Tinfoil key
         let (cell, keys) = crate::deploy::models_cell(&home, false).unwrap();
         private_only(&cell).unwrap();
         assert!(keys.iter().all(|(_, k)| k == "tinfoil"), "{keys:?}");
-        // each instead takes the slot as the config wrote it, not as another left it
-        // (fallback, taken first, given Kimi's; vision then given fallback's as written)
-        let chained = BTreeMap::from([("fallback".to_string(), "kimi_private".to_string()), ("vision".to_string(), "fallback".to_string())]);
-        assert_eq!(private_side(&config, &chained).unwrap()["slots"]["vision"]["model"], "deepseek-v4-1-flash");
-        // without the instead, vision is Finite Private's, with its own key
-        let (_, keys) = crate::deploy::models_cell(&private_side(&config, &BTreeMap::new()).unwrap(), false).unwrap();
+        // a slot on Finite Private's container (Tinfoil's, private) is kept,
+        // calling with the key the config names for it
+        let mut finite_private = config.clone();
+        finite_private["models"]["slots"]["vision"] = json!({ "provider": "openai", "base_url": "https://finite-private.finite.containers.tinfoil.dev/v1", "key": "finite-private", "model": "glm-5-3-flash", "images": true, "private": true, "fallback": "fallback" });
+        let (cell, keys) = crate::deploy::models_cell(&private_side(&finite_private).unwrap(), false).unwrap();
+        private_only(&cell).unwrap();
         assert!(keys.contains(&("vision".to_string(), "finite-private".to_string())), "{keys:?}");
         // the four slots of before 2026-11-17: medium, not private, runs cheap's
         let four = json!({ "models": { "cheap": tinfoil("deepseek-v4-1-flash", None), "medium": standard("z-ai/glm-5.3-flash"), "fallback": tinfoil("deepseek-v4-1-flash", None), "vision": tinfoil("kimi-k3-1-pro", None), "embeddings": m["embeddings"] } });
-        let home = private_side(&four, &BTreeMap::new()).unwrap();
+        let home = private_side(&four).unwrap();
         assert_eq!(home["routes"][1]["slot"], "cheap");
         private_only(&crate::deploy::models_cell(&home, false).unwrap().0).unwrap();
 
-        let refused = |c: &Value, instead: &[(&str, &str)], says: &str| {
-            let instead = instead.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-            let e = format!("{:#}", private_side(c, &instead).err().unwrap_or_else(|| panic!("taken: {c}")));
+        let refused = |c: &Value, says: &str| {
+            let e = format!("{:#}", private_side(c).err().unwrap_or_else(|| panic!("taken: {c}")));
             assert!(e.contains(says), "{says}: {e}");
         };
-        refused(&json!({ "name": "preview" }), &[], "names no `models`");
+        refused(&json!({ "name": "preview" }), "names no `models`");
         let mut none = config.clone();
         for s in none["models"]["slots"].as_object_mut().unwrap().values_mut() {
             s.as_object_mut().unwrap().remove("private");
         }
-        refused(&none, &[], "none is private");
+        refused(&none, "none is private");
         let mut standard_first = config.clone();
         standard_first["models"]["default"] = json!("medium");
-        refused(&standard_first, &[], "the route medium runs a model that is not private");
-        refused(&config, &[("vision", "medium")], "medium is none of the config's private slots");
-        refused(&config, &[("vision", "nowhere")], "nowhere is none of the config's private slots");
-        refused(&config, &[("sight", "kimi_private")], "models_instead.sight: the config has no such slot");
+        refused(&standard_first, "the route medium runs a model that is not private");
     }
 
     // Goal: each key a home's models call with is given once, by the name
