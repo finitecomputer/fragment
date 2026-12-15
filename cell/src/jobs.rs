@@ -978,7 +978,17 @@ impl FragmentCell {
             // in it, their names, and who is here
             Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.public_message())),
             Step::Read { fragment, op, input } => self.step_read(run, index, &fragment, &op, input).await,
-            Step::Invoke { fragment, op, input, wait } => self.step_invoke(run, index, &fragment, &op, input, wait, waited, wait_run).await,
+            Step::Invoke { fragment, op, input, wait, no_retry } => {
+                let out = self.step_invoke(run, index, &fragment, &op, input, wait, waited, wait_run).await;
+                if no_retry && waited == 0 {
+                    out.map_err(|e| match e {
+                        StepFail::Retry(msg) => permanent(msg),
+                        other => other,
+                    })
+                } else {
+                    out
+                }
+            }
             Step::People { ids } => {
                 if ids.len() > fragment_core::steps::PEOPLE_MAX {
                     return Err(permanent(format!("job.people names at most {} identities at once", fragment_core::steps::PEOPLE_MAX)));

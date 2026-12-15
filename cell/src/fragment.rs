@@ -1290,8 +1290,10 @@ impl FragmentCell {
             }
             None => None,
         };
-        // its woke trigger, once this activation, for a person or an agent
-        self.woke_chance(&caller, &routed_name);
+        if private_code.is_none() {
+            // its woke trigger, once this activation, for a person or an agent
+            self.woke_chance(&caller, &routed_name);
+        }
         if let Some(rest) = path.strip_prefix("/serve/") {
             let rest = rest.to_string();
             return self.serve(req, &caller, &routed_name, &rest).await;

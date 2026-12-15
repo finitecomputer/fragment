@@ -499,3 +499,23 @@ test("Signal retains a failed old grant removal across a settings refresh", asyn
   assert.deepEqual(removed, Array(2).fill("/api/f/archive--abcd/grants/old--abcd/ingest"));
   assert.equal(ui.alert(), "");
 });
+
+test("Signal keeps the new grant and revokes the old one when configure committed despite a lost response", async t => {
+  const config = { brain: "old--abcd", wiki: "notes" };
+  const writes = [];
+  const ui = await signalControls(t, (method, path, body) => {
+    writes.push([method, path]);
+    if (path.endsWith("/configure")) {
+      Object.assign(config, body.input);
+      throw Error("network reset");
+    }
+    return {};
+  }, config);
+  await ui.save("new--abcd");
+  assert.equal(ui.alert(), "");
+  assert.deepEqual(writes, [
+    ["PUT", "/api/f/archive--abcd/grants"],
+    ["POST", "/api/f/archive--abcd/ops/configure"],
+    ["DELETE", "/api/f/archive--abcd/grants/old--abcd/ingest"],
+  ]);
+});

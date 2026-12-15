@@ -664,9 +664,12 @@ export class App extends DurableObject {
     const sql = this.ctx.storage.sql;
     if (kind === "delete") {
       sql.exec("UPDATE messages SET deleted = 1, body = '', updated_at = ? WHERE chat_id = ? AND msg_id = ?", now, chatId, msgId);
-      sql.exec(`DELETE FROM attachment_chunks WHERE chat_id = ? AND attachment_id IN
-        (SELECT id FROM attachments WHERE chat_id = ? AND msg_id = ?)`, chatId, chatId, msgId);
-      sql.exec("DELETE FROM attachments WHERE chat_id = ? AND msg_id = ?", chatId, msgId);
+      const removed = sql.exec("DELETE FROM attachments WHERE chat_id = ? AND msg_id = ? RETURNING id", chatId, msgId).toArray();
+      for (const { id } of removed) {
+        sql.exec("DELETE FROM attachment_chunks WHERE chat_id = ? AND attachment_id = ?", chatId, id);
+        sql.exec(`INSERT INTO pending_mutations (chat_id, target_msg_id, kind, body, ts_ms) VALUES (?, ?, 'deleted_attachment', NULL, ?)
+          ON CONFLICT (chat_id, target_msg_id, kind) DO UPDATE SET ts_ms = excluded.ts_ms`, chatId, id, now);
+      }
     } else {
       sql.exec(`UPDATE messages SET body = ?, edited_at = ?, updated_at = ?
         WHERE chat_id = ? AND msg_id = ? AND deleted = 0 AND (edited_at IS NULL OR edited_at < ?)`,
@@ -767,6 +770,8 @@ export class App extends DurableObject {
             if (!a || !a.id || a.sizeBytes > ATTACHMENT_MAX_BYTES) continue;
             if (deleted) {
               sql.exec("DELETE FROM attachment_chunks WHERE chat_id = ? AND attachment_id = ?", ev.chatId, a.id);
+              sql.exec(`INSERT INTO pending_mutations (chat_id, target_msg_id, kind, body, ts_ms) VALUES (?, ?, 'deleted_attachment', NULL, ?)
+                ON CONFLICT (chat_id, target_msg_id, kind) DO UPDATE SET ts_ms = excluded.ts_ms`, ev.chatId, a.id, now);
               continue;
             }
             sql.exec(
@@ -863,6 +868,9 @@ export class App extends DurableObject {
           continue;
         }
         if (!Number.isInteger(total) || idx >= total) continue;
+        if (sql.exec("SELECT 1 FROM pending_mutations WHERE chat_id = ? AND target_msg_id = ? AND kind = 'deleted_attachment'", ev.chatId, attachmentId).toArray().length) {
+          continue;
+        }
         const att = sql.exec("SELECT chat_id FROM attachments WHERE id = ?", attachmentId).toArray()[0];
         if (att && att.chat_id !== ev.chatId) continue;
         const prior = sql.exec("SELECT chat_id, LENGTH(data_b64) AS bytes FROM attachment_chunks WHERE attachment_id = ? AND chunk_index = ?",
@@ -1283,17 +1291,18 @@ export class App extends DurableObject {
           plan.brain,
           "ingest",
           { items: batch.map((s) => s.item) },
-          { wait: true },
+          { wait: true, noRetry: true },
         );
       } catch (err) {
-        const msg = `Brain ingest failed: ${err?.message || err}. Ensure \`fragment grant add <this-chute> ${plan.brain} ingest\` is granted.`;
+        const msg = cleanLine(`Brain ingest failed: ${err?.message || err}. Ensure \`fragment grant add <this-chute> ${plan.brain} ingest\` is granted.`).slice(0, 400);
         await job.call("record_brain_sync", { brain: plan.brain, wiki: plan.wiki, synced, error: msg });
         throw new Error(msg);
       }
       const checked = verifyIngestBatch(res, batch.length);
       if (!checked.ok) {
-        await job.call("record_brain_sync", { brain: plan.brain, wiki: plan.wiki, synced, error: checked.reason });
-        throw new Error(checked.reason);
+        const reason = cleanLine(checked.reason).slice(0, 400);
+        await job.call("record_brain_sync", { brain: plan.brain, wiki: plan.wiki, synced, error: reason });
+        throw new Error(reason);
       }
       totalCreated += checked.created;
       totalDup += checked.skippedDuplicate;

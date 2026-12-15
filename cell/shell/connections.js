@@ -1615,11 +1615,18 @@ function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }
       try {
         await operation(name, "configure", input);
       } catch (error) {
-        if (input.brain !== previous) {
-          try { await revoke(input.brain); }
-          catch (rollback) { throw new Error(`${error.message} ${rollback.message}`); }
+        let committed = false;
+        try {
+          const live = await operation(name, "owner_state");
+          committed = live?.config?.brain === input.brain && live?.config?.wiki === input.wiki;
+          if (!committed && input.brain !== previous && live?.config?.brain !== input.brain) {
+            try { await revoke(input.brain); }
+            catch (rollback) { throw new Error(`${error.message} ${rollback.message}`); }
+          }
+        } catch (checkError) {
+          if (checkError.message?.startsWith(error.message)) throw checkError;
         }
-        throw error;
+        if (!committed) throw error;
       }
       if (previous && previous !== input.brain) await revoke(previous);
     }

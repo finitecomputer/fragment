@@ -527,11 +527,14 @@ for (const kind of ["attachment_chunk", "edit", "delete"]) {
       assert.equal(m.body, "");
       assert.deepEqual(m.attachments, []);
       assert.equal(db.prepare("SELECT COUNT(*) n FROM attachment_chunks").get().n, 0);
+      // Late chunks for a deleted attachment must not survive as orphans.
+      send(chunk);
+      assert.equal(db.prepare("SELECT COUNT(*) n FROM attachment_chunks").get().n, 0);
     }
     const pending = () => db.prepare("SELECT COUNT(*) n FROM pending_mutations").get().n;
-    assert.equal(pending(), 0);
+    assert.equal(pending(), kind === "delete" ? 1 : 0);
     send({ kind: "edit", targetMsgId: "missing" });
-    assert.equal(pending(), 1);
+    assert.equal(pending(), kind === "delete" ? 2 : 1);
     share(app, { chatId: message.chatId, optedIn: false });
     assert.equal(pending(), 0);
   });
@@ -579,4 +582,21 @@ test("signal-cli isVoiceNote is preserved", () => {
   const { events } = normalizeEnvelope({ sourceUuid: "alice", dataMessage: { attachments: [{ id: "note", isVoiceNote: true }] } },
     { selfIds: new Set(), allowlist: new Map([["dm:alice", { epoch: 1 }]]), nameMap: new Map() });
   assert.equal(events[0].attachments[0].voiceNote, true);
+});
+
+test("sync_brain disables workflow retry on invoke and clips long error messages to schema limit", async () => {
+  const { app } = makeApp();
+  const message = conversation(app);
+  ingest(app, { events: [message] });
+  let seenOpts = null;
+  const longReason = "x".repeat(600);
+  const job = makeJob(app, async (_brain, _op, _input, opts) => {
+    seenOpts = opts;
+    throw new Error(longReason);
+  });
+  await assert.rejects(app.sync_brain({}, job));
+  assert.equal(seenOpts?.wait, true);
+  assert.equal(seenOpts?.noRetry, true);
+  const err = app.owner_state().config.lastBrainError;
+  assert.ok(err && err.length <= 400);
 });
