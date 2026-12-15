@@ -512,6 +512,10 @@ impl RegistryCell {
         if issuer.is_empty() || subject.is_empty() {
             return Err(CellError::invalid("a sign-in names its issuer and subject"));
         }
+        // Recheck allowlist synchronously right before spending the login or
+        // creating a session so an operator removal during the async key-making
+        // or sweep awaits cannot still sign the removed guest in.
+        self.check_signin_allowed(email)?;
         let login = self
             .row::<LoginRow>(
                 "DELETE FROM logins WHERE state = ? AND created_at > ? RETURNING return_to",
