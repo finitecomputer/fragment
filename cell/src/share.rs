@@ -644,25 +644,27 @@ enum Listed<'a> {
 /// a second click. A member's role changes in place (`role`); an invite's
 /// is the invite sent again at the other role (`invite`: inviting an email
 /// again renews it, mailed anew, so the mail they hold says what they
-/// would get), and Revoke takes it back (`uninvite`). A `<details>`, never
-/// a `<select>`: an arrow key over a closed one sends nothing.
+/// would get), and Revoke takes it back (`uninvite`). Its summary's name
+/// says the role held, as its items do (`menuitemradio`), for a screen
+/// reader. A `<details>`, never a `<select>`: an arrow key over a closed
+/// one sends nothing.
 fn role_menu(sheet: &Sheet, listed: Listed, who: &str) -> String {
     let (held, key, change, off) = match listed {
         Listed::Member(m) => (m.role, hidden("member", &m.principal), "role", ("remove", "Remove", "Remove?", format!("Remove {}", esc(who)))),
         Listed::Invite(i) => (i.role, hidden("email", &i.email), "invite", ("uninvite", "Revoke", "Revoke?", format!("Revoke the invite to {}", esc(who)))),
     };
     let item = |r: Role| match held == r {
-        true => format!("<button type=\"button\" role=\"menuitem\">{}{}</button>", role_name(r), svg("tick on", TICK)),
-        false => format!("<button role=\"menuitem\" name=\"role\" value=\"{}\" data-arm disabled>{}{}</button>", r.as_str(), role_name(r), svg("tick", TICK)),
+        true => format!("<button type=\"button\" role=\"menuitemradio\" aria-checked=\"true\">{}{}</button>", role_name(r), svg("tick on", TICK)),
+        false => format!("<button role=\"menuitemradio\" aria-checked=\"false\" name=\"role\" value=\"{}\" data-arm disabled>{}{}</button>", r.as_str(), role_name(r), svg("tick", TICK)),
     };
     let role = action_form(sheet, change, &format!("{key}{}{}", item(Role::Viewer), item(Role::Editor)), "");
     let (action, words, sure, label) = off;
     let off = action_form(sheet, action, &format!("{key}<button role=\"menuitem\" class=\"danger\" data-confirm=\"{sure}\" aria-label=\"{label}\" data-arm disabled>{words}</button>"), "");
     format!(
-        "<details class=\"menu\"><summary aria-label=\"{w}'s role\">{}{}</summary><div class=\"menu-panel\" role=\"menu\">{role}<hr>{off}</div></details>",
-        role_name(held),
+        "<details class=\"menu\"><summary aria-label=\"{w}'s role: {r}\">{r}{}</summary><div class=\"menu-panel\" role=\"menu\">{role}<hr>{off}</div></details>",
         svg("i", CHEVRON),
         w = esc(who),
+        r = role_name(held),
     )
 }
 

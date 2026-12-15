@@ -321,8 +321,8 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     let r = with_session(api, "GET", &sheet, &owner_session)?;
     let waiting_row = r.text.split("<li>").find(|li| li.contains(&format!("value=\"{guest_name}\""))).unwrap_or_default();
     s.ok(
-        "it waits on the owner's sheet, by email, its role its menu's (Editor held, Viewer a change, Revoke)",
-        waiting_row.contains("Invited · ") && waiting_row.contains("aria-label=\"") && waiting_row.contains("Editor<svg") && waiting_row.contains("name=\"role\" value=\"viewer\"") && waiting_row.contains("value=\"uninvite\""),
+        "it waits on the owner's sheet, by email, its role its menu's (Editor held, and named so, Viewer a change, Revoke)",
+        waiting_row.contains("Invited · ") && waiting_row.contains(&format!("aria-label=\"{guest_name}'s role: Editor\"")) && waiting_row.contains("role=\"menuitemradio\" aria-checked=\"true\">Editor<svg") && waiting_row.contains("name=\"role\" value=\"viewer\"") && waiting_row.contains("value=\"uninvite\""),
         waiting_row,
     );
     let listed = |name: &str| -> Result<Value> {
