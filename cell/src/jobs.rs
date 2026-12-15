@@ -2299,11 +2299,15 @@ impl FragmentCell {
     /// appended to the `inbox` channel; the operations it triggers run with
     /// the record. Records whose runs have not succeeded are pending; past
     /// the cap a post is refused, so overload is a 429, not memory.
-    pub(crate) async fn inbox(&self, given: Admits, hops: u32, body: &[u8]) -> CellResult<Response> {
+    pub(crate) async fn inbox(&self, given: Admits, hops: u32, body: &[u8], private_code: Option<&str>) -> CellResult<Response> {
         let answer = self.admitted(given, body).await?;
         // a delivery to the inbox is a write
         self.writable().await?;
 
+        // No await between this check and the append.
+        if let Some(code) = private_code {
+            self.private_archive(code, false)?;
+        }
         let pending = self.count_of(
             "SELECT COUNT(*) AS n FROM runs WHERE via = 'channel' AND trigger = 'inbox' AND status IN ('queued', 'running', 'held', 'blocked')",
             vec![],

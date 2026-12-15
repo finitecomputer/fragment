@@ -201,6 +201,7 @@ class Call {
 
   constructor(meta, mutation) {
     this.principal = meta.principal;
+    this.selfJob = meta.selfJob === true;
     this.agent = meta.agent ?? null;
     this.role = meta.role;
     this.#channels = new Set(meta.channels || []);

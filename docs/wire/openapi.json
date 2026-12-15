@@ -517,6 +517,88 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "ConnectionAccess": {
+        "description": "What a person lets their agents do with a connection's account, picked\nas they connect it: read only, or read and write. Its provider enforces\nit (the account is granted only the scopes asked for it), and settings\nshows it as the grant holds it.",
+        "enum": [
+          "read",
+          "write"
+        ],
+        "type": "string",
+        "x-fragment-direction": "out"
+      },
+      "ConnectionAccount": {
+        "description": "One of a person's accounts at a connection that takes several: its\nPipes id (what an agent's pick, a reconnect and a disconnect name), its\nlabel, state and scopes as `ProviderView`'s are a single account's.",
+        "properties": {
+          "access": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionAccess"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "account": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default": {
+            "default": false,
+            "description": "Whether this account is the owner's chosen default for its provider.",
+            "type": "boolean"
+          },
+          "disconnecting": {
+            "default": false,
+            "description": "One they disconnected that Pipes holds still (its disconnect did not\nfinish, or an import landed after it): not connected, used by no\nagent; settings offers to disconnect it again.",
+            "type": "boolean"
+          },
+          "granted": {
+            "default": null,
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "missing": {
+            "default": null,
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "nickname": {
+            "default": null,
+            "description": "Optional owner-chosen nickname (e.g. \"Work\", \"Personal\").",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProviderState"
+          }
+        },
+        "required": [
+          "id",
+          "state"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "Counts": {
         "properties": {
           "events": {
@@ -3007,6 +3089,327 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "ProviderKind": {
+        "description": "What a provider's credential is (docs/computers.md, \"Connections and\noperator keys\"; `fragment_core::catalog`).",
+        "oneOf": [
+          {
+            "const": "connection",
+            "description": "The person's account at the provider, through WorkOS Pipes.",
+            "type": "string"
+          },
+          {
+            "const": "operator",
+            "description": "The operator's key, each call metered to the agent's owner.",
+            "type": "string"
+          },
+          {
+            "const": "own",
+            "description": "The person's own key, never metered.",
+            "type": "string"
+          }
+        ],
+        "x-fragment-direction": "out"
+      },
+      "ProviderModel": {
+        "description": "A model a person may pick for an agent (`agent.json`'s `model:\n{provider, id}`).",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ProviderPrice": {
+        "description": "An operator key's price at list (micro-dollars per `per` calls).",
+        "properties": {
+          "micros": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "per": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "micros",
+          "per"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ProviderSignIn": {
+        "description": "An own key's sign-in, as its person sees it.",
+        "properties": {
+          "manage": {
+            "description": "The provider's page where they see and revoke their keys.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "manage"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "ProviderState": {
+        "description": "A provider as its person sees it (`GET /api/connections`): the state\nof their credential there.",
+        "oneOf": [
+          {
+            "const": "connected",
+            "description": "A connection whose account is connected.",
+            "type": "string"
+          },
+          {
+            "const": "needs_reauthorization",
+            "description": "A connection whose account must be authorized again.",
+            "type": "string"
+          },
+          {
+            "const": "not_connected",
+            "description": "A connection with no account connected.",
+            "type": "string"
+          },
+          {
+            "const": "offered",
+            "description": "An operator key the deployment lends.",
+            "type": "string"
+          },
+          {
+            "const": "set",
+            "description": "An own key the person has given.",
+            "type": "string"
+          },
+          {
+            "const": "not_set",
+            "description": "An own key the person has not given.",
+            "type": "string"
+          }
+        ],
+        "x-fragment-direction": "out"
+      },
+      "ProviderView": {
+        "description": "`GET /api/connections`'s row: one provider the deployment offers.",
+        "properties": {
+          "access": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionAccess"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What a connection's account lets the person's agents do, as its\ngrant holds it (`connection_signin::access_of`): what they picked\nas they connected it, or read only where they left every write\nscope unticked. None when `granted` is, its row names no\n`connection_oauth`, or it offers read and write alone."
+          },
+          "accesses": {
+            "default": null,
+            "description": "The accesses a person may pick as they connect a connection, read\nonly first: both where its provider has a read-only scope, read and\nwrite alone where it has none (then `access` is none: what its agents\nmay do is the account's own permissions at the provider). None for\nanother kind, or a connection with no `connection_oauth`.",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionAccess"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "account": {
+            "default": null,
+            "description": "The account a connection is connected to, as its provider named it\nwhen the person connected it (its email): shown to them, never\ntrusted for access. None when the provider gave none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accounts": {
+            "default": null,
+            "description": "A connection the person may connect several accounts at (its row's\n`accounts_max` above 1): each of theirs, oldest first, the default\nthe oldest connected one, whose `account`, `granted` and `missing`\nthe fields above are (and `state` connected while any is). None\nwhere a person connects one account.",
+            "items": {
+              "$ref": "#/components/schemas/ConnectionAccount"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "accountsMax": {
+            "default": null,
+            "description": "How many accounts they may connect there (its row's `accounts_max`),\nbeside `accounts`.",
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "charged": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderPrice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "What the person is charged for an operator key's calls, as the\nledger charges them (micro-dollars per `per` calls: its price in the\nanswering release's price book, with the book's margin, rounded up),\nwhich settings shows, never `price`. None for another kind."
+          },
+          "env": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "granted": {
+            "default": null,
+            "description": "The scopes a connection's account holds, as Pipes says of it: what\nthe person allowed when they connected it, which may be less than\nits row asks for. None when Pipes names none.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "hosts": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "install": {
+            "default": null,
+            "description": "The provider's page where an admin installs its app in their\naccount, before anyone there connects (its catalog row's\n`connection_oauth.install`, with the client's id): settings offers\nit beside Connect, a step of its own. None where its row names none.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ProviderKind"
+          },
+          "missing": {
+            "default": null,
+            "description": "What its row asks for that `granted` lacks, never a sign-in scope\n(`connection_signin::missing`): settings names them, with a\nreconnect to add them. Empty when nothing is; None when `granted`\nis, or its row names no scopes (no `connection_oauth`).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "models": {
+            "default": null,
+            "description": "The models an own key's provider offers for the person's agents.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderModel"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "name": {
+            "default": "",
+            "description": "What people call it (`fragment_core::notice::provider_name`: xAI,\nGoogle Places): the one source of every client's words for it.\nAdd-only: an answer from before it names none.",
+            "type": "string"
+          },
+          "note": {
+            "default": null,
+            "description": "The deployment's note on it (its catalog row's `note`), which\nsettings shows under its name, connected or not: plain text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "price": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderPrice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "provider": {
+            "type": "string"
+          },
+          "scopeNames": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": null,
+            "description": "A connection's scopes for people (its catalog row's `scope_names`):\neach scope as `granted` and `missing` spell it, and what settings\ncalls it. A granted scope it does not name is not shown (a sign-in's\nnever is); a missing one is, by its last path segment. Add-only: none\nwhere its row names none.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "signIn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProviderSignIn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "An own key the person connects through the provider's sign-in\n(`POST …/authorize`, then the provider's page), never pasted."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProviderState"
+          }
+        },
+        "required": [
+          "provider",
+          "name",
+          "kind",
+          "state",
+          "hosts",
+          "env"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "Providers": {
+        "description": "`GET /api/connections`.",
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderView"
+            },
+            "type": "array"
+          },
+          "signalReader": {
+            "default": null,
+            "description": "A separate shell-only linked reader, never a swappable credential.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "providers"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "PutCallGrant": {
         "additionalProperties": false,
         "description": "`PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs\npermission to invoke `op` on `target` as this fragment's owner, while this\nfragment remains theirs alone (`only_you`, never written by others, not\nunmade). Checked live at use time.",
@@ -3924,6 +4327,214 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "SignalAction": {
+        "additionalProperties": false,
+        "description": "A device action that takes no arguments.",
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SignalChat": {
+        "description": "One discovered conversation. The archive holds its Brain setting.",
+        "properties": {
+          "chatId": {
+            "type": "string"
+          },
+          "epoch": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SignalChatKind"
+          },
+          "memberCount": {
+            "default": null,
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "optedIn": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chatId",
+          "kind",
+          "name",
+          "memberCount",
+          "optedIn",
+          "epoch"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SignalChatChange": {
+        "additionalProperties": false,
+        "description": "Change sharing for one directory entry. Confirm only after the owner agrees to erase history.",
+        "properties": {
+          "chatId": {
+            "type": "string"
+          },
+          "confirm": {
+            "default": false,
+            "type": "boolean"
+          },
+          "optedIn": {
+            "type": "boolean"
+          },
+          "sendToBrain": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "chatId",
+          "optedIn"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "SignalChatKind": {
+        "description": "A direct message or group.",
+        "enum": [
+          "dm",
+          "group"
+        ],
+        "type": "string",
+        "x-fragment-direction": "out"
+      },
+      "SignalOffer": {
+        "description": "The current pairing offer or linked account hint.",
+        "properties": {
+          "accountHint": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "qr": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SignalQr"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "state": {
+            "$ref": "#/components/schemas/SignalPhase"
+          }
+        },
+        "required": [
+          "state",
+          "qr",
+          "message",
+          "accountHint"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SignalPhase": {
+        "description": "The phase of the linked device.",
+        "enum": [
+          "qr",
+          "linking",
+          "linked",
+          "revoked",
+          "expired",
+          "error"
+        ],
+        "type": "string",
+        "x-fragment-direction": "out"
+      },
+      "SignalQr": {
+        "description": "A square QR matrix in row-major order. Each dark module is a 1.",
+        "properties": {
+          "dark": {
+            "type": "string"
+          },
+          "size": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "size",
+          "dark"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "SignalState": {
+        "description": "The current device and its discovery results. No keys or archived content.",
+        "properties": {
+          "accountHint": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "chats": {
+            "items": {
+              "$ref": "#/components/schemas/SignalChat"
+            },
+            "type": "array"
+          },
+          "confirm": {
+            "default": false,
+            "description": "True when unsharing would erase messages. Repeat with confirm.",
+            "type": "boolean"
+          },
+          "fragment": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SignalOffer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "offer",
+          "accountHint",
+          "chats",
+          "fragment"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "Sizes": {
         "description": "An old agent's bytes by class, as the one classifier counts them (the\nstaged class is `move`).",
         "properties": {
@@ -4245,6 +4856,101 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
   "paths": {
+    "/api/connections": {
+      "get": {
+        "operationId": "connections.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Providers"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "The person’s providers and optional linked reader capability.",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
     "/api/f/{name}/channels/{channel}": {
       "get": {
         "operationId": "channels.read",
@@ -9566,6 +10272,1263 @@
         ]
       }
     },
+    "/api/signal/chat": {
+      "post": {
+        "operationId": "signal.chat",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalChatChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Share one conversation or confirm removal of its archived content.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
+    "/api/signal/reconnect": {
+      "post": {
+        "operationId": "signal.reconnect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Pair a revoked device again with the same account.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
+    "/api/signal/refresh": {
+      "post": {
+        "operationId": "signal.refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Request a directory refresh and return the current state.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
+    "/api/signal/start": {
+      "post": {
+        "operationId": "signal.start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Start pairing or restore a linked device.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
+    "/api/signal/state": {
+      "get": {
+        "operationId": "signal.state",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Read the pairing offer, directory and private archive name.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
+    "/api/signal/unlink": {
+      "post": {
+        "operationId": "signal.unlink",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Stop the device, remove its saves and clear its private archive.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
+    "/api/signal/warm": {
+      "post": {
+        "operationId": "signal.warm",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`budget_used_up`",
+            "x-fragment-codes": [
+              "budget_used_up"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`too_large`",
+            "x-fragment-codes": [
+              "too_large"
+            ]
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`rate_limited`",
+            "x-fragment-codes": [
+              "rate_limited"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`host_failed`, `schema_refused`",
+            "x-fragment-codes": [
+              "host_failed",
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Warm the device without requesting a pairing offer.",
+        "tags": [
+          "signal"
+        ]
+      }
+    },
     "/api/vault": {
       "get": {
         "operationId": "vault.list",
@@ -10662,6 +12625,14 @@
     {
       "description": "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move.",
       "name": "migrations"
+    },
+    {
+      "description": "A person’s connected accounts and available services.",
+      "name": "connections"
+    },
+    {
+      "description": "Manage a read-only linked device from the platform shell.",
+      "name": "signal"
     },
     {
       "description": "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered.",

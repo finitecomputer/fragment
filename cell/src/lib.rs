@@ -98,6 +98,7 @@ mod runs_on;
 mod serve;
 mod share;
 mod shell;
+mod signal;
 mod simplex_move;
 mod stripe;
 mod subscriptions;
@@ -1696,12 +1697,13 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // a signer's own connections, computers and Vault (vault.rs: theirs
         // alone, never an agent's): one body read and one signature checked
         // for the three, each its module's to answer
-        (method, ["api", area @ ("connections" | "computers" | "vault" | "platform"), rest @ ..]) => {
+        (method, ["api", area @ ("connections" | "computers" | "vault" | "platform" | "signal"), rest @ ..]) => {
             let area = *area;
             let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
             let who = signer(env, &req, &url, &body).await?;
             let rest = rest.to_vec();
             match area {
+                "signal" => signal::route(env, &who, method, &rest, &body).await,
                 "connections" => connections::route(&req, env, &url, &who, method, &rest, &body).await,
                 "computers" => computer::route(env, &who.identity.id, who.identity.kind, method, &rest, &body).await,
                 "platform" => finite_agent::route(env, &who, method, &rest).await,

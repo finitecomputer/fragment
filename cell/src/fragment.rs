@@ -1252,6 +1252,7 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
+        let private_code = req.headers().get(crate::signal::PRIVATE_CODE)?;
         if let Some(expected_life) = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)? {
             if self.meta(MetaKey::Npub)?.as_deref() != Some(expected_life.as_str()) || self.meta(MetaKey::CreatedAt)?.is_none() {
                 return Err(CellError::new(ErrorCode::Forbidden, "this target fragment was recreated since the grant was made; re-grant access to it"));
@@ -1270,6 +1271,18 @@ impl FragmentCell {
         if let Err(e) = self.blessed_current().await {
             self.event("blessed.install-failed", &e.message, json!({ "code": e.code }));
         }
+        // Keep this pinned call in the life and code it checked, including
+        // across the waits for secret storage, the ledger and the app.
+        let _archive = match &private_code {
+            Some(_) => {
+                let held = self.plane.lock().await;
+                if self.meta(MetaKey::Npub)? != req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)? {
+                    return Err(CellError::new(ErrorCode::Conflict, "The private archive was replaced"));
+                }
+                Some(held)
+            }
+            None => None,
+        };
         // its woke trigger, once this activation, for a person or an agent
         self.woke_chance(&caller, &routed_name);
         if let Some(rest) = path.strip_prefix("/serve/") {
@@ -1355,6 +1368,9 @@ impl FragmentCell {
             }
             (Method::Put, ["api", "secrets", key]) => {
                 let bytes = req.bytes().await?;
+                if let Some(code) = &private_code {
+                    self.private_archive(code, true)?;
+                }
                 self.put_secret(&caller, key, bytes).await
             }
             (Method::Get, ["api", "secrets"]) => self.list_secrets(&caller),
@@ -1431,6 +1447,9 @@ impl FragmentCell {
                 let op = op.to_string();
                 let hops = req.headers().get(crate::jobs::HOPS_HEADER)?.and_then(|h| h.parse::<u32>().ok()).unwrap_or(0);
                 let internal = req.headers().get(crate::jobs::EXPECTED_LIFE_HEADER)?.is_some();
+                if let Some(code) = &private_code {
+                    self.private_archive(code, false)?;
+                }
                 self.api_op(&caller, &op, body, false, hops, internal).await
             }
             (Method::Post, ["api", "reads", op]) => {
@@ -1517,7 +1536,7 @@ impl FragmentCell {
                 let hops = req.headers().get(crate::jobs::HOPS_HEADER)?.and_then(|h| h.parse().ok()).unwrap_or(0);
                 let body = req.bytes().await?;
                 match quiet.is_empty() {
-                    true => self.inbox(given, hops, &body).await,
+                    true => self.inbox(given, hops, &body, private_code.as_deref()).await,
                     false => self.inbox_quiet(given, &body).await,
                 }
             }

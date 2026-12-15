@@ -423,6 +423,84 @@ The move of finite.computer's agents (docs/migrations.md): the mover's roster, m
 - Answer: bytes (`application/zip`); a `Range` asked is answered 206, that range alone
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
+### connections
+
+A person’s connected accounts and available services.
+
+#### `connections.list`
+
+`GET /api/connections`: The person’s providers and optional linked reader capability.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`Providers`](#providers)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+### signal
+
+Manage a read-only linked device from the platform shell.
+
+#### `signal.chat`
+
+`POST /api/signal/chat`: Share one conversation or confirm removal of its archived content.
+
+- Credentials: the shell's session
+- Body: [`SignalChatChange`](#signalchatchange)
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+#### `signal.reconnect`
+
+`POST /api/signal/reconnect`: Pair a revoked device again with the same account.
+
+- Credentials: the shell's session
+- Body: [`SignalAction`](#signalaction)
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+#### `signal.refresh`
+
+`POST /api/signal/refresh`: Request a directory refresh and return the current state.
+
+- Credentials: the shell's session
+- Body: [`SignalAction`](#signalaction)
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+#### `signal.start`
+
+`POST /api/signal/start`: Start pairing or restore a linked device.
+
+- Credentials: the shell's session
+- Body: [`SignalAction`](#signalaction)
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+#### `signal.state`
+
+`GET /api/signal/state`: Read the pairing offer, directory and private archive name.
+
+- Credentials: the shell's session
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+#### `signal.unlink`
+
+`POST /api/signal/unlink`: Stop the device, remove its saves and clear its private archive.
+
+- Credentials: the shell's session
+- Body: [`SignalAction`](#signalaction)
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
+#### `signal.warm`
+
+`POST /api/signal/warm`: Warm the device without requesting a pairing offer.
+
+- Credentials: the shell's session
+- Body: [`SignalAction`](#signalaction)
+- Answer: [`SignalState`](#signalstate)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 413 `too_large`; 429 `rate_limited`; 500 `host_failed`, `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
 ### vault
 
 A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered.
@@ -662,6 +740,28 @@ out. One thing to do to one old agent, flat: its `kind`, and the fields that kin
 out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover leaves a command it does not know in the mailbox, done by no one, and the move is held when its deadline passes.
 
 Values: `stop_and_stage`, `retire`, `restart`.
+
+### `ConnectionAccess`
+
+out. What a person lets their agents do with a connection's account, picked as they connect it: read only, or read and write. Its provider enforces it (the account is granted only the scopes asked for it), and settings shows it as the grant holds it.
+
+Values: `read`, `write`.
+
+### `ConnectionAccount`
+
+out. One of a person's accounts at a connection that takes several: its Pipes id (what an agent's pick, a reconnect and a disconnect name), its label, state and scopes as `ProviderView`'s are a single account's.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `access` | [`ConnectionAccess`](#connectionaccess) or `null` | optional |  |
+| `account` | `string` or `null` | optional |  |
+| `default` | `boolean` | optional | Whether this account is the owner's chosen default for its provider. |
+| `disconnecting` | `boolean` | optional | One they disconnected that Pipes holds still (its disconnect did not finish, or an import landed after it): not connected, used by no agent; settings offers to disconnect it again. |
+| `granted` | `array` of `string` or `null` | optional |  |
+| `id` | `string` | required |  |
+| `missing` | `array` of `string` or `null` | optional |  |
+| `nickname` | `string` or `null` | optional | Optional owner-chosen nickname (e.g. "Work", "Personal"). |
+| `state` | [`ProviderState`](#providerstate) | required |  |
 
 ### `Counts`
 
@@ -1344,6 +1444,80 @@ out. One socket's presence (`data` is never `null` in a `hello`).
 | `id` | `string` | required |  |
 | `principal` | `string` | required |  |
 
+### `ProviderKind`
+
+out. What a provider's credential is (docs/computers.md, "Connections and operator keys"; `fragment_core::catalog`).
+
+Values: `connection`, `operator`, `own`.
+
+### `ProviderModel`
+
+out. A model a person may pick for an agent (`agent.json`'s `model: {provider, id}`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+| `name` | `string` | required |  |
+
+### `ProviderPrice`
+
+out. An operator key's price at list (micro-dollars per `per` calls).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `micros` | `integer` | required |  |
+| `per` | `integer` | required |  |
+
+### `ProviderSignIn`
+
+out. An own key's sign-in, as its person sees it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `manage` | `string` | required | The provider's page where they see and revoke their keys. |
+
+### `ProviderState`
+
+out. A provider as its person sees it (`GET /api/connections`): the state of their credential there.
+
+Values: `connected`, `needs_reauthorization`, `not_connected`, `offered`, `set`, `not_set`.
+
+### `ProviderView`
+
+out. `GET /api/connections`'s row: one provider the deployment offers.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `access` | [`ConnectionAccess`](#connectionaccess) or `null` | optional | What a connection's account lets the person's agents do, as its grant holds it (`connection_signin::access_of`): what they picked as they connected it, or read only where they left every write scope unticked. None when `granted` is, its row names no `connection_oauth`, or it offers read and write alone. |
+| `accesses` | `array` of [`ConnectionAccess`](#connectionaccess) or `null` | optional | The accesses a person may pick as they connect a connection, read only first: both where its provider has a read-only scope, read and write alone where it has none (then `access` is none: what its agents may do is the account's own permissions at the provider). None for another kind, or a connection with no `connection_oauth`. |
+| `account` | `string` or `null` | optional | The account a connection is connected to, as its provider named it when the person connected it (its email): shown to them, never trusted for access. None when the provider gave none. |
+| `accounts` | `array` of [`ConnectionAccount`](#connectionaccount) or `null` | optional | A connection the person may connect several accounts at (its row's `accounts_max` above 1): each of theirs, oldest first, the default the oldest connected one, whose `account`, `granted` and `missing` the fields above are (and `state` connected while any is). None where a person connects one account. |
+| `accountsMax` | `integer` or `null` | optional | How many accounts they may connect there (its row's `accounts_max`), beside `accounts`. |
+| `charged` | [`ProviderPrice`](#providerprice) or `null` | optional | What the person is charged for an operator key's calls, as the ledger charges them (micro-dollars per `per` calls: its price in the answering release's price book, with the book's margin, rounded up), which settings shows, never `price`. None for another kind. |
+| `env` | `array` of `string` | required |  |
+| `granted` | `array` of `string` or `null` | optional | The scopes a connection's account holds, as Pipes says of it: what the person allowed when they connected it, which may be less than its row asks for. None when Pipes names none. |
+| `hosts` | `array` of `string` | required |  |
+| `install` | `string` or `null` | optional | The provider's page where an admin installs its app in their account, before anyone there connects (its catalog row's `connection_oauth.install`, with the client's id): settings offers it beside Connect, a step of its own. None where its row names none. |
+| `kind` | [`ProviderKind`](#providerkind) | required |  |
+| `missing` | `array` of `string` or `null` | optional | What its row asks for that `granted` lacks, never a sign-in scope (`connection_signin::missing`): settings names them, with a reconnect to add them. Empty when nothing is; None when `granted` is, or its row names no scopes (no `connection_oauth`). |
+| `models` | `array` of [`ProviderModel`](#providermodel) or `null` | optional | The models an own key's provider offers for the person's agents. |
+| `name` | `string` | required | What people call it (`fragment_core::notice::provider_name`: xAI, Google Places): the one source of every client's words for it. Add-only: an answer from before it names none. |
+| `note` | `string` or `null` | optional | The deployment's note on it (its catalog row's `note`), which settings shows under its name, connected or not: plain text. |
+| `price` | [`ProviderPrice`](#providerprice) or `null` | optional |  |
+| `provider` | `string` | required |  |
+| `scopeNames` | `map` of `string` or `null` | optional | A connection's scopes for people (its catalog row's `scope_names`): each scope as `granted` and `missing` spell it, and what settings calls it. A granted scope it does not name is not shown (a sign-in's never is); a missing one is, by its last path segment. Add-only: none where its row names none. |
+| `signIn` | [`ProviderSignIn`](#providersignin) or `null` | optional | An own key the person connects through the provider's sign-in (`POST …/authorize`, then the provider's page), never pasted. |
+| `state` | [`ProviderState`](#providerstate) | required |  |
+
+### `Providers`
+
+out. `GET /api/connections`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `providers` | `array` of [`ProviderView`](#providerview) | required |  |
+| `signalReader` | `boolean` or `null` | optional | A separate shell-only linked reader, never a swappable credential. |
+
 ### `PutCallGrant`
 
 in, closed. `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs permission to invoke `op` on `target` as this fragment's owner, while this fragment remains theirs alone (`only_you`, never written by others, not unmade). Checked live at use time.
@@ -1657,6 +1831,78 @@ out. A fragment's sharing, in its owner's list (the platform's page): who may op
 | `members` | `integer` | required |  |
 | `reach` | `boolean` | optional | It holds a secret or a door, so it has no share link and is not public (FIN-352: `Reason::PrivateWhileReaching`, `Reason::UnshareFirst`). Add-only: left out when false, and a row from before it reads none. |
 | `visibility` | [`Visibility`](#visibility) | required |  |
+
+### `SignalAction`
+
+in, closed. A device action that takes no arguments.
+
+### `SignalChat`
+
+out. One discovered conversation. The archive holds its Brain setting.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `chatId` | `string` | required |  |
+| `epoch` | `integer` or `null` | required |  |
+| `kind` | [`SignalChatKind`](#signalchatkind) | required |  |
+| `memberCount` | `integer` or `null` | required |  |
+| `name` | `string` | required |  |
+| `optedIn` | `boolean` | required |  |
+
+### `SignalChatChange`
+
+in, closed. Change sharing for one directory entry. Confirm only after the owner agrees to erase history.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `chatId` | `string` | required |  |
+| `confirm` | `boolean` | optional |  |
+| `optedIn` | `boolean` | required |  |
+| `sendToBrain` | `boolean` | optional |  |
+
+### `SignalChatKind`
+
+out. A direct message or group.
+
+Values: `dm`, `group`.
+
+### `SignalOffer`
+
+out. The current pairing offer or linked account hint.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `accountHint` | `string` or `null` | required |  |
+| `message` | `string` or `null` | required |  |
+| `qr` | [`SignalQr`](#signalqr) or `null` | required |  |
+| `state` | [`SignalPhase`](#signalphase) | required |  |
+
+### `SignalPhase`
+
+out. The phase of the linked device.
+
+Values: `qr`, `linking`, `linked`, `revoked`, `expired`, `error`.
+
+### `SignalQr`
+
+out. A square QR matrix in row-major order. Each dark module is a 1.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `dark` | `string` | required |  |
+| `size` | `integer` | required |  |
+
+### `SignalState`
+
+out. The current device and its discovery results. No keys or archived content.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `accountHint` | `string` or `null` | required |  |
+| `chats` | `array` of [`SignalChat`](#signalchat) | required |  |
+| `confirm` | `boolean` | optional | True when unsharing would erase messages. Repeat with confirm. |
+| `fragment` | `string` or `null` | required |  |
+| `offer` | [`SignalOffer`](#signaloffer) or `null` | required |  |
 
 ### `Sizes`
 

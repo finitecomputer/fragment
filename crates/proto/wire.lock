@@ -27,6 +27,13 @@ bound Command.attempt range u32
 bound Command.phase default null
 bound Command.secrets default []
 bound Command.stage default null
+bound ConnectionAccount.access default null
+bound ConnectionAccount.account default null
+bound ConnectionAccount.default default false
+bound ConnectionAccount.disconnecting default false
+bound ConnectionAccount.granted default null
+bound ConnectionAccount.missing default null
+bound ConnectionAccount.nickname default null
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
@@ -137,6 +144,25 @@ bound Place.format default null
 bound Place.header default null
 bound Place.query default null
 bound Place.sign default null
+bound ProviderPrice.micros range i64
+bound ProviderPrice.per range u64
+bound ProviderView.access default null
+bound ProviderView.accesses default null
+bound ProviderView.account default null
+bound ProviderView.accounts default null
+bound ProviderView.accountsMax default null
+bound ProviderView.accountsMax range u8
+bound ProviderView.charged default null
+bound ProviderView.granted default null
+bound ProviderView.install default null
+bound ProviderView.missing default null
+bound ProviderView.models default null
+bound ProviderView.name default ""
+bound ProviderView.note default null
+bound ProviderView.price default null
+bound ProviderView.scopeNames default null
+bound ProviderView.signIn default null
+bound Providers.signalReader default null
 bound PutDraft.text default null
 bound PutSecret.apps default []
 bound PutSecret.held default null
@@ -186,6 +212,20 @@ bound Sharing.invites default null
 bound Sharing.invites range u64
 bound Sharing.members range u64
 bound Sharing.reach default false
+bound SignalChat.epoch default null
+bound SignalChat.epoch range u64
+bound SignalChat.memberCount default null
+bound SignalChat.memberCount range u32
+bound SignalChatChange.confirm default false
+bound SignalChatChange.sendToBrain default false
+bound SignalOffer.accountHint default null
+bound SignalOffer.message default null
+bound SignalOffer.qr default null
+bound SignalQr.size range u32
+bound SignalState.accountHint default null
+bound SignalState.confirm default false
+bound SignalState.fragment default null
+bound SignalState.offer default null
 bound Sizes.cache range u64
 bound Sizes.history range u64
 bound Sizes.move range u64
@@ -270,6 +310,15 @@ field Command.old required string
 field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
+field ConnectionAccount.access optional ConnectionAccess|null
+field ConnectionAccount.account optional string|null
+field ConnectionAccount.default optional boolean
+field ConnectionAccount.disconnecting optional boolean
+field ConnectionAccount.granted optional array<string>|null
+field ConnectionAccount.id required string
+field ConnectionAccount.missing optional array<string>|null
+field ConnectionAccount.nickname optional string|null
+field ConnectionAccount.state required ProviderState
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
@@ -534,6 +583,33 @@ field PostsHeldAsk.ids required array<string>
 field Present.data required any
 field Present.id required string
 field Present.principal required string
+field ProviderModel.id required string
+field ProviderModel.name required string
+field ProviderPrice.micros required integer
+field ProviderPrice.per required integer
+field ProviderSignIn.manage required string
+field ProviderView.access optional ConnectionAccess|null
+field ProviderView.accesses optional array<ConnectionAccess>|null
+field ProviderView.account optional string|null
+field ProviderView.accounts optional array<ConnectionAccount>|null
+field ProviderView.accountsMax optional integer|null
+field ProviderView.charged optional ProviderPrice|null
+field ProviderView.env required array<string>
+field ProviderView.granted optional array<string>|null
+field ProviderView.hosts required array<string>
+field ProviderView.install optional string|null
+field ProviderView.kind required ProviderKind
+field ProviderView.missing optional array<string>|null
+field ProviderView.models optional array<ProviderModel>|null
+field ProviderView.name required string
+field ProviderView.note optional string|null
+field ProviderView.price optional ProviderPrice|null
+field ProviderView.provider required string
+field ProviderView.scopeNames optional map<string>|null
+field ProviderView.signIn optional ProviderSignIn|null
+field ProviderView.state required ProviderState
+field Providers.providers required array<ProviderView>
+field Providers.signalReader optional boolean|null
 field PutCallGrant.op required string
 field PutCallGrant.target required string
 field PutDraft.text optional string|null
@@ -634,6 +710,27 @@ field Sharing.invites optional integer|null
 field Sharing.members required integer
 field Sharing.reach optional boolean
 field Sharing.visibility required Visibility
+field SignalChat.chatId required string
+field SignalChat.epoch required integer|null
+field SignalChat.kind required SignalChatKind
+field SignalChat.memberCount required integer|null
+field SignalChat.name required string
+field SignalChat.optedIn required boolean
+field SignalChatChange.chatId required string
+field SignalChatChange.confirm optional boolean
+field SignalChatChange.optedIn required boolean
+field SignalChatChange.sendToBrain optional boolean
+field SignalOffer.accountHint required string|null
+field SignalOffer.message required string|null
+field SignalOffer.qr required SignalQr|null
+field SignalOffer.state required SignalPhase
+field SignalQr.dark required string
+field SignalQr.size required integer
+field SignalState.accountHint required string|null
+field SignalState.chats required array<SignalChat>
+field SignalState.confirm optional boolean
+field SignalState.fragment required string|null
+field SignalState.offer required SignalOffer|null
 field Sizes.cache required integer
 field Sizes.history required integer
 field Sizes.move required integer
@@ -761,6 +858,12 @@ route channels.read accepts session
 route channels.read path channels.read.path
 route channels.read query channels.read.query
 route channels.read response ChannelPage
+route connections.list GET /api/connections
+route connections.list accepts nip98
+route connections.list accepts session
+route connections.list path connections.list.path
+route connections.list query connections.list.query
+route connections.list response Providers
 route fragments.archive PUT /api/fragments/{name}/archived
 route fragments.archive accepts nip98
 route fragments.archive accepts session
@@ -1005,6 +1108,47 @@ route search.find accepts session
 route search.find path search.find.path
 route search.find query search.find.query
 route search.find response SearchAnswer
+route signal.chat POST /api/signal/chat
+route signal.chat accepts session
+route signal.chat path signal.chat.path
+route signal.chat query signal.chat.query
+route signal.chat request SignalChatChange
+route signal.chat response SignalState
+route signal.reconnect POST /api/signal/reconnect
+route signal.reconnect accepts session
+route signal.reconnect path signal.reconnect.path
+route signal.reconnect query signal.reconnect.query
+route signal.reconnect request SignalAction
+route signal.reconnect response SignalState
+route signal.refresh POST /api/signal/refresh
+route signal.refresh accepts session
+route signal.refresh path signal.refresh.path
+route signal.refresh query signal.refresh.query
+route signal.refresh request SignalAction
+route signal.refresh response SignalState
+route signal.start POST /api/signal/start
+route signal.start accepts session
+route signal.start path signal.start.path
+route signal.start query signal.start.query
+route signal.start request SignalAction
+route signal.start response SignalState
+route signal.state GET /api/signal/state
+route signal.state accepts session
+route signal.state path signal.state.path
+route signal.state query signal.state.query
+route signal.state response SignalState
+route signal.unlink POST /api/signal/unlink
+route signal.unlink accepts session
+route signal.unlink path signal.unlink.path
+route signal.unlink query signal.unlink.query
+route signal.unlink request SignalAction
+route signal.unlink response SignalState
+route signal.warm POST /api/signal/warm
+route signal.warm accepts session
+route signal.warm path signal.warm.path
+route signal.warm query signal.warm.query
+route signal.warm request SignalAction
+route signal.warm response SignalState
 route vault.answer POST /api/vault/asks/{ask}
 route vault.answer accepts nip98
 route vault.answer accepts session
@@ -1073,6 +1217,8 @@ type ChannelRecord out object
 type CodeStatus out object
 type Command out object
 type CommandKind out enum open
+type ConnectionAccess out enum
+type ConnectionAccount out object
 type Counts out object
 type DismissNotice in object closed
 type Docked out object
@@ -1179,6 +1325,13 @@ type Posted out object
 type PostsHeld out object
 type PostsHeldAsk in object closed
 type Present out object
+type ProviderKind out enum
+type ProviderModel out object
+type ProviderPrice out object
+type ProviderSignIn out object
+type ProviderState out enum
+type ProviderView out object
+type Providers out object
 type PutCallGrant in object closed
 type PutDraft in object
 type PutSecret in object closed
@@ -1210,6 +1363,14 @@ type SetDock in object
 type SetMicrophone in object
 type SetPinned in object
 type Sharing out object
+type SignalAction in object closed
+type SignalChat out object
+type SignalChatChange in object closed
+type SignalChatKind out enum
+type SignalOffer out object
+type SignalPhase out enum
+type SignalQr out object
+type SignalState out object
 type Sizes in object
 type StageComplete in object
 type StageCompleted out object
@@ -1232,6 +1393,8 @@ type channels.post.path in object
 type channels.post.query in object
 type channels.read.path in object
 type channels.read.query in object
+type connections.list.path in object
+type connections.list.query in object
 type fragments.archive.path in object
 type fragments.archive.query in object
 type fragments.dock.path in object
@@ -1310,6 +1473,20 @@ type schedules.remove.path in object
 type schedules.remove.query in object
 type search.find.path in object
 type search.find.query in object
+type signal.chat.path in object
+type signal.chat.query in object
+type signal.reconnect.path in object
+type signal.reconnect.query in object
+type signal.refresh.path in object
+type signal.refresh.query in object
+type signal.start.path in object
+type signal.start.query in object
+type signal.state.path in object
+type signal.state.query in object
+type signal.unlink.path in object
+type signal.unlink.query in object
+type signal.warm.path in object
+type signal.warm.query in object
 type vault.answer.path in object
 type vault.answer.query in object
 type vault.ask.path in object
@@ -1339,6 +1516,8 @@ value Author platform
 value CommandKind restart
 value CommandKind retire
 value CommandKind stop_and_stage
+value ConnectionAccess read
+value ConnectionAccess write
 value ErrorCode already_exists
 value ErrorCode app_failed
 value ErrorCode budget_used_up
@@ -1455,6 +1634,15 @@ value PageErrorKind network
 value PageErrorKind security
 value Phase p1
 value Phase p2
+value ProviderKind connection
+value ProviderKind operator
+value ProviderKind own
+value ProviderState connected
+value ProviderState needs_reauthorization
+value ProviderState not_connected
+value ProviderState not_set
+value ProviderState offered
+value ProviderState set
 value Reason admins_full
 value Reason already_offered
 value Reason gone
@@ -1492,6 +1680,14 @@ value Role viewer
 value SecretKind nostr_nsec
 value SecretKind openrouter_key
 value SecretKind telegram_bot_token
+value SignalChatKind dm
+value SignalChatKind group
+value SignalPhase error
+value SignalPhase expired
+value SignalPhase linked
+value SignalPhase linking
+value SignalPhase qr
+value SignalPhase revoked
 value Visibility link
 value Visibility members
 value Visibility public

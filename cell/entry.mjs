@@ -18,6 +18,7 @@ import * as rs from "./build/index.js";
 import { DoorEgress as DoorCalls } from "./door.mjs";
 import { flipped } from "./door-rules.mjs";
 export { SimplexDoor } from "./door.mjs";
+export { SignalReader, SignalEgress } from "./signal-reader.mjs";
 
 // Every call a door's container makes to `door.fragment.internal` goes to
 // its own door (door.mjs `DoorEgress`), but an XFTP relay

@@ -71,6 +71,9 @@ pub struct Found {
     /// as `<fragment> (<role>, <identity>)`.
     pub memberships: Listed,
     pub computer: Option<ComputerFound>,
+    /// A linked reader or any of its saved lives.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signal_reader: bool,
     /// Whether their ledger holds anything.
     pub ledger: bool,
     /// Whether their Vault holds a secret (the ledger's step empties it).
@@ -115,6 +118,7 @@ impl Found {
             && self.fragments.count == 0
             && self.memberships.count == 0
             && computer
+            && !self.signal_reader
             && !self.ledger
             && self.lists == 0
             && self.orgs.is_empty()

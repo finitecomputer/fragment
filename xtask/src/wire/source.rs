@@ -70,7 +70,7 @@
 //!   default's value, held), and the rest, which no JSON passes through;
 //! - shapes: a struct of named fields; an enum of unit variants; one
 //!   tagged by `tag`, its variants unit, of fields, or of one struct;
-//! - field types (`FOREIGN`): the wire's own, `String`, `bool`, `u16`,
+//! - field types (`FOREIGN`): the wire's own, `String`, `bool`, `u8`, `u16`,
 //!   `u32`, `u64`, `i64` (ranges), `Option` (`T|null`), `Vec`, `Box`,
 //!   `BTreeMap` of `String` keys, `serde_json::Value` and `RawValue` (any).
 //!
@@ -125,7 +125,7 @@ pub const OPEN: [(&str, &str); 8] = [
 
 /// The modules the wire's types live in, at their top level alone, each
 /// reached from `lib.rs` by a plain `mod` line.
-pub const WIRE_MODULES: [&str; 6] = ["crate", "crate::live", "crate::migrations", "crate::notice", "crate::routes", "crate::vault"];
+pub const WIRE_MODULES: [&str; 8] = ["crate", "crate::computer", "crate::signal", "crate::live", "crate::migrations", "crate::notice", "crate::routes", "crate::vault"];
 
 /// The modules declared under `#[cfg(feature = "schema")]` (the one
 /// spelling allowed on a `mod`, beside `#[cfg(test)]`): the routes' table
@@ -311,7 +311,8 @@ const DEFAULTED: [&str; 6] = ["bool", "u16", "u32", "u64", "i64", "String"];
 /// The types a field may name beyond the wire's own, as their paths
 /// resolve (the prelude's by name): serde's and serde_json's readings of
 /// them are their own, the same everywhere.
-const FOREIGN: [&str; 12] = [
+const FOREIGN: [&str; 13] = [
+    "u8",
     "String",
     "bool",
     "u16",

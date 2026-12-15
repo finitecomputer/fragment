@@ -306,7 +306,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                     }
                 })
                 .collect();
-            json_response(&Providers { providers })
+            json_response(&Providers { providers, signal_reader: crate::signal::enabled(env).then_some(true) })
         }
         (Method::Post, [provider, "authorize"]) => {
             let p = provider_of(provider)?;
