@@ -243,9 +243,11 @@ fn private_side(config: &Value, instead: &BTreeMap<String, String>) -> Result<Va
     let mut models = fragment_core::models::legacy(models).map_err(|e| anyhow::anyhow!("models: {e}"))?;
     let slots = models.get_mut("slots").and_then(Value::as_object_mut).context("models.slots: the slots, by name")?;
     // (docs/technical-debt-ledger.md, "A home's vision runs another of
-    // preview's models")
+    // preview's models"); each from the config's slots as written, not as
+    // another instead left them
+    let written = slots.clone();
     for (slot, from) in instead {
-        let model = slots.get(from).filter(|s| s.get("private") == Some(&json!(true))).with_context(|| format!("models_instead.{slot}: {from} is none of the config's private slots"))?.clone();
+        let model = written.get(from).filter(|s| s.get("private") == Some(&json!(true))).with_context(|| format!("models_instead.{slot}: {from} is none of the config's private slots"))?;
         let own = slots.get_mut(slot).and_then(Value::as_object_mut).with_context(|| format!("models_instead.{slot}: the config has no such slot"))?;
         for field in UPSTREAM {
             match model.get(field) {
@@ -278,18 +280,24 @@ fn private_side(config: &Value, instead: &BTreeMap<String, String>) -> Result<Va
 
 /// Each slot's key, given in `--secrets`' `model-keys/<name>` by the name
 /// the deploy config gives it: one secret a name, however many slots call
-/// with it; a key the models name and `--secrets` lacks is refused.
+/// with it. Refused: a key the models name and `--secrets` lacks, or holds
+/// empty (the cell reads an empty key as none: keys.rs); a name the store
+/// would not take (`devstack::store::valid_name`) or the home would not
+/// seal (sandcastle's sealed.rs: lowercase, from a letter or a digit).
 fn model_keys(secrets: &Path, slot_keys: &[(String, String)]) -> Result<Vec<devstack::ModelKey>> {
     let mut given = BTreeMap::new();
     slot_keys
         .iter()
         .map(|(slot, name)| {
             anyhow::ensure!(
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-                "models.slots.{slot}: its key's name {name:?} is a store name (letters, digits, - and _)"
+                devstack::store::valid_name(name) && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && !name.bytes().any(|b| b.is_ascii_uppercase()),
+                "models.slots.{slot}: its key's name {name:?} is a store name a home seals: lowercase letters, digits, - and _, from a letter or a digit, at most {} bytes",
+                devstack::store::NAME_MAX_BYTES
             );
             if !given.contains_key(name) {
-                let value = read_secret(secrets, &format!("{MODEL_KEYS}/{name}")).with_context(|| format!("models.slots.{slot} calls with the key {name}: give it at {}", secrets.join(MODEL_KEYS).join(name).display()))?;
+                let at = secrets.join(MODEL_KEYS).join(name);
+                let value = read_secret(secrets, &format!("{MODEL_KEYS}/{name}")).with_context(|| format!("models.slots.{slot} calls with the key {name}: give it at {}", at.display()))?;
+                anyhow::ensure!(!value.trim().is_empty(), "{}: empty, and models.slots.{slot} calls with it", at.display());
                 given.insert(name.clone(), value);
             }
             Ok(devstack::ModelKey { slot: slot.clone(), name: name.clone(), value: given[name].clone() })
@@ -928,6 +936,10 @@ mod tests {
         let (cell, keys) = crate::deploy::models_cell(&home, false).unwrap();
         private_only(&cell).unwrap();
         assert!(keys.iter().all(|(_, k)| k == "tinfoil"), "{keys:?}");
+        // each instead takes the slot as the config wrote it, not as another left it
+        // (fallback, taken first, given Kimi's; vision then given fallback's as written)
+        let chained = BTreeMap::from([("fallback".to_string(), "kimi_private".to_string()), ("vision".to_string(), "fallback".to_string())]);
+        assert_eq!(private_side(&config, &chained).unwrap()["slots"]["vision"]["model"], "deepseek-v4-1-flash");
         // without the instead, vision is Finite Private's, with its own key
         let (_, keys) = crate::deploy::models_cell(&private_side(&config, &BTreeMap::new()).unwrap(), false).unwrap();
         assert!(keys.contains(&("vision".to_string(), "finite-private".to_string())), "{keys:?}");
@@ -974,6 +986,17 @@ mod tests {
         assert!(model_keys(&d, &[slot("cheap", "../tinfoil")]).err().unwrap().to_string().contains("is a store name"));
         write(&d.join("model-keys/open"), "o", false).unwrap();
         assert!(format!("{:#}", model_keys(&d, &[slot("cheap", "open")]).err().unwrap()).contains("its owner's alone"));
+        // empty or blank: the cell would read no key, and every call fail
+        for blank in ["", "\n", "  \n"] {
+            write(&d.join("model-keys/blank"), blank, true).unwrap();
+            assert!(format!("{:#}", model_keys(&d, &[slot("cheap", "blank")]).err().unwrap()).contains("empty, and models.slots.cheap calls with it"), "{blank:?}");
+        }
+        // a name the store takes but the home does not seal, or the store does not take
+        let long = "k".repeat(devstack::store::NAME_MAX_BYTES + 1);
+        for bad in ["TINFOIL_KEY", "-tinfoil", "_tinfoil", long.as_str(), ""] {
+            write(&d.join("model-keys").join(if bad.is_empty() { "x" } else { bad }), "t", true).unwrap();
+            assert!(model_keys(&d, &[slot("cheap", bad)]).err().unwrap().to_string().contains("is a store name a home seals"), "{bad}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
