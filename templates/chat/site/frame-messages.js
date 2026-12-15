@@ -23,8 +23,8 @@ export const MESSAGES = Object.freeze({
   agentsAsk: {
     kind: "agents?",
     from: "a frame of a fragment the person owns → the shell",
-    fields: "{}",
-    says: "Asks for their agents, answered `agents`, again whenever they change. A frame of a fragment shared with them gets no answer.",
+    fields: "{principal?}",
+    says: "Asks for their agents, answered `agents`, again whenever they change. A frame of a fragment shared with them gets no answer. `principal` (when known from bootstrap) lets the shell detect a stale cross-account frame cookie on direct opens.",
   },
   agents: {
     kind: "agents",

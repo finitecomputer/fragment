@@ -69,12 +69,6 @@ pub const NPM_IGNORED: &[Ignored] = &[
     Ignored { lock: ".", id: "GHSA-55wc-3pg8-jfw6", reason: WRANGLER },
     // sharp before 0.35.5 (librsvg), in miniflare's local Images
     Ignored { lock: ".", id: "GHSA-wq5f-xc86-pv6w", reason: WRANGLER },
-    Ignored {
-        lock: ".",
-        id: "GHSA-mrhx-c7xc-m3w5",
-        reason: "zod 4.5.4 under @cloudflare/sandbox 1.0.0, in the cell's bundle: an oversized collection can exhaust one isolate's memory, no disclosure; \
-                 sandbox 1.0.3 fixes it and needs the computers' e2e (FIN-639)",
-    },
 ];
 
 /// `cargo xtask audit`.
