@@ -7,12 +7,13 @@ import type { ErrorBody } from "./wire.ts";
 /** A refusal, as the place answered it: its status, its `error`, and why where it says (billing's refusals: docs/api.md). */
 export class ApiError extends Error {
   readonly status: number;
-  readonly code: ErrorBody["error"] | null;
+  /** Its `error`, as sent: none (a gateway's page, not the platform's JSON) leaves it undefined; a refusal of the shell's own, null. */
+  readonly code: ErrorBody["error"] | null | undefined;
   readonly reason: NonNullable<ErrorBody["reason"]> | null;
   constructor(status: number, code: ErrorBody["error"] | null | undefined, message: string, reason?: ErrorBody["reason"]) {
     super(message);
     this.status = status;
-    this.code = code ?? null;
+    this.code = code;
     this.reason = reason ?? null;
   }
 }
@@ -50,7 +51,8 @@ export function servedFrom({ heard }: { heard: (r: Response) => void }): Place {
     async api(method, path, body, type, signal) {
       const headers: Record<string, string> = { "x-fragment-shell": "1" };
       const bytes = isBytes(body);
-      const kind = bytes ? type || (body instanceof Blob ? body.type : undefined) : body !== undefined && "application/json";
+      // bytes' own type, where they say one (a Blob's, a File's)
+      const kind = bytes ? type || (body as { type?: string }).type : body !== undefined && "application/json";
       if (kind) headers["content-type"] = kind;
       const writes = method !== "GET";
       if (writes) writing++;
