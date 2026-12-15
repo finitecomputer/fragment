@@ -4,7 +4,8 @@
 //! computer of its own, named by its agent's key, which runs it alone and
 //! always sleeps. Valid: made by its agent fragment's name, made again the
 //! same; its agent assigned there; listed after its person's own; asleep,
-//! a message in its agent's chat wakes it and its agent answers. Invalid:
+//! a message in its agent's chat wakes it and its agent answers; their
+//! Settings show it after their own, named by its agent. Invalid:
 //! a bad name, an unknown field, someone else's agent; another agent on
 //! it; its agent moved off it, or onto another; a $200 seat keeps it
 //! awake. Reverse: its agent deleted, it ends; its person wiped, it is
@@ -59,6 +60,44 @@ fn listed(api: &Api, owner: &crate::Keys) -> Vec<(String, bool)> {
 /// Computer `id`'s view as `owner` reads it, or its status.
 fn view(api: &Api, owner: &crate::Keys, id: &str) -> (u16, Value) {
     api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| (r.status, r.body)).unwrap_or((0, Value::Null))
+}
+
+/// Their Settings, as they see them: their own computer's section first,
+/// then their agent's own, named by its agent and said to run it alone,
+/// with its own Restart; shot at 1280 and 390 px, light and dark.
+fn settings_show(s: &mut Suite, api: &Api, email: &str, id: &str) -> Result<()> {
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the agent-own section (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let shots = s.dir(SECTION);
+    let session = api.sign_in(email)?;
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = b.open(&format!("{}/settings", api.base))?;
+    let section = format!("#settings-page [data-computer={id:?}]");
+    let drawn = b.until(&page, &format!("/'s computer$/.test(document.querySelector('{section} > h2')?.textContent ?? '')"), Duration::from_secs(30));
+    let seen = b.eval(
+        &page,
+        &format!(
+            "[[...document.querySelectorAll('#settings-page h2')].map((h) => h.textContent).filter((t) => /computer$/i.test(t)), [...document.querySelectorAll('{section} p.muted')].some((p) => p.textContent === 'It runs this agent alone, and sleeps whenever it is idle.'), !!document.querySelector('{section} [data-action=restart-ask]')]"
+        ),
+    )?;
+    s.ok(
+        "their Settings show their own computer first, then their agent's own named by its agent, said to run it alone and sleep when idle, with its own Restart",
+        drawn && seen[0][0] == "Computer" && seen[0][1].as_str().is_some_and(|h| h.to_lowercase().starts_with("clio") && h.ends_with("'s computer")) && seen[0].as_array().map(Vec::len) == Some(2) && seen[1] == true && seen[2] == true,
+        &seen,
+    );
+    b.eval(&page, &format!("document.querySelector('{section}')?.scrollIntoView({{ block: 'start' }}), true"))?;
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(&page, scheme)?;
+            std::thread::sleep(Duration::from_millis(400));
+            b.eval(&page, &format!("document.querySelector('{section}')?.scrollIntoView({{ block: 'start' }}), true"))?;
+            let _ = b.screenshot(&page, &shots.join(format!("settings-{width}-{scheme}.png")));
+        }
+    }
+    Ok(())
 }
 
 pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
@@ -143,6 +182,7 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
         asleep && answered && woke == "awake" && theirs_slept != "awake" && theirs_slept != "starting",
         json!({ "said": said.status, "phase": woke, "their_own": theirs_slept }),
     );
+    settings_show(s, api, &email, &id)?;
 
     // ---- a $200 seat keeps their own computer awake, never their agent's own
     let seat = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
