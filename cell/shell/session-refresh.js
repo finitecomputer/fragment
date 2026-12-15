@@ -1,6 +1,6 @@
 import { KIND } from "./frame-messages.js";
 
-export function createSessionRefresh({ held, getFrames, personId, viewerKeys, validFragment, openApp, originOf, endAlerts, dropAlerts }) {
+export function createSessionRefresh({ held, getFrames, personId, viewerKeys, validFragment, openApp, originOf, endAlerts, dropAlerts, onSignOut = () => {} }) {
   // ---- a new release: the page reloads itself at a safe moment ----
   // A page outlives a deploy: a home screen's app or a tab left open runs the
   // shell, and its chats' pages, of the release it loaded with while the
@@ -172,6 +172,7 @@ export function createSessionRefresh({ held, getFrames, personId, viewerKeys, va
     const form = e.target;
     if (!(form instanceof HTMLFormElement) || !/^\/auth\/(logout|switch)(\?|$)/.test(form.getAttribute("action") ?? "")) return;
     tab.drop(WINDOWS_KEY);
+    onSignOut();
     const frames = [...getFrames()].filter((f) => f.isConnected && greeted.has(f));
     e.preventDefault();
     endAlerts();

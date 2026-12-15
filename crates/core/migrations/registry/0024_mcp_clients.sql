@@ -1,4 +1,4 @@
--- Registry, step 23: MCP clients' OAuth (fragment_core::oauth; docs/api.md,
+-- Registry, step 24: MCP clients' OAuth (fragment_core::oauth; docs/api.md,
 -- "Connecting an MCP client"). A key's label (a connection's: its client's
 -- name); the clients that registered, one no one said yes to swept after a
 -- day; the codes waiting for their token; each connection's key, its
