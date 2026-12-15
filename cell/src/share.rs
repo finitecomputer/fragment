@@ -86,9 +86,12 @@ pub(crate) const FACES_MAX: usize = 64;
 /// is shown), copies a link, asks a second click of a button that takes
 /// access away (`data-confirm`; an icon's asks in its card's note), keeps
 /// one role menu open at a time (a click elsewhere or Escape closes it;
-/// one with no room below opens upward), and closes the sheet (its X;
-/// framed, Escape too). Framed, it tells the page around it, the
-/// platform's own, its height as it changes and when it is done.
+/// one with no room below opens upward), shows the change it sent as
+/// sending (its button `aria-busy`, a switch's form) and sends no other
+/// until the sheet comes back, and closes the sheet (its X; framed,
+/// Escape too). Framed, it tells the page around it, the platform's own,
+/// its height as it changes and when it is done, and takes its light or
+/// dark (the shell's theme messages; `FRAMED` took it as it loaded).
 const SCRIPT: &str = r#"<script>(() => {
   const acting = () => document.querySelectorAll("[data-arm]");
   let timer = 0;
@@ -98,7 +101,20 @@ const SCRIPT: &str = r#"<script>(() => {
     timer = setTimeout(() => { for (const b of acting()) b.disabled = false; }, DELAY_MS);
   };
   arm();
-  addEventListener("pageshow", arm);
+  // the sheet's one change at a time: the one sent shows it is on its
+  // way, and another waits for the sheet it comes back to (or the page
+  // kept in the browser's history, shown again, sends anew)
+  let sent = null;
+  document.addEventListener("submit", (e) => {
+    if (e.defaultPrevented || !document.documentElement.classList.contains("share")) return;
+    if (sent) return e.preventDefault();
+    sent = e.submitter ?? e.target;
+    sent.setAttribute("aria-busy", "true");
+  });
+  addEventListener("pageshow", (e) => {
+    if (e.persisted && sent) { sent.removeAttribute("aria-busy"); sent = null; }
+    arm();
+  });
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") arm(); });
   // a button's words are its [data-label], so its icon stays
   const label = (b) => b.querySelector("[data-label]") ?? b;
@@ -157,6 +173,11 @@ const SCRIPT: &str = r#"<script>(() => {
   const tell = (share) => parent.postMessage({ share, height: document.body.offsetHeight }, location.origin);
   if (framed) {
     tell("shown");
+    // the shell's light or dark, as it changes (shell.js `theme`)
+    addEventListener("message", (e) => {
+      if (e.source !== parent || e.origin !== location.origin || e.data?.fragment !== "theme") return;
+      if (e.data.mode === "light" || e.data.mode === "dark") document.documentElement.dataset.theme = e.data.mode;
+    });
     new ResizeObserver(() => tell("resized")).observe(document.body);
     addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
@@ -232,8 +253,12 @@ pub(crate) fn sheet_html(sheet: &str, title: &str, body: &str) -> String {
 
 /// Framed (the shell's dialog), a page is drawn as the dialog's from its
 /// first frame (platform-pages.css `.framed`: no landscape, logo or glass),
-/// before its stylesheet is read: the landscape is never fetched.
-const FRAMED: &str = "<script>if(parent!==window)document.documentElement.classList.add(\"framed\")</script>";
+/// before its stylesheet is read: the landscape is never fetched. The
+/// sheet (`.share`) takes the shell's light or dark from the shell's root
+/// (theme.js: its `data-theme`, the platform's own page, so this
+/// origin's), as the shell's frames do from its messages; the other
+/// pages keep the system's (platform-pages.css).
+const FRAMED: &str = "<script>if(parent!==window){const r=document.documentElement;r.classList.add(\"framed\");if(r.classList.contains(\"share\"))try{const t=parent.document.documentElement.dataset.theme;if(t===\"light\"||t===\"dark\")r.dataset.theme=t}catch{}}</script>";
 
 /// A page on the platform's origin, in the onboarding's look: the base
 /// sheet and platform-pages.css over it, in the platform's type
@@ -260,8 +285,10 @@ pub(crate) fn platform_html(title: &str, body: &str) -> String {
 /// `share`). `'self'` is the platform's origin alone; every fragment is on
 /// another (docs/api.md, Sign-in).
 fn sheet_framable(status: u16, title: &str, body: &str) -> CellResult<Response> {
-    // `share`: the sheet's own compact look (platform-pages.css `main.share`)
-    let mut resp = page(status, platform_html(title, body).replacen("<main>", "<main class=\"share\">", 1), true)?;
+    // `share`: the sheet's own compact look, in the shell's palette
+    // (platform-pages.css `:root.share`, `main.share`)
+    let html = platform_html(title, body).replacen(" class=\"platform-page\"", " class=\"platform-page share\"", 1).replacen("<main>", "<main class=\"share\">", 1);
+    let mut resp = page(status, html, true)?;
     let h = resp.headers_mut();
     h.set("content-security-policy", &policy(true, "'self'"))?;
     h.set("x-frame-options", "SAMEORIGIN")?;
