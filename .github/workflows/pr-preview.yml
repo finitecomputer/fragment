@@ -1,0 +1,241 @@
+# Opt-in Cloudflare branch previews for open same-repo pull requests.
+#
+# How it works:
+# - Add the `preview` label to any open same-repo PR (forks are always skipped
+#   so deployment secrets are never exposed on this public repository).
+# - Deploys `https://pr-<number>.finite.build` using `branch-preview.jsonc`
+#   from private `finitecomputer/fragment-deploy` (team-only sign-in allowlist
+#   by default; operators can add/remove guests per preview in `/admin#access`).
+# - Creates or updates one sticky PR comment with the live URL and commit SHA.
+# - Automatically tears down every Cloudflare resource for `pr-<number>` and
+#   marks the sticky comment as torn down when the `preview` label is removed
+#   or the PR is closed/merged.
+#
+# Required GitHub Environment: `pr-preview` (allowing same-repo branches) with:
+# - `DEPLOY_REPO_TOKEN` (fine-grained Contents: Read token for finitecomputer/fragment-deploy)
+# - `CLOUDFLARE_API_TOKEN` (dev account token for `*.finite.build`)
+# - `CLOUDFLARE_ACCOUNT_ID` (optional, masked in logs)
+name: pr-preview
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize, reopened, closed]
+
+concurrency:
+  group: pr-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  WORKER_BUILD_VERSION: 0.8.5
+  CONFIG_FILE: branch-preview.jsonc
+
+jobs:
+  deploy:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.state == 'open'
+      && contains(github.event.pull_request.labels.*.name, 'preview')
+      && (github.event.action != 'labeled' || github.event.label.name == 'preview')
+      && github.event.action != 'unlabeled'
+      && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: pr-preview
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - env:
+          DEPLOY_REPO_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
+        run: test -n "$DEPLOY_REPO_TOKEN" || { echo "::error::pr-preview environment has no DEPLOY_REPO_TOKEN"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: finitecomputer/fragment-deploy
+          ref: main
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+          path: deploy-config
+          persist-credentials: false
+
+      - run: |
+          at=$(git -C deploy-config rev-parse --short HEAD)
+          test -s "deploy-config/$CONFIG_FILE" || { echo "::error::finitecomputer/fragment-deploy has no $CONFIG_FILE at its root on main ($at)"; exit 1; }
+          echo "PR #${{ github.event.pull_request.number }} deploys with finitecomputer/fragment-deploy's $CONFIG_FILE at $at"
+
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: e2e-tools-worker-build-${{ env.WORKER_BUILD_VERSION }}
+          workspaces: |
+            . -> target
+            cell -> target
+          cache-targets: false
+          cache-directories: ~/.cache/worker-build
+          save-if: false
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/built-tree
+            target/debug
+            target/release
+            cell/target
+          key: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ github.sha }}
+          restore-keys: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
+
+      - shell: bash
+        run: |
+          rustc --edition 2021 -O -o "$RUNNER_TEMP/stamp" xtask/src/stamp.rs
+          "$RUNNER_TEMP/stamp" restore target/built-tree "$RUNNER_TEMP/stamp-state"
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: target/tools
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: target/cache
+          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'package-lock.json') }}
+
+      - run: worker-build --version | grep -qF "$WORKER_BUILD_VERSION" || cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
+
+      - name: build cell and xtask
+        run: cargo xtask build
+
+      - name: deploy PR preview
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID_MASKED: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::pr-preview environment has no CLOUDFLARE_API_TOKEN"; exit 1; }
+          BRANCH="pr-${PR_NUMBER}"
+          cargo xtask deploy --config "deploy-config/$CONFIG_FILE" --branch "$BRANCH" --pinned-only --no-build
+          SHORT_SHA=$(git rev-parse --short=12 HEAD)
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+          echo "url=https://${BRANCH}.finite.build" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: upsert sticky PR preview comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
+          PREVIEW_SHA: ${{ steps.deploy.outputs.sha }}
+        with:
+          script: |
+            const marker = '<!-- fragment-pr-preview -->';
+            const url = process.env.PREVIEW_URL;
+            const sha = process.env.PREVIEW_SHA;
+            const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+            const body = [
+              marker,
+              '### Branch Preview Ready',
+              '',
+              `- **URL:** ${url}`,
+              `- **Commit:** \`${sha}\``,
+              `- **Access:** Restricted to the Finite team sign-in allowlist (operators can add or remove temporary guests for this preview at ${url}/admin#access).`,
+              `- **Updated:** ${now}`,
+              '',
+              '_Remove the `preview` label or close/merge this PR to tear down automatically._',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
+  teardown:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && ((github.event.action == 'unlabeled' && github.event.label.name == 'preview')
+          || (github.event.action == 'closed' && contains(github.event.pull_request.labels.*.name, 'preview')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pr-preview
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - env:
+          DEPLOY_REPO_TOKEN: ${{ secrets.DEPLOY_REPO_TOKEN }}
+        run: test -n "$DEPLOY_REPO_TOKEN" || { echo "::error::pr-preview environment has no DEPLOY_REPO_TOKEN"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          repository: finitecomputer/fragment-deploy
+          ref: main
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+          path: deploy-config
+          persist-credentials: false
+
+      - id: rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: e2e-tools-worker-build-${{ env.WORKER_BUILD_VERSION }}
+          workspaces: |
+            . -> target
+          cache-targets: false
+          save-if: false
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: target/debug
+          key: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ github.sha }}
+          restore-keys: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
+
+      - name: tear down PR preview
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID_MASKED: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::pr-preview environment has no CLOUDFLARE_API_TOKEN"; exit 1; }
+          cargo xtask preview down --config "deploy-config/$CONFIG_FILE" --branch "pr-${PR_NUMBER}"
+
+      - name: mark sticky PR preview comment torn down
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const marker = '<!-- fragment-pr-preview -->';
+            const now = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+            const body = [
+              marker,
+              '### Branch Preview Torn Down',
+              '',
+              `- **Branch:** \`pr-${process.env.PR_NUMBER}\``,
+              `- **Torn down:** ${now}`,
+              '',
+              '_Re-add the `preview` label on an open PR to deploy a fresh preview._',
+            ].join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            }

@@ -83,8 +83,15 @@ fn changed(root: &Path, base: &str, inputs: &[&str]) -> Result<Option<String>> {
     Ok(Some(crate::inputs::working_key(root, base, &paths)?))
 }
 
+pub(super) fn pr_branch(branch: &str) -> bool {
+    branch
+        .strip_prefix("pr-")
+        .is_some_and(|id| (1..=6).contains(&id.len()) && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub(super) fn managed_branch(branch: &str) -> bool {
     branch.strip_prefix("sc-").is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        || pr_branch(branch)
 }
 
 // The target checkout compiles its own deployer with its own embedded assets.
@@ -801,6 +808,20 @@ fn retire(env: &mut Environment, branch: &str, dry: bool) -> Result<Value> {
     Ok(json!({"branch":branch,"resources":count,"destroyed":!dry,"verified":true}))
 }
 
+fn retire_pr(root: &Path, config: &Path, branch: &str, dry: bool) -> Result<Value> {
+    ensure!(pr_branch(branch), "stateless preview down requires a pr-<number> branch name");
+    let deployment = settings(root, config, branch)?;
+    let api = crate::cloudflare::Api::from_env(&deployment.account_id)?;
+    let names = names(&deployment, Some(branch))?;
+    let containers = deployment.computers.is_some() || deployment.doors.is_some();
+    let owned = resources::inventory(&api, &names, containers)?;
+    if owned.is_empty() {
+        return Ok(json!({"branch":branch,"resources":0,"destroyed":!dry,"verified":true}));
+    }
+    let count = resources::teardown(&api, &names, &owned, dry, containers)?;
+    Ok(json!({"branch":branch,"resources":count,"destroyed":!dry,"verified":true}))
+}
+
 fn checkout(args: &Options) -> Result<PathBuf> {
     let here = devstack::repo_root().canonicalize()?;
     let root = args.checkout.as_deref().unwrap_or(&here).canonicalize()?;
@@ -882,7 +903,7 @@ const USAGE: &str = "cargo xtask preview
   status                         show saved state and local changes offline
   sync [--release]               publish edits to the managed branch
   open                           open the verified site with CHROME_BIN
-  down --branch <name> [--dry-run]   delete owned Cloudflare resources (irreversible)
+  down [--config <dev.jsonc>] --branch <name> [--dry-run]   delete owned Cloudflare resources (irreversible)
 up and sync build incremental dev Wasm by default. Use --release for optimized
 Wasm and release size budgets. Older checkouts always use release builds.
 Use --checkout <path> to target another trusted Fragment worktree. The first
@@ -905,7 +926,7 @@ fn parse(args: &[String]) -> Result<(&str, Options)> {
         }
         let value = it.next().filter(|s| !s.is_empty() && !s.starts_with("--")).context(USAGE)?;
         match flag.as_str() {
-            "--config" if matches!(action, "plan" | "up") && out.config.is_none() => out.config = Some(value.into()),
+            "--config" if matches!(action, "plan" | "up" | "down") && out.config.is_none() => out.config = Some(value.into()),
             "--checkout" if out.checkout.is_none() => out.checkout = Some(value.into()),
             "--branch" if action == "down" && out.branch.is_none() => out.branch = Some(value.clone()),
             _ => bail!("{USAGE}"),
@@ -1026,6 +1047,13 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let result = if action == "plan" {
         let d = settings(&checkout(&options)?, options.config.as_deref().context(USAGE)?, "sc-000000000000")?;
         json!({"configured":configured(&d, None)?, "verified":false})
+    } else if action == "down" && options.config.is_some() {
+        retire_pr(
+            &checkout(&options)?,
+            options.config.as_deref().context(USAGE)?,
+            options.branch.as_deref().context(USAGE)?,
+            options.dry,
+        )?
     } else {
         with_environment(&options, action == "up", |_| Ok(()), |env| execute(env, action, profile))?
     };
@@ -1267,6 +1295,7 @@ mod tests {
             "sync",
             "open",
             "down --branch sc-123456789abc --dry-run",
+            "down --config dev.jsonc --branch pr-1741 --dry-run",
         ] {
             let args = line.split_ascii_whitespace().map(String::from).collect::<Vec<_>>();
             let (_, opts) = parse(&args).unwrap();
@@ -1288,6 +1317,19 @@ mod tests {
         ] {
             let args = line.split_ascii_whitespace().map(String::from).collect::<Vec<_>>();
             assert!(parse(&args).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn pr_branch_validator_and_stateless_retire_guard_stay_narrow() {
+        for good in ["pr-1", "pr-42", "pr-1741", "pr-999999"] {
+            assert!(pr_branch(good), "expected {good} to be valid");
+            assert!(managed_branch(good), "expected {good} to be managed");
+        }
+        for bad in ["pr-", "pr-0", "pr-01", "pr-1234567", "pr-abc", "preview", "production", "sc-123456789abc"] {
+            assert!(!pr_branch(bad), "expected {bad} to be rejected by pr_branch");
+            let err = retire_pr(Path::new("."), Path::new("dev.jsonc"), bad, true).unwrap_err();
+            assert!(err.to_string().contains("pr-<number>"), "{err}");
         }
     }
 
