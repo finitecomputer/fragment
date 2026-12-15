@@ -10,6 +10,7 @@ use fragment_core::inbound_email::{
     sender_matches_allowlist, Delivery, ReceivedEmail, Source, FORWARDING_ALIAS_MAX_BYTES, SMTP_LOCAL_PART_MAX_BYTES,
 };
 use fragment_core::npub;
+use fragment_core::permit::{Action, Standing};
 use fragment_proto::{
     EmailChuteStats, EmailChuteView, ErrorCode, FragmentKind, GmailConfirmation, IdentityKind, RepoPath, Role, RotateEmailForwarding, UpdateEmailChute, Via,
 };
@@ -474,30 +475,78 @@ impl FragmentCell {
         })
     }
 
+    /// Single authority check for Brain Email delivery (`One Right Way`):
+    /// - Requires Brain Email enabled.
+    /// - `Source::Forwarded`: requires forwarding still enabled and the exact
+    ///   sealed forwarding credential still active (explicit owner grant).
+    /// - `Source::Direct`: accepts an owner-configured `allowed_senders` entry
+    ///   or a live Brain member who passes `permit::decide` for
+    ///   `Action::Act(required_role)` (`owner`/`editor` for Brain `ingest`;
+    ///   read-only `viewer` members are refused unless explicitly allowlisted).
+    fn authorize_email_delivery(
+        &self,
+        source: &Source,
+        cfg: &StoredEmailChute,
+        matched_sealed_token: &Option<String>,
+        resolved_member_id: Option<&str>,
+        required_role: Role,
+    ) -> CellResult<Result<Role, &'static str>> {
+        if !cfg.enabled {
+            return Ok(Err("email ingest is disabled for this brain"));
+        }
+        match source {
+            Source::Forwarded => {
+                if !cfg.forwarding_enabled || cfg.forwarding_token_sealed != *matched_sealed_token {
+                    return Ok(Err("invalid or revoked forwarding address"));
+                }
+                Ok(Ok(required_role))
+            }
+            Source::Direct { sender } => {
+                if sender_matches_allowlist(sender, &cfg.allowed_senders) {
+                    return Ok(Ok(required_role));
+                }
+                if let Some(id) = resolved_member_id {
+                    let member = self.member_role(id)?;
+                    let standing = Standing { member, signed: true, ..Standing::default() };
+                    if let Ok(role) = crate::fragment::decide(self.facts()?.visibility, standing, Action::Act(required_role)) {
+                        return Ok(Ok(role));
+                    }
+                }
+                Ok(Err("sender is not an editor on this brain or on the allowlist"))
+            }
+        }
+    }
+
     async fn ingest_brain_email(&self, mail: ReceivedEmail, snapshot: StoredEmailChute, now: i64) -> CellResult<InboundEmailReply> {
         let name = self.name()?;
         let life = self.life()?;
         let parsed = &mail.parsed;
         let via_forwarding = mail.source == Source::Forwarded;
-        let matched_sealed_token = snapshot.forwarding_token_sealed;
+        let matched_sealed_token = snapshot.forwarding_token_sealed.clone();
+        let decl = self.declared("ingest")?;
+        let required_role = decl.role;
+        let mut resolved_member_id: Option<String> = None;
         if let Source::Direct { sender: verified_sender } = &mail.source {
-            let mut allowed = sender_matches_allowlist(verified_sender, &snapshot.allowed_senders);
-            if !allowed {
+            if !sender_matches_allowlist(verified_sender, &snapshot.allowed_senders) {
                 match crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: verified_sender.clone() }).await {
                     Ok(identity) => {
                         self.same_life(life, "checking inbound email sender")?;
-                        if self.member_role(&identity.id)?.is_some() {
-                            allowed = true;
-                        }
+                        resolved_member_id = Some(identity.id);
                     }
                     Err(e) if e.code == ErrorCode::NotFound => {}
                     Err(e) => return Err(e),
                 }
             }
-            if !allowed {
-                let why = format!("sender {verified_sender} is not a brain member or on the allowlist");
-                self.record_rejection(verified_sender, &why);
-                return Ok(InboundEmailReply::rejected("sender is not authorized to email this brain"));
+            let current_cfg = self.load_email_chute()?;
+            if let Err(why) = self.authorize_email_delivery(
+                &mail.source,
+                &current_cfg,
+                &matched_sealed_token,
+                resolved_member_id.as_deref(),
+                required_role,
+            )? {
+                self.record_rejection(verified_sender, why);
+                return Ok(InboundEmailReply::rejected(why));
             }
         }
 
@@ -507,17 +556,19 @@ impl FragmentCell {
             return Ok(InboundEmailReply::rejected(e.message));
         }
 
-        // Re-read fresh config synchronously after awaits to respect concurrent
-        // disable/rotate/wiki edits by the owner.
+        // Re-read fresh config and re-authorize synchronously after awaits to
+        // respect concurrent disable/rotate/wiki/member/allowlist edits.
         self.same_life(life, "authorizing brain email")?;
         let fresh_cfg = self.load_email_chute()?;
-        if !fresh_cfg.enabled {
-            self.record_rejection(&mail.envelope_from, "email ingest is disabled for this brain");
-            return Ok(InboundEmailReply::rejected("email ingest is disabled for this brain"));
-        }
-        if via_forwarding && (!fresh_cfg.forwarding_enabled || fresh_cfg.forwarding_token_sealed != matched_sealed_token) {
-            self.record_rejection(&mail.envelope_from, "invalid or revoked forwarding address");
-            return Ok(InboundEmailReply::rejected("invalid or revoked forwarding address"));
+        if let Err(why) = self.authorize_email_delivery(
+            &mail.source,
+            &fresh_cfg,
+            &matched_sealed_token,
+            resolved_member_id.as_deref(),
+            required_role,
+        )? {
+            self.record_rejection(&mail.envelope_from, why);
+            return Ok(InboundEmailReply::rejected(why));
         }
 
         let wikis = self.brain_wikis()?;
@@ -637,12 +688,20 @@ impl FragmentCell {
         }
 
         if !writes.is_empty() {
-            // Re-verify config wasn't concurrently disabled/rotated before committing assets.
+            // Re-verify authorization synchronously before committing assets so
+            // concurrent disable, rotation, allowlist removal, or member demotion
+            // stops delivery before writing files.
             self.same_life(life, "saving email attachments")?;
             let pre_commit = self.load_email_chute()?;
-            if !pre_commit.enabled || (via_forwarding && (!pre_commit.forwarding_enabled || pre_commit.forwarding_token_sealed != matched_sealed_token)) {
-                self.record_rejection(&mail.envelope_from, "email chute was disabled or rotated during delivery");
-                return Ok(InboundEmailReply::rejected("email chute was disabled or rotated during delivery"));
+            if let Err(why) = self.authorize_email_delivery(
+                &mail.source,
+                &pre_commit,
+                &matched_sealed_token,
+                resolved_member_id.as_deref(),
+                required_role,
+            )? {
+                self.record_rejection(&mail.envelope_from, why);
+                return Ok(InboundEmailReply::rejected(why));
             }
             let commit_key = format!("email-assets:{wiki}:{}", &dedup_hash[..24]);
             let commit_msg = format!("email chute: store {} file(s) for {wiki}", writes.len());
@@ -680,6 +739,20 @@ impl FragmentCell {
 
         self.same_life(life, "ingesting brain email")?;
         let decl = self.declared("ingest")?;
+        let pre_invoke = self.load_email_chute()?;
+        let role = match self.authorize_email_delivery(
+            &mail.source,
+            &pre_invoke,
+            &matched_sealed_token,
+            resolved_member_id.as_deref(),
+            decl.role,
+        )? {
+            Ok(role) => role,
+            Err(why) => {
+                self.record_rejection(&mail.envelope_from, why);
+                return Ok(InboundEmailReply::rejected(why));
+            }
+        };
         let input = json!({
             "items": [{
                 "source": "email",
@@ -700,7 +773,7 @@ impl FragmentCell {
             principal: &own_key,
             asker: None,
             other: None,
-            role: Role::Editor,
+            role,
             op: "ingest",
             decl,
             id: call_id,

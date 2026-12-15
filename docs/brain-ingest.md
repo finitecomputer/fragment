@@ -309,9 +309,11 @@ Each enabled brain exposes two address modes:
 
 1. **Clean team address:** `<brain>@<domain>` (or `<prefix>.<brain>@<domain>`
    when a prefix is configured).
-   - Brain members (`owner`, `editor`, `viewer`) are automatically authorized
-     by matching the authenticated sender email against the Registry's live
-     verified-email lookup and the brain's live `members` table.
+   - Brain editors (`owner`, `editor`) are automatically authorized through
+     `permit::decide` against `ingest`'s `editor` role by matching the
+     authenticated sender email against the Registry's live verified-email
+     lookup and the brain's live `members` table. Read-only `viewer` members
+     are refused unless explicitly added to `allowedSenders` by the owner.
    - The brain owner can optionally configure extra allowed emails or domains
      (`alice@org.example`, `@partner.org`).
    - Sender authenticity fails closed: only the topmost

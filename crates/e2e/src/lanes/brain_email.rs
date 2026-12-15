@@ -89,14 +89,18 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
     s.login(api, &cli_home);
     let owner = s.cli_keys(&cli_home).context("CLI owner keys")?;
     let member = api.person()?;
+    let viewer = api.person()?;
     let outsider = api.person()?;
     let owner_id = api.identity(&owner)?;
     let member_id = api.identity(&member)?;
+    let viewer_id = api.identity(&viewer)?;
     let member_email = Api::email_of(&member);
+    let viewer_email = Api::email_of(&viewer);
     let outsider_email = Api::email_of(&outsider);
 
     let brain = make_brain(s, api, &owner, "email-brain", "notes")?;
     ensure!(api.share(&brain, &member_id, "editor")?.status == 200, "add member as editor on {brain}");
+    ensure!(api.share(&brain, &viewer_id, "viewer")?.status == 200, "add member as viewer on {brain}");
     let (agent, _) = api.own_agent(&owner)?;
 
     let team_addr = format!("{brain}@fragment.localhost");
@@ -213,7 +217,16 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
         json!({ "dup": dup.body, "captures": caps_after_dup.len() }),
     );
 
-    // 5. Non-member, unauthenticated mail, forged lower auth header, unaligned DKIM, and spoofed From: are rejected cleanly.
+    // 5. Read-only viewer, non-member, unauthenticated mail, forged lower auth header, unaligned DKIM, and spoofed From: are rejected cleanly.
+    let viewer_drop = deliver_email(
+        api,
+        &viewer_email,
+        &team_addr,
+        &format!(
+            "Authentication-Results: mx.cloudflare.net; spf=pass; dmarc=pass header.from=e2e.test\r\n\
+             From: {viewer_email}\r\nTo: {team_addr}\r\nSubject: Read-only viewer attempt\r\nMessage-ID: <viewer-1@e2e.test>\r\n\r\nViewers cannot write via email"
+        ),
+    )?;
     let outsider_drop = deliver_email(
         api,
         &outsider_email,
@@ -250,8 +263,10 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
     )?;
     let caps_after_rej = pending_captures(api, &owner, &brain)?;
     s.ok(
-        "non-member, missing auth, forged lower auth header, and unaligned DKIM spoofed From: are rejected cleanly without writing raw/",
-        outsider_drop.status == 200
+        "read-only viewer, non-member, missing auth, forged lower auth header, and unaligned DKIM spoofed From: are rejected cleanly without writing raw/",
+        viewer_drop.status == 200
+            && viewer_drop.body["status"] == "rejected"
+            && outsider_drop.status == 200
             && outsider_drop.body["status"] == "rejected"
             && unauth_drop.status == 200
             && unauth_drop.body["status"] == "rejected"
@@ -261,6 +276,7 @@ pub(super) fn run(s: &mut Suite, api: &Api, _parent_owner: &Keys) -> Result<()> 
             && unaligned_dkim_drop.body["status"] == "rejected"
             && caps_after_rej.len() == caps.len(),
         json!({
+            "viewer": viewer_drop.body,
             "outsider": outsider_drop.body,
             "unauth": unauth_drop.body,
             "forged": forged_lower_drop.body,
