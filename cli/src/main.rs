@@ -1334,7 +1334,7 @@ enum SecretCmd {
 #[derive(Subcommand)]
 enum GrantCmd {
     /// Grant source fragment `name` permission to call `op` on `target` via
-    /// `job.invoke` (owner in person only; source must be yours alone)
+    /// `job.invoke` (owner in person only; the source app members only)
     Add { name: String, target: String, op: String },
     /// List cross-fragment call grants held by `name`
     List { name: String },

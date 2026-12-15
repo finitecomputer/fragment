@@ -383,7 +383,8 @@ pub(super) fn run(s: &mut Suite, api: &Api, owner: &Keys, home: &Path) -> Result
         json!({ "revoked": revoked.body, "after_revoke": after_revoke }),
     );
 
-    // Re-grant solo_brain, then share the chute: sharing breaks `only_you` and stops invokes immediately.
+    // Re-grant solo_brain, then share the chute: what its owner lent it works
+    // for the people they share it with (FIN-1277); by link, it stops, saying why.
     ensure!(api.signed(owner, "PUT", &format!("/api/f/{chute}/grants"), Some(&json!({ "target": solo_brain, "op": "ingest" })))?.status == 200, "re-grant");
     ensure!(api.share(&chute, &teammate_id, "viewer")?.status == 200, "share chute with teammate");
     let after_share = run_push(
@@ -392,12 +393,25 @@ pub(super) fn run(s: &mut Suite, api: &Api, owner: &Keys, home: &Path) -> Result
         &chute,
         "after-share",
         &solo_brain,
-        json!([{ "source": "linear", "externalId": "FIN-9998", "wiki": "eng", "title": "Shared Chute", "occurredAt": "2026-12-07", "markdown": "should not land" }]),
+        json!([{ "source": "linear", "externalId": "FIN-9998", "wiki": "eng", "title": "Shared Chute", "occurredAt": "2026-12-07", "markdown": "lands while shared" }]),
     )?;
+    ensure!(api.signed(owner, "PUT", &format!("/api/f/{chute}/visibility"), Some(&json!({ "visibility": "link" })))?.status == 200, "chute by link");
+    let by_link = run_push(
+        api,
+        owner,
+        &chute,
+        "by-link",
+        &solo_brain,
+        json!([{ "source": "linear", "externalId": "FIN-9997", "wiki": "eng", "title": "Linked Chute", "occurredAt": "2026-12-07", "markdown": "should not land" }]),
+    )?;
+    ensure!(api.signed(owner, "PUT", &format!("/api/f/{chute}/visibility"), Some(&json!({ "visibility": "members" })))?.status == 200, "chute members only again");
     s.ok(
-        "sharing a chute breaks only_you and stops cross-fragment invokes immediately",
-        after_share["status"] == "held" && after_share["error"].as_str().is_some_and(|e| e.contains("yours alone")),
-        &after_share,
+        "a chute shared with a teammate keeps delivering; shared by link, it stops and says why",
+        after_share["status"] == "succeeded"
+            && after_share["output"]["created"] == 1
+            && by_link["status"] == "held"
+            && by_link["error"].as_str().is_some_and(|e| e.contains("shared by link or public")),
+        json!({ "after_share": after_share, "by_link": by_link }),
     );
 
     let _ = npub::display(&owner_id);

@@ -1049,22 +1049,17 @@ we have not scheduled, and a move still under way carry no date.
   rollback, and voice text for search, are the door's too: filed again
   for it then.
 
-## An app reads another as its viewer only for its owner, alone
+## An app reads another only for its owner
 
-- **Shortcut:** `job.read` (FIN-615, PR 16b) asks another fragment's query
-  as the app's viewer only when that is its owner in person and the app is
-  "Only you" (`Sharing::only_you`) with code only ever written at its
-  owner's ask (`others_wrote`); for anyone else, an agent's run, once
-  anyone else is in it, or once anyone else wrote its code, the step fails.
-  An app's code is its editors', so a viewer who isn't its owner, or code
-  someone else wrote, would read the viewer's things into what others hold
-  (SHIP IT, 2026-11-26). `others_wrote` stays set: no way back. An app
-  someone else wrote into before it was kept (this release) carries no
-  mark, nor does a mutation's write an agent made for someone else (its
-  pending row names no asker).
+- **Shortcut:** `job.read` (FIN-615, PR 16b) reads another fragment's
+  query only for the app's owner, on their own ask: them in person, or
+  their own agent for them, reading as itself so its caps hold where it
+  reads (`permit::may_use`, their reach, FIN-1277). Anyone else's run, a
+  viewer's or editor's, reads none of theirs, and the step fails saying
+  so. Sharing the app, or someone else's code in it, changes nothing for
+  its owner (Paul, 2026-12-15: what its owner shares, its people use).
 - **Risk:** a shared dashboard can't show each viewer their own other
-  apps; an app anyone else once edited never reads again; an agent's run
-  reads nothing (its caps would have to travel to the app it reads).
+  apps.
 - **Delete when:** One Right Way's one ask (FIN-615, PR 10) lands: an app
   reading a viewer's other app asks that viewer once (Allow once / Always /
   No), and the read goes on with their word.

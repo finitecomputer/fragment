@@ -100,6 +100,24 @@
 //! - **Someone else's ask needs what its place doesn't lend** (`lend_asks`):
 //!   asked of the agent's owner, who answers Allow once (the asker's next
 //!   request there), Always here (the place's lend) or No.
+//!
+//! **What may be used of a person's** (`may_use`, FIN-1277). `decide`
+//! says what role a caller has on a fragment; `may_use` says whether a use
+//! of a person's things goes: what they lent, or their own reach. Its
+//! rule is the person's, so no one is surprised (Paul, 2026-12-15: "if I
+//! build an app that has a token my agent doesn't have, but my agent has
+//! access to the app, my agent can use the app"):
+//!
+//! - **Their app holds what they lent it** (a Vault key bound to its life,
+//!   docs/secrets.md; a call grant, `job.invoke`), for everyone its owner
+//!   shares it with, through its own operations: its runs, whoever's ask
+//!   started them, its triggers' too. Who may start a run is `decide`'s.
+//!   Its bound: a person's app, members only (a key is reach: no link
+//!   opens it, reach.rs), never a connector that runs other code now.
+//! - **Their reach, lent to nothing** (their other apps, read as them:
+//!   `job.read`), goes through it only on their own ask: them in person,
+//!   or their own agent, which reads as itself for them, so its caps hold
+//!   where it reads. Anyone else's run reads none of theirs.
 
 use fragment_proto::ledger::{Plan, SeatState};
 use fragment_proto::{valid_channel_name, Author, FragmentKind, IdentityKind, Lend, Member, Role, Visibility};
@@ -905,6 +923,88 @@ pub fn org_admin(admin: bool, of: &str, org: Option<&str>) -> bool {
 /// and the seat page's for someone who holds no seat (`GET /api/seat`).
 pub fn guest(plan: Plan, seat: SeatState) -> bool {
     plan == Plan::Guest || seat == SeatState::Canceled
+}
+
+/// Whose hand a use of a person's things is in (`may_use`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hand {
+    /// One of their apps, as it stands now.
+    App(App),
+}
+
+/// An app as `may_use` reads it: its own metas, read once by its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct App {
+    /// Its owner is a person: an org's app has no Vault, and is lent nothing.
+    pub person_owned: bool,
+    /// What opens it.
+    pub visibility: Visibility,
+    /// It was a connector that runs other code now (`MetaKey::Unmade`):
+    /// what was lent it then is not the new code's to use.
+    pub unmade: bool,
+}
+
+/// What a use takes of the owner's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    /// What they lent it: a Vault key bound to its life, a call grant.
+    Lent,
+    /// Their reach, lent to nothing: their other apps, read as them
+    /// (`job.read`), on whose ask.
+    Reach(On),
+}
+
+/// Whose ask a use is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    /// The owner's own: them in person, or their own agent for them.
+    Owner,
+    /// Anyone else's, or no one's (a trigger's, its own key).
+    Other,
+}
+
+/// Why `may_use` refused: each its own words, the same on every path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotUsable {
+    /// Its owner is no person.
+    NoPerson,
+    /// Its link or public opens it.
+    Linked,
+    /// It was a connector that runs other code now.
+    Unmade,
+    /// Their reach, on anyone else's ask.
+    NotTheirAsk,
+}
+
+impl NotUsable {
+    pub fn message(self) -> &'static str {
+        match self {
+            NotUsable::NoPerson => "this app's owner is no person, so it is lent nothing",
+            NotUsable::Linked => "its owner lends nothing to an app shared by link or public: make it members only first",
+            NotUsable::Unmade => "this app was a connector that runs other code now, so it is lent nothing of its owner's",
+            NotUsable::NotTheirAsk => "This app reads your other apps only when you run it, or your agent runs it for you.",
+        }
+    }
+}
+
+/// Whether `what` of a person's goes through `hand` (the module's "What
+/// may be used of a person's"). Pure: its caller reads each fact from
+/// its one home (the app's metas, the run), and asks again as it sends.
+pub fn may_use(hand: Hand, what: What) -> Result<(), NotUsable> {
+    let Hand::App(app) = hand;
+    if !app.person_owned {
+        return Err(NotUsable::NoPerson);
+    }
+    if app.unmade {
+        return Err(NotUsable::Unmade);
+    }
+    if app.visibility != Visibility::Members {
+        return Err(NotUsable::Linked);
+    }
+    match what {
+        What::Lent | What::Reach(On::Owner) => Ok(()),
+        What::Reach(On::Other) => Err(NotUsable::NotTheirAsk),
+    }
 }
 
 #[cfg(test)]
@@ -1975,5 +2075,32 @@ mod tests {
             // and as each owner sets it, the same standing was let in
             assert!(allowed(Shareable::AsSet.served(set), st(None, true, false), Action::Read(Public)).is_some(), "{set:?} unset opens by its link");
         }
+    }
+
+    /// `may_use` (FIN-1277): a person's members-only app holds what they
+    /// lent it on anyone's ask, and their reach on their own alone; an
+    /// org's, a linked or public one, or an unmade connector, nothing.
+    #[test]
+    fn an_app_holds_what_its_owner_lent_it_for_everyone_it_is_shared_with() {
+        let app = |person_owned, visibility, unmade| Hand::App(App { person_owned, visibility, unmade });
+        let mine = app(true, V::Members, false);
+        // valid: what they lent it, whoever's ask (a member's, an agent's
+        // for someone else, a trigger's), and their reach on their own ask
+        assert_eq!(may_use(mine, What::Lent), Ok(()));
+        assert_eq!(may_use(mine, What::Reach(On::Owner)), Ok(()));
+        // invalid: their reach on anyone else's ask
+        assert_eq!(may_use(mine, What::Reach(On::Other)), Err(NotUsable::NotTheirAsk));
+        // the bound, the same for each use: no person, unmade, linked
+        for what in [What::Lent, What::Reach(On::Owner), What::Reach(On::Other)] {
+            assert_eq!(may_use(app(false, V::Members, false), what), Err(NotUsable::NoPerson), "{what:?}");
+            assert_eq!(may_use(app(true, V::Members, true), what), Err(NotUsable::Unmade), "{what:?}");
+            for v in [V::Link, V::Public] {
+                assert_eq!(may_use(app(true, v, false), what), Err(NotUsable::Linked), "{what:?} {v:?}");
+            }
+        }
+        // each refusal says itself, in its own words
+        let all = [NotUsable::NoPerson, NotUsable::Linked, NotUsable::Unmade, NotUsable::NotTheirAsk];
+        let words: std::collections::BTreeSet<_> = all.iter().map(|n| n.message()).collect();
+        assert_eq!(words.len(), all.len());
     }
 }

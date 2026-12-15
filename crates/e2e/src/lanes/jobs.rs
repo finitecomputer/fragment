@@ -556,18 +556,19 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
     invokes_with_grants(s, api)
 }
 
-/// Goal (FIN-615, PR 16b): an app reads another fragment's query as its
-/// viewer, its owner in person, while it is theirs alone: no one else in it
-/// (`Sharing::only_you`) and its code never written at anyone else's ask
-/// (`others_wrote`); what its owner may read there, a query alone. Method:
-/// Ana's dashboard and her notes (both members only, no one else in them)
-/// and Carl's own app. Valid: the dashboard's job reads her notes' items, as
-/// hers; again once Ben, a viewer, has left. Invalid: a mutation of her
-/// notes is refused (queries alone), and Carl's app (hers to read nowhere)
-/// refuses her; while Ben is in her dashboard, her agent's run for her, and
-/// after Carl edited its code and left, it reads none of her apps, saying
-/// why in plain words; and asked by Carl, who can't see her notes, the
-/// route tells a mutation from a missing operation by nothing.
+/// Goal (FIN-615, PR 16b; FIN-1277): an app reads another fragment's query
+/// for its owner, on their own ask: them in person, as them, or their own
+/// agent for them, as itself, its caps where it reads (`permit::may_use`,
+/// their reach). Sharing it, or someone else's code in it, changes nothing
+/// for them; anyone else's run reads none of theirs. Method: Ana's
+/// dashboard and her notes (both members only) and Carl's own app. Valid:
+/// the dashboard's job reads her notes' items, as hers; again with Ben, a
+/// viewer, in it; her agent's run for her; with Carl, an editor, in it, his
+/// code written. Invalid: a mutation of her notes is refused (queries
+/// alone), and Carl's app (hers to read nowhere) refuses her; Carl's own
+/// run reads none of hers, and her dashboard shared by link reads none,
+/// each saying why in plain words; and asked by Carl, who can't see her
+/// notes, the route tells a mutation from a missing operation by nothing.
 fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     let long = Duration::from_secs(40);
     let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?);
@@ -595,53 +596,39 @@ fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
         mutation["status"] == "held" && mutation["error"].as_str().is_some_and(|e| e.contains("is no query")) && theirs["status"] == "held" && api.op(&ana, &notes, "items", "q2", json!({}))?.body["result"] == json!([{ "text": "alpha", "source": "notes" }]),
         json!({ "mutation": mutation, "theirs": theirs }),
     );
-    let alone = |run: &Value| run["status"] == "held" && run["error"].as_str().is_some_and(|e| e.contains("This app can read your other apps only while it's yours alone."));
+    let refused = |run: &Value, why: &str| run["status"] == "held" && run["error"].as_str().is_some_and(|e| e.contains(why));
     let ben_id = api.identity(&ben)?;
     let joined = api.share(&dash, &ben_id, "viewer")?;
     anyhow::ensure!(joined.status == 200, "Ben in her dashboard: {joined}");
     let shared = read("r4", &notes, "items")?;
-    s.ok("once someone else is in it, it reads none of her apps, and says why", alone(&shared), &shared);
-    let left = api.signed(&ana, "DELETE", &format!("/api/f/{dash}/members/{ben_id}"), None)?;
-    anyhow::ensure!(left.status == 200, "Ben removed: {left}");
-    let again = read("r5", &notes, "items")?;
-    s.ok("Ben gone (a viewer, who wrote none of its code), it reads her notes again", again["status"] == "succeeded" && again["output"] == hers["output"], &again);
-    // her own agent's run for her: capped where it reads, so as itself
+    s.ok("shared with Ben, her app still reads her notes for her", shared["status"] == "succeeded" && shared["output"] == hers["output"], &shared);
+    // her own agent's run for her: as itself, for her, capped where it reads
     let (agent, _) = api.own_agent(&ana)?;
     let ana_id = api.identity(&ana)?;
     let r = api.signed(&agent, "POST", &format!("/api/f/{dash}/ops/reads?for={ana_id}"), Some(&json!({ "id": "r6", "input": { "fragment": notes, "op": "items", "input": {} } })))?;
     anyhow::ensure!(r.status == 200, "her agent's read started: {r}");
     let agents = settle(api, &ana, &dash, started(&r), &["succeeded", "held"], long);
-    s.ok("her agent's run, for her, reads none of her apps (she reads as herself, in person)", alone(&agents), &agents);
-    // Carl, its editor: a write refused writes nothing, and leaves no mark
+    s.ok("her agent's run, for her, reads her notes too", agents["status"] == "succeeded" && agents["output"] == hers["output"], &agents);
+    // Carl, an editor who writes its code: hers still reads; his reads none of hers
     let carl_id = api.identity(&carl)?;
-    let (carl_in, carl_out) = (|| api.share(&dash, &carl_id, "editor"), || api.signed(&ana, "DELETE", &format!("/api/f/{dash}/members/{carl_id}"), None));
-    anyhow::ensure!(carl_in()?.status == 200, "Carl in her dashboard");
-    let refused = api.signed(&carl, "POST", &format!("/api/f/{dash}/files"), Some(&json!({ "files": [] })))?;
-    anyhow::ensure!(carl_out()?.status == 200, "Carl removed");
-    let unwritten = read("r7", &notes, "items")?;
-    s.ok("an editor's write refused (400) leaves no mark: gone, it reads her notes again", refused.status == 400 && unwritten["status"] == "succeeded", json!({ "refused": refused.status, "run": unwritten }));
-    // Carl wrote its code: even gone, it reads none again
-    anyhow::ensure!(carl_in()?.status == 200, "Carl in her dashboard again");
+    anyhow::ensure!(api.share(&dash, &carl_id, "editor")?.status == 200, "Carl in her dashboard");
     let wrote = api.signed(&carl, "POST", &format!("/api/f/{dash}/files"), Some(&json!({ "files": [{ "path": "site/carl.txt", "text": "Carl's\n" }] })))?;
     anyhow::ensure!(wrote.status == 200, "Carl wrote a file: {wrote}");
-    anyhow::ensure!(carl_out()?.status == 200, "Carl removed again");
-    let others = read("r8", &notes, "items")?;
-    s.ok("once someone else wrote its code, it reads none of her apps, even with them gone", alone(&others), &others);
-    // the same through the app's own job: Dave, an editor of her second dashboard
-    let (dash2, _) = jobs_fragment(s, api, &ana, "dash2", |_| {})?;
-    let r = api.signed(&ana, "PUT", &format!("/api/f/{dash2}/visibility"), Some(&json!({ "visibility": "members" })))?;
-    anyhow::ensure!(r.status == 200, "{dash2} members only: {r}");
-    let dave = api.person()?;
-    let dave_id = api.identity(&dave)?;
-    anyhow::ensure!(api.share(&dash2, &dave_id, "editor")?.status == 200, "Dave in her second dashboard");
-    let put = api.op(&dave, &dash2, "put_file", "d1", json!({ "path": "site/dave.txt", "text": "Dave's\n" }))?;
-    anyhow::ensure!(put.status == 200, "Dave's job started: {put}");
-    let put = settle(api, &dave, &dash2, started(&put), &["succeeded", "held"], long);
-    anyhow::ensure!(api.signed(&ana, "DELETE", &format!("/api/f/{dash2}/members/{dave_id}"), None)?.status == 200, "Dave removed");
-    let r = api.op(&ana, &dash2, "reads", "r9", json!({ "fragment": notes, "op": "items", "input": {} }))?;
-    anyhow::ensure!(r.status == 200, "the read started: {r}");
-    let by_job = settle(api, &ana, &dash2, started(&r), &["succeeded", "held"], long);
-    s.ok("code someone else wrote through the app's own job counts as theirs too", put["status"] == "succeeded" && alone(&by_job), json!({ "put": put, "read": by_job }));
+    let after_carl = read("r7", &notes, "items")?;
+    let r = api.op(&carl, &dash, "reads", "r8", json!({ "fragment": notes, "op": "items", "input": {} }))?;
+    anyhow::ensure!(r.status == 200, "Carl's read started: {r}");
+    let carls_run = settle(api, &ana, &dash, started(&r), &["succeeded", "held"], long);
+    s.ok(
+        "with Carl's code in it, her run still reads her notes, and Carl's own run reads none of hers, saying why",
+        after_carl["status"] == "succeeded" && refused(&carls_run, "reads your other apps only when you run it"),
+        json!({ "hers": after_carl, "carls": carls_run }),
+    );
+    // shared by link: it reads none of her apps, and says so
+    let linked = api.signed(&ana, "PUT", &format!("/api/f/{dash}/visibility"), Some(&json!({ "visibility": "link" })))?;
+    anyhow::ensure!(linked.status == 200, "her dashboard by link: {linked}");
+    let by_link = read("r9", &notes, "items")?;
+    s.ok("shared by link, it reads none of her apps, and says why", refused(&by_link, "shared by link or public"), &by_link);
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{dash}/visibility"), Some(&json!({ "visibility": "members" })))?.status == 200, "members only again");
     // the route, asked by someone who can't see her notes: no kind told
     let asked = |op: &str| api.signed(&carl, "POST", &format!("/api/f/{notes}/reads/{op}"), Some(&json!({ "id": "c1", "input": {} })));
     let (mutation, missing) = (asked("save")?, asked("no_such_op")?);
@@ -653,9 +640,11 @@ fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// Goal (FIN-1121): generic cross-fragment `job.invoke` (with explicit
-/// per-target grants, target-life binding, and `job.files.writeBatch`) works
-/// across arbitrary fragments and fails closed on recreation or missing grant.
+/// Goal (FIN-1121; FIN-1277): generic cross-fragment `job.invoke` (with
+/// explicit per-target grants, target-life binding, and
+/// `job.files.writeBatch`) works across arbitrary fragments, for everyone
+/// its owner shares the app with (its owner's agents too, held or not), and
+/// fails closed on a link, recreation or missing grant.
 fn invokes_with_grants(s: &mut Suite, api: &Api) -> Result<()> {
     let long = Duration::from_secs(40);
     let (ana, carl) = (api.person()?, api.person()?);
@@ -721,47 +710,53 @@ fn invokes_with_grants(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "mut": mut_run, "batch": batch_run, "conflict": conflict_run, "dstRuns": dst_batch_runs.len(), "a": a_file.text, "b": b_file.text }),
     );
 
-    // A run started by a temporary editor while `src` was shared must STILL be
-    // refused if replayed after that editor is removed and `src` returns to `only_you`.
+    // What Ana lent `src` works for the people she shares it with (FIN-1277,
+    // `permit::may_use`): Carl, an editor, invokes through it; once removed,
+    // he starts nothing there.
     anyhow::ensure!(api.share(&src, carl.pubkey_hex(), "editor")?.status == 200, "share src with carl");
-    let carl_start = api.op(&carl, &src, "invokes", "inv-carl-stale", json!({ "fragment": dst, "op": "save", "input": { "texts": ["stolen"], "source": "carl" }, "wait": false }))?;
+    let carl_start = api.op(&carl, &src, "invokes", "inv-carl", json!({ "fragment": dst, "op": "save", "input": { "texts": ["by-carl"], "source": "carl" }, "wait": false }))?;
     anyhow::ensure!(carl_start.status == 200, "carl starts invoke: {carl_start}");
-    let carl_id = started(&carl_start);
-    let carl_first = settle(api, &ana, &src, carl_id, &["succeeded", "held", "blocked"], long);
+    let carls = settle(api, &ana, &src, started(&carl_start), &["succeeded", "held", "blocked"], long);
     anyhow::ensure!(api.signed(&ana, "DELETE", &format!("/api/f/{src}/members/{}", carl.pubkey_hex()), None)?.status == 200, "remove carl");
-    let replayed = api.signed(&ana, "POST", &format!("/api/f/{src}/replay"), Some(&json!({ "run": carl_id })))?;
-    anyhow::ensure!(replayed.status == 200, "replay carl run: {replayed}");
-    let carl_after = settle(api, &ana, &src, carl_id, &["succeeded", "held", "blocked"], long);
+    let gone = api.op(&carl, &src, "invokes", "inv-carl-gone", json!({ "fragment": dst, "op": "save", "input": { "texts": ["after-removal"], "source": "carl" }, "wait": false }))?;
     let dst_items = api.op(&ana, &dst, "items", "q-after-carl", json!({}))?;
     s.ok(
-        "a held run started by a removed editor cannot use job.invoke when replayed after returning to only_you",
-        carl_first["status"] == "held"
-            && carl_after["status"] == "held"
-            && carl_after["attempt"] == 2
-            && !dst_items.text.contains("stolen"),
-        json!({ "first": carl_first, "after": carl_after, "dstItems": dst_items.body }),
+        "an app's grant works for the people its owner shares it with, and someone removed starts nothing there",
+        carls["status"] == "succeeded" && dst_items.text.contains("by-carl") && (400..500).contains(&gone.status) && !dst_items.text.contains("after-removal"),
+        json!({ "carl": carls, "removed": gone.status, "dstItems": dst_items.body }),
     );
 
-    // An owner's held agent (even if editor on `src`) cannot exercise cross-fragment grants;
-    // once unheld, the same agent succeeds.
+    // Her agent, held or not, uses the app's grant, which it holds none of
+    // itself: the app holds what she lent it.
     let (agent, agent_id) = api.own_agent(&ana)?;
     anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/members/{agent_id}"), Some(&json!({ "role": "editor" })))?.status == 200, "add ana agent to src");
     anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/identities/{agent_id}/held"), Some(&json!({ "held": "editor" })))?.status == 200, "hold ana agent");
-    let held_start = api.op(&agent, &src, "invokes", "inv-agent-held", json!({ "fragment": dst, "op": "save", "input": { "texts": ["blocked-agent"], "source": "agent" }, "wait": false }))?;
+    let held_start = api.op(&agent, &src, "invokes", "inv-agent-held", json!({ "fragment": dst, "op": "save", "input": { "texts": ["held-agent"], "source": "agent" }, "wait": false }))?;
     anyhow::ensure!(held_start.status == 200, "held agent starts invoke: {held_start}");
     let held_run = settle(api, &ana, &src, started(&held_start), &["succeeded", "held", "blocked"], long);
     anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/identities/{agent_id}/held"), Some(&json!({ "held": null })))?.status == 200, "unhold ana agent");
-    let unheld_start = api.op(&agent, &src, "invokes", "inv-agent-unheld", json!({ "fragment": dst, "op": "save", "input": { "texts": ["allowed-agent"], "source": "agent" }, "wait": false }))?;
-    anyhow::ensure!(unheld_start.status == 200, "unheld agent starts invoke: {unheld_start}");
-    let unheld_run = settle(api, &ana, &src, started(&unheld_start), &["succeeded", "held", "blocked"], long);
     let dst_items_agent = api.op(&ana, &dst, "items", "q-after-agent", json!({}))?;
     s.ok(
-        "a held agent cannot exercise job.invoke grants, whereas an unheld editor agent of the owner can",
-        held_run["status"] == "held"
-            && !dst_items_agent.text.contains("blocked-agent")
-            && unheld_run["status"] == "succeeded"
-            && dst_items_agent.text.contains("allowed-agent"),
-        json!({ "held": held_run, "unheld": unheld_run, "dstItems": dst_items_agent.body }),
+        "her agent uses the app's grant through the app, held or not",
+        held_run["status"] == "succeeded" && dst_items_agent.text.contains("held-agent"),
+        json!({ "held": held_run, "dstItems": dst_items_agent.body }),
+    );
+
+    // Shared by link, it holds no lend: its grants stop, saying why, and
+    // none is given; members only again, they go on.
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/visibility"), Some(&json!({ "visibility": "link" })))?.status == 200, "src by link");
+    let linked = invoke("inv-linked", "save", json!({ "texts": ["by-link"], "source": "chute" }), false)?;
+    let regrant = api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": dst, "op": "items" })))?;
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/visibility"), Some(&json!({ "visibility": "members" })))?.status == 200, "src members only again");
+    let again = invoke("inv-members-again", "save", json!({ "texts": ["members-again"], "source": "chute" }), false)?;
+    s.ok(
+        "shared by link, an app's grants stop and none is given, each saying why; members only again, they go on",
+        linked["status"] == "held"
+            && linked["error"].as_str().is_some_and(|e| e.contains("shared by link or public"))
+            && regrant.status == 403
+            && regrant.message().contains("shared by link or public")
+            && again["status"] == "succeeded",
+        json!({ "linked": linked, "regrant": [regrant.status, regrant.message()], "again": again }),
     );
 
     // Target recreation invalidates the grant (bound to target_life, not name).
