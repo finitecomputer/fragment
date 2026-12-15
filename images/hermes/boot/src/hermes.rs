@@ -391,7 +391,7 @@ pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count a
 /// another host (an Allow), and the link only where no card shows. The
 /// `fragment` skill's first page (`computer.md`, "Connections") says the
 /// same beside the rest of the environment.
-pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste; on 401, re-ask with --replace. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows. Password managers (1Password) are read-only Vault sources managed by your owner alone in Settings -> Vault (not Connectors, never via vault ask; if a Service Account token is pasted in chat, tell them to revoke it in 1Password).";
 
 /// What every agent is told of non-ZDR web tools, after `SECRETS` on every turn:
 /// `web_search` and `web_extract` route through Firecrawl (non-ZDR), so agents must
@@ -2060,14 +2060,19 @@ mod tests {
             "ask again by the same name: they tap Allow, no second paste",
             "only over Telegram or SimpleX",
             "never in Finite's own chat, where the card already shows",
+            // FIN-893: 1Password is a read-only Vault source in Settings -> Vault,
+            // never a WorkOS connector and never requested via `vault ask`.
+            "on 401, re-ask with --replace",
+            "Password managers (1Password) are read-only Vault sources managed by your owner alone in Settings -> Vault",
+            "never via vault ask",
         ] {
             assert!(SECRETS.contains(said), "{said}: {SECRETS}");
         }
-        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 600, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 900, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
         let page = include_str!("computer.md");
         let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
         let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
-        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
+        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)", "Settings → Vault", "never `vault ask`"] {
             assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
         }
     }

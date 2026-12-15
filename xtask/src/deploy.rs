@@ -179,6 +179,9 @@ struct Deployment {
     /// the store.
     #[serde(default)]
     providers: Vec<Value>,
+    /// Private password manager adapters, by their in-tree descriptor name.
+    #[serde(default)]
+    vault_sources: Vec<String>,
     /// The price book's version, informational (a ledger's status shows
     /// it): a ledger takes a key's price added or changed at its next call,
     /// whatever the version (#451).
@@ -819,7 +822,7 @@ fn container_classes(cell: &Value) -> Vec<String> {
 /// variable Cloudflare would refuse at the upload (`config_vars`).
 fn checked(d: Deployment) -> Result<Deployment> {
     check_names(&bound(&d)?)?;
-    config_vars(&d)?;
+    config_vars(&d, &devstack::repo_root())?;
     if let Some(c) = &d.computers {
         if !c.images.contains_key(&c.default_image) {
             bail!("computers: the default image {:?} is not one of its images", c.default_image);
@@ -1581,6 +1584,10 @@ fn deploy_with(args: Args, preview: Option<preview::Publish>) -> Result<()> {
     }
     let cleaner_config = dir.join("cleaner.json");
     fs::write(&cleaner_config, serde_json::to_string_pretty(&cleaner)?)?;
+    let vault_workers = d.vault_sources.iter().map(|source| {
+        let name = crate::vault_adapter::worker_name(&n.cell, source);
+        crate::vault_adapter::build(&tools, source, &name)
+    }).collect::<Result<Vec<_>>>()?;
     let platform_url = format!("https://{}", n.platform_host);
 
     println!("deploying {} ({deploy_id}) to {platform_url}", n.cell);
@@ -1649,6 +1656,10 @@ fn deploy_with(args: Args, preview: Option<preview::Publish>) -> Result<()> {
         }
         true => None,
     };
+    for config in vault_workers {
+        crate::run(wrangler(&tools, &d.account_id)?.arg("deploy").arg("-c").arg(&config))
+            .with_context(|| format!("the private vault adapter {} failed to deploy before the cell", config.display()))?;
+    }
     if !admin_made {
         let bare = dir.join("admin-bare.json");
         fs::write(&bare, serde_json::to_string_pretty(&admin_bare(&admin))?)?;
@@ -1831,7 +1842,7 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(api) = &d.codestorage.api {
         v.insert("CODESTORAGE_API_URL".into(), json!(api));
     }
-    v.extend(config_vars(d)?);
+    v.extend(config_vars(d, root)?);
     if let Some(allow) = egress_allow(d, n)? {
         v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
     }
@@ -1855,6 +1866,9 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
             "entrypoint": "Register", "props": {"branch":branch}
         }));
     }
+    for source in &crate::vault_adapter::sources(root, &d.vault_sources)? {
+        crate::vault_adapter::bind(&mut cell, &source.source, &crate::vault_adapter::worker_name(&n.cell, &source.source))?;
+    }
     Ok(cell)
 }
 
@@ -1862,7 +1876,7 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
 /// release's, its names' (`Names`), its egress allowlist (checked against
 /// them) and its logs' account. `checked` writes them too, so a config
 /// whose variable Cloudflare would refuse is refused before it merges.
-fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
+fn config_vars(d: &Deployment, root: &Path) -> Result<serde_json::Map<String, Value>> {
     let mut v = serde_json::Map::new();
     if !d.operators.is_empty() {
         v.insert("FRAGMENT_OPERATORS".into(), json!(d.operators.join(",")));
@@ -1943,6 +1957,10 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
         let listed = serde_json::to_string(&h.homes)?;
         fragment_core::private_home::parse_homes(&listed).map_err(|e| anyhow::anyhow!("private_homes.homes: {e}"))?;
         v.insert("FRAGMENT_PRIVATE_HOMES".into(), json!(listed));
+    }
+    let sources = crate::vault_adapter::sources(root, &d.vault_sources)?;
+    if !sources.is_empty() {
+        v.insert("FRAGMENT_VAULT_SOURCES".into(), json!(serde_json::to_string(&sources)?));
     }
     vars_fit(&v)?;
     Ok(v)
@@ -2140,7 +2158,8 @@ pub fn teardown(rest: &[String]) -> Result<()> {
     // the admin Worker first: it binds the cell's classes, and Cloudflare
     // deletes no class another Worker binds (one deployed before the split
     // has none)
-    if script_exists(&crate::cloudflare::Api::from_env(&d.account_id)?, &n.admin)? {
+    let api = crate::cloudflare::Api::from_env(&d.account_id)?;
+    if script_exists(&api, &n.admin)? {
         ensure(wrangler(&tools, &d.account_id)?.args(["delete", "--name", &n.admin, "--force"]), "the admin Worker")?;
     }
     // Cloudflare deletes neither first: not a Worker that still consumes a
@@ -2151,8 +2170,14 @@ pub fn teardown(rest: &[String]) -> Result<()> {
     }
     ensure(wrangler(&tools, &d.account_id)?.args(["delete", "--name", &n.cell, "--force"]), "the Worker")?;
     // the cleaner once the cell that binds it is gone (one deployed before it has none)
-    if script_exists(&crate::cloudflare::Api::from_env(&d.account_id)?, &n.cleaner)? {
+    if script_exists(&api, &n.cleaner)? {
         ensure(wrangler(&tools, &d.account_id)?.args(["delete", "--name", &n.cleaner, "--force"]), "the cleaner Worker")?;
+    }
+    for source in &d.vault_sources {
+        let worker = crate::vault_adapter::worker_name(&n.cell, source);
+        if script_exists(&api, &worker)? {
+            ensure(wrangler(&tools, &d.account_id)?.args(["delete", "--name", &worker, "--force"]), "a private vault adapter Worker")?;
+        }
     }
     ensure(wrangler(&tools, &d.account_id)?.args(["workflows", "delete", &n.jobs]), "the Workflow")?;
     for q in [&n.deliveries, &n.dead, &n.ledger] {
@@ -2378,6 +2403,7 @@ mod tests {
             doors: None,
             connectors: None,
             providers: vec![],
+            vault_sources: vec![],
             price_book_version: None,
             test_secret_file: None,
         }
@@ -2423,9 +2449,29 @@ mod tests {
         assert!(names(&d, Some(branch)).is_err());
         d.zone = Some("finite.build".into());
         d.preview_oauth = vec!["missing".into()];
-        assert!(config_vars(&d).is_err());
+        assert!(config_vars(&d, &root).is_err());
         d.preview_oauth = vec!["google".into(), "google".into()];
-        assert!(config_vars(&d).is_err());
+        assert!(config_vars(&d, &root).is_err());
+    }
+
+    #[test]
+    fn vault_sources_bind_only_to_their_deployments_cell() {
+        let root = devstack::repo_root();
+        let mut d = deployment(None, None);
+        d.vault_sources.push(devstack::vault::PROTOTYPE_SOURCE.into());
+        let n = names(&d, Some("preview")).unwrap();
+        let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &root).unwrap();
+        let admin = admin_config(&d, &cell, &n, "0f0e0d0c", &root).unwrap();
+        assert!(cell["services"].as_array().unwrap().contains(&json!({
+            "binding": "VAULT_SOURCE_1PASSWORD",
+            "service": "fragment-preview--vault-1password"
+        })));
+        assert!(admin.get("services").is_none());
+        let sources: Vec<fragment_proto::vault::SourceInfo> = serde_json::from_str(cell["vars"]["FRAGMENT_VAULT_SOURCES"].as_str().unwrap()).unwrap();
+        assert_eq!(sources[0].source, "1password");
+
+        d.vault_sources.push(devstack::vault::PROTOTYPE_SOURCE.into());
+        assert!(checked(d).is_err(), "a deployment must not bind a source twice");
     }
 
     #[test]

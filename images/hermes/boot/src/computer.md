@@ -150,7 +150,9 @@ a secret your owner has, run `fragment vault ask <name> --why "<one line>"
 or Allow if already in Vault) and you get a placeholder, never the secret;
 give the call a >10m timeout. Only over Telegram/SimpleX (not Finite's
 chat), add `--no-wait`, send the printed `/vault/ask/<id>` link, then run
-`fragment vault wait <id>`.
+`fragment vault wait <id>`. On 401, add `--replace`. 1Password is an
+owner-only read-only Vault source in Settings → Vault (not Connectors,
+never `vault ask`; 5m cache, instant disconnect; see `fragment guide`).
 
 `GOOGLE_OAUTH_ACCESS_TOKEN` is set while your owner has Google connected
 (in Settings): load the `google-workspace-finite` skill for anything
