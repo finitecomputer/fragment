@@ -252,12 +252,13 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
 /// not counted, and keeps at most `KEYS_KEPT_PER_IDENTITY_MAX` in all.
 /// Valid: with one revoked, a full person connects again; device keys
 /// added and revoked up to the kept bound are all taken; past it, the
-/// oldest revoked connection is let go (no one holds its key). Invalid:
-/// at the live bound, Connect is refused on its page, saying why and how
-/// to make room, as are the CLI's approval and the API; at the kept bound
-/// with no revoked connection, refused, saying why, and offering a
-/// connected app's revoke only while one is live (and it makes room).
-/// Replay: a revoked key never comes back.
+/// oldest revoked key, of any kind, is let go, so a key is always added
+/// and Connect always works while one is free. Invalid: at the live
+/// bound, Connect is refused on its page, saying why and how to make
+/// room, as are the CLI's approval and the API, and the advice holds at
+/// both bounds. Replay: a revoked key kept stays revoked (409); one let go
+/// of is added again only as a new key, and its old site session stays
+/// ended.
 fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
     use fragment_proto::limits::{KEYS_KEPT_PER_IDENTITY_MAX as KEPT, KEYS_PER_IDENTITY_MAX as LIVE};
     let keys = fragment_nip98::Keys::generate();
@@ -316,10 +317,18 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         let npub = kept.iter().find(|k| k["label"].is_string() && k["revokedAt"].is_null()).and_then(|k| k["npub"].as_str()).unwrap_or_default().to_string();
         Ok((r, t, npub))
     };
+    // the first device's key signs in to a fragment of theirs, as a
+    // native app's web view does
+    let fragment = s.named(api, &keys, "room")?;
+    let made = api.create_with(&keys, json!({ "name": fragment, "template": "brain", "visibility": "members" }))?;
+    let site = super::native::key_site_cookie(api, &devices[0], &fragment)?;
+    let r = api.page(&fragment, "__files", Some(&site))?;
+    s.ok("(the first device's key signs in to a fragment of theirs)", made.status == 200 && r.status == 200, format!("{made} / {}", r.status));
 
     // revoked keys don't count
     let r = revoke(&npub_of(&devices[0]))?;
-    s.ok("(one device's key revoked)", r.status == 200, &r);
+    let page = api.page(&fragment, "__files", Some(&site))?;
+    s.ok("(one device's key revoked, and its site session with it)", r.status == 200 && page.status == 401, format!("{r} / {}", page.status));
     let (r, t, first) = join("s-room")?;
     s.ok(
         "with a key revoked, the same person connects: revoked keys don't count toward the live bound",
@@ -327,14 +336,13 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         format!("{r} / {t}"),
     );
     let r = revoke(&first)?;
-    let r2 = revoke(&npub_of(&devices[1]))?;
-    s.ok("(the connection revoked, and another device's key)", r.status == 200 && r2.status == 200, format!("{r} / {r2}"));
-    let (r, t, second) = join("s-room-2")?;
-    s.ok("(a second connection, kept live)", r.status == 303 && t.status == 200 && !second.is_empty() && second != first, format!("{r} / {t}"));
+    s.ok("(the connection revoked)", r.status == 200, &r);
+    // revoked later than the first device's key, by more than a clock tick
+    std::thread::sleep(Duration::from_millis(20));
 
     // up to the kept bound, every device's key added and revoked is taken
     let view = api.who(&session)?;
-    let (mut churned, mut refused) = (0, vec![]);
+    let (mut churned, mut refused, mut last) = (0, vec![], None);
     for _ in held(&view).len() as u64..KEPT {
         let k = fragment_nip98::Keys::generate();
         let (a, r) = (add(&k)?, revoke(&npub_of(&k))?);
@@ -342,7 +350,9 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         if a.status != 200 || r.status != 200 {
             refused.push(format!("{a} / {r}"));
         }
+        last = Some(k);
     }
+    let last = last.context("a key churned")?;
     let view = api.who(&session)?;
     s.ok(
         &format!("{churned} devices' keys added and revoked are all taken, and the view lists all {KEPT} kept"),
@@ -350,56 +360,49 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         format!("refused {refused:?}; {} kept, {} live", held(&view).len(), live(&view)),
     );
 
-    // past it: the oldest revoked connection is let go, never a device's
+    // past it: the oldest revoked key is let go, of whatever kind
     let next = fragment_nip98::Keys::generate();
     let r = add(&next)?;
     let listed = |view: &Value, npub: &str| held(view).iter().any(|k| k["npub"] == npub);
     s.ok(
-        "past the kept bound, a key is added by letting go of the revoked connection's (no one holds it), and a revoked device's stays",
-        r.status == 200 && !listed(&r.body, &first) && listed(&r.body, &npub_of(&devices[0])) && held(&r.body).len() as u64 == KEPT,
+        "past the kept bound, a key is added by letting go of the oldest revoked key (a device's), and the next oldest (a connection's) stays",
+        r.status == 200 && !listed(&r.body, &npub_of(&devices[0])) && listed(&r.body, &first) && listed(&r.body, &npub_of(&next)) && held(&r.body).len() as u64 == KEPT,
         format!("{} {} kept", r.status, held(&r.body).len()),
     );
-    // at both bounds at once, revoking a device's key would make no room,
-    // so the refusal doesn't ask for it (Codex's review); revoking the
-    // live connection would, and it says so
+    // at both bounds at once, the refusal asks for a revoke, and it makes room
     let r = add(&fragment_nip98::Keys::generate())?;
-    s.ok(
-        "at both bounds, holding a live connection, the refusal says why and offers only the revoke that makes room: the connected app's",
-        r.status == 400 && r.message().contains(&format!("kept {KEPT} keys")) && r.message().contains("Revoking a connected app") && !r.message().contains("Revoke one"),
-        &r,
-    );
-    let r = revoke(&second)?;
+    s.ok("at both bounds, another key is refused (400), saying to revoke one first", r.status == 400 && says(r.message()), &r);
+    let r = revoke(&npub_of(&next))?;
     let later = fragment_nip98::Keys::generate();
     let r2 = add(&later)?;
     s.ok(
-        "and the advice holds: with the connected app revoked, a key is added, letting go of that connection's",
-        r.status == 200 && r2.status == 200 && !listed(&r2.body, &second) && listed(&r2.body, &npub_of(&later)) && held(&r2.body).len() as u64 == KEPT,
+        "and the advice holds: with one revoked, a key is added, letting go of the oldest revoked (the connection's)",
+        r.status == 200 && r2.status == 200 && !listed(&r2.body, &first) && listed(&r2.body, &npub_of(&later)) && held(&r2.body).len() as u64 == KEPT,
         format!("{r} / {} {} kept", r2.status, held(&r2.body).len()),
-    );
-    // with no connection left to revoke (as for an agent, which holds
-    // none), nothing makes room, and the refusal says so (Codex's re-check)
-    let r = add(&fragment_nip98::Keys::generate())?;
-    s.ok(
-        "at both bounds, with no live connection, the refusal says no more keys can be added, and asks for no revoke",
-        r.status == 400
-            && r.message().contains(&format!("kept {KEPT} keys"))
-            && r.message().contains("No more keys can be added")
-            && !r.message().contains("connected app")
-            && !r.message().contains("Revoke one"),
-        &r,
     );
     let r = revoke(&npub_of(&later))?;
     s.ok("(that key revoked)", r.status == 200, &r);
-    let r = add(&fragment_nip98::Keys::generate())?;
+    let (r, t, kept) = join("s-kept")?;
+    let view = api.who(&session)?;
     s.ok(
-        "with every kept key one a device may still hold, another is refused (400), saying why",
-        r.status == 400 && r.message().contains(&format!("kept {KEPT} keys")) && r.message().contains("can never be used again"),
-        &r,
+        "at the kept bound, Connect works too, letting go of the oldest revoked key",
+        r.status == 303 && t.status == 200 && t.body["access_token"].is_string() && held(&view).len() as u64 == KEPT,
+        format!("{r} / {t} / {} kept", held(&view).len()),
     );
-    let (_, r) = connect("s-kept")?;
-    s.ok("and Connect says so on its page", r.status == 400 && r.text.contains(&format!("kept {KEPT} keys")) && r.header("location").is_empty(), &r);
-    let r = api.signed(&keys, "POST", path, Some(&json!({ "proof": api.proof(&devices[0], "POST", path, &keys) })))?;
-    s.ok("a revoked key still never comes back (409)", r.status == 409, &r);
+
+    // a revoked key kept stays revoked; one let go of comes back only as
+    // a new key does, added by its person, with nothing of it before
+    let r = add(&last)?;
+    s.ok("a revoked key, kept, still never comes back (409)", r.status == 409, &r);
+    let r = revoke(&kept)?;
+    s.ok("(that connection revoked)", r.status == 200, &r);
+    let r = add(&devices[0])?;
+    let page = api.page(&fragment, "__files", Some(&site))?;
+    s.ok(
+        "a revoked key let go of is added again only as a new key, by its person, and its old site session stays ended (401)",
+        r.status == 200 && listed(&r.body, &npub_of(&devices[0])) && page.status == 401,
+        format!("{} / page {}", r.status, page.status),
+    );
     Ok(())
 }
 

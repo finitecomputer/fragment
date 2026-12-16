@@ -355,12 +355,12 @@ pub mod limits {
     /// cap").
     pub const KEYS_PER_IDENTITY_MAX: u64 = 128;
     /// Keys one identity keeps in all, live and revoked, and so the most
-    /// its view lists. A revoked key is kept so that it never comes back.
-    /// To add one past this, the registry lets go of the identity's oldest
-    /// revoked MCP connection, whose secret went with its revoke, so no one
-    /// can present it again; with none, the add is refused. Revoking a
-    /// device, a CLI or a home a week, a person holding all 128 live keys
-    /// reaches it in about seven years.
+    /// its view lists. A revoked key is kept so that it stays revoked. To
+    /// add one past this, the registry lets go of the identity's oldest
+    /// revoked key, of any kind (Paul, 2026-12-16: "sure, delete oldest
+    /// revoked key that's fine"); there is always one, as fewer are live.
+    /// A key let go of comes back only as a new one does, added by its
+    /// person again.
     pub const KEYS_KEPT_PER_IDENTITY_MAX: u64 = 512;
     const _: () = assert!(KEYS_PER_IDENTITY_MAX < KEYS_KEPT_PER_IDENTITY_MAX, "every live key is kept, with room for revoked ones");
     /// Agents one person owns.
