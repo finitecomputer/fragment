@@ -85,6 +85,14 @@ fn framed_by_platform(r: &Reply) -> bool {
 /// fetches it), and a Done clicked meanwhile does nothing.
 const SHEET_SIZED: &str = "document.getElementById('sheet').open && !!document.querySelector('#sheet iframe')?.style.height";
 
+/// The last row's menu, opened in the framed sheet: where it is drawn when
+/// it first opens (a mutation's callback runs before any frame is drawn),
+/// then shut again.
+const LAST_MENU: &str = "new Promise((done) => { const m = [...document.querySelectorAll('main.share .people details.menu')].pop(); if (!m) return done(null); \
+    const seen = []; const watch = new MutationObserver(() => { const p = m.querySelector('.menu-panel').getBoundingClientRect(); seen.push({ open: m.open, up: m.classList.contains('up'), top: p.top, bottom: p.bottom, height: innerHeight }); }); \
+    watch.observe(m, { attributes: true, attributeFilter: ['open'] }); m.querySelector('summary').click(); \
+    requestAnimationFrame(() => { watch.disconnect(); m.open = false; done(seen[0] ?? null); }); })";
+
 /// Whether a page severs a window that opened it.
 fn unopened(r: &Reply) -> bool {
     r.header("cross-origin-opener-policy") == "same-origin"
@@ -868,7 +876,7 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     // ---- at a short window and a tall one: the dialog is as tall as the
     // sheet says, all of it in view when it fits and scrolling when it does
     // not, and its X, clicked where it is drawn, closes it
-    let (mut all, mut seen) = (true, vec![]);
+    let (mut all, mut seen, mut first) = (true, vec![], Value::Null);
     for (height, fits) in [(420, false), (1440, true)] {
         chrome.viewport(&home, 1280, height, false)?;
         // (two frames for the desktop to lay itself out at the new size)
@@ -898,6 +906,11 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
                     && (!fits || laid["dialog"].as_f64() == own)
             });
         chrome.screenshot(&home, &s.scratch.join(format!("share-dialog-{height}.png")))?;
+        // (in the frame as tall as the sheet, the last row's menu has no
+        // room below it)
+        if fits && fitted {
+            first = chrome.eval_in_frame(&home, "/share/", LAST_MENU).unwrap_or_default();
+        }
         // the X where it is drawn: the dialog scrolled to it (its top),
         // and the point the frame's place in the page plus the button's in
         // the frame, the button what is there
@@ -925,6 +938,14 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         "at a short window and a tall one the dialog is as tall as the sheet says, in view (scrolling only when the sheet does not fit), and its X, clicked where it is drawn, closes it",
         all,
         seen.join("; "),
+    );
+    s.ok(
+        "the last row's menu, with no room below it in the frame, is drawn upward from its first frame, all of it inside the frame (FIN-1269)",
+        first["open"] == json!(true)
+            && first["up"] == json!(true)
+            && first["top"].as_f64().is_some_and(|t| t >= 0.0)
+            && first["bottom"].as_f64().zip(first["height"].as_f64()).is_some_and(|(b, h)| b <= h),
+        &first,
     );
 
     // ---- the Apps page: who has access to each of the owner's (GET

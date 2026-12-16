@@ -135,13 +135,21 @@ const SCRIPT: &str = r#"<script>(() => {
   // one menu open at a time, and a click elsewhere closes it
   const menus = [...document.querySelectorAll("details.menu")];
   const shut = (except) => { for (const m of menus) if (m !== except) m.open = false; };
-  for (const m of menus) m.addEventListener("toggle", () => {
-    if (!m.open) return;
-    shut(m);
-    // the frame is only as tall as the sheet: a menu with no room below opens upward
-    m.classList.remove("up");
-    m.classList.toggle("up", m.querySelector(".menu-panel").getBoundingClientRect().bottom > innerHeight);
-  });
+  for (const m of menus) {
+    m.addEventListener("toggle", () => { if (m.open) shut(m); });
+    // the frame is only as tall as the sheet: a menu with no room below
+    // opens upward, its side chosen as it opens, before it is drawn (so
+    // it never shows below first)
+    m.querySelector("summary").addEventListener("click", (e) => {
+      if (m.open) return;
+      e.preventDefault();
+      m.classList.remove("up");
+      m.open = true;
+      const box = m.getBoundingClientRect(), tall = m.querySelector(".menu-panel").getBoundingClientRect().height + 4;
+      const below = innerHeight - box.bottom;
+      m.classList.toggle("up", tall > below && box.top > below);
+    });
+  }
   document.addEventListener("click", (e) => { if (!e.target.closest("details.menu")) shut(); });
   // a switch sends its card at once
   for (const s of document.querySelectorAll("input[data-send]")) s.addEventListener("change", () => s.form.requestSubmit());
