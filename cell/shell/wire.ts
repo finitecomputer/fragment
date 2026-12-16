@@ -296,6 +296,36 @@ export type Done = {
   ok: boolean;
 };
 
+/** Inbound email chute observability counters and last delivery summary. */
+export type EmailChuteStats = {
+  lastError?: string | null;
+  lastFrom?: string | null;
+  lastReceivedAt?: number | null;
+  received: number;
+  rejected: number;
+};
+
+/**
+ * `GET /api/f/<name>/email` (viewer; secret forwarding token, extra allowlist,
+ * and pending Gmail confirmation are returned to the brain owner in person alone).
+ */
+export type EmailChuteView = {
+  address?: string | null;
+  allowedSenders: string[];
+  configured: boolean;
+  domain?: string | null;
+  effectiveWiki?: string | null;
+  enabled: boolean;
+  forwardingAddress?: string | null;
+  forwardingAlias?: string | null;
+  forwardingEnabled: boolean;
+  forwardingRotatedAt?: number | null;
+  gmailConfirmation?: GmailConfirmation | null;
+  stats: EmailChuteStats;
+  wiki?: string | null;
+  wikis: string[];
+};
+
 export type ErrorBody = {
   error: ErrorCode;
   message: string;
@@ -426,6 +456,21 @@ export type FragmentStatus = {
    */
   viewToken: string | null;
   visibility: Visibility;
+};
+
+/**
+ * Pending Gmail forwarding confirmation captured privately on a brain's
+ * rotatable forwarding address (never written to `raw/`). Visible only to the
+ * brain owner in person.
+ */
+export type GmailConfirmation = {
+  bodyExcerpt: string;
+  confirmationCode?: string | null;
+  confirmationUrl?: string | null;
+  expiresAt: number;
+  from: string;
+  receivedAt: number;
+  subject: string;
 };
 
 /**
@@ -1476,6 +1521,15 @@ export type RosterTaken = {
   withdrawn: number;
 };
 
+/**
+ * `POST /api/f/<name>/email/rotate` (owner, in person): generate or rotate the
+ * rotatable forwarding address token, immediately invalidating any previous
+ * token and clearing any pending Gmail confirmation.
+ */
+export type RotateEmailForwarding = {
+  forwardingAlias?: string | null;
+};
+
 /** A scheduled record, as a fragment's viewers read it. */
 export type Schedule = {
   channel: string;
@@ -1778,6 +1832,19 @@ export type Until = {
 };
 
 /**
+ * `PUT /api/f/<name>/email` (owner, in person): update brain email chute
+ * settings. Omitted fields remain unchanged; empty string `""` for `wiki` or
+ * `forwardingAlias` clears that optional field.
+ */
+export type UpdateEmailChute = {
+  allowedSenders?: string[] | null;
+  enabled?: boolean | null;
+  forwardingAlias?: string | null;
+  forwardingEnabled?: boolean | null;
+  wiki?: string | null;
+};
+
+/**
  * The one statement of what a person's message may carry, as the
  * deployment sets it: on `GET /api/fragments` (the shell, the app) and
  * a page's hello (`fragment.me()`). A file over `uploadMaxBytes`, or
@@ -1863,6 +1930,31 @@ export interface Routes {
   "GET /api/f/{name}/channels/{channel}/newest": {
     body: undefined;
     answer: ChannelNewest;
+  };
+  /** `fragments.email`: Read a brain's inbound email chute configuration and addresses (forwarding token and Gmail confirmation are returned to the owner in person alone). */
+  "GET /api/f/{name}/email": {
+    body: undefined;
+    answer: EmailChuteView;
+  };
+  /** `fragments.emailUpdate`: Update a brain's inbound email chute settings (enable/disable, target wiki, allowed senders/domains, forwarding enable/alias); owner in person only. */
+  "PUT /api/f/{name}/email": {
+    body: UpdateEmailChute;
+    answer: EmailChuteView;
+  };
+  /** `fragments.emailClearConfirmation`: Clear a brain's pending private Gmail forwarding confirmation; owner in person only. */
+  "DELETE /api/f/{name}/email/confirmation": {
+    body: undefined;
+    answer: EmailChuteView;
+  };
+  /** `fragments.emailDisableForwarding`: Disable and revoke a brain's rotatable forwarding address token and clear any pending Gmail confirmation; owner in person only. */
+  "DELETE /api/f/{name}/email/forwarding": {
+    body: undefined;
+    answer: EmailChuteView;
+  };
+  /** `fragments.emailRotate`: Generate or rotate a brain's rotatable forwarding address token, immediately revoking any previous token and clearing any pending Gmail confirmation; owner in person only. */
+  "POST /api/f/{name}/email/rotate": {
+    body: RotateEmailForwarding;
+    answer: EmailChuteView;
   };
   /** `fragments.grants`: The cross-fragment operation calls (`job.invoke`) granted to this fragment. */
   "GET /api/f/{name}/grants": {

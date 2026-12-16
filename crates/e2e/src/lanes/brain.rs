@@ -19,6 +19,8 @@
 mod ingest;
 #[path = "linear_chute.rs"]
 mod linear_chute;
+#[path = "brain_email.rs"]
+mod email;
 #[path = "brain_parent.rs"]
 mod parent;
 
@@ -736,6 +738,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     parent::run(s, api, &keys)?;
     ingest::run(s, api, &keys, &home)?;
     linear_chute::run(s, api)?;
+    email::run(s, api, &keys)?;
     Ok(())
 }
 

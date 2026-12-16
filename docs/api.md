@@ -82,6 +82,7 @@ person's fragment so labelled.
 | `POST /api/test/door` | `{door, op, agent?, key?, text?, n?, message?, files?, bytes?, type?, sha?}`: a SimpleX door's (cell/door.mjs; `door` a connector's door id, `fragment_core::door::door_id`, or a fragment's name for a door the lever starts): `start`, `state`, `link`, `unlink`, `reply` (`files` as its connector names them), `deliveries`, `deliver` (`message` as its runner delivers one, on to its connector's inbox), `file` (`bytes`, base64, typed `type`, held as its runner gives a file → `{sha256, size}`; or `sha`: what it holds under that name, hashed again → `{sha256, size, type}`), `stop`, `kill`, `rollback`, `corrupt`, `lose`, `files` (its files' keys in the bucket, ended or not); an ended door answers all but `start` and `files` 410; on a preview, `e2e-` doors alone |
 | `POST /api/test/export` | `{identity, op, steps?}` |
 | `POST /api/test/mail` | `{to, subject, text}` → `{messageId}` |
+| `POST /api/test/inbound-email` | `{from, to, raw? \| rawBase64?}` → `{status, fragment?, wiki?, externalId?, run?, attachments?, skippedAttachments?, gmailConfirmation?, reject?}`: calls `inbound_email::deliver` with a test request of up to 4 MiB; on a preview branch, `e2e-` brains alone |
 | `POST /api/test/registry` | `{…}` |
 | `POST /api/test/migrations` | `{op, …}`: the move's object (docs/migrations.md), a local fleet's alone like the registry's: `clock {offsetMs}` moves its time, `alarm` runs its supervisor now, `answer {old, answer, agent?}` answers as the old agent's person (`later`, `never`, `ask_again`, `yes` with an agent of theirs) until their routes land, `move {old}` reads a move with its queued sweeps and routines |
 
@@ -109,6 +110,21 @@ It sends invites (Sharing), seats and trials (Billing), a finished export
 whole key, how it was added, and `fragment keys revoke`, after the answer,
 whatever becomes of the mail. Each names the product as the shell does
 (`fragment_core::mail::PRODUCT`).
+
+### Inbound brain email chute (FIN-1123)
+
+When `FRAGMENT_INBOUND_EMAIL_DOMAIN` is configured (and optionally
+`FRAGMENT_INBOUND_EMAIL_PREFIX`), the Worker's `email(message, env, ctx)`
+handler accepts inbound mail for enabled brain fragments and delivers
+captures via the brain's `ingest` operation (`docs/brain-ingest.md`, §5).
+
+| Route | Who | Body / Answer |
+|---|---|---|
+| `GET /api/f/{name}/email` | member | `EmailChuteView`: status, clean team address, effective wiki, wikis, stats. Only the owner in person receives `allowedSenders`, `forwardingAddress`, and private `gmailConfirmation` |
+| `PUT /api/f/{name}/email` | owner in person | `UpdateEmailChute {enabled?, wiki?, allowedSenders?, forwardingEnabled?, forwardingAlias?}` → `EmailChuteView`. Enabling `forwardingEnabled` generates a token if none exists; empty string clears `wiki` or `forwardingAlias` |
+| `POST /api/f/{name}/email/rotate` | owner in person | `RotateEmailForwarding {forwardingAlias?}` → `EmailChuteView`: enables forwarding if off, rotates the secret token (immediately revoking the previous address), and clears any pending `gmailConfirmation` |
+| `DELETE /api/f/{name}/email/forwarding` | owner in person | `EmailChuteView`: disables forwarding, revokes the token, and clears any pending `gmailConfirmation` |
+| `DELETE /api/f/{name}/email/confirmation` | owner in person | `EmailChuteView`: dismisses the pending private Gmail forwarding confirmation |
 
 ## Principals and access
 
