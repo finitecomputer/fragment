@@ -26,8 +26,10 @@ export interface Directory {
   expect(name: string, place: Place): void;
   /** A fragment's origin, at its place. */
   originAt(name: string): string;
-  /** Every place's rows, `here`'s first: the person's list. */
+  /** Every place's rows, `here`'s first: the person's list (a name two places hold, here's alone). */
   all(): ListedFragment[];
+  /** `place`'s own rows: where the person's one of a kind (their skills, their archive) is that place's own. */
+  rowsAt(place: Place): ListedFragment[];
   /** An item by its name, at the place that lists it. */
   find(name: string): ListedFragment | undefined;
   /** The place an item is at: the one that lists it, else `here` (one made a moment ago, before a read lists it). */
@@ -96,8 +98,16 @@ export function createDirectory(here: Place): Directory {
       if (lists.has(place) && !find(name)) expected.set(name, place);
     },
     originAt: (name) => of(name).originAt(name),
-    // one place's rows are its list itself, as `listed` was given them
-    all: () => (lists.size === 1 ? (lists.get(here)?.rows ?? []) : [...lists.values()].flatMap((l) => l.rows)),
+    // one place's rows are its list itself, as `listed` was given them; a
+    // name two places hold is the first's (here's), as every lookup finds
+    // it, and the other's row is not shown, so nothing acts on one by the
+    // other's name
+    all: () => {
+      if (lists.size === 1) return lists.get(here)?.rows ?? [];
+      const seen = new Set<string>();
+      return [...lists.values()].flatMap((l) => l.rows.filter((f) => !seen.has(f.name) && seen.add(f.name)));
+    },
+    rowsAt: (place) => lists.get(place)?.rows ?? [],
     find: (name) => find(name)?.f,
     of,
     for: placeFor,

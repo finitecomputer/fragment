@@ -1148,10 +1148,13 @@ export function createAppsPage(page, h, shelf = "apps") {
 
   // In another site's page, the share sheet grants access and shows in no
   // frame of it: a link to the sheet in this home's own tab (embedded.js)
+  // (and an app at another place is shared there, in a tab of its own)
   function sharingOwnTab(name) {
-    const said = h.el("p", "muted app-sharing-own-tab", "Sharing it works in this home's own tab. ");
-    const tab = h.el("a", "", "Open its sharing in a tab");
-    Object.assign(tab, { href: `/share/${encodeURIComponent(name)}`, target: "_blank", rel: "noopener" });
+    const elsewhere = !!h.elsewhere?.(name);
+    const said = h.el("p", "muted app-sharing-own-tab", elsewhere ? "It's shared where it is. " : "Sharing it works in this home's own tab. ");
+    const tab = h.el("a", "", elsewhere ? "Open its sharing there" : "Open its sharing in a tab");
+    const path = `/share/${encodeURIComponent(name)}`;
+    Object.assign(tab, { href: h.atItsPlace ? h.atItsPlace(name, path) : path, target: "_blank", rel: "noopener" });
     said.append(tab);
     return said;
   }
@@ -1165,7 +1168,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     }
     for (const host of page.querySelectorAll("[data-share-editor]")) {
       const name = host.dataset.shareEditor;
-      if (!sharingFrames.has(name)) sharingFrames.set(name, (h.embedded ?? EMBEDDED) ? sharingOwnTab(name) : sharingFrame(name));
+      if (!sharingFrames.has(name)) sharingFrames.set(name, (h.embedded ?? EMBEDDED) || h.elsewhere?.(name) ? sharingOwnTab(name) : sharingFrame(name));
       const frame = sharingFrames.get(name);
       if (frame.parentElement !== host) host.replaceChildren(frame);
     }

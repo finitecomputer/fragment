@@ -26,7 +26,7 @@ export type Status =
   | { kind: "connected"; platform: string; place: Place }
   /** Paired, but the platform's account is someone else's: nothing of it shown. */
   | { kind: "mismatch"; platform: string; email: string; owner: string }
-  /** It did not answer: what it listed last stays, and it is asked again. */
+  /** It did not answer: what it listed last stays (once its account was seen to be the owner's), and it is asked again. */
   | { kind: "unanswered"; platform: string; place: Place };
 
 // a tab's pairing: the state it sent, and where it was (sessionStorage)
@@ -53,6 +53,9 @@ export function createHomePlace({ here, changed }: { here: Here; changed: (statu
   let status: Status = { kind: "none" };
   let key: PlaceKey | null = null;
   let place: Place | null = null;
+  // its account seen to be the home's owner's, in this tab: until then
+  // nothing of it is shown, however its other reads answer
+  let verified = false;
   const set = (s: Status) => {
     status = s;
     changed(s);
@@ -65,7 +68,9 @@ export function createHomePlace({ here, changed }: { here: Here; changed: (statu
       sign: (method, url, payload) => here.api<PlaceSigned>("POST", "/api/places/sign", payload ? { method, url, payload } : { method, url }),
       // revoked there (its Settings' Disconnect): its things go, and a tap connects again
       refused: () => {
-        if (status.kind === "connected" || status.kind === "unanswered") set({ kind: "unpaired", platform: k.platform, revoked: true });
+        if (status.kind !== "connected" && status.kind !== "unanswered") return;
+        verified = false;
+        set({ kind: "unpaired", platform: k.platform, revoked: true });
       },
     });
 
@@ -100,6 +105,7 @@ export function createHomePlace({ here, changed }: { here: Here; changed: (statu
    */
   async function find(): Promise<boolean> {
     await landed();
+    verified = false;
     try {
       key = await here.api<PlaceKey>("GET", "/api/places/key");
     } catch (e) {
@@ -129,11 +135,14 @@ export function createHomePlace({ here, changed }: { here: Here; changed: (statu
     try {
       // their own view there (`GET /api/identities/me`): its email alone is read here
       const me = await place.api<{ email?: string | null }>("GET", "/api/identities/me");
-      if (!sameEmail(me.email, key.email)) set({ kind: "mismatch", platform: key.platform, email: me.email ?? "", owner: key.email });
+      verified = sameEmail(me.email, key.email);
+      if (!verified) set({ kind: "mismatch", platform: key.platform, email: me.email ?? "", owner: key.email });
       else set({ kind: "connected", platform: key.platform, place });
     } catch (e) {
-      if (e instanceof ApiError && e.status === 401) set({ kind: "unpaired", platform: key.platform, revoked: true });
-      else set({ kind: "unanswered", platform: key.platform, place });
+      if (e instanceof ApiError && e.status === 401) {
+        verified = false;
+        set({ kind: "unpaired", platform: key.platform, revoked: true });
+      } else set({ kind: "unanswered", platform: key.platform, place });
     }
   }
 
@@ -151,12 +160,12 @@ export function createHomePlace({ here, changed }: { here: Here; changed: (statu
     check,
     connect,
     status: () => status,
-    /** Its place while its things are shown (connected, or not answering for now). */
-    place: () => (status.kind === "connected" || status.kind === "unanswered" ? status.place : null),
+    /** Its place while its things are shown: connected, or not answering for now once its account was seen to be the owner's. */
+    place: () => (verified && (status.kind === "connected" || status.kind === "unanswered") ? status.place : null),
     /** It answered (a read of it went through) or didn't. */
     answered(ok: boolean) {
       if (!key || !place) return;
-      if (ok && status.kind === "unanswered") set({ kind: "connected", platform: key.platform, place });
+      if (ok && status.kind === "unanswered" && verified) set({ kind: "connected", platform: key.platform, place });
       if (!ok && status.kind === "connected") set({ kind: "unanswered", platform: key.platform, place });
     },
   };

@@ -188,6 +188,14 @@ pub fn home_places(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "places": view.body["places"], "home's key": paired.body, "apps": listed }),
     );
     let _ = b.screenshot(&tab, &shots.join("apps-1280.png"));
+    // its Sharing is the platform's own sheet, in a tab of its own there
+    let card = |name: &str| format!("document.querySelector('#apps-page article[data-fragment=\"{name}\"]')");
+    b.eval(&tab, &format!("{}?.querySelector('button[data-action=\"sharing\"]')?.click(), true", card(&there_page)))?;
+    let link = format!("{}?.querySelector('.app-sharing-own-tab a')", card(&there_page));
+    let sheet = format!("{}/share/{there_page}", api.base);
+    let shared_there = b.until(&tab, &format!("{link}?.href === {sheet:?} && {link}.target === '_blank' && !{}?.querySelector('iframe')", card(&there_page)), WAIT);
+    b.eval(&tab, &format!("{}?.querySelector('button[data-action=\"sharing\"]')?.click(), true", card(&there_page)))?;
+    s.ok("the platform's app's Sharing is the platform's own sheet, opened in a tab of its own there, never framed at home", shared_there, b.eval(&tab, &format!("{link}?.href ?? null"))?);
 
     // a page there opens in a frame of the home's, signed in by the home's mint
     b.eval(&tab, &format!("window.__same = true, {}?.querySelector('.dock-open')?.click(), true", dock(&there_page)))?;

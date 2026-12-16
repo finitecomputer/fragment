@@ -117,6 +117,42 @@ test("an account there that is not the home's owner's is shown, and nothing of i
   }
 });
 
+test("a platform that doesn't say whose account it is shows nothing of it, whatever else answers, until it says the owner's", async () => {
+  page("/");
+  const h = home((method) => (method === "GET" ? { ...KEY, paired: true } : { authorization: "Nostr x" }));
+  let me = () => new Response(JSON.stringify({ message: "deploying" }), { status: 503 });
+  const done = platform(() => me());
+  try {
+    const hp = createHomePlace({ here: h, changed: () => {} });
+    await hp.find();
+    assert.equal(hp.status().kind, "unanswered");
+    assert.equal(hp.place(), null, "its account unseen: nothing of it");
+    // a read of its list going through says nothing of whose it is
+    hp.answered(true);
+    assert.equal(hp.status().kind, "unanswered");
+    assert.equal(hp.place(), null);
+    // asked again, someone else's: still nothing
+    me = () => new Response(JSON.stringify({ email: "someone@else.test" }), { status: 200 });
+    await hp.check();
+    assert.equal(hp.status().kind, "mismatch");
+    assert.equal(hp.place(), null);
+    // the owner's: shown; then not answering for now, what it showed stays
+    me = () => new Response(JSON.stringify({ email: KEY.email }), { status: 200 });
+    await hp.check();
+    assert.equal(hp.status().kind, "connected");
+    const there = hp.place();
+    assert.ok(there);
+    me = () => new Response(JSON.stringify({ message: "deploying" }), { status: 503 });
+    await hp.check();
+    assert.equal(hp.status().kind, "unanswered");
+    assert.equal(hp.place(), there);
+    hp.answered(true);
+    assert.equal(hp.status().kind, "connected");
+  } finally {
+    done();
+  }
+});
+
 test("no home here, or not its owner: no other place, and nothing sent anywhere", async () => {
   for (const status of [404, 403]) {
     const { sent } = page("/");

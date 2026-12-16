@@ -118,6 +118,10 @@ readIconsWith((path) => places.read(path));
 const homePlace = createHomePlace({ here: places.here, changed: (s) => placeChanged(s) });
 
 const byName = (name) => places.find(name);
+// this page's place's own rows: where the person's one of a kind (their
+// skills, their sessions' archive, a first run's agent) is looked for and
+// made, never another place's
+const hereFragments = () => places.rowsAt(places.here);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
 const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
 const own = (f) => f.role === "owner";
@@ -173,6 +177,13 @@ const framed = (name, path = "/") => places.frame(name, path);
 // `originOf` as a promise, as its callers ask it.
 const originAt = (name) => places.originAt(name);
 const originOf = (name) => Promise.resolve(originAt(name));
+// A page of `name`'s place for a tab of its own (its own sign-in, its
+// share sheet): `path` here, or there at another place, where the person
+// is signed in on its own page.
+const atItsPlace = (name, path) => {
+  const at = places.of(name);
+  return at === places.here ? path : `${at.origin}${path}`;
+};
 // An agent's face: its colour, by its identity (agent-color.js, the one
 // its own page and its chats' pages choose by), and its picture (its agent
 // fragment's icon, as the person's list last said: an address on this
@@ -448,7 +459,7 @@ addEventListener("message", async (event) => {
   const [title, text, action, target] = BLOCKED[why](titleOf(d.name));
   // in a tab, the page the frame was sent to (a connector's setup page), else its front
   const page = (minted(frame) && new URL(frame.dataset.src, location.href).searchParams.get("return")) || "/";
-  const href = why === "signed-out" ? `/auth/login?return=${encodeURIComponent(location.pathname)}` : `/auth/fragment?name=${encodeURIComponent(d.name)}&return=${encodeURIComponent(page)}`;
+  const href = why === "signed-out" ? `/auth/login?return=${encodeURIComponent(location.pathname)}` : atItsPlace(d.name, `/auth/fragment?name=${encodeURIComponent(d.name)}&return=${encodeURIComponent(page)}`);
   frame.dataset.blocked = why;
   // no chat's page is in it: it holds nothing, and is busy with nothing
   refresh.resetFrame(frame);
@@ -962,9 +973,10 @@ const someoneElses = (name) => !!byName(name) && !own(byName(name));
 const shareItem = (name) => (someoneElses(name) ? { icon: "people", text: "People…", onClick: () => share(name) } : { icon: "invite", text: "Invite…", onClick: () => share(name) });
 function share(name) {
   // in another site's page, the sheet is the home's own tab's: it grants
-  // access, and refuses any frame of another site (embedded.js)
-  if (EMBEDDED) {
-    window.open(`/share/${encodeURIComponent(name)}`, "_blank", "noopener");
+  // access, and refuses any frame of another site (embedded.js); one at
+  // another place is that place's sheet, in a tab of its own there
+  if (EMBEDDED || places.of(name) !== places.here) {
+    window.open(atItsPlace(name, `/share/${encodeURIComponent(name)}`), "_blank", "noopener");
     return;
   }
   const frame = el("iframe");
@@ -1141,7 +1153,8 @@ const continuing = createContinue({
 });
 const sessionArchive = createSessionArchive({
   api, ui: { renderHeading: () => renderHeading() },
-  data: { allFragments: () => state.fragments, own, seg },
+  // the archive is this place's own, as its computer's sessions are
+  data: { allFragments: () => hereFragments(), own, seg },
   selection: { getFrame: (name) => state.frames.get(name) },
   navigation: { openChat, leaveSidebar }, continuing, store, changed: () => historyPage.render(),
 });
@@ -1586,12 +1599,12 @@ function windowActions(name, frame, path, files) {
     ...(f && own(f) ? [{ icon: "share", title: "Share…", onClick: () => share(name) }] : []),
     ...(files ? [{ icon: "folder", title: "Files", onClick: files }] : []),
     { icon: "reload", title: "Reload", onClick: () => shown() && go(shown(), framed(name, path)) },
-    { icon: "external", title: "Open in a new tab", onClick: () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`, "_blank", "noopener") },
+    { icon: "external", title: "Open in a new tab", onClick: () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`), "_blank", "noopener") },
     {
       icon: "more", title: "More", onClick: (e) => openMenu(e.currentTarget, [
         { icon: "link", text: "Copy link", onClick: () => at.then((u) => navigator.clipboard.writeText(u)).catch((err) => notice("The link was not copied", err.message)) },
         // an app's, on a phone: never its files', which are the same app's
-        ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`, "_blank", "noopener")) }] : []),
+        ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`), "_blank", "noopener")) }] : []),
         // someone else's: who else is in it, and leaving it
         ...(f && !own(f) ? [shareItem(name)] : []),
         ...(f && (own(f) || f.role === "editor") ? [{ icon: "image", text: "Icon…", onClick: () => openIconSheet(iconHelpers, name, titleOf(name), byName(name)) }] : []),
@@ -2597,6 +2610,9 @@ const shelfHelpers = {
   titleOf,
   art: (name) => iconOf(name),
   share: (name) => share(name),
+  // a page of an app's place for a tab of its own, and whether it is another place's
+  atItsPlace,
+  elsewhere: (name) => places.of(name) !== places.here,
   iconSheet: (name) => openIconSheet(iconHelpers, name, titleOf(name), byName(name)),
   retitle,
   originOf,
@@ -2778,7 +2794,8 @@ const hostOf = (origin) => {
   }
 };
 function placeChanged(s) {
-  const there = s.kind === "connected" || s.kind === "unanswered" ? s.place : null;
+  // what of it is shown (`homePlace.place`): nothing until its account is seen to be the owner's
+  const there = homePlace.place();
   // its things go with it: a key revoked, another account
   for (const p of places.places()) if (p !== places.here && p !== there) places.drop(p);
   if (!there) state.elsewhere = null;
@@ -2810,7 +2827,8 @@ function renderPlaceRow(s) {
 }
 $("place-link").onclick = async () => {
   const s = homePlace.status();
-  if (s.kind === "unanswered") return load().catch(() => {});
+  // asked again: its account first (never shown unchecked), then its things
+  if (s.kind === "unanswered") return homePlace.check().then(() => load()).catch(() => {});
   if (s.kind === "mismatch") return notice(`${hostOf(s.platform)} is another account`, [`It is signed in as ${s.email}. This home is ${s.owner}'s, so nothing of that account is shown here.`, `Disconnect this home in that account's Settings, then sign in there as ${s.owner} and connect again.`]);
   if (s.kind === "unpaired") await homePlace.connect().catch((e) => notice("This didn't connect", e.message));
 };
@@ -2934,7 +2952,8 @@ const settings = createSettings({
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
-  allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
+  // their skills fragment is this place's own, as its computers pick it
+  allFragments: () => hereFragments(), own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
   theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
 });
 function openSettings(push = true, failed = null) { return settings.openSettings(push, failed); }
@@ -2960,7 +2979,8 @@ const { secretsSection, secretsChanged } = createSecrets({
 const onboarding = createOnboarding({
   api, ui: { $, el, notice },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
-  fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
+  // a first run makes its agent and chat here, and finds them here
+  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
   computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },

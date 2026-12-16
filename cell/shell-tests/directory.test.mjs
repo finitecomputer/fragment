@@ -130,3 +130,30 @@ test("a place goes with its rows; one made a moment ago is its place's until lis
   assert.equal(places.find("notes--h7j8"), undefined);
   assert.equal(places.of("made--e6f7"), here);
 });
+
+test("a name two places hold is shown once, here's, and every call by it goes here", async () => {
+  const here = place("here");
+  const other = place("other");
+  const places = createDirectory(here);
+  const mine = row("notes--h7j8", "app");
+  places.listed(here, [mine]);
+  places.listed(other, [row("notes--h7j8", "app"), row("todo--k3x9", "app")]);
+  // one row by the name, here's: nothing shown acts on the other's
+  assert.deepEqual(places.all().map((f) => f.name), ["notes--h7j8", "todo--k3x9"]);
+  assert.equal(places.all()[0], mine);
+  assert.equal(places.find("notes--h7j8"), mine);
+  assert.equal((await places.api("DELETE", "/api/fragments/notes--h7j8")).at, "here");
+  assert.equal((await places.api("DELETE", "/api/fragments/todo--k3x9")).at, "other");
+});
+
+test("a place's own rows are its list alone", () => {
+  const here = place("here");
+  const other = place("other");
+  const places = createDirectory(here);
+  const mine = [row("notes--h7j8", "app")];
+  places.listed(here, mine);
+  places.listed(other, [row("skills--a2b3", "skills")]);
+  assert.equal(places.rowsAt(here), mine);
+  assert.deepEqual(places.rowsAt(other).map((f) => f.name), ["skills--a2b3"]);
+  assert.deepEqual(places.rowsAt(place("third")), []);
+});
