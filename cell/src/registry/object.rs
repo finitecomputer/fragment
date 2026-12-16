@@ -629,13 +629,15 @@ impl RegistryCell {
     /// `KEYS_PER_IDENTITY_MAX` live, revoked ones not counted. With
     /// `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, the key
     /// it lets go of to make room: the oldest revoked, of any kind (Paul,
-    /// 2026-12-16: "sure, delete oldest revoked key that's fine"). There is
-    /// always one, as fewer are live than are kept. A revoked key stays
-    /// revoked while it is kept; one let go of can come back only as a new
-    /// key does, added again by its person, and nothing of it outlives it
-    /// (`insert_key`). `insert_key` asks this, and so do the pages whose
-    /// add happens out of their person's sight (oauth.rs `oauth_grant`,
-    /// places.rs `pair_begin`), so a refusal is said where they see it.
+    /// 2026-12-16: "sure, delete oldest revoked key that's fine"), but never
+    /// the key the identity is named by (`make`), which would then name
+    /// two. There is always one, as fewer are live than are kept. A revoked
+    /// key stays revoked while it is kept; one let go of can come back only
+    /// as a new key does, added again by its person, and nothing of it
+    /// outlives it (`insert_key`). `insert_key` asks this, and so do the
+    /// pages whose add happens out of their person's sight (oauth.rs
+    /// `oauth_grant`, places.rs `pair_begin`), so a refusal is said where
+    /// they see it.
     pub(super) fn key_room(&self, who: &str) -> CellResult<Option<String>> {
         let live = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ? AND revoked_at IS NULL", vec![who.into()])?;
         if live >= limits::KEYS_PER_IDENTITY_MAX {
@@ -648,9 +650,10 @@ impl RegistryCell {
         if kept < limits::KEYS_KEPT_PER_IDENTITY_MAX {
             return Ok(None);
         }
+        let named_by = npub::parse(who).unwrap_or_default();
         let oldest = self.row::<IdRow>(
-            "SELECT key AS id FROM keys WHERE identity = ? AND revoked_at IS NOT NULL ORDER BY revoked_at, key LIMIT 1",
-            vec![who.into()],
+            "SELECT key AS id FROM keys WHERE identity = ? AND revoked_at IS NOT NULL AND key != ? ORDER BY revoked_at, key LIMIT 1",
+            vec![who.into(), named_by.into()],
         )?;
         let oldest = oldest.ok_or_else(|| CellError::host("an identity keeping every key it may, with room for a live one, holds a revoked one"))?;
         Ok(Some(oldest.id))
@@ -666,10 +669,11 @@ impl RegistryCell {
         }
         if let Some(gone) = self.key_room(who)? {
             // its sign-in session goes with it (and so every site session
-            // made from that), so none comes back should the key be added
-            // again; its connection's token and secret went with its revoke
-            // (`retire_key`)
+            // made from that), and any pairing ticket naming it, so nothing
+            // given while it was theirs adds it back; its connection's token
+            // and secret went with its revoke (`retire_key`)
             self.exec("DELETE FROM sessions WHERE device_key = ?", vec![gone.as_str().into()])?;
+            self.exec("DELETE FROM place_tickets WHERE identity = ? AND key = ?", vec![who.into(), gone.as_str().into()])?;
             self.exec("DELETE FROM keys WHERE key = ? AND identity = ? AND revoked_at IS NOT NULL", vec![gone.as_str().into(), who.into()])?;
         }
         self.exec(

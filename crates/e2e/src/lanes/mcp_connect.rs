@@ -403,6 +403,32 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         r.status == 200 && listed(&r.body, &npub_of(&devices[0])) && page.status == 401,
         format!("{} / page {}", r.status, page.status),
     );
+
+    // an identity is named by its first key (registry object.rs `make`):
+    // that key, revoked, is never let go of, so it never names anyone
+    // else (Codex's re-check)
+    let (founding, agent) = api.own_agent(&keys)?;
+    let apath = format!("/api/identities/{agent}/keys");
+    let aadd = |k: &fragment_nip98::Keys| api.signed(&keys, "POST", &apath, Some(&json!({ "proof": api.proof(k, "POST", &apath, &keys) })));
+    let arevoke = |npub: &str| api.signed(&keys, "DELETE", &format!("{apath}/{npub}"), None);
+    let aview = || api.signed(&keys, "GET", &format!("/api/identities/{agent}"), None).map(|r| r.body);
+    let second = fragment_nip98::Keys::generate();
+    let (a, r) = (aadd(&second)?, arevoke(&npub_of(&founding))?);
+    s.ok("(an agent's key added, and the key it is named by revoked)", a.status == 200 && r.status == 200, format!("{a} / {r}"));
+    std::thread::sleep(Duration::from_millis(20));
+    let mut refused = 0;
+    for _ in held(&aview()?).len() as u64..=KEPT {
+        let k = fragment_nip98::Keys::generate();
+        let (a, r) = (aadd(&k)?, arevoke(&npub_of(&k))?);
+        refused += usize::from(a.status != 200 || r.status != 200);
+    }
+    let view = aview()?;
+    let r = add(&founding)?;
+    s.ok(
+        "past the kept bound, the key an identity is named by is never let go of, even revoked and the oldest, so it never joins anyone else (409)",
+        refused == 0 && listed(&view, &npub_of(&founding)) && held(&view).len() as u64 == KEPT && r.status == 409,
+        format!("{refused} refused; {} kept; {r}", held(&view).len()),
+    );
     Ok(())
 }
 

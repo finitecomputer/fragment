@@ -344,7 +344,7 @@ signer's key, 64 hex>]`.
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
 | `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
-| `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added; a person is mailed (Mail). Held by someone else, or revoked: 409. At most `KEYS_PER_IDENTITY_MAX` live keys (revoked ones don't count), else 400 saying to revoke one; and `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, which the view lists: past that, the oldest revoked key, of any kind, is let go, with its sign-in session. A revoked key stays revoked while it is kept; one let go of comes back only as a new key does, added by its person |
+| `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added; a person is mailed (Mail). Held by someone else, or revoked: 409. At most `KEYS_PER_IDENTITY_MAX` live keys (revoked ones don't count), else 400 saying to revoke one; and `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, which the view lists: past that, the oldest revoked key, of any kind, is let go, with its sign-in session and pairing tickets; never the key the identity is named by. A revoked key stays revoked while it is kept; one let go of comes back only as a new key does, added by its person |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, and stays revoked (above). An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
 | `PUT /api/identities/{agent}/held` | its owner | `{held: "viewer" \| "editor" \| null}` → the agent, held below its owner (decision 36): it acts with at most that wherever its owner's access reaches; its own memberships are not held. Anyone else 403; `owner` or `public` 400 |
@@ -583,7 +583,8 @@ tickets.
   the person's own place, where it is useless to whoever sent it.
 - **Unpairing.** Revoking the key (`DELETE /api/identities/me/keys/{npub}`,
   Settings' Disconnect) ends what it opened: its tickets, its frame
-  sessions. A revoked key never pairs again; the place makes a new one.
+  sessions. A revoked key doesn't pair again (Identities: it stays
+  revoked while it is kept); the place makes a new one.
 - **Across origins.** The API (`/api/…`) answers a listed place's page:
   a preflight (`OPTIONS` with `Access-Control-Request-Method`) is `204`
   with what it may send, and a signed call's answer (one with

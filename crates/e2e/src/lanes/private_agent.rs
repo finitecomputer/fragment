@@ -666,6 +666,44 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
         full.status == 400 && full.text.contains(&format!("holds {} keys", fragment_proto::limits::KEYS_PER_IDENTITY_MAX)) && full.header("location").is_empty() && cleared == filled.len(),
         format!("{} / {} filled, {cleared} revoked after", full.status, filled.len()),
     );
+    // past the kept bound, a revoked key let go of (`key_room`) takes its
+    // pairing tickets with it: one asked while it was theirs never adds
+    // it back (Codex's re-check)
+    let cookie = format!("fragment_session={session}");
+    let held = Keys::generate();
+    let first = ticket_of(&pair_page(pair_url(door, &npub(&held), state), Some(cookie.clone()))?.header("location"), state).unwrap_or_default();
+    let paired = api.signed(&held, "POST", "/api/places/pair", Some(&json!({ "ticket": first })))?;
+    let waiting = ticket_of(&pair_page(pair_url(door, &npub(&held), state), Some(cookie))?.header("location"), state).unwrap_or_default();
+    let revoked = api.signed(operator, "DELETE", &format!("{path}/{}", npub(&held)), None)?;
+    s.ok(
+        "(a home paired with a key, a second pairing asked for it, then its key revoked)",
+        paired.status == 200 && fragment_core::places::ticket_ok(&waiting) && revoked.status == 200,
+        format!("{paired} / {revoked}"),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    // churned until it is let go of: past the kept bound, as many as are
+    // revoked no later than it
+    let view = me()?;
+    let keys = view["keys"].as_array().cloned().unwrap_or_default();
+    let at = keys.iter().find(|k| k["npub"] == npub(&held).as_str()).and_then(|k| k["revokedAt"].as_i64()).unwrap_or(i64::MAX);
+    let older = keys.iter().filter(|k| k["revokedAt"].as_i64().is_some_and(|r| r <= at)).count() as u64;
+    let churn = fragment_proto::limits::KEYS_KEPT_PER_IDENTITY_MAX.saturating_sub(keys.len() as u64) + older;
+    let mut refused = 0;
+    for _ in 0..churn {
+        let k = Keys::generate();
+        let a = api.signed(operator, "POST", path, Some(&json!({ "proof": api.proof(&k, "POST", path, operator) })))?;
+        let r = api.signed(operator, "DELETE", &format!("{path}/{}", npub(&k)), None)?;
+        refused += usize::from(a.status != 200 || r.status != 200);
+    }
+    let gone = !me()?["keys"].as_array().into_iter().flatten().any(|k| k["npub"] == npub(&held).as_str());
+    let spent = api.signed(&held, "POST", "/api/places/pair", Some(&json!({ "ticket": waiting })))?;
+    let after = me()?;
+    let back = after["keys"].as_array().into_iter().flatten().any(|k| k["npub"] == npub(&held).as_str());
+    s.ok(
+        "a key let go of past the kept bound takes its pairing tickets with it: one asked before its revoke is refused (401), and the key stays gone",
+        refused == 0 && gone && spent.status == 401 && !back,
+        format!("{churn} churned, {refused} refused; let go of: {gone}; {spent}"),
+    );
     Ok(())
 }
 
