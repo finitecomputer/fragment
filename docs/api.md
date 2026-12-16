@@ -343,7 +343,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -553,6 +553,56 @@ get into one: every later passkey there needs one of the account's own.
 The answer is held to the door: an invite under its URL, or a sign-in on
 its origin; anything else is a 502.
 
+### Places
+
+A person's **places** are this deployment and each private home it lists
+for them (A private agent): `places: [{origin, key?}]` on their own `GET
+/api/identities/me`, `key` the npub the place acts here with once paired.
+A place's own shell reaches this deployment's things with a key of its
+own, held by the place (never a browser), which acts as the person, as the
+CLI's does: what it may do is decided where everyone's is
+(`fragment_core::permit`). `fragment_core::places` holds the rules; the
+registry keeps the key (its `keys` row names the place) and the one-use
+tickets.
+
+- **Pairing, with no page between.** The place's page sends the browser
+  to `GET /places/pair?for=<its origin>&key=<npub>&state=<its own>` (state:
+  16 to 128 of letters, digits, `-` and `_`). Signed out, the person signs
+  in first and comes back. A place the deployment does not list for them
+  is a 403 page and is sent nothing; a key someone else holds, a revoked
+  one, or another of theirs that is no place's, a 409 page. Otherwise a
+  `302` (framed by no page, `no-referrer`) to `<origin>/auth/paired#ticket=
+  …&state=…`: the place's own page alone, the ticket (64 hex, 2 minutes,
+  one use) in the URL's fragment. The place checks the state is its own,
+  and redeems it with `POST /api/places/pair` `{ticket}`, signed (NIP-98)
+  by the key the ticket names → `{identity, origin}`. A ticket spent,
+  expired, or redeemed by another key is 401, and spent. The key is then
+  the person's, as that place's, mailed to them as every key added is,
+  and any key that place held before is revoked: a place acts with one
+  key. A phished link lands its ticket at
+  the person's own place, where it is useless to whoever sent it.
+- **Unpairing.** Revoking the key (`DELETE /api/identities/me/keys/{npub}`,
+  Settings' Disconnect) ends what it opened: its tickets, its frame
+  sessions. A revoked key never pairs again; the place makes a new one.
+- **Across origins.** The API (`/api/…`) answers a listed place's page:
+  a preflight (`OPTIONS` with `Access-Control-Request-Method`) is `204`
+  with what it may send, and a signed call's answer (one with
+  `Authorization`) names that origin in `Access-Control-Allow-Origin`.
+  Nothing allows credentials, and an answer to a cookie names no origin,
+  so a person's session never acts from another page.
+- **The live list.** A browser's socket carries no signature, so the
+  place's key asks `POST /api/fragments/watch/ticket` → `{ticket,
+  expiresAt}` (one use, 60 s; a key that is no place's, 403), and its page
+  opens `GET /api/fragments/watch?ticket=` from its own origin (the
+  socket's `Origin`). Spent, expired, from any other origin, or its key
+  revoked since: 401.
+- **Frames.** `POST /api/f/{name}/session` with `embedder: <its origin>`,
+  signed by the place's key, mints a frame redemption for a frame of the
+  place's page (Frame sessions): its answers show there and in the
+  fragment's own frames alone (`frame-ancestors 'self' <origin>`). An
+  embedder the deployment does not list, or a key that is no place's or
+  another place's, is 403.
+
 ## Operators: wiping a person
 
 The deployment's operators wipe a person: everything that is theirs or
@@ -696,7 +746,7 @@ the registry keeps the SHA-256.
 | `POST /auth/fragment?name=&return=` | that page's form (`form`): the yes, remembered, → the fragment's `__signin?token=` (303). Another origin, or a missing or stale token, 403 |
 | `POST /auth/fragment/invite?name=&return=` | the invite page's form (`form`, `answer`: `accept` or `decline`, else 400): its yes, as `POST /api/invites/{fragment}/accept`, → the fragment's `__signin?token=` as a member (303), on to `return`; its no, as `decline`, → `/` (303). None waiting: a page saying so (404) with the way on to the fragment; the fragment's refusal keeps it, a page with its status and words. Another origin, or a missing or stale token, 403 |
 | `GET /auth/frame?name=&return=` | a frame of the platform's own page signs in to the fragment (Frame sessions) |
-| `POST /api/f/{name}/session` | a person's approved key, NIP-98 signed (no session; an agent's key 403), for an app of its own with no browser (a phone's web view): `{returnTo?, consent?}` (at most 4096 bytes; another field, or a `returnTo` off the fragment's origin, 400) → `{consentRequired: false, url}`, `url` the fragment's `__signin?token=` as `/auth/fragment` mints it, at once for a fragment of theirs, shared with them, or one they said yes to; for any other `{consentRequired: true, canonical, email}`, no credential, until it asks again with `consent: true`, the yes remembered as the page's is. `no-store`. The key holds one parent session of its own (30 days, its token never kept, so no one can present it), which redemptions spend as a browser session's; each site session from it lives only while the key is its person's: revoking the key ends them and its unspent redemptions, and no other session |
+| `POST /api/f/{name}/session` | a person's approved key, NIP-98 signed (no session; an agent's key 403), for an app of its own with no browser (a phone's web view), or a place's key for a frame of its page (`embedder`, Places): `{returnTo?, consent?, embedder?}` (at most 4096 bytes; another field, or a `returnTo` off the fragment's origin, 400) → `{consentRequired: false, url}`, `url` the fragment's `__signin?token=` as `/auth/fragment` mints it, at once for a fragment of theirs, shared with them, or one they said yes to; for any other `{consentRequired: true, canonical, email}`, no credential, until it asks again with `consent: true`, the yes remembered as the page's is. `no-store`. The key holds one parent session of its own (30 days, its token never kept, so no one can present it), which redemptions spend as a browser session's; each site session from it lives only while the key is its person's: revoking the key ends them and its unspent redemptions, and no other session |
 | `POST /cli/begin` | `fragment login`'s new key, signing this itself (unsigned or stale 401; a key someone holds, or a revoked one, 409) → `{code, url, expiresAt}`: eight letters of RFC 8628's base-20, shown `WDJB-MJHT`, for ten minutes and once, `url` the plain `<platform>/cli`. The registry keeps its SHA-256 with the request's time, city and country, and `User-Agent`; a key keeps its newest `cli_code::CODES_PER_KEY_MAX`. Past `FRAGMENT_CLI_BEGINS_PER_IP_MINUTE` for its `CF-Connecting-IP`, or `CLI_BEGINS_PER_MINUTE_MAX` fleet-wide, 429 |
 | `GET /cli` | signed in: a page with one field, for the code; it reads nothing from its address. Signed out: sign-in first |
 | `POST /cli` | that form (`form`, `code`, any case, its hyphen or spaces optional): a page naming the email it will act as, the key's last eight characters, where, when and by what the code was asked, "Never type a code someone sent you", and Add. A code no CLI waits on is the page again (400) and a miss: a person's tenth miss in ten minutes makes every code they type 429 until ten minutes after their first. Another origin, or a missing, stale or too-soon token, 403 |
@@ -1116,7 +1166,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | --- | --- | --- |
 | `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
 | `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits` |
-| `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin` | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
+| `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin`; a place's `?ticket=` from that place's page (Places) | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
 | `PUT /api/fragments/{name}/dock` | the same | `SetDock` → `Docked`: whether their dock shows it, as archiving is (every fragment is on it until taken off); their list's sockets are told. Not for `for` |
 | `PUT /api/fragments/{name}/pinned` | the same | `SetPinned` → `Pinned`: whether they pinned it, as archiving is (nothing is pinned until pinned); their list's sockets are told. It goes when they leave, or the fragment is made again. Not for `for` |
@@ -2274,20 +2324,26 @@ steps:
   a job's or a mutation's files, an AI step's, or a token that writes the
   repo). An app someone else has written code into can't read your other
   apps. Else the step fails: "This app can read your other apps only
-  while it's yours alone." What it read is then the app's: sharing the
-  app later shares what it kept. The fragment read decides what its owner may read
-  there, and answers a query alone (`POST /api/f/{name}/reads/{op}`:
-  `ops/{op}` for a query, any other kind 403 once the caller may see the
-  fragment). Its `result`.
+  while it's yours alone." Nor while its link or public opens it, or once
+  it was a connector that runs other code: the same bound as what its
+  owner lends it (`permit::may_use`, FIN-1277), saying why ("…shared by
+  link or public: make it members only first"). What it read is then the
+  app's: sharing the app later shares what it kept. The fragment read
+  decides what its owner may read there, and answers a query alone
+  (`POST /api/f/{name}/reads/{op}`: `ops/{op}` for a query, any other kind
+  403 once the caller may see the fragment). Its `result`.
 - `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
   fragment's operation `op` (query, mutation, or job), routed directly
   inside the cell as this fragment's owner under an explicit per-target
   grant (`PUT /api/f/{name}/grants`, owner in person only; `DELETE
   /api/f/{name}/grants/{target}/{op}` revokes; `GET /api/f/{name}/grants`
-  lists; at most `CALL_GRANTS_MAX`). Works from background cron and trigger
-  runs (`own_key`) as well as direct editor/owner calls, while the source
-  fragment remains `only_you`, `!others_wrote`, and `!unmade`. Refuses runs
-  acting on someone else's mandated ask or below editor role. Bound to the
+  lists; at most `CALL_GRANTS_MAX`). A grant is what its owner lent the
+  app (`permit::may_use`, FIN-1277): it works for every run of the app,
+  its cron and trigger runs (`own_key`) and those of anyone its owner
+  shares it with, their agents' too, while the app is a person's, members
+  only and not an unmade connector; given only then. What is lent is the
+  call as its owner: whatever the target's own op does as them comes with
+  it. Bound to the
   target's life (`npub`) at grant time and checked against live membership
   and role on the target on every call, propagating `x-fragment-hops`
   (`depth + 1`). For queries and mutations, resolves to the operation's

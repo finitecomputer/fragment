@@ -70,6 +70,7 @@ pub mod connection_signin;
 pub mod org;
 pub mod permit;
 pub mod phone;
+pub mod places;
 pub mod price;
 pub mod private_home;
 pub mod public_error;

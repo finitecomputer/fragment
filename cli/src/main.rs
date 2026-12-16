@@ -1334,7 +1334,7 @@ enum SecretCmd {
 #[derive(Subcommand)]
 enum GrantCmd {
     /// Grant source fragment `name` permission to call `op` on `target` via
-    /// `job.invoke` (owner in person only; source must be yours alone)
+    /// `job.invoke` (owner in person only; the source app members only)
     Add { name: String, target: String, op: String },
     /// List cross-fragment call grants held by `name`
     List { name: String },
@@ -1702,7 +1702,11 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        println!("  {}  {state}", k.npub);
+        // a place's key names its place (docs/api.md, Places)
+        match &k.place {
+            Some(place) => println!("  {}  {state}  {place}", k.npub),
+            None => println!("  {}  {state}", k.npub),
+        }
     }
     for a in &v.agents {
         println!("  agent {a}");

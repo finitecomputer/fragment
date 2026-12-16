@@ -1153,6 +1153,15 @@ export type PageReport = {
 };
 
 /**
+ * `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket
+ * this deployment sent the place's page, redeemed signed by the key it
+ * names.
+ */
+export type PairPlace = {
+  ticket: string;
+};
+
+/**
  * Which phase a stage is of: one the person asked for (`p1`), or one we
  * made at the cutoff for someone who never answered (`p2`).
  */
@@ -1192,6 +1201,15 @@ export type Place = {
    * method and body), in `Authorization: Nostr …`.
    */
   sign?: string | null;
+};
+
+/**
+ * `POST /api/places/pair`'s answer: whose the key is now, as which
+ * place's.
+ */
+export type PlacePaired = {
+  identity: string;
+  origin: string;
 };
 
 /**
@@ -1767,6 +1785,16 @@ export type Urls = {
 /** Who can see a fragment: everyone, holders of its share link, or members. */
 export type Visibility = "public" | "link" | "members";
 
+/**
+ * `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that
+ * opens the signer's live list (`GET /api/fragments/watch?ticket=`)
+ * from their place's page, which a browser's socket cannot sign.
+ */
+export type WatchTicket = {
+  expiresAt: number;
+  ticket: string;
+};
+
 /** Each route the wire names, as `<METHOD> <path>` (its parameters in braces): what it takes and what it answers on success. */
 export interface Routes {
   /** `channels.read`: A page of a channel's records, always ascending. */
@@ -1863,8 +1891,17 @@ export interface Routes {
   };
   /** `fragments.watch`: A socket that says when the signer's list, or what they are told, changes. */
   "GET /api/fragments/watch": {
+    query: {
+      /** A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`). */
+      ticket?: string;
+    };
     body: undefined;
     answer: never;
+  };
+  /** `fragments.watchTicket`: A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key. */
+  "POST /api/fragments/watch/ticket": {
+    body: undefined;
+    answer: WatchTicket;
   };
   /** `fragments.archive`: Archive or unarchive a fragment in the signer's own list. */
   "PUT /api/fragments/{name}/archived": {
@@ -2006,6 +2043,11 @@ export interface Routes {
   "POST /api/notices/read": {
     body: MarkNoticesRead;
     answer: Done;
+  };
+  /** `places.pair`: A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key. */
+  "POST /api/places/pair": {
+    body: PairPlace;
+    answer: PlacePaired;
   };
   /** `search.find`: Search the signer's own list: titles and names, then messages. */
   "GET /api/search": {

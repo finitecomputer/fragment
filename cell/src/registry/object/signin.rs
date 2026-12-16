@@ -194,6 +194,7 @@ struct EarliestRow {
     session: Option<i64>,
     cli_code: Option<i64>,
     cli_miss: Option<i64>,
+    place_ticket: Option<i64>,
 }
 
 /// `cli_codes` (a code waiting).
@@ -259,7 +260,12 @@ impl RegistryCell {
             .len(),
             self.rows::<IgnoredAny>(
                 "DELETE FROM cli_misses WHERE identity IN (SELECT identity FROM cli_misses WHERE since <= ? LIMIT ?) RETURNING identity",
-                vec![SqlStorageValue::Integer(now - cli_code::TTL_MS), batch],
+                vec![SqlStorageValue::Integer(now - cli_code::TTL_MS), batch.clone()],
+            )?
+            .len(),
+            self.rows::<IgnoredAny>(
+                "DELETE FROM place_tickets WHERE hash IN (SELECT hash FROM place_tickets WHERE expires_at <= ? LIMIT ?) RETURNING hash",
+                vec![SqlStorageValue::Integer(now), batch],
             )?
             .len(),
         ];
@@ -274,12 +280,12 @@ impl RegistryCell {
             .row::<EarliestRow>(
                 "SELECT (SELECT MIN(expires_at) FROM connection_signins) AS connection, (SELECT MIN(created_at) FROM logins) AS login, (SELECT MIN(expires_at) FROM redemptions) AS redeem,
                         (SELECT MIN(expires_at) FROM sessions) AS session, (SELECT MIN(created_at) FROM cli_codes) AS cli_code,
-                        (SELECT MIN(since) FROM cli_misses) AS cli_miss",
+                        (SELECT MIN(since) FROM cli_misses) AS cli_miss, (SELECT MIN(expires_at) FROM place_tickets) AS place_ticket",
                 vec![],
             )?
             .ok_or_else(|| CellError::host("the sweep's MIN answered no row"))?;
         let cli = [r.cli_code, r.cli_miss].into_iter().flatten().map(|at| at + cli_code::TTL_MS);
-        let earliest = [r.connection, r.login.map(|c| c + LOGIN_TTL_MS), r.redeem, r.session].into_iter().flatten().chain(cli).min();
+        let earliest = [r.connection, r.login.map(|c| c + LOGIN_TTL_MS), r.redeem, r.session, r.place_ticket].into_iter().flatten().chain(cli).min();
         Ok(earliest.map(|at| at + SWEEP_SLACK_MS))
     }
 
@@ -775,13 +781,23 @@ impl RegistryCell {
             (Consent::Remembered, None) => {}
             _ => return Err(CellError::invalid("a member's mint and a yes name the life they are for (its npub); a remembered yes's names none")),
         }
-        let (hash, session) = match (b.token.as_deref(), b.key.as_deref(), b.embedder.is_some()) {
+        let (hash, session) = match (b.token.as_deref(), b.key.as_deref(), b.embedder.as_deref()) {
             (Some(token), None, _) => {
                 let Live { hash, session } = self.live_session(token, None, false)?;
                 (hash, session)
             }
-            (None, Some(key), false) => self.key_parent(key).await?,
-            _ => return Err(CellError::invalid("a mint names a platform session or a key, and a key's is top-level")),
+            (None, Some(key), None) => self.key_parent(key).await?,
+            // a place's key, for a frame of its own page alone (FIN-1266);
+            // a key no one holds, or revoked, is 401 as any key's mint is
+            (None, Some(key), Some(embedder)) => {
+                self.by(&By::Key(key.to_string()))?;
+                match self.key_place(key)? {
+                    Some(place) if place == embedder => self.key_parent(key).await?,
+                    Some(_) => return Err(CellError::new(ErrorCode::Forbidden, "a key's frame session is for its own place's page")),
+                    None => return Err(CellError::new(ErrorCode::Forbidden, "only a place's own key signs in a frame of its page: this key is no place's")),
+                }
+            }
+            _ => return Err(CellError::invalid("a mint names a platform session or a key")),
         };
         // its one await, ahead of every check below: from here to its
         // redemption's row nothing else runs here (a create's forget among it)
