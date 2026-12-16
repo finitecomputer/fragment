@@ -255,8 +255,9 @@ pub fn mcp_connect(s: &mut Suite, api: &Api) -> Result<()> {
 /// oldest revoked connection is let go (no one holds its key). Invalid:
 /// at the live bound, Connect is refused on its page, saying why and how
 /// to make room, as are the CLI's approval and the API; at the kept bound
-/// with no revoked connection, refused, saying why. Replay: a revoked key
-/// never comes back.
+/// with no revoked connection, refused, saying why, and offering a
+/// connected app's revoke only while one is live (and it makes room).
+/// Replay: a revoked key never comes back.
 fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
     use fragment_proto::limits::{KEYS_KEPT_PER_IDENTITY_MAX as KEPT, KEYS_PER_IDENTITY_MAX as LIVE};
     let keys = fragment_nip98::Keys::generate();
@@ -305,17 +306,31 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
     let r = api.add_code(&session, &code)?;
     s.ok("a CLI's (or a phone's) code approved at the live bound is refused on its page, saying why", typed.status == 200 && r.status == 400 && says(&r.text), &r);
 
+    // a connection made: the consent's yes, then its code spent; with
+    // the live connection's key
+    let join = |state: &str| -> Result<(Reply, Reply, String)> {
+        let (verifier, r) = connect(state)?;
+        let code = field(&r.header("location"), "code").unwrap_or_default();
+        let t = token(api, &[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &verifier), ("redirect_uri", REDIRECT), ("client_id", client)])?;
+        let kept = held(&api.who(&session)?);
+        let npub = kept.iter().find(|k| k["label"].is_string() && k["revokedAt"].is_null()).and_then(|k| k["npub"].as_str()).unwrap_or_default().to_string();
+        Ok((r, t, npub))
+    };
+
     // revoked keys don't count
     let r = revoke(&npub_of(&devices[0]))?;
     s.ok("(one device's key revoked)", r.status == 200, &r);
-    let (verifier, r) = connect("s-room")?;
-    let code = field(&r.header("location"), "code").unwrap_or_default();
-    let t = token(api, &[("grant_type", "authorization_code"), ("code", &code), ("code_verifier", &verifier), ("redirect_uri", REDIRECT), ("client_id", client)])?;
-    s.ok("with a key revoked, the same person connects: revoked keys don't count toward the live bound", r.status == 303 && t.status == 200 && t.body["access_token"].is_string(), format!("{r} / {t}"));
-    let view = api.who(&session)?;
-    let connection = held(&view).into_iter().find(|k| k["label"].is_string()).map(|k| k["npub"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
-    let r = revoke(&connection)?;
-    s.ok("(the connection revoked)", r.status == 200 && !connection.is_empty(), &r);
+    let (r, t, first) = join("s-room")?;
+    s.ok(
+        "with a key revoked, the same person connects: revoked keys don't count toward the live bound",
+        r.status == 303 && t.status == 200 && t.body["access_token"].is_string() && !first.is_empty(),
+        format!("{r} / {t}"),
+    );
+    let r = revoke(&first)?;
+    let r2 = revoke(&npub_of(&devices[1]))?;
+    s.ok("(the connection revoked, and another device's key)", r.status == 200 && r2.status == 200, format!("{r} / {r2}"));
+    let (r, t, second) = join("s-room-2")?;
+    s.ok("(a second connection, kept live)", r.status == 303 && t.status == 200 && !second.is_empty() && second != first, format!("{r} / {t}"));
 
     // up to the kept bound, every device's key added and revoked is taken
     let view = api.who(&session)?;
@@ -341,18 +356,39 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
     let listed = |view: &Value, npub: &str| held(view).iter().any(|k| k["npub"] == npub);
     s.ok(
         "past the kept bound, a key is added by letting go of the revoked connection's (no one holds it), and a revoked device's stays",
-        r.status == 200 && !listed(&r.body, &connection) && listed(&r.body, &npub_of(&devices[0])) && held(&r.body).len() as u64 == KEPT,
+        r.status == 200 && !listed(&r.body, &first) && listed(&r.body, &npub_of(&devices[0])) && held(&r.body).len() as u64 == KEPT,
         format!("{} {} kept", r.status, held(&r.body).len()),
     );
     // at both bounds at once, revoking a device's key would make no room,
-    // so the refusal doesn't ask for it (Codex's review)
+    // so the refusal doesn't ask for it (Codex's review); revoking the
+    // live connection would, and it says so
     let r = add(&fragment_nip98::Keys::generate())?;
     s.ok(
-        "at the live bound with every kept key one a device may hold, the refusal says why and never asks for a revoke that would make no room",
-        r.status == 400 && r.message().contains(&format!("kept {KEPT} keys")) && !r.message().contains("Revoke one") && r.message().contains("Revoking a connected app"),
+        "at both bounds, holding a live connection, the refusal says why and offers only the revoke that makes room: the connected app's",
+        r.status == 400 && r.message().contains(&format!("kept {KEPT} keys")) && r.message().contains("Revoking a connected app") && !r.message().contains("Revoke one"),
         &r,
     );
-    let r = revoke(&npub_of(&next))?;
+    let r = revoke(&second)?;
+    let later = fragment_nip98::Keys::generate();
+    let r2 = add(&later)?;
+    s.ok(
+        "and the advice holds: with the connected app revoked, a key is added, letting go of that connection's",
+        r.status == 200 && r2.status == 200 && !listed(&r2.body, &second) && listed(&r2.body, &npub_of(&later)) && held(&r2.body).len() as u64 == KEPT,
+        format!("{r} / {} {} kept", r2.status, held(&r2.body).len()),
+    );
+    // with no connection left to revoke (as for an agent, which holds
+    // none), nothing makes room, and the refusal says so (Codex's re-check)
+    let r = add(&fragment_nip98::Keys::generate())?;
+    s.ok(
+        "at both bounds, with no live connection, the refusal says no more keys can be added, and asks for no revoke",
+        r.status == 400
+            && r.message().contains(&format!("kept {KEPT} keys"))
+            && r.message().contains("No more keys can be added")
+            && !r.message().contains("connected app")
+            && !r.message().contains("Revoke one"),
+        &r,
+    );
+    let r = revoke(&npub_of(&later))?;
     s.ok("(that key revoked)", r.status == 200, &r);
     let r = add(&fragment_nip98::Keys::generate())?;
     s.ok(

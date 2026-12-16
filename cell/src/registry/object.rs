@@ -650,8 +650,16 @@ impl RegistryCell {
                 vec![who.into()],
             )?;
             let Some(row) = row else {
+                // a live connection, revoked, is one this lets go of; no
+                // other revoke makes room (an agent holds no connection)
+                let connected = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ? AND revoked_at IS NULL AND label IS NOT NULL", vec![who.into()])? > 0;
+                let room = if connected {
+                    "Revoking a connected app (in Settings) makes room for one more; revoking any other key doesn't."
+                } else {
+                    "No more keys can be added to it."
+                };
                 return Err(CellError::invalid(format!(
-                    "This account has kept {} keys, live and revoked, the most one may: a revoked key is kept so that it can never be used again. Revoking a connected app (in Settings) makes room for one more; revoking any other key doesn't.",
+                    "This account has kept {} keys, live and revoked, the most one may: a revoked key is kept so that it can never be used again. {room}",
                     limits::KEYS_KEPT_PER_IDENTITY_MAX
                 )));
             };
