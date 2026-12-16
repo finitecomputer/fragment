@@ -103,6 +103,28 @@ impl RegistryCell {
         self.row(&format!("SELECT {MEMBER_COLUMNS} FROM org_members m WHERE m.person = ?"), vec![person.into()])
     }
 
+    /// The org whose apps `person` administers (FIN-222): its admins, one
+    /// list with its billing's for now (Paul, 2026-12-16: "fine to start
+    /// with one list if it's simpler"). The one place that answers it, so
+    /// apps' admins may part from billing's later without moving a row.
+    pub(super) fn apps_admin_of(&self, person: &str) -> CellResult<Option<String>> {
+        Ok(self.member_of(person)?.filter(|m| m.admins(None)).map(|m| m.org))
+    }
+
+    /// `who` as a request carries it: with the org whose apps they
+    /// administer (an agent: its owner's), read now (`Identity::admin_of`).
+    pub(super) fn with_admin(&self, mut who: Identity) -> CellResult<Identity> {
+        let person = match who.kind {
+            IdentityKind::Person => Some(who.id.clone()),
+            IdentityKind::Agent => who.owner.clone(),
+        };
+        who.admin_of = match person {
+            Some(p) => self.apps_admin_of(&p)?,
+            None => None,
+        };
+        Ok(who)
+    }
+
     pub(super) fn member(&self, id: &str) -> CellResult<MemberRow> {
         if !org::valid_member_id(id) {
             return Err(not_found(format!("no seat {id}")).because(Reason::Gone));

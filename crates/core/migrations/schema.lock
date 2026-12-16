@@ -26,6 +26,7 @@ step Fragment 19 call_grants 5b7fc33bf052d70d
 step Fragment 20 schedule_when e383620e09a5729d
 step Fragment 21 agent_wakes_forward_only 2cc3f0053fe69468
 step Fragment 22 agent_host_forward_only 862e8b39bb0ddb5f
+step Fragment 23 meter_batch_payer 943ec569ad444b22
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -51,6 +52,7 @@ step Registry 22 announcements 5e484e1ce87b70e5
 step Registry 23 signin_allowlist be7c7a1b4ccd4b4e
 step Registry 24 places 97d3116d9975e227
 step Registry 25 mcp_clients b249c1226183f91f
+step Registry 26 moves_waiting 5d7e2eeb5fb13f46
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -123,7 +125,7 @@ Fragment table making: CREATE TABLE making (key TEXT PRIMARY KEY, run INTEGER NO
 Fragment table members: CREATE TABLE members ( principal TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, kind TEXT, owner TEXT, lend INTEGER)
 Fragment index members_owner: CREATE INDEX members_owner ON members (owner) WHERE owner IS NOT NULL
 Fragment table meta: CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
-Fragment table meter_batches: CREATE TABLE meter_batches (id INTEGER PRIMARY KEY AUTOINCREMENT, sent_at INTEGER)
+Fragment table meter_batches: CREATE TABLE meter_batches (id INTEGER PRIMARY KEY AUTOINCREMENT, sent_at INTEGER, payer TEXT)
 Fragment table meter_requests: CREATE TABLE meter_requests (minute INTEGER PRIMARY KEY, count INTEGER NOT NULL)
 Fragment table meter_rows: CREATE TABLE meter_rows (ref TEXT PRIMARY KEY, row TEXT NOT NULL, batch INTEGER)
 Fragment index meter_rows_batch: CREATE INDEX meter_rows_batch ON meter_rows (batch)
@@ -204,6 +206,8 @@ Registry table keys: CREATE TABLE keys ( key TEXT PRIMARY KEY, identity TEXT NOT
 Registry index keys_identity: CREATE INDEX keys_identity ON keys (identity)
 Registry table logins: CREATE TABLE logins ( state TEXT PRIMARY KEY, return_to TEXT NOT NULL, link_to TEXT, created_at INTEGER NOT NULL)
 Registry index logins_created: CREATE INDEX logins_created ON logins (created_at)
+Registry table moves_waiting: CREATE TABLE moves_waiting ( fragment TEXT PRIMARY KEY, life TEXT NOT NULL, title TEXT NOT NULL, from_owner TEXT NOT NULL, to_owner TEXT NOT NULL, offered_by TEXT NOT NULL, offered_at INTEGER NOT NULL )
+Registry index moves_waiting_to: CREATE INDEX moves_waiting_to ON moves_waiting (to_owner, offered_at)
 Registry table oauth_clients: CREATE TABLE oauth_clients ( id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER)
 Registry index oauth_clients_unused: CREATE INDEX oauth_clients_unused ON oauth_clients (created_at) WHERE used_at IS NULL
 Registry table oauth_codes: CREATE TABLE oauth_codes ( hash TEXT PRIMARY KEY, client TEXT NOT NULL, identity TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, write INTEGER NOT NULL, created_at INTEGER NOT NULL)

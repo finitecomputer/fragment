@@ -125,6 +125,8 @@ pub(crate) async fn org(mut req: Request, env: &Env, cfg: &Config, url: &Url, re
     let by = by(env, &req, url, &bytes)?;
     match (req.method(), rest) {
         (Method::Get, []) => json_answer(&ask_registry(env, &OrgOf { by: Some(by), org: None }).await?),
+        // the apps it owns (moves.rs, FIN-222)
+        (Method::Get, ["apps"]) => crate::moves::org_apps(env, by).await,
         (Method::Post, ["seats"]) => {
             let b: NewSeat = body(&bytes)?;
             let added = ask_registry(env, &AddSeat { by, email: b.email, kind: b.kind }).await?;

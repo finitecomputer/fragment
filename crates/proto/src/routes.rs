@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
+use crate::owner::{AppOwner, MoveAnswered, MoveTo, MovesWaiting, OrgApps};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
@@ -168,11 +169,12 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 10] = [
+pub const TAGS: [(&str, &str); 11] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
     ("members", "Who is in a fragment."),
+    ("owners", "Who owns an app, a person or an org, and its move from one to the other: offered by its owner, accepted by the new owner."),
     ("schedules", "A fragment's scheduled records, with optional pre-fire guards and manual triggers."),
     ("channels", "A fragment's channels: its records, read, posted and drafted."),
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
@@ -494,6 +496,83 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<Lend>())),
         answer: Answer::Json(ty::<Lend>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "owners.get",
+        method: Method::Get,
+        path: "/api/f/{name}/owner",
+        summary: "Who owns an app, to its members; to its owner (the person, or an admin of its org), the move waiting on it and the org it could move into.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<AppOwner>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, RegistryUnavailable],
+    },
+    Route {
+        operation: "owners.offer",
+        method: Method::Post,
+        path: "/api/f/{name}/owner",
+        summary: "Offers an app to a new owner (a person's to their org; an org's to a person, by email), moved at once when the offerer speaks for the new owner too: its owner's, in person.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<MoveTo>())),
+        answer: Answer::Json(ty::<AppOwner>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, Conflict, RateLimited, BudgetUsedUp, RegistryUnavailable],
+    },
+    Route {
+        operation: "owners.withdraw",
+        method: Method::Delete,
+        path: "/api/f/{name}/owner/move",
+        summary: "Takes back the move waiting on an app: its owner's, in person.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<AppOwner>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, RegistryUnavailable],
+    },
+    Route {
+        operation: "owners.moves",
+        method: Method::Get,
+        path: "/api/moves",
+        summary: "The moves waiting on the signer's yes, or on the org whose apps they administer: a person's, in person.",
+        auth: SIGNED,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<MovesWaiting>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "owners.accept",
+        method: Method::Post,
+        path: "/api/moves/{name}/accept",
+        summary: "The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}).",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<MoveAnswered>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp, RegistryUnavailable],
+    },
+    Route {
+        operation: "owners.decline",
+        method: Method::Post,
+        path: "/api/moves/{name}/decline",
+        summary: "The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}).",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<MoveAnswered>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, RegistryUnavailable],
+    },
+    Route {
+        operation: "owners.orgApps",
+        method: Method::Get,
+        path: "/api/org/apps",
+        summary: "The apps the signer's org owns: its admins'.",
+        auth: SIGNED,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<OrgApps>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
     },
     Route {
         operation: "channels.read",

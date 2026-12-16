@@ -212,7 +212,8 @@ impl RegistryCell {
     /// Payment and invoices for whoever pays, where seats are sold), then
     /// their invites; on a local fleet, one to a `must-answer…` fragment as
     /// one that must be answered (`fragment_core::levers::must_answer_invite`);
-    /// then the requests for access to their fragments, the newest first.
+    /// then the moves waiting on them or their org (moves.rs); then the
+    /// requests for access to their fragments, the newest first.
     /// A seat's lapse and its return are told their pages by their ledger,
     /// whose standing follows the seat (`ledger.rs` `told`).
     fn notices_of(&self, b: NoticesOf) -> CellResult<RegistryNotices> {
@@ -232,6 +233,8 @@ impl RegistryCell {
             n.must_answer = levers::must_answer_invite(fleet, s("fragment"));
             n
         });
+        // the moves waiting on them, or their org (moves.rs)
+        let moves = self.moves_noticed(&b.person)?;
         // the requests for access to their fragments (asks.rs)
         let asked = self.asked_of(&b.person)?;
         let (announced, unseated_announcements) = match mine.seat.as_ref() {
@@ -243,7 +246,7 @@ impl RegistryCell {
         };
         Ok(RegistryNotices {
             notices: fragment_proto::notice::NoticeList {
-                notices: seat.into_iter().chain(invites).chain(asked).chain(announced).collect(),
+                notices: seat.into_iter().chain(invites).chain(moves).chain(asked).chain(announced).collect(),
                 changelog: None,
             },
             unseated_announcements,
@@ -315,6 +318,8 @@ impl RegistryCell {
                 if let Some(life) = &f.life {
                     self.asks_met(&f.fragment, super::asks::Met::Ended(life)).await?;
                 }
+                // nor a move of it (moves.rs)
+                self.moves_ended(&f.fragment).await?;
                 gone.into_iter().take(limits::INVITES_MAX).map(|r| r.email).collect()
             }
         };

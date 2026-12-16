@@ -53,13 +53,9 @@ impl SeatKind {
     }
 }
 
-/// An org's name and id, as a seat's holder sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgRef {
-    pub id: String,
-    pub name: String,
-}
+/// An org's name and id, as a seat's holder sees it: the wire's
+/// (`owner::OrgRef`), where an app's owner names it too.
+pub use crate::owner::OrgRef;
 
 /// A person's own seat (`GET /api/seat`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

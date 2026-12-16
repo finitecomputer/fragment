@@ -53,6 +53,7 @@ use std::sync::Arc;
 
 use fragment_core::permit::{self, Action, Standing, Verdict};
 use fragment_core::npub;
+use fragment_core::owner::{self, Owner};
 use fragment_core::seed;
 use fragment_proto::{
     limits, search, valid_fragment_name, CodeStatus, Counts, CreateFragment, Created, ErrorCode, FragmentStatus, IdentityKind, Pins, Role, Urls,
@@ -341,7 +342,9 @@ pub(crate) enum MetaKey {
     /// When the fragment was created, its incarnation: a fragment exists
     /// once it has this row, written last.
     CreatedAt,
-    /// The identity that created it.
+    /// Who owns it, by name (`fragment_core::owner::Owner`): a person's
+    /// identity, who made it, or `org:<id>` once it moved into their org
+    /// (FIN-222). The one record of it, and of the ledger it bills.
     Owner,
     /// The fragment's own key.
     Npub,
@@ -917,9 +920,17 @@ impl FragmentCell {
         Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))
     }
 
-    /// Whether `who` is its owner (`permit::owner_is`).
+    /// Whether `who` is its owner (`permit::owner_is`): a person. An org's
+    /// app is no one's by this test.
     pub(crate) fn owned_by(&self, who: &str) -> CellResult<bool> {
         Ok(permit::owner_is(who, &self.must(MetaKey::Owner)?))
+    }
+
+    /// Who owns it (FIN-222): its `owner` meta row, a person's identity or
+    /// `org:<id>`, which names its ledger and its owner's list.
+    pub(crate) fn owner(&self) -> CellResult<Owner> {
+        let name = self.must(MetaKey::Owner)?;
+        Owner::parse(&name).ok_or_else(|| CellError::host(format!("its owner row names {name:?}")))
     }
 
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
@@ -967,7 +978,16 @@ impl FragmentCell {
         )?;
         let row = rows.into_iter().next().expect("a SELECT without FROM answers one row");
         let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
-        let (member, person_role) = (role(row.role), role(row.person_role));
+        // an org's admins are its apps' owner (FIN-222), as the registry
+        // answered at this request (`Identity::admin_of`, an agent's its
+        // owner's): the asker, signing in person or asked by its agent for
+        // them; and an agent's person, its own. Never anyone else an agent
+        // acts for, whose org this request does not carry.
+        let org_owner = row.owner.as_deref().and_then(Owner::parse).filter(|o| owner::administers(o, signed.admin_of.as_deref()));
+        let asker_admin = org_owner.is_some() && (signed.in_person() || (signed.acting_for.is_some() && signed.other_asker().is_none()));
+        let person_admin = org_owner.is_some() && signed.kind == IdentityKind::Agent;
+        let owns = |admin: bool, r: Option<Role>| if admin { Some(Role::Owner) } else { r };
+        let (member, person_role) = (owns(asker_admin, role(row.role)), owns(person_admin, role(row.person_role)));
         // read only on a connector, where it lifts the viewer ceiling
         let owner_in_person = match (&row.door, row.owner) {
             (None, _) => false,
@@ -1207,6 +1227,7 @@ impl FragmentCell {
             AgentMade::PATH => reply::<AgentMade>(self.agent_with_person(decode(body)?).await),
             calls::AgentJoined::PATH => reply::<calls::AgentJoined>(self.agent_joined(decode(body)?).await),
             calls::AgentWake::PATH => reply::<calls::AgentWake>(self.agent_wake(decode(body)?).await),
+            calls::ApplyMove::PATH => reply::<calls::ApplyMove>(self.apply_move(decode(body)?).await),
             InviteAnswer::PATH => {
                 let answer: InviteAnswer = decode(body)?;
                 reply::<InviteAnswer>(match answer.yes {
@@ -1349,6 +1370,13 @@ impl FragmentCell {
                 self.create_invite(&caller, body).await
             }
             (Method::Get, ["api", "invites"]) => self.invites(&caller).await,
+            // who owns it, and its move to another owner (moves.rs)
+            (Method::Get, ["api", "owner"]) => self.owner_get(&caller).await,
+            (Method::Post, ["api", "owner"]) => {
+                let body = body_json(&mut req).await?;
+                self.owner_offer(&caller, body).await
+            }
+            (Method::Delete, ["api", "owner", "move"]) => self.owner_withdraw(&caller).await,
             (Method::Delete, ["api", "invites", email]) => self.revoke_invite(&caller, email).await,
             (Method::Put, ["api", "cap"]) => {
                 let body = body_json(&mut req).await?;

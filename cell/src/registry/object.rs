@@ -31,6 +31,7 @@ mod billing;
 mod connection_signin;
 mod content;
 mod invites;
+mod moves;
 mod oauth;
 mod offers;
 mod orgs;
@@ -213,7 +214,7 @@ struct KeyHolderRow {
 /// fault.
 fn joined_identity(id: String, kind: Option<IdentityKind>, owner: Option<String>, held: Option<Role>, named_by: &str) -> CellResult<Identity> {
     match kind {
-        Some(kind) => Ok(Identity { id, kind, owner, held }),
+        Some(kind) => Ok(Identity { id, kind, owner, held, admin_of: None }),
         None => Err(CellError::host(format!("{named_by} names a missing identity {id}"))),
     }
 }
@@ -337,7 +338,7 @@ impl RegistryCell {
 
     fn identity(&self, id: &str) -> CellResult<Option<Identity>> {
         let row = self.row::<IdentityRow>("SELECT kind, owner, held FROM identities WHERE id = ?", vec![id.into()])?;
-        Ok(row.map(|r| Identity { id: id.to_string(), kind: r.kind, owner: r.owner, held: r.held }))
+        Ok(row.map(|r| Identity { id: id.to_string(), kind: r.kind, owner: r.owner, held: r.held, admin_of: None }))
     }
 
     /// An identity a request names: missing, it is 404.
@@ -416,7 +417,7 @@ impl RegistryCell {
                 npub::encode(key)
             ))),
             Some(row) if row.revoked_at.is_some() => Err(unauthenticated(format!("the key {} was revoked", npub::encode(key)))),
-            Some(row) => joined_identity(row.identity, row.kind, row.owner, row.held, &format!("the key {key}")),
+            Some(row) => self.with_admin(joined_identity(row.identity, row.kind, row.owner, row.held, &format!("the key {key}"))?),
         }
     }
 
@@ -531,7 +532,7 @@ impl RegistryCell {
             "INSERT INTO keys (key, identity, added_at, added_by) VALUES (?, ?, ?, ?)",
             vec![key.into(), id.as_str().into(), SqlStorageValue::Integer(now), added_by.into()],
         )?;
-        Ok(Identity { id, kind, owner: owner.map(str::to_string), held: None })
+        Ok(Identity { id, kind, owner: owner.map(str::to_string), held: None, admin_of: None })
     }
 
     fn register_agent(&self, b: RegisterAgent) -> CellResult<IdentityView> {
@@ -841,6 +842,9 @@ impl RegistryCell {
             return answer;
         }
         if let Some(answer) = self.asks_route(&path, &bytes).await {
+            return answer;
+        }
+        if let Some(answer) = self.moves_route(&path, &bytes).await {
             return answer;
         }
         if let Some(answer) = self.trials_route(&path, &bytes) {

@@ -626,6 +626,13 @@ impl FragmentCell {
                 Err(why) => return self.code_refused(sha, &format!("fragment.json: {why}")),
             },
         };
+        // an org's stays a kind an org owns (FIN-222): no deploy makes it
+        // an agent, a chat, skills or sessions, a person's own
+        if let fragment_core::owner::Owner::Org(_) = self.owner()? {
+            if let Err(why) = fragment_core::owner::org_may_own(manifest.kind(), false) {
+                return self.code_refused(sha, &format!("fragment.json: it is its org's, and {}", why.message()));
+            }
+        }
         // and the release's code, never its own (forking makes code its own)
         let code = match &blessed {
             Some(t) => {

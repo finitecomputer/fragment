@@ -1111,7 +1111,7 @@ impl FragmentCell {
         let alone = self.meta(MetaKey::OthersWrote).map_err(retry)?.is_none() && self.sharing_counts().map_err(retry)?.only_you();
         permit::may_use(permit::Hand::App(app), permit::What::Reach { in_person, alone }).map_err(|why| permanent(why.message()))?;
         let cfg = &self.cfg;
-        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None, admin_of: None };
         let url = Url::parse(&format!("{}/api/f/{fragment}/reads/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
         let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
         let body = json!({ "id": format!("read:{}:{index}", run.id), "input": input }).to_string();
@@ -1154,7 +1154,7 @@ impl FragmentCell {
             return Err(permanent(format!("This app is not granted permission to invoke {fragment}/{op}.")));
         };
         let cfg = &self.cfg;
-        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None, admin_of: None };
         let target_run = match wait_run {
             Some(recorded) if wait => recorded,
             _ => {
@@ -1608,7 +1608,7 @@ impl FragmentCell {
         let Ok(url) = Url::parse(&format!("{}/api/f/{}/ops/{}", self.cfg.platform(), facts.name, req.op)) else {
             return Ok(None);
         };
-        let identity = req.identity.unwrap_or(Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None });
+        let identity = req.identity.unwrap_or(Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None, admin_of: None });
         let mut signed = crate::routed::Signed::new(identity, None);
         signed.acting_for = req.acting_for;
         let Ok(signed) = self.as_whom(Some(signed)) else { return Ok(None) };

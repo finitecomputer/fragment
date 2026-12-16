@@ -565,7 +565,10 @@ impl FragmentCell {
                 self.agents_share()?;
                 let owner = signed.owner.as_deref();
                 let sharer = permit::Sharer::of(owner, signed.acting_for.as_deref(), signed.held);
+                // its owner's role: their membership, or owner where the
+                // app is their org's whose apps they administer (FIN-222)
                 let share = match owner {
+                    Some(_) if fragment_core::owner::administers(&self.owner()?, signed.admin_of.as_deref()) => Some(Role::Owner),
                     Some(owner) => self.member_role(owner)?,
                     None => None,
                 };
@@ -754,7 +757,7 @@ impl FragmentCell {
 
     /// `adding` new members (a person, and the agents in with them) need
     /// room under `MEMBERS_MAX`; a role change needs none.
-    fn room_for(&self, adding: u64) -> CellResult<()> {
+    pub(crate) fn room_for(&self, adding: u64) -> CellResult<()> {
         if adding > 0 && self.count("SELECT COUNT(*) AS n FROM members")? + adding > limits::MEMBERS_MAX as u64 {
             return Err(CellError::invalid(format!("a fragment has at most {} members (a person's agents count, in with them)", limits::MEMBERS_MAX)));
         }
@@ -1332,7 +1335,7 @@ impl FragmentCell {
     /// them (the person's says "with their agents"), nor does the sheet
     /// (share.rs `with_their_person`). The caller made the room. Bounded:
     /// a person has at most `AGENTS_PER_OWNER_MAX` agents.
-    fn agents_join(&self, person: &str, agents: &[String], role: Role) -> CellResult<()> {
+    pub(crate) fn agents_join(&self, person: &str, agents: &[String], role: Role) -> CellResult<()> {
         assert!(agents.len() as u64 <= limits::AGENTS_PER_OWNER_MAX, "a person has a bounded number of agents");
         assert!(matches!(role, Role::Viewer | Role::Editor), "an agent is in at its person's role, never owner (R17)");
         let now = js::now_ms();
@@ -1387,7 +1390,7 @@ impl FragmentCell {
     }
 
     /// `person`'s agents in with them.
-    fn entity_agents(&self, person: &str) -> CellResult<Vec<String>> {
+    pub(crate) fn entity_agents(&self, person: &str) -> CellResult<Vec<String>> {
         let rows = self.rows(
             "SELECT principal FROM members WHERE owner = ? AND kind = 'agent' ORDER BY added_at, principal LIMIT ?",
             vec![person.into(), SqlStorageValue::Integer(limits::AGENTS_PER_OWNER_MAX as i64)],

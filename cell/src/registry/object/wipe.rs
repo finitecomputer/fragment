@@ -382,6 +382,8 @@ impl RegistryCell {
         self.exec("DELETE FROM subjects WHERE identity = ?", vec![identity.into()])?;
         self.exec("DELETE FROM pictures WHERE identity = ?", vec![identity.into()])?;
         self.exec("DELETE FROM invite_mails WHERE sharer = ?", vec![identity.into()])?;
+        // the moves they offered, and those waiting on them (moves.rs)
+        self.exec("DELETE FROM moves_waiting WHERE offered_by = ? OR to_owner = ?", twice())?;
         // their requests for access, those to their fragments, and their counts (asks.rs)
         for sql in fragment_core::registry::asks::WIPE {
             self.exec(sql, vec![identity.into()])?;
