@@ -59,7 +59,7 @@ impl RegistryCell {
     /// The people who speak for `owner`: that person, or the admins of
     /// that org (at most `SEATS_PER_ORG_MAX`), each of whose pages a
     /// change to a move waiting on it tells.
-    fn speakers(&self, owner: &str) -> CellResult<Vec<String>> {
+    pub(super) fn speakers(&self, owner: &str) -> CellResult<Vec<String>> {
         Ok(match Owner::parse(owner) {
             Some(Owner::Person(id)) => vec![id],
             Some(Owner::Org(org)) => self

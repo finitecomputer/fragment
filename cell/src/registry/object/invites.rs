@@ -235,8 +235,12 @@ impl RegistryCell {
         });
         // the moves waiting on them, or their org (moves.rs)
         let moves = self.moves_noticed(&b.person)?;
-        // the requests for access to their fragments (asks.rs)
-        let asked = self.asked_of(&b.person)?;
+        // the requests for access to their fragments, and to their org's
+        // apps when they administer them (asks.rs)
+        let mut asked = self.asked_of(&b.person)?;
+        if let Some(org) = self.apps_admin_of(&b.person)? {
+            asked.extend(self.asked_of(&fragment_core::owner::Owner::Org(org).name())?);
+        }
         let (announced, unseated_announcements) = match mine.seat.as_ref() {
             Some(s) => {
                 let recipient = fragment_core::notice::AnnouncementRecipient::classify(Some(s.good), false);

@@ -8,6 +8,8 @@
 //!   GET  /share/<name>         the sheet: who is in (emails and pictures) and their roles;
 //!                              for the owner, adding people by email, the invites waiting,
 //!                              roles, removing, who may open it, and its share link (copy, a new one);
+//!                              who owns it, and to its owner (its org's admins, for an
+//!                              org's app) moving it to their org or to a person (moves.rs);
 //!                              for a member, leaving
 //!   POST /share/<name>         one change (`action`), then back to the sheet
 //!   GET  /api/access           the fragments a person owns, and who may open each (`access`)
