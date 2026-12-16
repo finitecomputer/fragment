@@ -887,10 +887,14 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     chrome.click(&page, "#send")?;
     chrome.type_text(&page, at_once)?;
     let went = shows(&mut chrome, &page, &format!("{} && {}", mine(pressed), replied(pressed)));
+    // its post answered: Send takes the words left in the box again (the
+    // reply may show before the post's answer, and a message said while it
+    // is out goes nowhere)
+    let settled = shows(&mut chrome, &page, "!document.getElementById('send').disabled");
     let kept = chrome.eval(&page, FOCUS_LEFT)?;
     let landed = chrome.eval(&page, "document.getElementById('text').value")?;
     s.ok("sent with the Send button, the message goes and the composer never loses the focus", went && kept == json!([[], "text"]), &kept);
-    s.ok("words put in the moment after Send is pressed land in the composer", landed == at_once, &landed);
+    s.ok("words put in the moment after Send is pressed land in the composer", settled && landed == at_once, &landed);
     chrome.eval(&page, "(() => { const t = document.getElementById('text'); t.value = ''; t.dispatchEvent(new Event('input')); return true; })()")?;
 
     // a tool step, as a card: what it does (its category's icon, its verb
