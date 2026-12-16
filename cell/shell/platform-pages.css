@@ -113,9 +113,15 @@
 .platform-page main.share .av .i{stroke-width:1.8}
 .platform-page main.share .who{flex:1;min-width:0;line-height:1.35}
 .platform-page main.share .who small{font-size:12px}
-/* who the owner might add, as they type (share-people.js): a menu's card
-   under the field, in the sheet's flow so the frame grows to hold it */
-.platform-page main.share .suggest{margin:-8px 0 0;padding:4px;list-style:none;border:1px solid var(--line-strong);border-radius:12px;background:var(--menu);box-shadow:0 10px 28px light-dark(rgba(0,0,0,.1),rgba(0,0,0,.35))}
+/* who the owner might add, as they type (share-people.js): the field's
+   box goes on down (or up) into a list of its width, over the sheet, so
+   the sheet and its frame keep their size */
+.platform-page main.share .add .field{position:relative}
+.platform-page main.share .add .field[data-open]{border-color:color-mix(in srgb,var(--fg) 45%,transparent);box-shadow:none}
+.platform-page main.share .add .field[data-open=down]{border-bottom-left-radius:0;border-bottom-right-radius:0}
+.platform-page main.share .add .field[data-open=up]{border-top-left-radius:0;border-top-right-radius:0}
+.platform-page main.share .suggest{position:absolute;z-index:7;left:-1px;right:-1px;top:100%;box-sizing:border-box;margin:0;padding:4px;list-style:none;overflow-y:auto;overscroll-behavior:contain;border:1px solid color-mix(in srgb,var(--fg) 45%,transparent);border-top-color:var(--line);border-radius:0 0 10px 10px;background:var(--field);box-shadow:0 12px 28px light-dark(rgba(0,0,0,.1),rgba(0,0,0,.35))}
+.platform-page main.share .suggest.up{top:auto;bottom:100%;border-top-color:color-mix(in srgb,var(--fg) 45%,transparent);border-bottom-color:var(--line);border-radius:10px 10px 0 0;box-shadow:0 -12px 28px light-dark(rgba(0,0,0,.1),rgba(0,0,0,.35))}
 .platform-page main.share .suggest[hidden]{display:none}
 .platform-page main.share .suggest li{display:flex;align-items:center;gap:10px;min-height:44px;padding:4px 10px;box-sizing:border-box;border-radius:8px;cursor:pointer;font-size:13px}
 .platform-page main.share .suggest li[aria-selected=true]{background:var(--hover)}

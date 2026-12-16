@@ -20,7 +20,9 @@ if (field) {
   list.setAttribute("role", "listbox");
   list.setAttribute("aria-label", "People you share with");
   list.hidden = true;
-  field.form.after(list);
+  // hung from the field's box (the email and its role), its width
+  const box = field.closest(".field");
+  box.append(list);
   field.setAttribute("role", "combobox");
   field.setAttribute("aria-autocomplete", "list");
   field.setAttribute("aria-controls", list.id);
@@ -66,6 +68,7 @@ if (field) {
   let active = -1;
   const close = () => {
     list.hidden = true;
+    delete box.dataset.open;
     shown = [];
     active = -1;
     field.setAttribute("aria-expanded", "false");
@@ -75,8 +78,29 @@ if (field) {
     active = n;
     for (const [i, li] of [...list.children].entries()) li.setAttribute("aria-selected", String(i === n));
     if (n < 0) field.removeAttribute("aria-activedescendant");
-    else field.setAttribute("aria-activedescendant", list.children[n].id);
+    else {
+      field.setAttribute("aria-activedescendant", list.children[n].id);
+      list.children[n].scrollIntoView({ block: "nearest" });
+    }
   };
+  // over the sheet, never in its flow: the frame is only as tall as the
+  // sheet says, and a list that grew it would resize the shell's dialog.
+  // So the list opens below the field, over the people there, as tall as
+  // the room allows (it scrolls); only when not even three of it fit below
+  // does it open above, if there is more room there. Its side is chosen
+  // before it is drawn
+  const place = () => {
+    list.classList.remove("up");
+    list.style.maxHeight = "";
+    const at = box.getBoundingClientRect(), tall = list.getBoundingClientRect().height;
+    const row = list.firstElementChild?.getBoundingClientRect().height ?? 0;
+    const below = innerHeight - at.bottom - 8, above = at.top - 8;
+    const up = below < Math.min(tall, 3 * row + 10) && above > below;
+    list.classList.toggle("up", up);
+    list.style.maxHeight = `${Math.floor(Math.max(up ? above : below, 0))}px`;
+    box.dataset.open = up ? "up" : "down";
+  };
+  addEventListener("resize", () => { if (!list.hidden) place(); });
   const pick = (p) => {
     field.value = p.email;
     close();
@@ -121,6 +145,7 @@ if (field) {
     if (!shown.length) return close();
     list.replaceChildren(...shown.map((p, n) => option(p, n, q)));
     list.hidden = false;
+    place();
     field.setAttribute("aria-expanded", "true");
     mark(-1);
   };

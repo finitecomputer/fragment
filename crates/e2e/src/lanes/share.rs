@@ -90,6 +90,15 @@ fn unopened(r: &Reply) -> bool {
     r.header("cross-origin-opener-policy") == "same-origin"
 }
 
+/// Where the suggestions lie against their field (share-people.js): their
+/// width less the field's, the gap between their edges, whether they open
+/// upward, all in view, and the sheet's height kept as it was before they
+/// opened (the list closed, measured again).
+const HUNG: &str = "(() => { const list = document.getElementById('people-suggest'), box = document.querySelector('main.share form.add .field'); \
+    const l = list.getBoundingClientRect(), f = box.getBoundingClientRect(), up = list.classList.contains('up'), open = document.body.offsetHeight; \
+    list.hidden = true; const shut = document.body.offsetHeight; list.hidden = false; \
+    return { width: Math.round(l.width - f.width), joined: Math.round((up ? f.top - l.bottom : l.top - f.bottom) + 1), up, inside: !list.hidden && l.height > 0 && l.top >= 0 && l.bottom <= innerHeight, kept: open === shut }; })()";
+
 fn headers(r: &Reply) -> String {
     format!(
         "{} csp {:?} xfo {:?} coop {:?}",
@@ -993,6 +1002,7 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     };
     // its own part of the address: them alone
     let one = ask(&mut chrome, &near[2..10])?;
+    let roomy = chrome.eval(&shown, HUNG)?;
     chrome.press(&shown, "ArrowDown", false)?;
     let marked = chrome.eval(&shown, "document.querySelector('#people-suggest [aria-selected=true]')?.innerText ?? ''")?;
     chrome.press(&shown, "Enter", false)?;
@@ -1008,7 +1018,11 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     // most, and never those on this sheet nor the owner; and the one of
     // them on the other too is not offered by their own part
     let theirs = ask(&mut chrome, here[0].split('@').next().unwrap_or_default())?;
+    // (in a window only as tall as the sheet, as the shell's frame is)
+    let sheet_tall = chrome.eval(&shown, "(() => { const m = document.querySelector('main').getBoundingClientRect(), b = getComputedStyle(document.body); return Math.ceil(m.height + parseFloat(b.paddingTop) + parseFloat(b.paddingBottom)); })()")?;
+    chrome.viewport(&shown, 480, sheet_tall.as_u64().unwrap_or(900).try_into().unwrap_or(900), false)?;
     let many = ask(&mut chrome, "@e2e.test")?;
+    let tight = chrome.eval(&shown, HUNG)?;
     chrome.press(&shown, "Escape", false)?;
     let shut = chrome.eval(&shown, "document.getElementById('people-suggest').hidden")? == json!(true);
     s.ok(
@@ -1016,6 +1030,18 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         !many.is_empty() && many.split(" | ").count() <= 5 && !here.iter().any(|e| many.contains(e.as_str()) || theirs.contains(e.as_str())) && !many.contains(&owner_name) && shut,
         format!("offered {many:?}, then {theirs:?}; here {here:?}"),
     );
+    // the list hangs from the field (its email and role), its width, its
+    // edge on the field's, and lies over the sheet: the sheet keeps its
+    // height (so a frame sized to it keeps its own), and all of the list is
+    // in view, below the field or, in the window as tall as the sheet,
+    // wherever it fits
+    let hung = |h: &Value| h["width"] == json!(0) && h["joined"] == json!(0) && h["inside"] == json!(true) && h["kept"] == json!(true);
+    s.ok(
+        "the list hangs from the field, its width and joined to it, over the sheet, which keeps its height, all of it in view, even in a window only as tall as the sheet",
+        hung(&roomy) && roomy["up"] == json!(false) && hung(&tight),
+        format!("roomy {roomy}; as tall as the sheet ({sheet_tall}) {tight}"),
+    );
+    chrome.viewport(&shown, 480, 900, false)?;
     // (the member's invites are counted below: theirs to the other is withdrawn)
     let r = api.signed(&owner, "DELETE", &format!("/api/f/{plain}/invites/{}", here[0]), None)?;
     anyhow::ensure!(r.status == 200, "{} uninvited from {plain}: {r}", here[0]);
