@@ -13,6 +13,7 @@ mod appfiles;
 mod blobs;
 mod board;
 mod brain;
+mod brain_chutes_eval;
 mod chat;
 mod chat_seed;
 mod codestore;
@@ -179,6 +180,7 @@ const LANES: &[Lane] = &[
     notes::notes,
     brain::brain,
     brain::brain_release,
+    brain_chutes_eval::brain_chutes_eval,
     doc::doc,
     doc_for::doc_for,
     slides::slides,
@@ -273,7 +275,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "brain-release", "brain-chutes-eval", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices", "members-only",
     ],
 ];

@@ -182,6 +182,43 @@ impl Linear {
         st.issues.push(issue);
     }
 
+    /// Replaces the fake's issues and documents atomically, returning the
+    /// previous `(issues, documents)` so a lane can isolate its scenario and
+    /// restore the default fixtures when done.
+    pub fn replace_fixtures(&self, issues: Vec<Value>, documents: Vec<Value>) -> (Vec<Value>, Vec<Value>) {
+        let mut st = self.state.lock().expect("linear state");
+        let prev_issues = std::mem::replace(&mut st.issues, issues);
+        let prev_docs = std::mem::replace(&mut st.documents, documents);
+        (prev_issues, prev_docs)
+    }
+
+    /// Applies top-level field updates from `patch` (e.g. `priority`,
+    /// `priorityLabel`, `description`, `state`, `updatedAt`) to an issue and
+    /// optionally appends a comment.
+    pub fn update_issue_fields(&self, identifier: &str, patch: Value, comment_body: Option<&str>) {
+        let mut st = self.state.lock().expect("linear state");
+        if let Some(iss) = st.issues.iter_mut().find(|i| i["identifier"] == identifier) {
+            if let (Some(dst), Some(src)) = (iss.as_object_mut(), patch.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(body) = comment_body {
+                let updated_at = iss["updatedAt"].as_str().unwrap_or("2026-12-07T14:00:00.000Z").to_string();
+                if let Some(nodes) = iss["comments"]["nodes"].as_array_mut() {
+                    nodes.push(json!({
+                        "id": format!("c-upd-{}", nodes.len() + 1),
+                        "body": body,
+                        "createdAt": updated_at,
+                        "updatedAt": updated_at,
+                        "url": format!("https://linear.app/finite/issue/{identifier}#comment-upd"),
+                        "user": { "name": "Ada Lovelace", "email": "ada@finite.chat" }
+                    }));
+                }
+            }
+        }
+    }
+
     pub fn seen_queries(&self) -> Vec<String> {
         self.state.lock().expect("linear state").seen_queries.clone()
     }
