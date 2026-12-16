@@ -25,6 +25,9 @@ search_index = []
 # The Computer's own Wasm module in the cell's Worker, into build/computer,
 # which cell/entry.mjs imports at its first object.
 computer = []
+# The Registry's own Wasm module in the cell's Worker, into build/registry,
+# which cell/entry.mjs imports at its first object.
+registry = []
 # The disks' cleaner Worker (src/cleaner.rs): another `fetch` and no object
 # class exported, into build/cleaner, deployed from cell/wrangler.cleaner.jsonc.
 cleaner = []

@@ -201,7 +201,7 @@ we have not scheduled, and a move still under way carry no date.
   each such grant to its name as the ended life's (fragment.rs
   `forget_grants`, `vault/ended`), so the name made again binds none. The
   registry asks every person's Vault, once, to bind them all to the life
-  holding each name (registry/vaults.rs, Registry step 21's
+  holding each name (registry/object/vaults.rs, Registry step 21's
   `vault_binds`; vault.rs `bind_all`).
 - **Why:** no agent or app lost a grant at the deploy that began naming
   lives.
@@ -1206,8 +1206,9 @@ we have not scheduled, and a move still under way carry no date.
   should every fragment need all this machinery"), and the move's code
   is removed (FIN-463's debt entry). An object leaves as a Wasm module
   of its own in the cell's Worker (decision 72): SearchIndex first
-  (FIN-993), then the Computer (FIN-986), its egress staying the cell's;
-  next the Migrations object and the export's archive builder.
+  (FIN-993), then the Computer (FIN-986), its egress staying the cell's,
+  then the Registry (FIN-983); next the Migrations object and the
+  export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 

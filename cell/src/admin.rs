@@ -14,7 +14,7 @@
 //! checks that itself, as every route of its own did in the cell.
 
 use fragment_core::mail::PRODUCT;
-use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind, SetTrialEnd};
+use fragment_proto::org::{AllowlistAdd, CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind, SetTrialEnd};
 use fragment_proto::{limits, ErrorCode};
 use worker::{console_error, Env, Method, Request, Response};
 
@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
 use crate::registry::admin;
+use crate::registry::allowlist::{AllowlistAddCall, AllowlistListCall, AllowlistRemoveCall};
 use crate::registry::announcements::{AnnouncementListCall, AnnouncementNew, AnnouncementRetract};
 use crate::registry::billing::TrialEnd;
 use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmin};
@@ -74,6 +75,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     let url = &url;
     match (req.method(), rest) {
         (Method::Get, ["health"]) => json_answer(&reads::health(env).await?),
+        (Method::Post, ["private-agent"]) => json_answer(&private_agent(env, cfg, &req, url, &bytes, by).await?),
         (Method::Get, ["glance"]) => json_answer(&crate::glance::glance(env, cfg, url).await?),
         (Method::Post, ["seats"]) => {
             let comp: CompSeat = body(&bytes)?;
@@ -109,6 +111,15 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         (Method::Get, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementListCall {}).await?),
         (Method::Post, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementNew { by, announcement: body(&bytes)? }).await?),
         (Method::Delete, ["notifications", id]) => json_answer(&ask_registry(env, &AnnouncementRetract { by, id: id.to_string() }).await?),
+        (Method::Get, ["allowlist"]) => json_answer(&ask_registry(env, &AllowlistListCall {}).await?),
+        (Method::Post, ["allowlist"]) => {
+            let add: AllowlistAdd = body(&bytes)?;
+            json_answer(&ask_registry(env, &AllowlistAddCall { by, email: add.email, note: add.note }).await?)
+        }
+        (Method::Delete, ["allowlist"]) => {
+            let email = param(url, "email").ok_or_else(|| CellError::invalid("`email` query parameter is required"))?;
+            json_answer(&ask_registry(env, &AllowlistRemoveCall { by, email }).await?)
+        }
         (Method::Get, ["trials", id]) => json_answer(&ask_registry(env, &TrialGet { id: id.to_string() }).await?),
         (Method::Patch, ["trials", id]) => json_answer(&ask_registry(env, &TrialChange { by, id: id.to_string(), change: body(&bytes)? }).await?),
         (Method::Post, ["trials", id, "send"]) => {
@@ -132,7 +143,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
                 code.code
             );
             let mail = crate::mail::Mail { to: send.email.trim().to_ascii_lowercase(), subject: format!("Try {PRODUCT}"), text };
-            crate::mail::send(env, cfg, &mail).await?;
+            crate::mail::send(env, cfg.mailing(), &mail).await?;
             ask_registry(env, &admin::Note { by, action: "trial-send".into(), target: code.id.clone(), detail: format!("to {}", mail.to), request: None }).await?;
             json_answer(&serde_json::json!({ "sent": true, "to": mail.to }))
         }
@@ -170,6 +181,26 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/admin/{}", m.as_ref(), rest.join("/")))),
     }
+}
+
+/// `POST /api/admin/private-agent` (docs/api.md, "A private agent"): the
+/// operator's own new account at their private home (`orgs::private_home`:
+/// the one the deployment lists for them), by a one-time invite its door
+/// makes when asked (signed with the key every home's door trusts:
+/// keys.rs `private_home_ask`); for an email that has an account there,
+/// the home to sign in at, so this deployment never gets into an account
+/// at a home. The email is the operator's own, verified at their sign-in
+/// here, never the request's (it reads no body). Noted in the operators'
+/// log.
+async fn private_agent(env: &Env, cfg: &Config, req: &Request, url: &url::Url, bytes: &[u8], by: String) -> CellResult<fragment_proto::PrivateAgent> {
+    let view = ask_registry(env, &crate::registry::calls::View { identity: None, by: crate::orgs::signed_by(env, req, url, bytes)? }).await?;
+    let home = crate::orgs::private_home(cfg, &view).ok_or_else(|| CellError::new(ErrorCode::NotFound, "this deployment lists no private home of yours"))?;
+    let email = view.email.as_deref().ok_or_else(|| CellError::invalid("a private agent is a signed-in person's, by their email: you signed in with none"))?;
+    let (status, answer) = crate::keys::private_home_ask(env, &home.door, email).await?;
+    let agent = fragment_core::private_home::answered(&home.door, status, &answer).map_err(|why| CellError::new(ErrorCode::UpstreamFailed, why))?;
+    let detail = if agent.invited { "invited to a new account at their private home" } else { "has an account at their private home: to sign in" };
+    ask_registry(env, &admin::Note { by, action: "private-agent".into(), target: view.id, detail: detail.into(), request: None }).await?;
+    Ok(agent)
 }
 
 /// A person's page for operators: as the list shows them, their ledger,
@@ -257,7 +288,7 @@ async fn mail_comp(env: &Env, cfg: &Config, comped: &Comped) -> bool {
     };
     let text = format!("You have {kind} on {PRODUCT}, in {}.\n\n{held}: {}/\n", comped.org.name, cfg.platform());
     let mail = crate::mail::Mail { to: comped.seat.email.clone(), subject: format!("You have a seat on {PRODUCT}"), text };
-    match crate::mail::send(env, cfg, &mail).await {
+    match crate::mail::send(env, cfg.mailing(), &mail).await {
         Ok(_) => true,
         Err(e) => {
             console_error!("{}", serde_json::json!({ "comp-mail": comped.seat.id, "failed": e.code }));

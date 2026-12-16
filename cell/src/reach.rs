@@ -25,13 +25,30 @@
 //! same fragment's other origin, its members and visibility the same, so it
 //! is no sharing here. Temporary: docs/technical-debt-ledger.md.
 
-use fragment_proto::{ErrorCode, LinkShut, Reason};
+use fragment_proto::{ErrorCode, LinkShut, Reason, Visibility};
 
+use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::{FragmentCell, MetaKey};
 
 /// Why its link or public is refused.
 const PRIVATE: &str = "it holds a key or a door, so for now it is not shared by link or made public: add people by name instead";
+
+/// Why its link or public is refused where the deployment shares nothing
+/// beyond its members (a private home's: `beyond_members`).
+const MEMBERS_ONLY_HERE: &str = "nothing here is shared beyond its members: no link opens it and it is never public. Add people by name instead";
+
+/// Its link or public (`v`), refused where the deployment shares nothing
+/// beyond its members (`Config::shareable`, `permit::Shareable::allows`):
+/// the one check, as a fragment is made and as its visibility is set.
+/// What it was set to before is served as members only (`permit::
+/// Shareable::served`, fragment.rs `facts`).
+pub(crate) fn beyond_members(cfg: &Config, v: Visibility) -> CellResult<()> {
+    match cfg.shareable.allows(v) {
+        true => Ok(()),
+        false => Err(CellError::new(ErrorCode::Forbidden, MEMBERS_ONLY_HERE).because(Reason::MembersOnlyHere)),
+    }
+}
 
 /// Why reach is refused.
 const UNSHARE_FIRST: &str = "it is shared by link or public, so for now it holds no key and no door: make it members only first (`fragment visibility <name> members`)";
@@ -68,8 +85,12 @@ impl FragmentCell {
         })
     }
 
-    /// Its link or public, refused while they stay shut (`link_shut`).
-    pub(crate) fn link_refused(&self) -> CellResult<()> {
+    /// Its link or public (`v`), refused where the deployment shares
+    /// nothing beyond its members (`beyond_members`), else while they stay
+    /// shut (`link_shut`).
+    pub(crate) fn link_refused(&self, v: Visibility) -> CellResult<()> {
+        assert!(v != Visibility::Members, "members only narrows it: never refused");
+        beyond_members(self.cfg, v)?;
         match self.link_shut()? {
             Some(LinkShut::Alone) => Err(CellError::new(ErrorCode::Forbidden, crate::alone::AGENT)),
             Some(LinkShut::Reach) => Err(CellError::new(ErrorCode::Forbidden, PRIVATE).because(Reason::PrivateWhileReaching)),
