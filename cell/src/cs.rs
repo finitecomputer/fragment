@@ -182,7 +182,9 @@ pub async fn answer_all(send: impl std::future::Future<Output = CellResult<Respo
 /// An answer's body as it streams, measured as a request's is
 /// (`LimitedBody`): all of it, or what came before the chunk that crossed
 /// `max` (none, when its declared length is over), and whether it was cut
-/// there, where reading stops.
+/// there, where reading stops. An answer built in this isolate (the
+/// platform's own routes, which `/mcp` asks in-process: mcp.rs) holds its
+/// bytes already, and is measured the same way.
 pub async fn read_answer(resp: &mut Response, max: usize) -> CellResult<(Vec<u8>, bool)> {
     let failed = |e: worker::Error| CellError::new(ErrorCode::UpstreamFailed, format!("reading the answer: {e}"));
     let declared = resp.headers().get("content-length").ok().flatten().and_then(|l| l.parse().ok());
@@ -190,7 +192,10 @@ pub async fn read_answer(resp: &mut Response, max: usize) -> CellResult<(Vec<u8>
     let mut stream = match resp.body() {
         ResponseBody::Stream(_) => resp.stream().map_err(failed)?,
         ResponseBody::Empty => return Ok((body.finish(), false)),
-        ResponseBody::Body(_) => unreachable!("an answer from the network or a binding streams its body"),
+        ResponseBody::Body(held) => {
+            let cut = body.push(held).is_err();
+            return Ok((body.finish(), cut));
+        }
     };
     // bounded: LimitedBody refuses the chunk that would cross `max`, and the read stops
     while let Some(chunk) = stream.next().await {
