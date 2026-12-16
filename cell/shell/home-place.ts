@@ -11,6 +11,9 @@
 // Disconnect), the person connects again by a tap (`connect`), never by
 // itself, so a Disconnect there stays done. The platform's account must
 // be the home's owner's (its email): another is shown, and nothing of it.
+// Only a home's page names a platform (its `fragment-home-platform` meta,
+// fragment_templates::HOME_BLANK): any other cell's asks for no key, and
+// its page waits on nothing of this.
 import type { PlaceKey, PlaceSigned } from "./wire.ts";
 import { ApiError, signedAt, type Place } from "./place.ts";
 
@@ -49,7 +52,7 @@ function newState(): string {
 
 const sameEmail = (a: string | null | undefined, b: string) => !!a && a.toLowerCase() === b.toLowerCase();
 
-export function createHomePlace({ here, changed }: { here: Here; changed: (status: Status) => void }) {
+export function createHomePlace({ platform, here, changed }: { platform: string; here: Here; changed: (status: Status) => void }) {
   let status: Status = { kind: "none" };
   let key: PlaceKey | null = null;
   let place: Place | null = null;
@@ -104,8 +107,13 @@ export function createHomePlace({ here, changed }: { here: Here; changed: (statu
    * Answers false while the tab is on its way to pair.
    */
   async function find(): Promise<boolean> {
-    await landed();
     verified = false;
+    // no home's page: no other place, and nothing asked
+    if (!platform) {
+      set({ kind: "none" });
+      return true;
+    }
+    await landed();
     try {
       key = await here.api<PlaceKey>("GET", "/api/places/key");
     } catch (e) {

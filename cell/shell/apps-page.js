@@ -1092,13 +1092,18 @@ export function createAppsPage(page, h, shelf = "apps") {
 
   // Delete's confirm, under its row: what goes, and its name typed back
   // before Delete is pressable
+  // each delete asked, held at its name's place then (`h.held`, the
+  // directory's): its confirm deletes there, or nothing
+  const deleteAt = new Map();
   function askDelete(name) {
     if (confirming.get(name) === "delete") {
       confirming.delete(name);
       typed.delete(name);
+      deleteAt.delete(name);
     } else {
       confirming.set(name, "delete");
       expanded.delete(name);
+      deleteAt.set(name, h.held?.(name) ?? h);
     }
     render();
     page.querySelector(`[data-delete-confirm="${CSS.escape(name)}"] input`)?.focus();
@@ -1396,13 +1401,21 @@ export function createAppsPage(page, h, shelf = "apps") {
     const operation = beginBusy(name, "delete");
     say(name, "");
     render();
+    const at = deleteAt.get(name) ?? h;
     try {
-      await h.api("DELETE", `/api/f/${seg(name)}`);
+      await at.api("DELETE", `/api/f/${seg(name)}`);
       await h.reload();
       confirming.delete(name);
       typed.delete(name);
+      deleteAt.delete(name);
     } catch (e) {
       say(name, e.message);
+      // its name another place's now: the confirm asked of the one before closes
+      if (at.holds && !at.holds()) {
+        confirming.delete(name);
+        typed.delete(name);
+        deleteAt.delete(name);
+      }
     } finally {
       endBusy(name, operation);
       render();

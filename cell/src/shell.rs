@@ -174,7 +174,9 @@ pub async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResu
     let text = std::str::from_utf8(&bytes).map_err(|_| CellError::host("the release's shell page is not UTF-8"))?;
     // its fragments' origin, `{name}` in it (fragment_templates::ORIGIN_BLANK)
     let origin = cfg.origin(url, fragment_templates::ORIGIN_NAME);
-    let filled = fragment_templates::shell_page(text, &crate::levers::answered_release(cfg, req), cfg.deployed_at, &origin);
+    // a home's platform (fragment_templates::HOME_BLANK), or none
+    let home = cfg.home_of.as_ref().map(|h| h.platform.as_str());
+    let filled = fragment_templates::shell_page(text, &crate::levers::answered_release(cfg, req), cfg.deployed_at, &origin, home);
     let shown = cfg.shown();
     let (calls, pictures) = other_place(cfg);
     let h = Headers::new();

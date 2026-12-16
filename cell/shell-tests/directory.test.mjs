@@ -157,3 +157,32 @@ test("a place's own rows are its list alone", () => {
   assert.deepEqual(places.rowsAt(other).map((f) => f.name), ["skills--a2b3"]);
   assert.deepEqual(places.rowsAt(place("third")), []);
 });
+
+test("a delete asked of one place's item goes there or nowhere: its name another place's by the confirm, it is refused, and no place is asked", async () => {
+  const here = place("here");
+  const there = place("there");
+  const asked = [];
+  for (const p of [here, there]) {
+    const plain = p.api;
+    p.api = async (...a) => (asked.push([p.id, ...a.slice(0, 2)]), plain(...a));
+  }
+  const places = createDirectory(here);
+  places.listed(here, [row("notes--k3x9", "app")]);
+  places.listed(there, [row("notes--k3x9", "app")]);
+  // asked while it was here's
+  const held = places.held("notes--k3x9");
+  assert.equal(held.place, here);
+  assert.ok(held.holds());
+  // here's copy deleted elsewhere: the next read lists the name at there alone
+  places.listed(here, []);
+  assert.equal(places.of("notes--k3x9"), there, "by its name, a call now goes there");
+  assert.equal(held.holds(), false);
+  await assert.rejects(held.api("DELETE", "/api/f/notes--k3x9"), (e) => e.status === 409);
+  assert.deepEqual(asked, [], "neither copy is deleted by an ask made of the other");
+  // one still where it was asked goes there
+  places.listed(here, [row("todo--m2p4", "app")]);
+  const kept = places.held("todo--m2p4");
+  places.listed(there, [row("todo--m2p4", "app")]);
+  assert.equal((await kept.api("DELETE", "/api/f/todo--m2p4")).at, "here");
+  assert.deepEqual(asked, [["here", "DELETE", "/api/f/todo--m2p4"]]);
+});

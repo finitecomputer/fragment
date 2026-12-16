@@ -130,6 +130,15 @@ pub fn home_places(s: &mut Suite, api: &Api) -> Result<()> {
             && directive("frame-src").split_whitespace().any(|w| w == format!("http://*.{SUFFIX}:{}", api.port)),
         &csp,
     );
+    // and it names its platform, which is how its shell knows it is a home;
+    // the platform's names none, so its page asks for no key
+    let named = |text: &str| text.split_once(r#"<meta name="fragment-home-platform" content=""#).and_then(|(_, rest)| rest.split_once('"')).map(|(v, _)| v.to_string());
+    let theirs = api.external(&format!("{}/", api.base))?;
+    s.ok(
+        "the home's page names its platform; the platform's names none, so finite.chat's shell asks for no home's key",
+        named(&page.text).as_deref() == Some(api.base.as_str()) && named(&theirs.text).as_deref() == Some(""),
+        format!("{:?} {:?}", named(&page.text), named(&theirs.text)),
+    );
 
     // its key: one, kept for its owner, never paired yet
     let key = shell(&home, Some(&mine), "GET", "/api/places/key", None)?;

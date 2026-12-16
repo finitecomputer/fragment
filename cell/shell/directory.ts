@@ -11,7 +11,16 @@
 // beside the home's. An item is found by its name, at the first place
 // that lists it, `here` first: a name both places list is `here`'s.
 import type { ListedFragment } from "./wire.ts";
-import type { Body, Place } from "./place.ts";
+import { ApiError, type Body, type Place } from "./place.ts";
+
+/** A name's place, held from an ask the person confirms later (`Directory.held`). */
+export interface Held {
+  readonly place: Place;
+  /** The name is still that place's. */
+  holds(): boolean;
+  /** Calls that place, or none: refused (409) once the name is another's. */
+  api<T = any>(method: string, path: string, body?: Body, type?: string, signal?: AbortSignal): Promise<T>;
+}
 
 export interface Directory {
   /** The place that served this page: the person's own calls go there. */
@@ -36,6 +45,12 @@ export interface Directory {
   of(name: string): Place;
   /** The place a call is for, by its route (above). */
   for(path: string): Place;
+  /**
+   * `name`'s place now, held while the person confirms an ask of it (a
+   * delete): by its name alone, a list read meanwhile could send it to
+   * another place's item of that name.
+   */
+  held(name: string): Held;
   /** Calls the place `path` is for (Place's `api`). */
   api<T = any>(method: string, path: string, body?: Body, type?: string, signal?: AbortSignal): Promise<T>;
   /** Reads bytes from the place `path` is for (Place's `read`). */
@@ -111,6 +126,16 @@ export function createDirectory(here: Place): Directory {
     find: (name) => find(name)?.f,
     of,
     for: placeFor,
+    held(name) {
+      const place = of(name);
+      const holds = () => of(name) === place;
+      return {
+        place,
+        holds,
+        api: (method, path, body, type, signal) =>
+          holds() ? place.api(method, path, body, type, signal) : Promise.reject(new ApiError(409, null, "It changed since you asked. Nothing was deleted.")),
+      };
+    },
     api: (method, path, body, type, signal) => placeFor(path).api(method, path, body, type, signal),
     read: (path, headers) => placeFor(path).read(path, headers),
     frame: (name, path) => of(name).frame(name, path),

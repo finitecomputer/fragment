@@ -115,7 +115,9 @@ const places = createDirectory(servedFrom({ heard: (r) => heard(r), fragments: O
 const api = places.api;
 readIconsWith((path) => places.read(path));
 // the home's platform, where this is a private home: its things beside the home's
-const homePlace = createHomePlace({ here: places.here, changed: (s) => placeChanged(s) });
+// a private home's platform (its `fragment-home-platform` meta), or "" at any other cell
+const HOME_PLATFORM = document.querySelector('meta[name="fragment-home-platform"]')?.content ?? "";
+const homePlace = createHomePlace({ platform: HOME_PLATFORM, here: places.here, changed: (s) => placeChanged(s) });
 
 const byName = (name) => places.find(name);
 // this page's place's own rows: where the person's one of a kind (their
@@ -1183,7 +1185,8 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 // (images/hermes/boot/src/bots.rs, `bot_chat`) and `fragment ask` find. It
 // is titled on its own, as any chat ("Your first chat": FIRST_CHAT), and
 // never by its agent: the agent's name is its fragment's alone.
-const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
+// `at`: of the chats it names alone (a home's first run: its own)
+const agentsOwnChat = (agent, at = () => true) => chats().find((f) => own(f) && at(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
 const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
   computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
@@ -1671,9 +1674,12 @@ function deleteItems(name) {
 const deleteDialog = $("delete-chat-dialog");
 // the chat whose delete is on its way: until it answers, the dialog stays
 let deleting = null;
+// its place when Delete was asked (`places.held`): the delete goes there, or nowhere
+let deleteAt = null;
 function askDelete(name) {
   if (deleting) return;
   deleteDialog.dataset.fragment = name;
+  deleteAt = places.held(name);
   named($("delete-chat-title"), name, (t) => `Delete ${t}?`);
   $("delete-chat-error").hidden = true;
   $("delete-chat-go").textContent = "Delete";
@@ -1685,14 +1691,16 @@ deleteDialog.addEventListener("cancel", (e) => { if (deleting) e.preventDefault(
 $("delete-chat-form").onsubmit = async (e) => {
   e.preventDefault();
   const name = deleteDialog.dataset.fragment;
-  if (!name || deleting) return;
-  if (!deleteItems(name).length) return deleteDialog.close();
+  const at = deleteAt;
+  if (!name || !at || deleting) return;
+  // gone from there meanwhile (its name another place's now): nothing to delete
+  if (!at.holds() || !deleteItems(name).length) return deleteDialog.close();
   deleting = name;
   for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = true;
   $("delete-chat-go").textContent = "Deleting…";
   $("delete-chat-error").hidden = true;
   try {
-    await api("DELETE", `/api/f/${seg(name)}`);
+    await at.api("DELETE", `/api/f/${seg(name)}`);
   } catch (err) {
     $("delete-chat-error").textContent = err.message;
     $("delete-chat-error").hidden = false;
@@ -2602,6 +2610,7 @@ addEventListener("popstate", () => {
 const shelfHelpers = {
   api,
   read: (path, headers) => places.read(path, headers),
+  held: (name) => places.held(name),
   sharedWord,
   asks,
   el,
@@ -2980,7 +2989,7 @@ const onboarding = createOnboarding({
   api, ui: { $, el, notice },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   // a first run makes its agent and chat here, and finds them here
-  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
+  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
   computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
@@ -3286,9 +3295,10 @@ async function start(open) {
   syncWarmFrames(me.id);
   renderPrivateHome();
   // at a private home, its platform, found as their list is read (a cell
-  // that is no home answers at once, so no page waits for it): on its way
-  // to pair, this tab goes there and comes back; connected, its things are
-  // read before the page is drawn; any failure leaves the home's own alone
+  // that is no home names no platform and asks nothing, so its page waits
+  // on nothing of it): on its way to pair, this tab goes there and comes
+  // back; connected, its things are read before the page is drawn; any
+  // failure leaves the home's own alone
   const [found, , mine] = await Promise.all([homePlace.find().catch(() => true), load(), api("GET", "/api/seat").catch(() => null)]);
   if (!found) return;
   if (homePlace.place()) await load();

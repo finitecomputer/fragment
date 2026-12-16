@@ -51,7 +51,7 @@ test("a key never paired sends the tab to pair once, with a state of its own", a
   const { sent } = page("/apps");
   const h = home(() => KEY);
   const seen = [];
-  const hp = createHomePlace({ here: h, changed: (s) => seen.push(s.kind) });
+  const hp = createHomePlace({ platform: KEY.platform, here: h, changed: (s) => seen.push(s.kind) });
   assert.equal(await hp.find(), false, "on its way");
   assert.equal(sent.length, 1);
   const to = new URL(sent[0]);
@@ -69,7 +69,7 @@ test("a key never paired sends the tab to pair once, with a state of its own", a
 test("the ticket that comes back with the tab's state is redeemed, and the tab goes back where it was", async () => {
   const { store, sent } = page("/apps");
   const h = home((method) => (method === "GET" ? KEY : { ...KEY, paired: true }));
-  const hp = createHomePlace({ here: h, changed: () => {} });
+  const hp = createHomePlace({ platform: KEY.platform, here: h, changed: () => {} });
   await hp.find();
   const state = new URL(sent[0]).searchParams.get("state");
   // the platform sends the browser back, with the ticket in the fragment
@@ -79,7 +79,7 @@ test("the ticket that comes back with the tab's state is redeemed, and the tab g
   const done = platform(() => new Response(JSON.stringify({ email: "Owner@Example.test" }), { status: 200 }));
   try {
     const paired = home((method) => (method === "GET" ? { ...KEY, paired: true } : method === "POST" ? { ...KEY, paired: true } : { authorization: "Nostr x" }));
-    const again = createHomePlace({ here: paired, changed: () => {} });
+    const again = createHomePlace({ platform: KEY.platform, here: paired, changed: () => {} });
     for (const [k, v] of store) sessionStorage.setItem(k, v);
     assert.equal(await again.find(), true);
     assert.deepEqual(paired.asked[0], { method: "POST", path: "/api/places/key", body: { ticket } });
@@ -96,7 +96,7 @@ test("a ticket with another state, or none asked for, is never redeemed", async 
     if (kept) sessionStorage.setItem("shell.place.pairing.v1", JSON.stringify(kept));
     sessionStorage.setItem("shell.place.tried.v1", "npub1old");
     const h = home(() => KEY);
-    const hp = createHomePlace({ here: h, changed: () => {} });
+    const hp = createHomePlace({ platform: KEY.platform, here: h, changed: () => {} });
     await hp.find();
     assert.ok(!h.asked.some((a) => a.method === "POST"), "nothing redeemed");
     assert.equal(globalThis.location.pathname, "/");
@@ -108,7 +108,7 @@ test("an account there that is not the home's owner's is shown, and nothing of i
   const h = home((method) => (method === "GET" ? { ...KEY, paired: true } : { authorization: "Nostr x" }));
   const done = platform(() => new Response(JSON.stringify({ email: "someone@else.test" }), { status: 200 }));
   try {
-    const hp = createHomePlace({ here: h, changed: () => {} });
+    const hp = createHomePlace({ platform: KEY.platform, here: h, changed: () => {} });
     await hp.find();
     assert.deepEqual(hp.status(), { kind: "mismatch", platform: KEY.platform, email: "someone@else.test", owner: KEY.email });
     assert.equal(hp.place(), null);
@@ -123,7 +123,7 @@ test("a platform that doesn't say whose account it is shows nothing of it, whate
   let me = () => new Response(JSON.stringify({ message: "deploying" }), { status: 503 });
   const done = platform(() => me());
   try {
-    const hp = createHomePlace({ here: h, changed: () => {} });
+    const hp = createHomePlace({ platform: KEY.platform, here: h, changed: () => {} });
     await hp.find();
     assert.equal(hp.status().kind, "unanswered");
     assert.equal(hp.place(), null, "its account unseen: nothing of it");
@@ -156,11 +156,26 @@ test("a platform that doesn't say whose account it is shows nothing of it, whate
 test("no home here, or not its owner: no other place, and nothing sent anywhere", async () => {
   for (const status of [404, 403]) {
     const { sent } = page("/");
-    const hp = createHomePlace({ here: home(() => new ApiError(status, null, "no")), changed: () => {} });
+    const hp = createHomePlace({ platform: KEY.platform, here: home(() => new ApiError(status, null, "no")), changed: () => {} });
     assert.equal(await hp.find(), true);
     assert.deepEqual(hp.status(), { kind: "none" });
     assert.deepEqual(sent, []);
   }
+});
+
+test("a cell whose page names no platform is no home: its page waits on nothing, and nothing is asked", async () => {
+  const { sent } = page("/");
+  let answer;
+  const h = home(() => new Promise((r) => { answer = r; }));
+  const hp = createHomePlace({ platform: "", here: h, changed: () => {} });
+  // answered at once, before any request could be: finite.chat's page is drawn as its list is read
+  const found = await Promise.race([hp.find(), new Promise((r) => setTimeout(() => r("waited"), 50))]);
+  assert.equal(found, true);
+  assert.deepEqual(hp.status(), { kind: "none" });
+  assert.equal(hp.place(), null);
+  assert.deepEqual(h.asked, [], "no key asked for");
+  assert.deepEqual(sent, []);
+  answer?.(KEY);
 });
 
 test("a key revoked there waits for a tap, which forgets it and pairs the next", async () => {
@@ -169,7 +184,7 @@ test("a key revoked there waits for a tap, which forgets it and pairs the next",
   const h = home((method) => (method === "GET" ? { ...KEY, paired: true } : method === "DELETE" ? next : { authorization: "Nostr x" }));
   const done = platform(() => new Response(JSON.stringify({ error: "unauthenticated", message: "revoked" }), { status: 401 }));
   try {
-    const hp = createHomePlace({ here: h, changed: () => {} });
+    const hp = createHomePlace({ platform: KEY.platform, here: h, changed: () => {} });
     assert.equal(await hp.find(), true);
     assert.deepEqual(hp.status(), { kind: "unpaired", platform: KEY.platform, revoked: true });
     assert.deepEqual(sent, [], "a Disconnect there stays done until a tap");
