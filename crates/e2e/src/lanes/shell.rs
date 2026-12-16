@@ -2052,10 +2052,13 @@ fn told_hello(chat: &str) -> String {
 
 /// Every chat's frame the shell adds from now held off screen, as a page
 /// not yet drawn is: its page runs, and is not yet shown (so has said no
-/// hello: templates/chat/site/chat.js) until `FRAMES_ON_SCREEN`.
+/// hello: templates/chat/site/chat.js) until `FRAMES_ON_SCREEN`. A sheet
+/// built in the page, as the shell's CSP (`style-src 'self'`) refuses a
+/// `<style>` added to it.
 const FRAMES_OFF_SCREEN: &str = "(() => { for (const f of document.querySelectorAll('#frames iframe')) f.dataset.e2eEarlier = ''; \
-    const s = document.createElement('style'); s.id = 'e2e-off-screen'; s.textContent = '#frames iframe:not([data-e2e-earlier]) { translate: 0 -300vh !important; }'; document.head.append(s); return true; })()";
-const FRAMES_ON_SCREEN: &str = "(document.getElementById('e2e-off-screen')?.remove(), document.querySelectorAll('#frames iframe').forEach((f) => delete f.dataset.e2eEarlier), true)";
+    const s = new CSSStyleSheet(); s.replaceSync('#frames iframe:not([data-e2e-earlier]) { translate: 0 -300vh !important; }'); window.__offScreen = s; \
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; return true; })()";
+const FRAMES_ON_SCREEN: &str = "(document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== window.__offScreen), document.querySelectorAll('#frames iframe').forEach((f) => delete f.dataset.e2eEarlier), true)";
 
 /// The chat's composer's files taken out again.
 const REMOVE_FILE: &str = "(() => { for (const b of [...document.querySelectorAll('#attachments .attachment-remove')]) b.click(); return document.querySelectorAll('#attachments .attachment-chip').length === 0; })()";
