@@ -52,7 +52,8 @@ step Registry 22 announcements 5e484e1ce87b70e5
 step Registry 23 signin_allowlist be7c7a1b4ccd4b4e
 step Registry 24 places 97d3116d9975e227
 step Registry 25 mcp_clients b249c1226183f91f
-step Registry 26 moves_waiting 660e62ea4a31d6d6
+step Registry 26 place_keys 8907564441f30cea
+step Registry 27 moves_waiting ab413711917d8fcc
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -233,6 +234,7 @@ Registry table orgs: CREATE TABLE orgs ( id TEXT PRIMARY KEY, name TEXT NOT NULL
 Registry index orgs_synced: CREATE INDEX orgs_synced ON orgs (synced_at) WHERE subscription IS NOT NULL
 Registry table person_keys: CREATE TABLE person_keys ( identity TEXT PRIMARY KEY, sealed TEXT NOT NULL)
 Registry table pictures: CREATE TABLE pictures ( identity TEXT PRIMARY KEY, sha TEXT NOT NULL, mime TEXT NOT NULL, set_at INTEGER NOT NULL)
+Registry table place_keys: CREATE TABLE place_keys ( place TEXT PRIMARY KEY, pubkey TEXT NOT NULL, sealed TEXT NOT NULL, made_at INTEGER NOT NULL, paired_at INTEGER )
 Registry table place_tickets: CREATE TABLE place_tickets ( hash TEXT PRIMARY KEY, kind TEXT NOT NULL, identity TEXT NOT NULL, origin TEXT NOT NULL, key TEXT, expires_at INTEGER NOT NULL )
 Registry index place_tickets_expires: CREATE INDEX place_tickets_expires ON place_tickets (expires_at)
 Registry index place_tickets_identity: CREATE INDEX place_tickets_identity ON place_tickets (identity, kind)

@@ -103,3 +103,86 @@ test("a place's list read again replaces what it listed", () => {
   places.listed(here, [row("maple-chat--p2m4")]);
   assert.deepEqual(places.all().map((f) => f.name), ["maple-chat--p2m4", "fern--q4r5"]);
 });
+
+test("a place goes with its rows; one made a moment ago is its place's until listed", async () => {
+  const here = { ...place("here"), originAt: (n) => `https://${n}.home.test` };
+  const other = { ...place("other"), originAt: (n) => `https://${n}.chat.test` };
+  const places = createDirectory(here);
+  places.listed(other, [row("notes--h7j8", "app")]);
+  assert.equal(places.originAt("notes--h7j8"), "https://notes--h7j8.chat.test");
+  assert.equal(places.originAt("maple-chat--p2m4"), "https://maple-chat--p2m4.home.test");
+  // made at the other place: its calls go there before any read lists it
+  places.expect("new-chat--a2b3", other);
+  assert.equal((await places.api("GET", "/api/f/new-chat--a2b3/status")).at, "other");
+  // listed now: the list says where it is
+  places.listed(here, [row("new-chat--a2b3")]);
+  assert.equal(places.of("new-chat--a2b3"), here);
+  // a place not listed is expected nowhere; `here` is never dropped
+  const third = place("third");
+  places.expect("lost--c4d5", third);
+  assert.equal(places.of("lost--c4d5"), here);
+  places.drop(here);
+  assert.deepEqual(places.places(), [here, other]);
+  // the other place gone: its rows and what was made there go with it
+  places.expect("made--e6f7", other);
+  places.drop(other);
+  assert.deepEqual(places.places(), [here]);
+  assert.equal(places.find("notes--h7j8"), undefined);
+  assert.equal(places.of("made--e6f7"), here);
+});
+
+test("a name two places hold is shown once, here's, and every call by it goes here", async () => {
+  const here = place("here");
+  const other = place("other");
+  const places = createDirectory(here);
+  const mine = row("notes--h7j8", "app");
+  places.listed(here, [mine]);
+  places.listed(other, [row("notes--h7j8", "app"), row("todo--k3x9", "app")]);
+  // one row by the name, here's: nothing shown acts on the other's
+  assert.deepEqual(places.all().map((f) => f.name), ["notes--h7j8", "todo--k3x9"]);
+  assert.equal(places.all()[0], mine);
+  assert.equal(places.find("notes--h7j8"), mine);
+  assert.equal((await places.api("DELETE", "/api/fragments/notes--h7j8")).at, "here");
+  assert.equal((await places.api("DELETE", "/api/fragments/todo--k3x9")).at, "other");
+});
+
+test("a place's own rows are its list alone", () => {
+  const here = place("here");
+  const other = place("other");
+  const places = createDirectory(here);
+  const mine = [row("notes--h7j8", "app")];
+  places.listed(here, mine);
+  places.listed(other, [row("skills--a2b3", "skills")]);
+  assert.equal(places.rowsAt(here), mine);
+  assert.deepEqual(places.rowsAt(other).map((f) => f.name), ["skills--a2b3"]);
+  assert.deepEqual(places.rowsAt(place("third")), []);
+});
+
+test("a delete asked of one place's item goes there or nowhere: its name another place's by the confirm, it is refused, and no place is asked", async () => {
+  const here = place("here");
+  const there = place("there");
+  const asked = [];
+  for (const p of [here, there]) {
+    const plain = p.api;
+    p.api = async (...a) => (asked.push([p.id, ...a.slice(0, 2)]), plain(...a));
+  }
+  const places = createDirectory(here);
+  places.listed(here, [row("notes--k3x9", "app")]);
+  places.listed(there, [row("notes--k3x9", "app")]);
+  // asked while it was here's
+  const held = places.held("notes--k3x9");
+  assert.equal(held.place, here);
+  assert.ok(held.holds());
+  // here's copy deleted elsewhere: the next read lists the name at there alone
+  places.listed(here, []);
+  assert.equal(places.of("notes--k3x9"), there, "by its name, a call now goes there");
+  assert.equal(held.holds(), false);
+  await assert.rejects(held.api("DELETE", "/api/f/notes--k3x9"), (e) => e.status === 409);
+  assert.deepEqual(asked, [], "neither copy is deleted by an ask made of the other");
+  // one still where it was asked goes there
+  places.listed(here, [row("todo--m2p4", "app")]);
+  const kept = places.held("todo--m2p4");
+  places.listed(there, [row("todo--m2p4", "app")]);
+  assert.equal((await kept.api("DELETE", "/api/f/todo--m2p4")).at, "here");
+  assert.deepEqual(asked, [["here", "DELETE", "/api/f/todo--m2p4"]]);
+});

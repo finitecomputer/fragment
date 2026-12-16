@@ -21,6 +21,8 @@ pub const PAIR_PATH: &str = "/places/pair";
 /// Where at a place its pairing's ticket goes: its own page, which hands
 /// it to the place to redeem.
 pub const PAIRED_PATH: &str = "/auth/paired";
+/// Where a place redeems its pairing's ticket, signed by the key it names.
+pub const PAIR_API_PATH: &str = "/api/places/pair";
 /// A pairing's ticket lives for one trip through the browser.
 pub const PAIR_TICKET_TTL_MS: i64 = 2 * 60 * 1000;
 /// A live list's ticket lives until its socket opens, at once.
@@ -126,6 +128,109 @@ pub fn cors(path: &str, method: &str, origin: Option<&str>, signed: bool, prefli
     }
 }
 
+/// A home's config at most, as `FRAGMENT_HOME_OF` gives it.
+pub const HOME_OF_BYTES_MAX: usize = 4 * 1024;
+/// An owner's email at most (RFC 5321's path).
+pub const EMAIL_BYTES_MAX: usize = 254;
+/// What a fragments' origin names a fragment's name by.
+pub const NAME_MARK: &str = "{name}";
+
+/// The other place a private home is its owner's at (`FRAGMENT_HOME_OF`;
+/// FIN-1266): the platform its key pairs with (`platform`, an origin),
+/// where that platform's fragments are (`fragments`, an origin with
+/// `{name}` for a fragment's name: `https://{name}.finite.chat`), and
+/// whose the home is (`email`, its owner's, as that platform's account
+/// names them). The home's shell shows that platform's things beside its
+/// own, through a key the home keeps for its owner alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeOf {
+    pub platform: String,
+    pub fragments: String,
+    pub email: String,
+}
+
+impl HomeOf {
+    /// Where the platform's fragments' pages are, as a CSP source names
+    /// them: every name under the host past the template's first label
+    /// (`https://*.finite.chat`), its port kept.
+    pub fn fragments_source(&self) -> String {
+        let at = self.fragments.find(NAME_MARK).expect("a fragments' origin is checked as it is read");
+        let (scheme, rest) = self.fragments.split_at(at);
+        let parent = rest.split_once('.').expect("a fragments' origin has a host under its name's label").1;
+        format!("{scheme}*.{parent}")
+    }
+
+    /// Where the platform's live list's socket is: its origin, by the
+    /// socket's scheme.
+    pub fn socket_origin(&self) -> String {
+        match self.platform.strip_prefix("https://") {
+            Some(host) => format!("wss://{host}"),
+            None => format!("ws://{}", self.platform.strip_prefix("http://").expect("a platform is http or https")),
+        }
+    }
+}
+
+/// A URL a home signs a call to, at most.
+pub const SIGNED_URL_BYTES_MAX: usize = 2048;
+
+/// Whether a home signs its owner's shell's call `method url` with its key
+/// (`payload`, the body's SHA-256 when it sends one): a call to its own
+/// platform's API alone (`platform`, an origin; the URL under `/api/`,
+/// written as a URL writes itself, no fragment), by a method that API
+/// takes. Its key acts as its owner there, so it signs nothing for
+/// anywhere else.
+pub fn sign_ok(platform: &str, method: &str, url: &str, payload: Option<&str>) -> bool {
+    let Ok(u) = url::Url::parse(url) else { return false };
+    let method_ok = matches!(method, "GET" | "POST" | "PUT" | "DELETE");
+    let payload_ok = payload.is_none_or(|p| p.len() == 64 && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let there = u.origin().ascii_serialization() == platform && u.path().starts_with("/api/") && u.fragment().is_none() && u.as_str() == url;
+    method_ok && payload_ok && there && url.len() <= SIGNED_URL_BYTES_MAX
+}
+
+/// Whether `origin` is one a home may name its platform by: an origin
+/// (`frames::is_origin`), over https, or http on loopback alone (dev and
+/// the e2e), as a home's own door is held (`private_home::door_ok`).
+fn platform_ok(origin: &str) -> bool {
+    let Ok(u) = url::Url::parse(origin) else { return false };
+    let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    frames::is_origin(origin) && (u.scheme() == "https" || (u.scheme() == "http" && loopback))
+}
+
+/// `FRAGMENT_HOME_OF`: `{"platform", "fragments", "email"}`. The platform
+/// an origin (`platform_ok`); its fragments an origin of the platform's
+/// scheme whose host's first label starts with `{name}` under at least
+/// one more, which a name (`x`) makes an origin; the email one address.
+pub fn parse_home_of(json: &str) -> Result<HomeOf, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Given {
+        platform: String,
+        fragments: String,
+        email: String,
+    }
+    if json.len() > HOME_OF_BYTES_MAX {
+        return Err(format!("at most {HOME_OF_BYTES_MAX} bytes"));
+    }
+    let g: Given = serde_json::from_str(json).map_err(|e| format!("a JSON object of {{\"platform\", \"fragments\", \"email\"}}: {e}"))?;
+    if !platform_ok(&g.platform) {
+        return Err(format!("{:?} is not a platform's origin: https://<host>[:port], as a URL writes it", g.platform));
+    }
+    let scheme = g.platform.split_once("://").map_or("", |(s, _)| s);
+    let template = g.fragments.strip_prefix(&format!("{scheme}://{NAME_MARK}"));
+    let named = g.fragments.replace(NAME_MARK, "x");
+    let fragments_ok = g.fragments.matches(NAME_MARK).count() == 1
+        && template.is_some_and(|rest| rest.split(':').next().is_some_and(|host| host.contains('.') && !host.ends_with('.')))
+        && frames::is_origin(&named);
+    if !fragments_ok {
+        return Err(format!("{:?} is not the platform's fragments' origin: {scheme}://{NAME_MARK}.<host>[:port]", g.fragments));
+    }
+    let (local, domain) = g.email.rsplit_once('@').unwrap_or(("", ""));
+    if g.email.len() > EMAIL_BYTES_MAX || local.is_empty() || domain.is_empty() || g.email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{:?} is not an owner's email", g.email));
+    }
+    Ok(HomeOf { platform: g.platform, fragments: g.fragments, email: g.email })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +291,71 @@ mod tests {
         }
         assert_eq!(at("/api/identities/me", "GET", None, true, false), Cors::None);
         assert_eq!(cors("/api/identities/me", "GET", home, true, false, &[]), Cors::None, "no home listed, no origin answered");
+    }
+
+    /// Goal: a home names its platform, that platform's fragments and its
+    /// owner exactly, so its pages' policies name nothing wider. Method:
+    /// each shape read, what it derives, and each near miss refused.
+    #[test]
+    fn a_home_names_its_platform() {
+        let of = |platform: &str, fragments: &str, email: &str| parse_home_of(&serde_json::json!({ "platform": platform, "fragments": fragments, "email": email }).to_string());
+        let h = of("https://finite.chat", "https://{name}.finite.chat", "a@example.com").unwrap();
+        assert_eq!((h.fragments_source(), h.socket_origin()), ("https://*.finite.chat".into(), "wss://finite.chat".into()));
+        let branch = of("https://www--b.preview.example", "https://{name}--b.preview.example", "a@example.com").unwrap();
+        assert_eq!(branch.fragments_source(), "https://*.preview.example");
+        let local = of("http://127.0.0.1:8790", "http://{name}.fragment.localhost:8790", "a@e2e.test").unwrap();
+        assert_eq!((local.fragments_source(), local.socket_origin()), ("http://*.fragment.localhost:8790".into(), "ws://127.0.0.1:8790".into()));
+        for (platform, fragments) in [
+            ("http://finite.chat", "http://{name}.finite.chat"),
+            ("https://finite.chat/", "https://{name}.finite.chat"),
+            ("https://finite.chat/x", "https://{name}.finite.chat"),
+            ("https://*.finite.chat", "https://{name}.finite.chat"),
+            ("https://finite.chat", "http://{name}.finite.chat"),
+            ("https://finite.chat", "https://{name}"),
+            ("https://finite.chat", "https://x.{name}.finite.chat"),
+            ("https://finite.chat", "https://{name}.{name}.finite.chat"),
+            ("https://finite.chat", "https://{name}.finite.chat/"),
+            ("https://finite.chat", "https://{name}.finite.chat."),
+            ("https://finite.chat", "https://{name}.FINITE.chat"),
+            ("https://finite.chat", "https://{name}.finite.chat:443"),
+        ] {
+            assert!(of(platform, fragments, "a@example.com").is_err(), "{platform} {fragments}");
+        }
+        for email in ["", "a", "@example.com", "a@", "a @example.com", "a@example.com\n", &format!("{}@example.com", "a".repeat(250))] {
+            assert!(of("https://finite.chat", "https://{name}.finite.chat", email).is_err(), "{email:?}");
+        }
+        assert!(parse_home_of(r#"{"platform":"https://finite.chat","fragments":"https://{name}.finite.chat","email":"a@b.c","more":1}"#).is_err());
+        assert!(parse_home_of(&"x".repeat(HOME_OF_BYTES_MAX + 1)).is_err());
+    }
+
+    /// Goal: a home's key signs its owner's calls to its own platform's
+    /// API alone, since it acts as its owner there. Method: calls there
+    /// signed, and each near miss (another origin, a page, another
+    /// method, a URL not as a URL writes itself, a bad hash) refused.
+    #[test]
+    fn a_home_signs_for_its_platform_alone() {
+        let p = "https://finite.chat";
+        let sha = "ab".repeat(32);
+        assert!(sign_ok(p, "GET", "https://finite.chat/api/fragments", None));
+        assert!(sign_ok(p, "POST", "https://finite.chat/api/f/notes--abcd/session", Some(&sha)));
+        assert!(sign_ok(p, "DELETE", "https://finite.chat/api/fragments/notes--abcd?x=1", None));
+        for (method, url, payload) in [
+            ("GET", "https://evil.example/api/fragments", None),
+            ("GET", "https://finite.chat.evil.example/api/fragments", None),
+            ("GET", "https://x.finite.chat/api/fragments", None),
+            ("GET", "http://finite.chat/api/fragments", None),
+            ("GET", "https://finite.chat/places/pair", None),
+            ("GET", "https://finite.chat/apix", None),
+            ("GET", "https://finite.chat/api/fragments#x", None),
+            ("GET", "https://FINITE.chat/api/fragments", None),
+            ("GET", "https://finite.chat:443/api/fragments", None),
+            ("PATCH", "https://finite.chat/api/fragments", None),
+            ("get", "https://finite.chat/api/fragments", None),
+            ("POST", "https://finite.chat/api/fragments", Some("AB".repeat(32))),
+            ("POST", "https://finite.chat/api/fragments", Some("ab".repeat(31))),
+        ] {
+            assert!(!sign_ok(p, method, url, payload.as_deref()), "{method} {url} {payload:?}");
+        }
+        assert!(!sign_ok(p, "GET", &format!("https://finite.chat/api/{}", "x".repeat(SIGNED_URL_BYTES_MAX)), None));
     }
 }

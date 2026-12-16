@@ -6,12 +6,21 @@
 // this page, `here`. So the shell's modules call `api` as they always did,
 // and which place answers is decided here alone. Each place's list is its
 // own, as it last answered; the person's list (`all`) is theirs together,
-// worked out at each read, never a copy kept in step. Today the shell
-// knows one place, the one that served it; FIN-1266 adds the person's
-// others (finite.chat beside a private home), and names an item by its
-// place and its name there. Until then an item's name is its key.
+// worked out at each read, never a copy kept in step. At a private home,
+// its platform is a place too (FIN-1266: place.ts `signedAt`), its list
+// beside the home's. An item is found by its name, at the first place
+// that lists it, `here` first: a name both places list is `here`'s.
 import type { ListedFragment } from "./wire.ts";
-import type { Body, Place } from "./place.ts";
+import { ApiError, type Body, type Place } from "./place.ts";
+
+/** A name's place, held from an ask the person confirms later (`Directory.held`). */
+export interface Held {
+  readonly place: Place;
+  /** The name is still that place's. */
+  holds(): boolean;
+  /** Calls that place, or none: refused (409) once the name is another's. */
+  api<T = any>(method: string, path: string, body?: Body, type?: string, signal?: AbortSignal): Promise<T>;
+}
 
 export interface Directory {
   /** The place that served this page: the person's own calls go there. */
@@ -20,14 +29,28 @@ export interface Directory {
   places(): Place[];
   /** What `place` listed, as it answered last: it replaces what it listed before. */
   listed(place: Place, rows: ListedFragment[]): void;
-  /** Every place's rows, `here`'s first: the person's list. */
+  /** `place` and its rows gone from the person's list (`here` is never). */
+  drop(place: Place): void;
+  /** `name`, made at `place` a moment ago: its calls go there before a read lists it. */
+  expect(name: string, place: Place): void;
+  /** A fragment's origin, at its place. */
+  originAt(name: string): string;
+  /** Every place's rows, `here`'s first: the person's list (a name two places hold, here's alone). */
   all(): ListedFragment[];
+  /** `place`'s own rows: where the person's one of a kind (their skills, their archive) is that place's own. */
+  rowsAt(place: Place): ListedFragment[];
   /** An item by its name, at the place that lists it. */
   find(name: string): ListedFragment | undefined;
   /** The place an item is at: the one that lists it, else `here` (one made a moment ago, before a read lists it). */
   of(name: string): Place;
   /** The place a call is for, by its route (above). */
   for(path: string): Place;
+  /**
+   * `name`'s place now, held while the person confirms an ask of it (a
+   * delete): by its name alone, a list read meanwhile could send it to
+   * another place's item of that name.
+   */
+  held(name: string): Held;
   /** Calls the place `path` is for (Place's `api`). */
   api<T = any>(method: string, path: string, body?: Body, type?: string, signal?: AbortSignal): Promise<T>;
   /** Reads bytes from the place `path` is for (Place's `read`). */
@@ -54,6 +77,8 @@ const listOf = (rows: ListedFragment[]): List => ({ rows, byName: new Map(rows.m
 
 export function createDirectory(here: Place): Directory {
   const lists = new Map<Place, List>([[here, listOf([])]]);
+  // made at a place, until a read lists it (or the place goes)
+  const expected = new Map<string, Place>();
   const find = (name: string) => {
     for (const [place, list] of lists) {
       const f = list.byName.get(name);
@@ -61,7 +86,7 @@ export function createDirectory(here: Place): Directory {
     }
     return undefined;
   };
-  const of = (name: string) => find(name)?.place ?? here;
+  const of = (name: string) => find(name)?.place ?? expected.get(name) ?? here;
   const placeFor = (path: string) => {
     const item = ITEM.exec(path)?.[1];
     if (item === undefined) return here;
@@ -77,12 +102,40 @@ export function createDirectory(here: Place): Directory {
     places: () => [...lists.keys()],
     listed(place, rows) {
       lists.set(place, listOf(rows));
+      for (const f of rows) expected.delete(f.name);
     },
-    // one place's rows are its list itself, as `listed` was given them
-    all: () => (lists.size === 1 ? (lists.get(here)?.rows ?? []) : [...lists.values()].flatMap((l) => l.rows)),
+    drop(place) {
+      if (place === here) return;
+      lists.delete(place);
+      for (const [name, at] of expected) if (at === place) expected.delete(name);
+    },
+    expect(name, place) {
+      if (lists.has(place) && !find(name)) expected.set(name, place);
+    },
+    originAt: (name) => of(name).originAt(name),
+    // one place's rows are its list itself, as `listed` was given them; a
+    // name two places hold is the first's (here's), as every lookup finds
+    // it, and the other's row is not shown, so nothing acts on one by the
+    // other's name
+    all: () => {
+      if (lists.size === 1) return lists.get(here)?.rows ?? [];
+      const seen = new Set<string>();
+      return [...lists.values()].flatMap((l) => l.rows.filter((f) => !seen.has(f.name) && seen.add(f.name)));
+    },
+    rowsAt: (place) => lists.get(place)?.rows ?? [],
     find: (name) => find(name)?.f,
     of,
     for: placeFor,
+    held(name) {
+      const place = of(name);
+      const holds = () => of(name) === place;
+      return {
+        place,
+        holds,
+        api: (method, path, body, type, signal) =>
+          holds() ? place.api(method, path, body, type, signal) : Promise.reject(new ApiError(409, null, "It changed since you asked. Nothing was deleted.")),
+      };
+    },
     api: (method, path, body, type, signal) => placeFor(path).api(method, path, body, type, signal),
     read: (path, headers) => placeFor(path).read(path, headers),
     frame: (name, path) => of(name).frame(name, path),

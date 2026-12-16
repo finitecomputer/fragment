@@ -314,7 +314,7 @@ pub(crate) fn caller(env: &Env, req: &Request, url: &Url, payload: Payload<'_>) 
 /// the platform where they share a zone, and its fetch carries the Lax
 /// cookie; only the fetch metadata tells them apart), the shell's header,
 /// and for a write the platform's exact Origin.
-fn shell_session(cfg: &Config, req: &Request, url: &Url) -> CellResult<Option<String>> {
+pub(crate) fn shell_session(cfg: &Config, req: &Request, url: &Url) -> CellResult<Option<String>> {
     let host = url.host_str().unwrap_or_default();
     if !cfg.is_platform_host(host) || req.headers().get(SHELL_HEADER)?.as_deref() != Some("1") {
         return Ok(None);
@@ -1611,6 +1611,9 @@ pub(crate) async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, 
         // their brains, `/history` every chat they have had, `/schedules` every scheduled job of theirs,
         // `/skills` what their agents know and the optional skills to turn on, `/welcome` a new person's welcome
         (Method::Get, [""] | ["settings"] | ["apps"] | ["brains"] | ["history"] | ["schedules"] | ["skills"] | ["welcome"] | ["move"]) => shell::page(&req, env, cfg, &url).await,
+        // at a private home, where its platform sends its pairing's ticket
+        // (`places::PAIRED_PATH`): the shell, which redeems it
+        (Method::Get, ["auth", "paired"]) if cfg.home_of.is_some() => shell::page(&req, env, cfg, &url).await,
         (Method::Get, ["vault", "ask", id]) if fragment_core::vault::ask_id_ok(id) => shell::page(&req, env, cfg, &url).await,
         // the operators' admin, its page and API, and its probe of every
         // object class: the admin Worker's (admin.rs), handed to it as they
@@ -1657,6 +1660,8 @@ pub(crate) async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, 
         (Method::Post, ["api", "fragments", "watch", "ticket"]) => places::watch_ticket(req, env, &url).await,
         (Method::Get, ["places", "pair"]) => places::pair_page(&req, env, cfg, &url).await,
         (Method::Post, ["api", "places", "pair"]) => places::pair(req, env, ctx, &url).await,
+        (Method::Get | Method::Post | Method::Delete, ["api", "places", "key"]) => places::key(req, env, cfg, &url).await,
+        (Method::Post, ["api", "places", "sign"]) => places::sign(req, env, cfg, &url).await,
         // who has access to each fragment the signer owns (share.rs)
         (Method::Get, ["api", "access"]) => {
             let who = signer(env, &req, &url, &[]).await?;

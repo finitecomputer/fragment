@@ -173,8 +173,10 @@ rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
 ```
 
-No Node to install: xtask fetches its own pinned one into `target/tools`
-and runs its npm ([docs/pinned-node.md](docs/pinned-node.md), which also says how to move the pin).
+No Node or package manager to install: xtask fetches its own pinned Node
+and pnpm into `target/tools`, and pnpm links node_modules from the store
+every checkout on the machine shares ([docs/pinned-node.md](docs/pinned-node.md),
+which also says how to move the pins).
 
 Then:
 
