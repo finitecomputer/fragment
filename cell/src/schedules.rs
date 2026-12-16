@@ -508,11 +508,11 @@ impl FragmentCell {
             if !self.schedule_shown(role_now, &fresh.channel)? {
                 return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
             }
-            if let WhenOutcome::Skip(reason) = outcome {
-                return json_response(&ScheduleFired { fired: false, skipped: true, reason: Some(reason), record: None, schedule: fresh.view() });
-            }
             if !permit::owner_is(caller_asker, fresh.asker()) {
                 return Err(CellError::new(ErrorCode::Forbidden, format!("schedule #{id} fires early only for whoever asked for it")));
+            }
+            if let WhenOutcome::Skip(reason) = outcome {
+                return json_response(&ScheduleFired { fired: false, skipped: true, reason: Some(reason), record: None, schedule: fresh.view() });
             }
             let decl_now = if builtin { None } else { self.declared_channel(&fresh.channel)? };
             self.asker_role(fresh.asker(), held)?
