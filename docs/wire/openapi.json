@@ -67,7 +67,7 @@
         "x-fragment-direction": "in"
       },
       "AppOwner": {
-        "description": "`GET /api/f/{name}/owner` (its owner: the person, or an admin of its\norg): who owns it, the move waiting, if any, and the org the asker\ncould move it into.",
+        "description": "`GET /api/f/{name}/owner` (its members): who owns it; to its owner\n(the person, or an admin of its org), the move waiting, if any, and\nthe org they could move it into.",
         "properties": {
           "moving": {
             "anyOf": [
@@ -6065,7 +6065,7 @@
             "session": []
           }
         ],
-        "summary": "Who owns an app, the move waiting on it, and the org its owner could move it into: its owner's (the person, or an admin of its org).",
+        "summary": "Who owns an app, to its members; to its owner (the person, or an admin of its org), the move waiting on it and the org it could move into.",
         "tags": [
           "owners"
         ]

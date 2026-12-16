@@ -202,7 +202,7 @@ Who owns an app, a person or an org, and its move from one to the other: offered
 
 #### `owners.get`
 
-`GET /api/f/{name}/owner`: Who owns an app, the move waiting on it, and the org its owner could move it into: its owner's (the person, or an admin of its org).
+`GET /api/f/{name}/owner`: Who owns an app, to its members; to its owner (the person, or an admin of its org), the move waiting on it and the org it could move into.
 
 - Credentials: NIP-98, the shell's session
 - Answer: [`AppOwner`](#appowner)
@@ -609,7 +609,7 @@ in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they paste
 
 ### `AppOwner`
 
-out. `GET /api/f/{name}/owner` (its owner: the person, or an admin of its org): who owns it, the move waiting, if any, and the org the asker could move it into.
+out. `GET /api/f/{name}/owner` (its members): who owns it; to its owner (the person, or an admin of its org), the move waiting, if any, and the org they could move it into.
 
 | field | type | | |
 | --- | --- | --- | --- |

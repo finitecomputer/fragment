@@ -45,9 +45,9 @@ export type AnswerAsk = {
 };
 
 /**
- * `GET /api/f/{name}/owner` (its owner: the person, or an admin of its
- * org): who owns it, the move waiting, if any, and the org the asker
- * could move it into.
+ * `GET /api/f/{name}/owner` (its members): who owns it; to its owner
+ * (the person, or an admin of its org), the move waiting, if any, and
+ * the org they could move it into.
  */
 export type AppOwner = {
   moving?: Moving | null;
@@ -1955,7 +1955,7 @@ export interface Routes {
     body: Lend;
     answer: Lend;
   };
-  /** `owners.get`: Who owns an app, the move waiting on it, and the org its owner could move it into: its owner's (the person, or an admin of its org). */
+  /** `owners.get`: Who owns an app, to its members; to its owner (the person, or an admin of its org), the move waiting on it and the org it could move into. */
   "GET /api/f/{name}/owner": {
     body: undefined;
     answer: AppOwner;

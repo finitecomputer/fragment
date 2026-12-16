@@ -108,8 +108,8 @@ payment's own id, so a retry credits it once), sets its monthly budget
 logged once by its id, in its governance log and the operators' log,
 before its ledger takes it, so a command cut short is finished by
 sending it again. Orgs buy no credit and set no budget themselves. Its
-billing admins read its ledger; reading or funding it lets no one into
-its fragments (decision 69).
+billing admins read its ledger, and act as the owner of the apps it owns
+(decision 69; docs/api.md, An app's owner); funding it lets no one in.
 
 ### An org paid by invoice
 
@@ -149,7 +149,7 @@ credited is.
 
 ### An org's content outlives its billing
 
-Decisions 69 to 71. An org's content admins and its governance log are
+Decision 69. An org's content admins and its governance log are
 the registry's, apart from its members (docs/api.md, Org content). An
 org with anyone in its content, or that an operator credited or named a
 payer for, is never dropped when its subscription ends and its seats go
@@ -253,7 +253,9 @@ The wipe stays a signed CLI call. It is a row of SPECIAL-CASE-INVENTORY.md.
 - **Billing**, in Settings: a guest sees the seat's offer; a seat holder
   their seat, credit ("left", or "owed" below zero) and the pack; anyone
   offered something, each offer to accept or decline; an org's admin its
-  seats; who pays, the portal; a lapsed person, how to pay again.
+  seats and the apps it owns (each opening its sharing, where it moves
+  back to a person); who pays, the portal; a lapsed person, how to pay
+  again.
 - `GET /api/seat` alone says who is a guest and what things cost
   (`offer`), so the welcome, home and Billing never disagree.
 
