@@ -1,7 +1,9 @@
 // A place: one Fragment cell the shell calls, over the wire (docs/api.md;
-// its types, cell/shell/wire.ts). Today the shell calls one, the platform
-// that served it, with the person's session; FIN-1268 makes it a client of
-// each place a person has (finite.chat, a private home), each reached here.
+// its types, cell/shell/wire.ts): its calls, its bytes, its live list and
+// its frames' sign-in. The directory (directory.ts) says which place each
+// call is for. Today the shell calls one, the platform that served it,
+// with the person's session; FIN-1266 makes it a client of each place a
+// person has (finite.chat, a private home), each reached here.
 import type { ErrorBody } from "./wire.ts";
 
 /** A refusal, as the place answered it: its status, its `error`, and why where it says (billing's refusals: docs/api.md). */
@@ -34,6 +36,12 @@ export interface Place {
    * deadline). Answers the JSON answer, or throws its refusal.
    */
   api<T = any>(method: string, path: string, body?: Body, type?: string, signal?: AbortSignal): Promise<T>;
+  /** Reads bytes of its (a card, a file), as the person: the answer as it came, for its caller to read. */
+  read(path: string, headers?: Record<string, string>): Promise<Response>;
+  /** A frame's address: `name`'s page at `path`, signed in there by this place's mint (`/auth/frame`). */
+  frame(name: string, path?: string): string;
+  /** Its live list: a socket that says when the person's list here, or what they are told, changes (`GET /api/fragments/watch`). */
+  watch(): WebSocket;
   /** How many of its writes are still going: a reload for a new release waits for them. */
   writing(): number;
 }
@@ -71,6 +79,13 @@ export function servedFrom({ heard }: { heard: (r: Response) => void }): Place {
         if (writes) writing--;
       }
     },
+    async read(path, headers = {}) {
+      const r = await fetch(path, { headers: { "x-fragment-shell": "1", ...headers }, credentials: "same-origin" });
+      heard(r);
+      return r;
+    },
+    frame: (name, path = "/") => `/auth/frame?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`,
+    watch: () => new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/fragments/watch`),
     writing: () => writing,
   };
 }
