@@ -342,10 +342,14 @@ impl FragmentCell {
         }
         pair.server.serialize_attachment(&st)?;
         // the page its person's session speaks to: a frame session's own
-        // (the platform's, or a private home's), else the platform's
+        // (the platform's, or a private home's), else the platform's; and
+        // where outside senders reach it when that is not there (a
+        // self-hosted box's public inbox, or the platform's own when a
+        // private home frames it: never the home's)
         let embedder = caller.signed.as_ref().and_then(|s| s.embedder.as_deref());
         let platform = self.cfg.frame_page(embedder).unwrap_or_else(|| self.cfg.platform());
-        send(&pair.server, &LiveOut::Hello { id: st.id, principal: st.principal, role, platform, presence, limits: Some(self.cfg.uploads), inbox: self.cfg.inbox() });
+        let inbox = self.cfg.inbox().or_else(|| (platform != self.cfg.platform()).then(|| self.cfg.platform()));
+        send(&pair.server, &LiveOut::Hello { id: st.id, principal: st.principal, role, platform, presence, limits: Some(self.cfg.uploads), inbox });
         Ok(Response::from_websocket(pair.client)?)
     }
 

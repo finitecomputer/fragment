@@ -601,7 +601,8 @@ tickets.
   place's page (Frame sessions): its answers show there and in the
   fragment's own frames alone (`frame-ancestors 'self' <origin>`), and
   its page's `__live` hello names the place as its `platform`, the page it
-  speaks to. An embedder the deployment does not list, or a key that is no
+  speaks to, and the deployment's as its `inbox`, where outside senders
+  reach it. An embedder the deployment does not list, or a key that is no
   place's or another place's, is 403.
 
 ## Operators: wiping a person
@@ -2600,9 +2601,10 @@ between two changes to the fragment, one at a time per id (429
 - `blob(file, {name?, type?})` → `{sha256, size, type, name}`, uploaded as
   an editor.
 - `me({email?})` → the hello's `{id, principal, role, platform, limits,
-  inbox?}` (`inbox`: where outside senders reach apps' inboxes, on a
-  deployment whose isn't the platform's origin: a self-hosted box's public
-  inbox, `FRAGMENT_INBOX_URL`; a status's `urls.inbox` says the same);
+  inbox?}` (`inbox`: where outside senders reach apps' inboxes, when that
+  isn't `platform`: a self-hosted box's public inbox, `FRAGMENT_INBOX_URL`,
+  which a status's `urls.inbox` says too, or the platform's origin when
+  `platform` names a private home (Places));
   with `email: true`, and `email` for a signed-in member: `__people`'s
   answer for their own id (decision 48), asked once a principal and
   waited on at most 5 s (else none); an anonymous visitor, a link holder

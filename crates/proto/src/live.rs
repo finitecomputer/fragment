@@ -121,9 +121,10 @@ pub enum LiveOut {
     /// frame session made for that home; docs/api.md, The shell), and
     /// everyone on the page who shares presence; and what a message of the person's may
     /// carry (add-only: absent from an older platform). `inbox`: the origin
-    /// outside senders reach apps' inboxes at, where it is not the
-    /// platform's (a self-hosted box's public inbox; add-only, and absent
-    /// where senders use the platform's).
+    /// outside senders reach apps' inboxes at, where it is not `platform`
+    /// (a self-hosted box's public inbox, or the platform's own when
+    /// `platform` names a private home; add-only, and absent where senders
+    /// use `platform`).
     Hello {
         id: String,
         principal: String,
