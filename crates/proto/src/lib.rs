@@ -350,16 +350,18 @@ pub mod limits {
     pub const REDEMPTIONS_PER_SESSION_MAX: u64 = 16;
     /// Live keys one identity holds at once (a person's machines, phones,
     /// homes and connected apps): past this, adding one is refused until
-    /// one is revoked. Revoked keys don't count (Paul, 2026-12-16).
-    pub const KEYS_PER_IDENTITY_MAX: u64 = 64;
+    /// one is revoked. Revoked keys don't count (Paul, 2026-12-16: "we can
+    /// up the limit to 128, and revoked keys shouldn't count against the
+    /// cap").
+    pub const KEYS_PER_IDENTITY_MAX: u64 = 128;
     /// Keys one identity keeps in all, live and revoked, and so the most
     /// its view lists. A revoked key is kept so that it never comes back.
     /// To add one past this, the registry lets go of the identity's oldest
     /// revoked MCP connection, whose secret went with its revoke, so no one
     /// can present it again; with none, the add is refused. Revoking a
-    /// device, a CLI or a home a week, a person reaches it in about four
-    /// years.
-    pub const KEYS_KEPT_PER_IDENTITY_MAX: u64 = 256;
+    /// device, a CLI or a home a week, a person holding all 128 live keys
+    /// reaches it in about seven years.
+    pub const KEYS_KEPT_PER_IDENTITY_MAX: u64 = 512;
     const _: () = assert!(KEYS_PER_IDENTITY_MAX < KEYS_KEPT_PER_IDENTITY_MAX, "every live key is kept, with room for revoked ones");
     /// Agents one person owns.
     pub const AGENTS_PER_OWNER_MAX: u64 = 100;
