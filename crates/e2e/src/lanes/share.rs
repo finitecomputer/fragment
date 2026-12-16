@@ -938,6 +938,17 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     );
     chrome.click(&home, &format!("{access} button[data-action=sharing]"))?;
     let opened = chrome.until(&home, &format!("!!document.querySelector({access:?})?.querySelector('.app-sharing-frame')?.style.height"), wait) && s.eventually(wait, || inside(&mut chrome).contains("People with access"));
+    // the shell's light or dark reaches the framed sheet (its root's
+    // data-theme), which lies clear on the shell's panel (FIN-1269)
+    let look = "(() => { const r = document.documentElement; return `${r.className} ${r.dataset.theme} ${getComputedStyle(document.body).backgroundColor}` })()";
+    let mut looks = vec![];
+    for scheme in ["dark", "light"] {
+        chrome.color_scheme(&home, scheme)?;
+        let want = format!("platform-page share framed {scheme} rgba(0, 0, 0, 0)");
+        let seen = s.eventually(wait, || chrome.eval_in_frame(&home, "/share/", look).ok().and_then(|v| v.as_str().map(str::to_string)).is_some_and(|v| v == want));
+        looks.push((scheme, seen, chrome.eval_in_frame(&home, "/share/", look).unwrap_or_default()));
+    }
+    s.ok("the framed sheet takes the shell's light or dark, clear on its panel", looks.iter().all(|(_, seen, _)| *seen), format!("{looks:?}"));
     let _ = chrome.eval_in_frame(&home, "/share/", "(document.querySelector('button[data-done]').click(), true)");
     let closed = opened && chrome.until(&home, &format!("!document.querySelector({access:?})?.querySelector('.app-sharing-frame') && !!document.querySelector({access:?})"), wait);
     s.ok("Sharing expands inline, and its X closes it back to the page", opened && closed, inside(&mut chrome));
