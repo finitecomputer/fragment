@@ -17,6 +17,7 @@
 
 #[path = "brain_ingest.rs"]
 mod ingest;
+pub(super) use ingest::make_brain;
 #[path = "brain_parent.rs"]
 mod parent;
 

@@ -41,7 +41,7 @@ pub(crate) mod disk;
 mod own_builds;
 pub(crate) mod preview;
 
-const USAGE: &str = "usage: cargo xtask image push <image> --repository <name> --tag <tag> [--summary <file>]\n       cargo xtask image copy <image> --from <reference> --repository <name> --tag <tag> [--summary <file>]\nthe registry's account in CLOUDFLARE_ACCOUNT_ID (wrangler's token in CLOUDFLARE_API_TOKEN); a copy's source's in FROM_CLOUDFLARE_ACCOUNT_ID and FROM_CLOUDFLARE_API_TOKEN; images: hermes, door";
+const USAGE: &str = "usage: cargo xtask image push <image> --repository <name> --tag <tag> [--summary <file>]\n       cargo xtask image copy <image> --from <reference> --repository <name> --tag <tag> [--summary <file>]\nthe registry's account in CLOUDFLARE_ACCOUNT_ID (wrangler's token in CLOUDFLARE_API_TOKEN); a copy's source's in FROM_CLOUDFLARE_ACCOUNT_ID and FROM_CLOUDFLARE_API_TOKEN; images: hermes, door, signal-reader";
 
 /// An image xtask builds, pushes and copies, and preview follows (preview.rs):
 /// its Dockerfile and build context, relative to the repo, as a deploy
@@ -72,9 +72,10 @@ pub(crate) enum Runs {
     Computers,
     /// `doors.image`: the SimpleX doors' (cell/door.mjs).
     Doors,
+    SignalReader,
 }
 
-pub(crate) const IMAGES: [Image; 2] = [
+pub(crate) const IMAGES: [Image; 3] = [
     Image {
         name: "hermes",
         dockerfile: "images/hermes/Dockerfile",
@@ -83,7 +84,7 @@ pub(crate) const IMAGES: [Image; 2] = [
         inputs: &[
             ".dockerignore", "images/hermes", "images/bridge", "images/Cargo.toml", "images/Cargo.lock", "images/simplex-door/Cargo.toml",
             "Cargo.toml", "Cargo.lock", "cli", "crates/core", "crates/nip98", "crates/proto", "crates/templates",
-            "templates/blank", "templates/board", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/slides", "templates/todo",
+            "templates/blank", "templates/board", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/signal-chute", "templates/slides", "templates/todo",
             "crates/devstack/Cargo.toml", "crates/e2e/Cargo.toml", "crates/fakes/Cargo.toml", "crates/identity-door/Cargo.toml", "crates/box/Cargo.toml", "xtask/Cargo.toml",
         ],
         runs: Runs::Computers,
@@ -95,6 +96,14 @@ pub(crate) const IMAGES: [Image; 2] = [
         preview: "fragment-preview-door",
         inputs: &[".dockerignore", "images/simplex-door", "images/bridge", "images/Cargo.toml", "images/Cargo.lock", "images/hermes/boot/Cargo.toml"],
         runs: Runs::Doors,
+    },
+    Image {
+        name: "signal-reader",
+        dockerfile: "images/signal-reader/Dockerfile",
+        context: ".",
+        preview: "fragment-preview-signal-reader",
+        inputs: &[".dockerignore", "images/signal-reader"],
+        runs: Runs::SignalReader,
     },
 ];
 
@@ -439,6 +448,7 @@ fn summary(req: &Request, reference: &str) -> String {
     };
     let (place, line) = match by_name(req.image).expect("a request's image is one xtask builds").runs {
         Runs::Computers => ("`computers.images`", format!("\"{}\": {{ \"image\": \"{reference}\" }},", req.image)),
+        Runs::SignalReader => ("top level", format!("\"signal_reader\": {{ \"image\": {{ \"image\": \"{reference}\" }} }},")),
         Runs::Doors => ("top level", format!("\"doors\": {{ \"image\": {{ \"image\": \"{reference}\" }} }},")),
     };
     format!(
@@ -623,6 +633,13 @@ mod tests {
         let reference = format!("registry.cloudflare.com/{ACCOUNT}/fragment-door@sha256:{digest}");
         let text = summary(&c, &reference);
         assert!(text.starts_with("### door copied as fragment-door:r9") && !text.contains(PREVIEW) && !text.contains("\"door\":"), "{text}");
+        let from = from.replace("fragment-preview-door", "fragment-preview-signal-reader");
+        let copy = |source: &str| args(&["copy", "signal-reader", "--from", source, "--repository", "fragment-signal-reader", "--tag", "r9"]);
+        let reader = parse(&copy(&from), &all).unwrap();
+        assert_eq!((reader.dockerfile, reader.context), ("images/signal-reader/Dockerfile", "."));
+        assert!(parse(&copy(&from.replace("signal-reader", "door")), &all).is_err());
+        let push = parse(&args(&["push", "signal-reader", "--repository", "fragment-signal-reader", "--tag", "r9"]), &all).unwrap();
+        assert_eq!(push.dockerfile, reader.dockerfile);
         assert_eq!(line_of(&text, "doors")["doors"]["image"]["image"], reference.as_str());
     }
 

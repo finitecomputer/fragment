@@ -287,7 +287,7 @@ fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
         Ok(Some((crate::wipe::WIPE_HEADER, "1")))
     } else if path.starts_with("vault/") {
         Ok(Some((crate::vault::VAULT_HEADER, "1")))
-    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") || path.starts_with("finite/") {
+    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") || path.starts_with("signal/") || path.starts_with("finite/") {
         // a search index is called by its fragment's supervisor alone:
         // the router never names one; the move's object is the router's
         // alone (its routes check who asks before they call it); a SimpleX
@@ -592,7 +592,7 @@ const PROBE_HEADER: &str = "x-fragment-probe";
 /// at a deploy), and an object of each other class named for the probe, a
 /// name no fragment, person or computer has (`__`). One that never existed
 /// is made by the probe, its schema's steps run and nothing more.
-const PROBED: [(&str, &str, &str); 10] = [
+const PROBED: [(&str, &str, &str); 11] = [
     ("Registry", "REGISTRY", crate::registry::NAME),
     ("Principal", "PRINCIPAL", "__probe"),
     ("Ledger", "LEDGER", "__probe"),
@@ -604,6 +604,8 @@ const PROBED: [(&str, &str, &str); 10] = [
     ("Migrations", "MIGRATIONS", crate::migrations::NAME),
     // a SimpleX door's (cell/door.mjs): JavaScript, its own release check
     ("SimplexDoor", "SIMPLEX_DOOR", "__probe"),
+    // hosted read-only Signal linked-device reader (cell/signal-reader.mjs)
+    ("SignalReader", "SIGNAL_READER", "__probe"),
     // an agent's runtime object on the platform (finite_agent.rs)
     ("FiniteAgent", "FINITE_AGENT", "__probe"),
 ];

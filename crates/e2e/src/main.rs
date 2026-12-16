@@ -72,6 +72,8 @@ pub const HOME_SUFFIX: &str = "home.localhost";
 enum Shape {
     /// The platform on 127.0.0.1, the fragments under `fragment.localhost`.
     Plain,
+    /// The local Signal lane supplies a scripted reader port on workerd.
+    Signal,
     /// As fragment.club is (docs/api.md, Hosts): the
     /// platform at `fragment.localhost`, cross-site from the fragments
     /// (`<flat>.boats.localhost`, one site with each other).
@@ -1135,6 +1137,9 @@ impl Suite {
         }
         let fleet = self.fleet(deploy_id)?;
         fleet.configure(Some(tools), &self.project)?;
+        if self.shape == Shape::Signal {
+            lanes::signal_reader::configure(&self.project)?;
+        }
         let opts = devstack::NodeOptions {
             project: self.project.clone(),
             listener: self.listener.clone().context("a local run holds the node's port")?,
@@ -1179,7 +1184,7 @@ impl Suite {
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
                 Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => Some(plain_models().to_string()),
+                Shape::Plain | Shape::Signal | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
@@ -1237,7 +1242,7 @@ impl Suite {
             private_homes: self.private_home.as_ref().map(|h| h.vars(&self.operator)),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::Signal | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => format!("http://127.0.0.1:{}", self.port),
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
             embedded_by: self.embedder.clone(),
@@ -1346,7 +1351,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => SUFFIX,
+            Shape::Plain | Shape::Signal | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => SUFFIX,
         }
     }
 

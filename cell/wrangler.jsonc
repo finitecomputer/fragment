@@ -94,6 +94,14 @@
       "images": {
         "door": { "dockerfile": "../images/simplex-door/Dockerfile", "build_context": ".." }
       }
+    },
+    // Hosted read-only Signal linked-device reader (cell/signal-reader.mjs)
+    {
+      "class_name": "SignalReader",
+      "scheduling_policy": "durable_object",
+      "images": {
+        "signal": { "dockerfile": "../images/signal-reader/Dockerfile", "build_context": ".." }
+      }
     }
   ],
   "durable_objects": {
@@ -119,6 +127,8 @@
       { "name": "MIGRATIONS", "class_name": "Migrations" },
       // A SimpleX door: one object per door, by its name (door.mjs).
       { "name": "SIMPLEX_DOOR", "class_name": "SimplexDoor" },
+      // Hosted read-only Signal linked-device reader (signal-reader.mjs).
+      { "name": "SIGNAL_READER", "class_name": "SignalReader" },
       // An agent's runtime on the platform: one object per agent life, by
       // its identity (finite_agent.rs).
       { "name": "FINITE_AGENT", "class_name": "FiniteAgent" }
@@ -135,6 +145,7 @@
     { "tag": "v3", "new_sqlite_classes": ["Vault"] },
     { "tag": "v4", "new_sqlite_classes": ["Migrations"] },
     { "tag": "v5", "new_sqlite_classes": ["SimplexDoor"] },
-    { "tag": "v6", "new_sqlite_classes": ["FiniteAgent"] }
+    { "tag": "v6", "new_sqlite_classes": ["FiniteAgent"] },
+    { "tag": "v7", "new_sqlite_classes": ["SignalReader"] }
   ]
 }

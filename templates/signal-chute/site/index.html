@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signal archive</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    main { max-width: 66rem; display: grid; grid-template-columns: minmax(12rem, 28%) minmax(0, 1fr); gap: 1.5rem; }
+    input { width: 100%; }
+    nav { display: grid; margin-top: .75rem; max-height: 72vh; overflow: auto; gap: .2rem; }
+    nav button { justify-content: start; text-align: left; overflow-wrap: anywhere; background: none; color: var(--fg); border-radius: var(--radius); }
+    nav button[aria-pressed=true] { background: var(--soft); color: var(--accent); }
+    #error-banner { color: var(--danger); }
+    @media (max-width: 40rem) {
+      main { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+      nav { display: flex; overflow-x: auto; }
+      nav button { white-space: nowrap; }
+    }
+    button.small { min-height: 2rem; padding: .25rem .6rem; font-size: var(--text-sm); }
+    button.quiet { background: var(--soft); color: var(--fg); }
+    .msg-list { display: flex; flex-direction: column; gap: .6rem; margin-top: .75rem; }
+    .msg { padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--bg); }
+    .msg.mine { background: var(--soft); }
+    .msg-head { display: flex; justify-content: space-between; gap: .5rem; font-size: .8rem; color: var(--muted); margin-bottom: .3rem; }
+    .msg-sender { font-weight: 600; color: var(--fg); }
+    .msg-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .94rem; line-height: 1.45; }
+    .msg-body.deleted { color: var(--muted); font-style: italic; }
+    .rx-row { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .45rem; }
+    .rx-pill { display: inline-flex; align-items: center; gap: .25rem; padding: .12rem .5rem; border-radius: 999px; font-size: .8rem; background: var(--soft); border: 1px solid var(--line); }
+    .att-list { display: flex; flex-direction: column; gap: .45rem; margin-top: .5rem; }
+    .att-card { padding: .45rem .65rem; border-radius: .45rem; background: var(--soft); border: 1px solid var(--line); font-size: var(--text-sm); }
+    .att-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .45rem; }
+    .att-preview { margin-top: .45rem; }
+    .att-preview img { max-width: 100%; max-height: 16rem; border-radius: .4rem; display: block; }
+    .att-preview audio { width: 100%; max-width: 22rem; }
+    .muted { color: var(--muted); font-size: var(--text-sm); }
+  </style>
+</head>
+<body>
+  <main>
+    <aside>
+      <h1>Signal archive</h1>
+      <input id="search" type="search" placeholder="Search messages" aria-label="Search messages" maxlength="200">
+      <nav id="chats" aria-label="Conversations"></nav>
+    </aside>
+    <section>
+      <p id="error-banner" role="alert" hidden></p>
+      <h2 id="viewer-title"></h2>
+      <div class="msg-list" id="msg-list"></div>
+    </section>
+  </main>
+  <script type="module">
+    import * as fragment from "./__fragment.js";
+
+    const $ = id => document.getElementById(id);
+    const showError = message => {
+      $("error-banner").textContent = message;
+      $("error-banner").hidden = !message;
+    };
+
+    function fmtBytes(n) {
+      const v = Number(n || 0);
+      if (v < 1024) return `${v} B`;
+      if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+      return `${(v / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function renderMessages(messages, headerTitle, metaLine) {
+      $("viewer-title").textContent = headerTitle;
+      const box = $("msg-list");
+      box.textContent = "";
+
+      if (!messages || messages.length === 0) {
+        const p = document.createElement("p");
+        p.className = "muted";
+        p.textContent = metaLine;
+        box.append(p);
+        return;
+      }
+
+      for (const m of messages) {
+        const el = document.createElement("div");
+        el.className = m.fromMe ? "msg mine" : "msg";
+
+        const head = document.createElement("div");
+        head.className = "msg-head";
+        const sender = document.createElement("span");
+        sender.className = "msg-sender";
+        sender.textContent = (m.chatName ? `${m.chatName} · ` : "") + (m.fromMe ? "You" : m.senderName);
+        const time = document.createElement("span");
+        time.textContent = `${m.iso ? new Date(m.iso).toLocaleString() : ""}${m.editedAt ? " · edited" : ""}`;
+        head.append(sender, time);
+        el.append(head);
+
+        const body = document.createElement("div");
+        body.className = m.deleted ? "msg-body deleted" : "msg-body";
+        body.textContent = m.deleted ? "(message deleted by sender)" : (m.body || (m.attachments?.length ? "" : "(empty)"));
+        if (body.textContent) el.append(body);
+
+        if (Array.isArray(m.attachments) && m.attachments.length > 0) {
+          const attList = document.createElement("div");
+          attList.className = "att-list";
+          for (const a of m.attachments) {
+            const card = document.createElement("div");
+            card.className = "att-card";
+
+            const aHead = document.createElement("div");
+            aHead.className = "att-head";
+            const label = document.createElement("span");
+            const kind = a.voiceNote ? "Voice note" : "Attachment";
+            label.textContent = `${kind}: ${a.filename || a.contentType} (${fmtBytes(a.sizeBytes)})`;
+
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "small quiet";
+            btn.textContent = a.ready ? "Load preview" : "Uploading…";
+            btn.disabled = !a.ready;
+
+            const preview = document.createElement("div");
+            preview.className = "att-preview";
+
+            btn.onclick = async () => {
+              btn.disabled = true;
+              btn.textContent = "Loading…";
+              try {
+                const parts = [];
+                let data, startChunk = 0;
+                do {
+                  data = await fragment.call("read_attachment", { attachmentId: a.id, startChunk });
+                  parts.push(atob(data.dataB64));
+                  startChunk = data.nextChunk;
+                } while (startChunk != null);
+                preview.textContent = "";
+                const src = `data:${data.contentType};base64,${btoa(parts.join(""))}`;
+                if (data.contentType.startsWith("image/")) {
+                  const img = document.createElement("img");
+                  img.src = src;
+                  img.alt = data.filename || "Signal image";
+                  preview.append(img);
+                } else if (data.contentType.startsWith("audio/")) {
+                  const aud = document.createElement("audio");
+                  aud.controls = true;
+                  aud.src = src;
+                  preview.append(aud);
+                } else {
+                  const link = document.createElement("a");
+                  link.href = src;
+                  link.download = data.filename || `${data.id}.bin`;
+                  link.textContent = `Download ${data.filename || data.id}`;
+                  preview.append(link);
+                }
+                btn.textContent = "Loaded";
+              } catch (err) {
+                btn.disabled = false;
+                btn.textContent = "Load preview";
+                showError(err.message);
+              }
+            };
+
+            aHead.append(label, btn);
+            card.append(aHead);
+            if (a.caption) {
+              const cap = document.createElement("div");
+              cap.className = "muted";
+              cap.style.marginTop = ".25rem";
+              cap.textContent = `Caption: ${a.caption}`;
+              card.append(cap);
+            }
+            card.append(preview);
+            attList.append(card);
+          }
+          el.append(attList);
+        }
+
+        if (Array.isArray(m.reactions) && m.reactions.length > 0) {
+          const rxRow = document.createElement("div");
+          rxRow.className = "rx-row";
+          for (const r of m.reactions) {
+            const pill = document.createElement("span");
+            pill.className = "rx-pill";
+            pill.title = r.reactors.join(", ");
+            pill.textContent = `${r.emoji} ${r.count}`;
+            rxRow.append(pill);
+          }
+          el.append(rxRow);
+        }
+
+        box.append(el);
+      }
+    }
+
+    let visit = 0, active, timer, stopChat = null;
+    let lastChatsKey = null, lastViewKey = null;
+
+    function stopChatLive() {
+      if (stopChat) { stopChat(); stopChat = null; }
+    }
+
+    function selectChat(chat, q = "") {
+      const id = ++visit;
+      stopChatLive();
+      showError("");
+      for (const b of $("chats").children) b.setAttribute("aria-pressed", String(!q && b.dataset.id === chat?.chatId));
+      if (q) {
+        lastViewKey = null;
+        $("msg-list").replaceChildren();
+        $("viewer-title").textContent = "Search results";
+        fragment.call("search", { q }).then(result => {
+          if (id === visit) renderMessages(result.hits, "Search results", "No matches.");
+        }, err => { if (id === visit) showError(err.message); });
+        return;
+      }
+      if (!chat) {
+        lastViewKey = "empty";
+        renderMessages([], "", "No conversations shared yet.");
+        return;
+      }
+      $("viewer-title").textContent = chat.name;
+      stopChat = fragment.live(
+        "read_chat",
+        { chatId: chat.chatId, newestFirst: true, limit: 100 },
+        result => {
+          if (id !== visit) return;
+          const key = `${chat.chatId}:${JSON.stringify(result.messages)}`;
+          if (key === lastViewKey) return;
+          lastViewKey = key;
+          const scrollY = window.scrollY;
+          renderMessages(result.messages, chat.name, "New messages will appear here.");
+          if (scrollY) window.scrollTo(0, scrollY);
+        },
+        err => { if (id === visit) showError(err.message); },
+      );
+    }
+
+    $("search").oninput = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const q = $("search").value.trim();
+        lastViewKey = null;
+        selectChat(active, q);
+      }, 200);
+    };
+
+    fragment.live(
+      "list_chats",
+      {},
+      ({ chats }) => {
+        const prevId = active?.chatId || null;
+        active = chats.find(c => c.chatId === prevId) || chats[0] || null;
+        const chatsKey = JSON.stringify(chats.map(c => [c.chatId, c.name]));
+        if (chatsKey !== lastChatsKey) {
+          lastChatsKey = chatsKey;
+          $("chats").replaceChildren(...chats.map(chat => {
+            const button = document.createElement("button");
+            button.dataset.id = chat.chatId;
+            button.textContent = chat.name;
+            button.setAttribute("aria-pressed", String(!$("search").value.trim() && chat.chatId === active?.chatId));
+            button.onclick = () => {
+              clearTimeout(timer);
+              $("search").value = "";
+              active = chat;
+              lastViewKey = null;
+              selectChat(chat);
+            };
+            return button;
+          }));
+        }
+        const q = $("search").value.trim();
+        if (!q && (active?.chatId !== prevId || !stopChat)) selectChat(active);
+      },
+      err => showError(err.message),
+    );
+  </script>
+</body>
+</html>

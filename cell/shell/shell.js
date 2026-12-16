@@ -2990,6 +2990,11 @@ function skillsFragment() { return settings.skillsFragment(); }
 $("settings").onclick = () => openSettings().catch((e) => notice("Settings did not open", e.message));
 
 const { connectionsSection } = createConnections({
+  signal: {
+    openArchive: (name) => openApp(name),
+    brains: () => state.fragments.filter(f => f.kind === "brain" && f.role !== "viewer"),
+    titleOf,
+  },
   api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
   computerIs: (v) => {
     computerIs(v);

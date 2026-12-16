@@ -55,7 +55,7 @@ const CHUTE_JSON: &str = r#"{
 }
 "#;
 
-fn make_brain(s: &mut Suite, api: &Api, owner: &Keys, label_prefix: &str, wiki: &str) -> Result<String> {
+pub(in crate::lanes) fn make_brain(s: &mut Suite, api: &Api, owner: &Keys, label_prefix: &str, wiki: &str) -> Result<String> {
     let name = s.named(api, owner, label_prefix)?;
     let r = api.signed(owner, "POST", "/api/fragments", Some(&json!({ "name": name, "template": "brain", "title": "Ingest Brain" })))?;
     ensure!(r.status == 200, "create brain {name}: {r}");

@@ -55,6 +55,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  signal-reader:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.reader == 'true') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and smoke test the linked reader offline
+        run: |
+          docker build -f images/signal-reader/Dockerfile -t fragment-signal-reader .
+          docker run --rm -i --network none --entrypoint sh fragment-signal-reader <<'SH'
+          set -eu
+          node -e 'require("node:http").createServer((req, res) => {
+            if (req.url === "/save") return res.writeHead(404).end();
+            res.end(JSON.stringify({ chats: [] }));
+          }).listen(8181, "127.0.0.1")' &
+          curl --retry 5 --retry-connrefused --fail --silent http://127.0.0.1:8181/allowlist
+          SIGNAL_EGRESS=http://127.0.0.1:8181 node /opt/signal-reader/server.mjs &
+          for i in $(seq 1 30); do
+            if curl --silent http://127.0.0.1:8080/health | grep -F '"mode":"idle"'; then
+              signal-cli --version
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+          SH
+
   check:
     # ci.yml also has `check`; required checks need unambiguous names.
     name: images check
@@ -96,6 +123,7 @@ jobs:
       pull-requests: read # a pull request's files
     outputs:
       check: ${{ steps.paths.outputs.check }}
+      reader: ${{ steps.paths.outputs.reader }}
       docker: ${{ steps.paths.outputs.docker }}
     steps:
       - uses: actions/checkout@v4
@@ -122,6 +150,10 @@ jobs:
         with:
           base: ${{ steps.base.outputs.sha || github.ref }}
           filters: |
+            reader:
+              - .dockerignore
+              - images/signal-reader/**
+              - .github/workflows/images.yml
             check:
               - images/**
               - .github/workflows/images.yml
@@ -165,6 +197,7 @@ jobs:
               - templates/blank/**
               - templates/board/**
               - templates/calories/**
+              - templates/signal-chute/**
               - templates/doc/**
               - templates/inbox/**
               - templates/notes/**

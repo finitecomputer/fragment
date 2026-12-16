@@ -182,6 +182,7 @@ pub struct RouteMode {
 
 /// What a provider's credential is (docs/computers.md, "Connections and
 /// operator keys"; `fragment_core::catalog`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
@@ -243,6 +244,7 @@ pub struct AgentCredential {
 
 /// A provider as its person sees it (`GET /api/connections`): the state
 /// of their credential there.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderState {
@@ -261,6 +263,7 @@ pub enum ProviderState {
 }
 
 /// An operator key's price at list (micro-dollars per `per` calls).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderPrice {
     pub micros: i64,
@@ -268,6 +271,7 @@ pub struct ProviderPrice {
 }
 
 /// `GET /api/connections`'s row: one provider the deployment offers.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderView {
@@ -282,29 +286,35 @@ pub struct ProviderView {
     pub hosts: Vec<String>,
     pub env: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub price: Option<ProviderPrice>,
     /// An own key the person connects through the provider's sign-in
     /// (`POST …/authorize`, then the provider's page), never pasted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub sign_in: Option<ProviderSignIn>,
     /// The models an own key's provider offers for the person's agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub models: Option<Vec<ProviderModel>>,
     /// The account a connection is connected to, as its provider named it
     /// when the person connected it (its email): shown to them, never
     /// trusted for access. None when the provider gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub account: Option<String>,
     /// The scopes a connection's account holds, as Pipes says of it: what
     /// the person allowed when they connected it, which may be less than
     /// its row asks for. None when Pipes names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub granted: Option<Vec<String>>,
     /// What its row asks for that `granted` lacks, never a sign-in scope
     /// (`connection_signin::missing`): settings names them, with a
     /// reconnect to add them. Empty when nothing is; None when `granted`
     /// is, or its row names no scopes (no `connection_oauth`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub missing: Option<Vec<String>>,
     /// What a connection's account lets the person's agents do, as its
     /// grant holds it (`connection_signin::access_of`): what they picked
@@ -312,6 +322,7 @@ pub struct ProviderView {
     /// scope unticked. None when `granted` is, its row names no
     /// `connection_oauth`, or it offers read and write alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub access: Option<ConnectionAccess>,
     /// The accesses a person may pick as they connect a connection, read
     /// only first: both where its provider has a read-only scope, read and
@@ -319,16 +330,19 @@ pub struct ProviderView {
     /// may do is the account's own permissions at the provider). None for
     /// another kind, or a connection with no `connection_oauth`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub accesses: Option<Vec<ConnectionAccess>>,
     /// The provider's page where an admin installs its app in their
     /// account, before anyone there connects (its catalog row's
     /// `connection_oauth.install`, with the client's id): settings offers
     /// it beside Connect, a step of its own. None where its row names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub install: Option<String>,
     /// The deployment's note on it (its catalog row's `note`), which
     /// settings shows under its name, connected or not: plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub note: Option<String>,
     /// A connection's scopes for people (its catalog row's `scope_names`):
     /// each scope as `granted` and `missing` spell it, and what settings
@@ -336,6 +350,7 @@ pub struct ProviderView {
     /// never is); a missing one is, by its last path segment. Add-only: none
     /// where its row names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub scope_names: Option<std::collections::BTreeMap<String, String>>,
     /// A connection the person may connect several accounts at (its row's
     /// `accounts_max` above 1): each of theirs, oldest first, the default
@@ -343,16 +358,19 @@ pub struct ProviderView {
     /// the fields above are (and `state` connected while any is). None
     /// where a person connects one account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub accounts: Option<Vec<ConnectionAccount>>,
     /// How many accounts they may connect there (its row's `accounts_max`),
     /// beside `accounts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub accounts_max: Option<u8>,
     /// What the person is charged for an operator key's calls, as the
     /// ledger charges them (micro-dollars per `per` calls: its price in the
     /// answering release's price book, with the book's margin, rounded up),
     /// which settings shows, never `price`. None for another kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub charged: Option<ProviderPrice>,
 }
 
@@ -360,6 +378,7 @@ pub struct ProviderView {
 /// as they connect it: read only, or read and write. Its provider enforces
 /// it (the account is granted only the scopes asked for it), and settings
 /// shows it as the grant holds it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionAccess {
@@ -385,33 +404,42 @@ impl ConnectionAccess {
 /// One of a person's accounts at a connection that takes several: its
 /// Pipes id (what an agent's pick, a reconnect and a disconnect name), its
 /// label, state and scopes as `ProviderView`'s are a single account's.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionAccount {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub account: Option<String>,
     /// Optional owner-chosen nickname (e.g. "Work", "Personal").
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub nickname: Option<String>,
     /// Whether this account is the owner's chosen default for its provider.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub default: bool,
     pub state: ProviderState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub granted: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub missing: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub access: Option<ConnectionAccess>,
     /// One they disconnected that Pipes holds still (its disconnect did not
     /// finish, or an import landed after it): not connected, used by no
     /// agent; settings offers to disconnect it again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    #[serde(default, skip_serializing_if = "crate::is_default")]
     pub disconnecting: bool,
 }
 
 /// An own key's sign-in, as its person sees it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSignIn {
@@ -421,6 +449,7 @@ pub struct ProviderSignIn {
 
 /// A model a person may pick for an agent (`agent.json`'s `model:
 /// {provider, id}`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
@@ -429,10 +458,15 @@ pub struct ProviderModel {
 }
 
 /// `GET /api/connections`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Providers {
     pub providers: Vec<ProviderView>,
+    /// A separate shell-only linked reader, never a swappable credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub signal_reader: Option<bool>,
 }
 
 /// `PUT /api/computers/{id}/agents/{fragment}/connections`: the providers

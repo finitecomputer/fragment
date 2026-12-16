@@ -28,6 +28,7 @@ pub(crate) mod dns;
 mod control;
 mod credentials;
 mod connections;
+pub(crate) mod signal_reader;
 mod delegation;
 mod export;
 mod faces;
@@ -126,6 +127,7 @@ const LANES: &[Lane] = &[
     home_places::home_places,
     native::native,
     connections::connections,
+    signal_reader::signal_reader,
     vault::vault,
     levers::levers,
     members::secrets,
@@ -277,7 +279,7 @@ pub const SHARDS: [&[&str]; 5] = [
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
-        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
+        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "signal-reader", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
     ],

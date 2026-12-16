@@ -17,6 +17,8 @@ pub enum Need {
     /// own (another shape, test-sized limits, a path-mode fleet), or its
     /// local address and clock.
     Node,
+    /// A staged workerd entry point with a scripted container port.
+    Workerd,
     /// The whole deployment: a lever on the registry (held down, slowed,
     /// its sign-ins filled), its operator's key, or its own secrets. On a
     /// shared preview these reach everyone.
@@ -62,9 +64,10 @@ pub enum Need {
 }
 
 impl Need {
-    pub const ALL: [Need; 14] = [
+    pub const ALL: [Need; 15] = [
         Need::Fakes,
         Need::Node,
+        Need::Workerd,
         Need::Deployment,
         Need::Levers,
         Need::LocalDocker,
@@ -88,6 +91,7 @@ impl Need {
         match self {
             Need::Fakes => "fakes",
             Need::Node => "node",
+            Need::Workerd => "workerd",
             Need::Deployment => "deployment",
             Need::Levers => "levers",
             Need::LocalDocker => "local-docker",
@@ -162,6 +166,7 @@ pub fn missing(need: Need, rung: Rung) -> Option<&'static str> {
             return match need {
                 Need::RealAgent => Some(NO_REAL_AGENT),
                 Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks if !computers => Some("it needs the runtime's own containers, and this celld node runs none: a computer needs egress intercepts and snapshots, which only the krun engine has (CELLD_CONTAINER_ENGINE=krun:<socket>; docs/self-host.md, seam 2)"),
+                Need::Workerd => Some("it needs a local workerd entry point"),
                 Need::Move => Some("it needs the finite.computer move, which is off on a self-hosted deployment: nothing to move from (docs/self-host.md)"),
                 _ => None,
             };
@@ -170,6 +175,7 @@ pub fn missing(need: Need, rung: Rung) -> Option<&'static str> {
     };
     match need {
         Need::Fakes => Some("it needs the vendor fakes (a scripted model, code.storage's git, WorkOS' accounts, the push service, a local upstream), which only a local run has"),
+        Need::Workerd => Some("it needs a local workerd entry point"),
         Need::Node => Some("it needs the node itself (a crash, a restart, settings of its own, its local address or clock), which only a local run has"),
         Need::Deployment => Some("it needs the whole deployment (a lever on its registry, its operator's key, its secrets), which a shared preview never lends a run"),
         Need::LocalDocker => Some("it needs Docker on this machine (the stub image's scripted runtime), which a hosted run does not use"),
@@ -228,9 +234,9 @@ mod tests {
         let bare = Rung::Celld { computers: false };
         let krun = Rung::Celld { computers: true };
         for need in Need::ALL {
-            let without = matches!(need, Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks | Need::RealAgent | Need::Move);
+            let without = matches!(need, Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks | Need::RealAgent | Need::Move | Need::Workerd);
             assert_eq!(missing(need, bare).is_some(), without, "{need:?}");
-            let without = matches!(need, Need::RealAgent | Need::Move);
+            let without = matches!(need, Need::RealAgent | Need::Move | Need::Workerd);
             assert_eq!(missing(need, krun).is_some(), without, "{need:?} on krun");
         }
         let (need, why) = unmet(&[Need::Levers, Need::Computers], bare).expect("no computers on a bare celld");
@@ -256,7 +262,7 @@ mod tests {
     /// node, the deployment, or local Docker, whatever its deployment offers.
     #[test]
     fn a_hosted_run_never_has_the_fakes_the_node_or_the_deployment() {
-        for need in [Need::Fakes, Need::Node, Need::Deployment, Need::LocalDocker, Need::TwoSites] {
+        for need in [Need::Fakes, Need::Node, Need::Deployment, Need::LocalDocker, Need::TwoSites, Need::Workerd] {
             assert!(missing(need, Rung::Hosted(EVERYTHING)).is_some(), "{need:?}");
             assert_eq!(unmet(&[Need::Levers, need], Rung::Hosted(EVERYTHING)).map(|(n, _)| n), Some(need));
         }

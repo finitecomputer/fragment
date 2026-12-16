@@ -250,6 +250,38 @@ export type Command = {
  */
 export type CommandKind = "stop_and_stage" | "retire" | "restart" | (string & {});
 
+/**
+ * What a person lets their agents do with a connection's account, picked
+ * as they connect it: read only, or read and write. Its provider enforces
+ * it (the account is granted only the scopes asked for it), and settings
+ * shows it as the grant holds it.
+ */
+export type ConnectionAccess = "read" | "write";
+
+/**
+ * One of a person's accounts at a connection that takes several: its
+ * Pipes id (what an agent's pick, a reconnect and a disconnect name), its
+ * label, state and scopes as `ProviderView`'s are a single account's.
+ */
+export type ConnectionAccount = {
+  access?: ConnectionAccess | null;
+  account?: string | null;
+  /** Whether this account is the owner's chosen default for its provider. */
+  default?: boolean;
+  /**
+   * One they disconnected that Pipes holds still (its disconnect did not
+   * finish, or an import landed after it): not connected, used by no
+   * agent; settings offers to disconnect it again.
+   */
+  disconnecting?: boolean;
+  granted?: string[] | null;
+  id: string;
+  missing?: string[] | null;
+  /** Optional owner-chosen nickname (e.g. "Work", "Personal"). */
+  nickname?: string | null;
+  state: ProviderState;
+};
+
 export type Counts = {
   /** Records of its `events` channel. */
   events: number;
@@ -1290,6 +1322,144 @@ export type Present = {
 };
 
 /**
+ * What a provider's credential is (docs/computers.md, "Connections and
+ * operator keys"; `fragment_core::catalog`).
+ */
+export type ProviderKind = "connection" | "operator" | "own";
+
+/**
+ * A model a person may pick for an agent (`agent.json`'s `model:
+ * {provider, id}`).
+ */
+export type ProviderModel = {
+  id: string;
+  name: string;
+};
+
+/** An operator key's price at list (micro-dollars per `per` calls). */
+export type ProviderPrice = {
+  micros: number;
+  per: number;
+};
+
+/** An own key's sign-in, as its person sees it. */
+export type ProviderSignIn = {
+  /** The provider's page where they see and revoke their keys. */
+  manage: string;
+};
+
+/**
+ * A provider as its person sees it (`GET /api/connections`): the state
+ * of their credential there.
+ */
+export type ProviderState = "connected" | "needs_reauthorization" | "not_connected" | "offered" | "set" | "not_set";
+
+/** `GET /api/connections`'s row: one provider the deployment offers. */
+export type ProviderView = {
+  /**
+   * What a connection's account lets the person's agents do, as its
+   * grant holds it (`connection_signin::access_of`): what they picked
+   * as they connected it, or read only where they left every write
+   * scope unticked. None when `granted` is, its row names no
+   * `connection_oauth`, or it offers read and write alone.
+   */
+  access?: ConnectionAccess | null;
+  /**
+   * The accesses a person may pick as they connect a connection, read
+   * only first: both where its provider has a read-only scope, read and
+   * write alone where it has none (then `access` is none: what its agents
+   * may do is the account's own permissions at the provider). None for
+   * another kind, or a connection with no `connection_oauth`.
+   */
+  accesses?: ConnectionAccess[] | null;
+  /**
+   * The account a connection is connected to, as its provider named it
+   * when the person connected it (its email): shown to them, never
+   * trusted for access. None when the provider gave none.
+   */
+  account?: string | null;
+  /**
+   * A connection the person may connect several accounts at (its row's
+   * `accounts_max` above 1): each of theirs, oldest first, the default
+   * the oldest connected one, whose `account`, `granted` and `missing`
+   * the fields above are (and `state` connected while any is). None
+   * where a person connects one account.
+   */
+  accounts?: ConnectionAccount[] | null;
+  /**
+   * How many accounts they may connect there (its row's `accounts_max`),
+   * beside `accounts`.
+   */
+  accountsMax?: number | null;
+  /**
+   * What the person is charged for an operator key's calls, as the
+   * ledger charges them (micro-dollars per `per` calls: its price in the
+   * answering release's price book, with the book's margin, rounded up),
+   * which settings shows, never `price`. None for another kind.
+   */
+  charged?: ProviderPrice | null;
+  env: string[];
+  /**
+   * The scopes a connection's account holds, as Pipes says of it: what
+   * the person allowed when they connected it, which may be less than
+   * its row asks for. None when Pipes names none.
+   */
+  granted?: string[] | null;
+  hosts: string[];
+  /**
+   * The provider's page where an admin installs its app in their
+   * account, before anyone there connects (its catalog row's
+   * `connection_oauth.install`, with the client's id): settings offers
+   * it beside Connect, a step of its own. None where its row names none.
+   */
+  install?: string | null;
+  kind: ProviderKind;
+  /**
+   * What its row asks for that `granted` lacks, never a sign-in scope
+   * (`connection_signin::missing`): settings names them, with a
+   * reconnect to add them. Empty when nothing is; None when `granted`
+   * is, or its row names no scopes (no `connection_oauth`).
+   */
+  missing?: string[] | null;
+  /** The models an own key's provider offers for the person's agents. */
+  models?: ProviderModel[] | null;
+  /**
+   * What people call it (`fragment_core::notice::provider_name`: xAI,
+   * Google Places): the one source of every client's words for it.
+   * Add-only: an answer from before it names none.
+   */
+  name: string;
+  /**
+   * The deployment's note on it (its catalog row's `note`), which
+   * settings shows under its name, connected or not: plain text.
+   */
+  note?: string | null;
+  price?: ProviderPrice | null;
+  provider: string;
+  /**
+   * A connection's scopes for people (its catalog row's `scope_names`):
+   * each scope as `granted` and `missing` spell it, and what settings
+   * calls it. A granted scope it does not name is not shown (a sign-in's
+   * never is); a missing one is, by its last path segment. Add-only: none
+   * where its row names none.
+   */
+  scopeNames?: Record<string, string> | null;
+  /**
+   * An own key the person connects through the provider's sign-in
+   * (`POST …/authorize`, then the provider's page), never pasted.
+   */
+  signIn?: ProviderSignIn | null;
+  state: ProviderState;
+};
+
+/** `GET /api/connections`. */
+export type Providers = {
+  providers: ProviderView[];
+  /** A separate shell-only linked reader, never a swappable credential. */
+  signalReader?: boolean | null;
+};
+
+/**
  * `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs
  * permission to invoke `op` on `target` as this fragment's owner, while this
  * fragment remains theirs alone (`only_you`, never written by others, not
@@ -1680,6 +1850,59 @@ export type Sharing = {
   visibility: Visibility;
 };
 
+/** A device action that takes no arguments. */
+export type SignalAction = Record<string, never>;
+
+/** One discovered conversation. The archive holds its Brain setting. */
+export type SignalChat = {
+  chatId: string;
+  epoch: number | null;
+  kind: SignalChatKind;
+  memberCount: number | null;
+  name: string;
+  optedIn: boolean;
+};
+
+/** Change sharing for one directory entry. Confirm only after the owner agrees to erase history. */
+export type SignalChatChange = {
+  chatId: string;
+  confirm?: boolean;
+  optedIn: boolean;
+  sendToBrain?: boolean;
+};
+
+/** A direct message or group. */
+export type SignalChatKind = "dm" | "group";
+
+/** The current pairing offer or linked account hint. */
+export type SignalOffer = {
+  accountHint: string | null;
+  message: string | null;
+  qr: SignalQr | null;
+  state: SignalPhase;
+};
+
+/** The phase of the linked device. */
+export type SignalPhase = "qr" | "linking" | "linked" | "revoked" | "expired" | "error";
+
+/** A square QR matrix in row-major order. Each dark module is a 1. */
+export type SignalQr = {
+  dark: string;
+  size: number;
+};
+
+/** The current device and its discovery results. No keys or archived content. */
+export type SignalState = {
+  accountHint: string | null;
+  chats: SignalChat[];
+  /** True when unsharing would erase messages. Repeat with confirm. */
+  confirm?: boolean;
+  fragment: string | null;
+  offer: SignalOffer | null;
+  /** Disconnect succeeded, but the archive could not be wiped. */
+  warning?: string | null;
+};
+
 /**
  * An old agent's bytes by class, as the one classifier counts them (the
  * staged class is `move`).
@@ -1832,6 +2055,11 @@ export type WatchTicket = {
 
 /** Each route the wire names, as `<METHOD> <path>` (its parameters in braces): what it takes and what it answers on success. */
 export interface Routes {
+  /** `connections.list`: The person’s providers and optional linked reader capability. */
+  "GET /api/connections": {
+    body: undefined;
+    answer: Providers;
+  };
   /** `channels.read`: A page of a channel's records, always ascending. */
   "GET /api/f/{name}/channels/{channel}": {
     query: {
@@ -2112,6 +2340,41 @@ export interface Routes {
     };
     body: undefined;
     answer: SearchAnswer;
+  };
+  /** `signal.chat`: Share one conversation or confirm removal of its archived content. */
+  "POST /api/signal/chat": {
+    body: SignalChatChange;
+    answer: SignalState;
+  };
+  /** `signal.reconnect`: Pair a revoked device again with the same account. */
+  "POST /api/signal/reconnect": {
+    body: SignalAction;
+    answer: SignalState;
+  };
+  /** `signal.refresh`: Request a directory refresh and return the current state. */
+  "POST /api/signal/refresh": {
+    body: SignalAction;
+    answer: SignalState;
+  };
+  /** `signal.start`: Start pairing or restore a linked device. */
+  "POST /api/signal/start": {
+    body: SignalAction;
+    answer: SignalState;
+  };
+  /** `signal.state`: Read the pairing offer, directory and private archive name. */
+  "GET /api/signal/state": {
+    body: undefined;
+    answer: SignalState;
+  };
+  /** `signal.unlink`: Stop the device, remove its saves and clear its private archive. */
+  "POST /api/signal/unlink": {
+    body: SignalAction;
+    answer: SignalState;
+  };
+  /** `signal.warm`: Warm the device without requesting a pairing offer. */
+  "POST /api/signal/warm": {
+    body: SignalAction;
+    answer: SignalState;
   };
   /** `vault.list`: The signer's secrets, by name, each with its hosts, place and agents: never a value. */
   "GET /api/vault": {

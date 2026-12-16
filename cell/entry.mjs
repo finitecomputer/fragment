@@ -18,6 +18,7 @@ import * as rs from "./build/index.js";
 import { DoorEgress as DoorCalls } from "./door.mjs";
 import { flipped } from "./door-rules.mjs";
 export { SimplexDoor } from "./door.mjs";
+export { SignalReader, SignalEgress } from "./signal-reader.mjs";
 
 // Every call a door's container makes to `door.fragment.internal` goes to
 // its own door (door.mjs `DoorEgress`), but an XFTP relay
@@ -291,7 +292,10 @@ export class Job extends WorkflowEntrypoint {
             const label = waited === 0 ? `${kind} ${i}` : `${kind} ${i} wait ${waited}`;
             const payload = { index: i, kind, args, try: undefined, waited };
             if (waitRun != null) payload.wait_run = waitRun;
-            const done = await step.do(label, tries, (ctx) => post("effect", { ...payload, try: ctx?.attempt }));
+            const stepTries = waited === 0 && args?.no_retry
+              ? { ...tries, retries: { ...tries.retries, limit: 0 } }
+              : tries;
+            const done = await step.do(label, stepTries, (ctx) => post("effect", { ...payload, try: ctx?.attempt }));
             if (done.stop) return done;
             if (!done.wait_ms) break;
             if (done.wait_run != null) waitRun = done.wait_run;

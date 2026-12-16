@@ -90,6 +90,8 @@ pub enum Step {
         input: Value,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         wait: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_retry: bool,
     },
 }
 

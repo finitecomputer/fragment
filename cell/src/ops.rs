@@ -384,6 +384,9 @@ impl FragmentCell {
             OpKind::Mutation => {
                 let meta = json!({
                     "principal": told,
+                    // A trigger's job calls as this fragment. A delegated editor
+                    // has the same role but can never supply this provenance.
+                    "selfJob": inv.via == Via::Job && inv.asker.is_none() && inv.principal == self.own_key()?,
                     "agent": agent,
                     "role": inv.role,
                     "channels": self.declared_channel_names()?,

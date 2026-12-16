@@ -80,20 +80,24 @@ pub(crate) async fn seat(mut req: Request, env: &Env, cfg: &Config, url: &Url, r
     }
 }
 
+/// A held seat, even lapsed, is shown as a seat. Without one, ask the ledger.
+pub(crate) async fn seat_and_guest(env: &Env, by: By) -> CellResult<(Mined, bool)> {
+    let mined = ask_registry(env, &Mine { by }).await?;
+    let guest = match mined.mine.seat {
+        Some(_) => false,
+        None => {
+            let ledger = crate::ledger::ask(env, &mined.person, &crate::ledger::Status {}).await?;
+            permit::guest(ledger.plan, ledger.seat)
+        }
+    };
+    Ok((mined, guest))
+}
+
 /// `GET` or `PUT /api/seat`.
 async fn seat_itself(env: &Env, cfg: &Config, bytes: &[u8], by: By, method: Method) -> CellResult<Response> {
     match method {
         Method::Get => {
-            let Mined { person, mine } = ask_registry(env, &Mine { by }).await?;
-            // holding one, good or lapsed, they are told of it (pay again);
-            // holding none, their ledger says whether they are a guest
-            let guest = match mine.seat {
-                Some(_) => false,
-                None => {
-                    let ledger = crate::ledger::ask(env, &person, &crate::ledger::Status {}).await?;
-                    permit::guest(ledger.plan, ledger.seat)
-                }
-            };
+            let (Mined { mine, .. }, guest) = seat_and_guest(env, by).await?;
             json_answer(&SeatStatus { mine, guest, offer: cfg.stripe().is_ok().then(fragment_core::stripe::offer) })
         }
         Method::Put => {

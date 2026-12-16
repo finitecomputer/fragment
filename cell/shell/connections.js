@@ -9,7 +9,7 @@ import { closeOnOutsidePress } from "./dialog.js";
 export const providerLabel = (p) => p.name || p.provider;
 
 // Provider/account UI keeps failed removals for the current settings visit.
-export function createConnections({ api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings }) {
+export function createConnections({ signal, api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
   // offers, one row each: what it is, its state, which of the person's agents
   // may use it (all by default; a list narrows one agent), and this month's
@@ -535,7 +535,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const s = section("Connections");
     s.id = "settings-connections";
     const offered = linked?.providers ?? [];
-    if (!offered.length) {
+    const hasSignal = linked?.signalReader === true;
+    if (!offered.length && !hasSignal) {
       s.append(el("p", "muted", linked ? "This platform offers none yet." : "Your connections could not be read."));
       return s;
     }
@@ -547,12 +548,24 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       ["Included with your seat", "On the platform's keys, metered to your credit.", offered.filter((p) => p.kind === "operator")],
     ];
     for (const [title, sub, list] of groups) {
-      if (!list.length) continue;
+      const personal = !sub && hasSignal;
+      if (!list.length && !personal) continue;
       const head = el("header", "provider-group-head");
       head.append(el("h3", null, title), ...(sub ? [el("p", null, sub)] : []));
       const grid = el("div", "provider-grid");
       grid.append(...list.map((p) => providerCard(p, offered, agents, uses, month)));
       s.append(head, grid);
+      // Signal is not a swap credential. Never add it to an agent's
+      // connection list, or advertise it on fleets without the reader.
+      if (personal) {
+        api("GET", "/api/signal/state").then(state => {
+          grid.append(providerCard({ provider: "signal", name: "Signal", kind: "connection",
+            state: state.offer?.state === "linked" ? "connected" : "not_connected", signalState: state }, offered, agents, uses, month));
+        }).catch(error => {
+          if (error.status !== 404) grid.append(el("p", "muted", "Couldn’t check Signal. Reopen Settings to try again."));
+          else if (!list.length) { head.remove(); grid.remove(); }
+        });
+      }
     }
     return s;
   }
@@ -605,13 +618,15 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     // focused itself as it opens (`show`), not its X, whose ring and tooltip
     // would show: Chrome's dialog focusing skips a dialog's own autofocus
     sheet.tabIndex = -1;
+    let onShow;
     const show = () => {
       sheet.showModal();
       sheet.focus();
+      onShow?.();
     };
     const top = el("div", "provider-sheet-head");
     const titled = el("div");
-    titled.append(el("h3", null, name), el("p", "provider-kind", kind));
+    titled.append(el("h3", null, name), el("p", "provider-kind", p.signalState ? "Your account · Read only" : kind));
     const close = el("button", "icon-button provider-close");
     close.type = "button";
     close.setAttribute("aria-label", "Close");
@@ -619,6 +634,43 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     close.onclick = () => sheet.close();
     top.append(tile(true), titled, close);
     const inner = el("div", "provider-sheet-body");
+    const indicator = light();
+    function mount() {
+      sheet.append(top, inner);
+      // closed by its X, Escape or a press outside it (its backdrop)
+      closeOnOutsidePress(sheet);
+      sheet.addEventListener("close", () => {
+        // (not one a reload took away: its replacement is shown)
+        if (openSheet?.provider === p.provider && sheet.isConnected) openSheet = null;
+      });
+      open.onclick = () => {
+        openSheet = { provider: p.provider, visit: asks.now("settings") };
+        show();
+      };
+      // the sheet open before this reload, shown again once the page has it
+      if (openSheet?.provider === p.provider && asks.current(openSheet.visit)) {
+        queueMicrotask(() => {
+          if (sheet.isConnected && !sheet.open) show();
+        });
+      }
+      card.append(tile(false), body, indicator, foot, open, sheet);
+      return card;
+    }
+    if (p.signalState) {
+      const badge = accessSaid("read");
+      badge.classList.add("signal-badge");
+      body.append(badge);
+      onShow = signalSheet({ api, el, signal, seg, open, sheet, inner, state: p.signalState, update(state) {
+        const connected = state.offer?.state === "linked";
+        const revoked = state.offer?.state === "revoked";
+        const count = state.chats.filter(c => c.optedIn).length;
+        p.state = card.dataset.state = connected ? "connected" : revoked ? "needs_reauthorization" : "not_connected";
+        foot.textContent = connected ? `Connected · ${count} ${count === 1 ? "chat" : "chats"} shared` : revoked ? "Reconnect Signal" : "Not connected";
+        open.setAttribute("aria-label", "Signal, read only, " + foot.textContent);
+        indicator.replaceChildren(el("span", "provider-light " + lightOf(p)));
+      } });
+      return mount();
+    }
     if (p.note) inner.append(el("p", "provider-about provider-note", p.note));
     // what a connection's account allows, in words: each granted scope its
     // row names for people
@@ -867,25 +919,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const block = el("div", "provider-block");
     block.append(el("h4", null, "Details"), facts);
     inner.append(block);
-    sheet.append(top, inner);
-    // closed by its X, Escape or a press outside it (its backdrop)
-    closeOnOutsidePress(sheet);
-    sheet.addEventListener("close", () => {
-      // (not one a reload took away: its replacement is shown)
-      if (openSheet?.provider === p.provider && sheet.isConnected) openSheet = null;
-    });
-    open.onclick = () => {
-      openSheet = { provider: p.provider, visit: asks.now("settings") };
-      show();
-    };
-    // the sheet open before this reload, shown again once the page has it
-    if (openSheet?.provider === p.provider && asks.current(openSheet.visit)) {
-      queueMicrotask(() => {
-        if (sheet.isConnected && !sheet.open) show();
-      });
-    }
-    card.append(tile(false), body, light(), foot, open, sheet);
-    return card;
+    return mount();
   }
   return { connectionsSection };
 }
@@ -1488,4 +1522,429 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     }
   }
   return { telegramSection: () => sectionOf(TELEGRAM), slackSection: () => sectionOf(SLACK), simplexSection: () => sectionOf(SIMPLEX), refreshConnectors, readConnectors: readDoors };
+}
+
+function signalQr({ size, dark }, label) {
+  const QUIET = 4;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const side = size + 2 * QUIET;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${side} ${side}`);
+  svg.setAttribute("class", "signal-qr");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", label);
+  svg.setAttribute("shape-rendering", "crispEdges");
+  svg.setAttribute("stroke", "none");
+  const back = document.createElementNS(SVG_NS, "rect");
+  back.setAttribute("width", String(side));
+  back.setAttribute("height", String(side));
+  back.setAttribute("fill", "#fff");
+  back.setAttribute("stroke", "none");
+  const d = [];
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      if (dark[y * size + x] !== "1") continue;
+      let run = 1;
+      while (x + run < size && dark[y * size + x + run] === "1") run += 1;
+      d.push(`M${x + QUIET} ${y + QUIET}h${run}v1h-${run}z`);
+      x += run - 1;
+    }
+  }
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", d.join(""));
+  path.setAttribute("fill", "#000");
+  path.setAttribute("stroke", "none");
+  svg.append(back, path);
+  return svg;
+}
+
+function signalSheet({ api, el, signal, seg, open, sheet, inner, state, update }) {
+  let visit = 0;
+  let timer, warming, painting, busy = false;
+  let fastUntil = 0;
+  let search = "", brainOpen = false, draft, pendingRevoke;
+  const alert = el("p", "provider-said signal-error");
+  alert.setAttribute("role", "alert");
+  const call = (action, body = {}) => action === "state" ? api("GET", "/api/signal/state") : api("POST", "/api/signal/" + action, body);
+  const archivePath = name => `/api/f/${seg(name)}`;
+  const operation = async (name, op, input = {}) => {
+    const answer = await api("POST", `${archivePath(name)}/ops/${op}`, { id: crypto.randomUUID(), input });
+    return answer.result;
+  };
+
+  // The reader knows the directory. Only the private archive knows which
+  // of those conversations go to a Brain, and where.
+  async function withArchive(next) {
+    if (!next.fragment || next.offer?.state !== "linked") return next;
+    try {
+      const { config, chats } = await operation(next.fragment, "owner_state");
+      const syncing = new Set(chats.filter(c => c.sendToBrain).map(c => c.chatId));
+      return { ...next, brain: config, chats: next.chats.map(c => ({ ...c, sendToBrain: syncing.has(c.chatId) })) };
+    } catch (error) {
+      // Losing access to the archive must not hide the device controls.
+      return { ...next, archiveError: error.message };
+    }
+  }
+
+  async function saveDestination(input) {
+    const name = state.fragment;
+    const previous = state.brain.brain;
+    const grants = archivePath(name) + "/grants";
+    async function revoke(target) {
+      try {
+        await api("DELETE", `${grants}/${seg(target)}/ingest`);
+      } catch (error) {
+        if (error.status !== 404) {
+          const message = `Couldn’t revoke access to ${target}. ${error.message} Save again to retry.`;
+          pendingRevoke = { name, target, message };
+          throw new Error(message);
+        }
+      }
+      pendingRevoke = null;
+    }
+    // A poll may already show the new destination after the old DELETE failed.
+    if (pendingRevoke?.name === name && pendingRevoke.target !== previous && pendingRevoke.target !== input.brain) {
+      await revoke(pendingRevoke.target);
+    }
+    if (!input.brain) {
+      if (previous) await revoke(previous);
+      await operation(name, "configure", { brain: null, wiki: null });
+    } else {
+      // PUT also renews an existing grant against the current target life.
+      await api("PUT", grants, { target: input.brain, op: "ingest" });
+      try {
+        await operation(name, "configure", input);
+      } catch (error) {
+        let committed = false;
+        try {
+          const live = await operation(name, "owner_state");
+          committed = live?.config?.brain === input.brain && live?.config?.wiki === input.wiki;
+          if (!committed && input.brain !== previous && live?.config?.brain !== input.brain) {
+            try { await revoke(input.brain); }
+            catch (rollback) { throw new Error(`${error.message} ${rollback.message}`); }
+          }
+        } catch (checkError) {
+          if (checkError.message?.startsWith(error.message)) throw checkError;
+        }
+        if (!committed) throw error;
+      }
+      if (previous && previous !== input.brain) await revoke(previous);
+    }
+    pendingRevoke = null;
+    return call("state");
+  }
+
+  const active = id => id === visit && sheet.open && sheet.isConnected;
+  update(state);
+  const warm = () => {
+    if (!warming && !state.offer && !sheet.open) warming = call("warm").catch(() => {}).finally(() => { warming = null; });
+  };
+  open.addEventListener("pointerenter", warm);
+  open.addEventListener("focus", warm);
+  sheet.addEventListener("close", () => {
+    ++visit;
+    clearTimeout(timer);
+    inner.replaceChildren();
+    painting = null;
+    fastUntil = 0;
+    search = "";
+    brainOpen = false;
+    draft = null;
+  });
+
+  function button(label, click, cls = "quiet") {
+    const b = el("button", cls, label);
+    b.type = "button";
+    b.onclick = click;
+    return b;
+  }
+
+  function spinner() {
+    const spin = el("span", "activity-spinner");
+    spin.setAttribute("aria-hidden", "true");
+    return spin;
+  }
+
+  function generating(box, label = "Generating QR code…") {
+    box.setAttribute("role", "status");
+    box.replaceChildren(spinner(), el("span", null, label));
+  }
+
+  function schedule(id) {
+    clearTimeout(timer);
+    const linked = state.offer?.state === "linked";
+    if (state.warning || ["revoked", "expired", "error"].includes(state.offer?.state)) return;
+    const fast = Date.now() < fastUntil || !state.chats.length;
+    timer = setTimeout(() => read(id, "state"), linked ? (fast ? 800 : 6000) : 600);
+  }
+
+  async function read(id, action) {
+    if (!active(id) || busy) return;
+    try {
+      const wasLinked = state.offer?.state === "linked";
+      const next = await withArchive(await call(action));
+      if (!active(id) || busy) return;
+      if (!wasLinked && next.offer?.state === "linked") fastUntil = Math.max(fastUntil, Date.now() + 45_000);
+      state = next;
+      alert.textContent = pendingRevoke && pendingRevoke.name === state.fragment ? pendingRevoke.message : "";
+      render();
+    } catch (error) {
+      if (!active(id)) return;
+      alert.textContent = error.message;
+      if (action === "start") {
+        const box = inner.querySelector(".signal-code");
+        const retry = button("Try again", () => {
+          alert.textContent = "";
+          painting = null;
+          if (box) generating(box);
+          return read(id, "start");
+        });
+        if (box) box.replaceChildren(retry);
+        else alert.append(retry);
+        return;
+      }
+    }
+    if (active(id) && !busy) schedule(id);
+  }
+
+  async function refreshDirectory(control) {
+    const id = visit;
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+    control.textContent = "Refreshing…";
+    control.prepend(spinner());
+    alert.textContent = "";
+    try {
+      // Only the regular state poll should paint the result. A share may
+      // have landed while the daemon was accepting this request.
+      await api("POST", "/api/signal/refresh", {}, undefined, AbortSignal.timeout(8_000));
+      if (active(id)) {
+        fastUntil = Math.max(fastUntil, Date.now() + 15_000);
+        if (!busy) schedule(id);
+      }
+    } catch (error) {
+      if (active(id)) alert.textContent = error.message;
+    } finally {
+      control.disabled = false;
+      control.removeAttribute("aria-busy");
+      control.textContent = "Refresh";
+    }
+  }
+
+  async function change(control, progress, action, body = {}) {
+    if (busy) return;
+    busy = true;
+    const id = ++visit;
+    clearTimeout(timer);
+    alert.textContent = "";
+    // Keep search, scrolling, archive navigation and closing available during a write.
+    const paused = inner.querySelectorAll?.(".signal-list, .signal-fields, .provider-status button, .signal-heading button") ?? [];
+    for (const field of paused) field.disabled = true;
+    const label = control.textContent;
+    control.disabled = true;
+    control.setAttribute("aria-busy", "true");
+    if (progress) {
+      control.textContent = progress;
+      control.prepend(spinner());
+    }
+    try {
+      let next = action === "destination" ? await saveDestination(body) : await call(action, body);
+      if (next.confirm) {
+        if (!active(id) || !confirm("Stop sharing this conversation and delete its archived messages, reactions and attachments?")) return;
+        next = await call(action, { ...body, confirm: true });
+      }
+      state = await withArchive(next);
+      update(state);
+      if (!active(id)) return;
+      if (action === "unlink") {
+        pendingRevoke = null;
+        if (!next.warning) return sheet.close();
+        alert.textContent = next.warning;
+        inner.replaceChildren(alert, button("Done", () => sheet.close()));
+        return;
+      }
+      if (action === "destination") draft = null;
+      render();
+    } catch (error) {
+      if (active(id)) alert.textContent = error.message;
+    } finally {
+      busy = false;
+      for (const field of paused) field.disabled = false;
+      control.disabled = false;
+      control.removeAttribute("aria-busy");
+      if (progress) control.textContent = label;
+      if (active(id)) schedule(id);
+      else if (sheet.open && sheet.isConnected) read(visit, "state");
+    }
+  }
+
+  function chatList(list, brain = false) {
+    list.replaceChildren();
+    for (const c of state.chats) {
+      if (brain ? !c.optedIn : !c.name.toLowerCase().includes(search.toLowerCase())) continue;
+      const row = el("div", "provider-agent");
+      const name = el("span", "settings-agent-name", c.name);
+      if (c.kind === "group") name.append(el("span", "signal-group", "Group"));
+      const flip = button("", async () => {
+        if (busy) return;
+        const pending = el("span", "signal-pending", !state.fragment && !c.optedIn ? "Creating archive…" : "Saving…");
+        pending.setAttribute("role", "status");
+        pending.prepend(spinner());
+        row.append(pending);
+        await change(flip, "", "chat", {
+          chatId: c.chatId, optedIn: brain || !c.optedIn, sendToBrain: brain && !c.sendToBrain,
+        });
+        pending.remove();
+      }, "provider-switch");
+      flip.setAttribute("aria-label", (brain ? "Sync to Brain, " : "Share ") + c.name);
+      flip.setAttribute("aria-pressed", String(brain ? c.sendToBrain : c.optedIn));
+      row.append(name, flip);
+      list.append(row);
+    }
+    if (!list.children.length) list.append(el("p", "signal-hint", brain ? "Share a conversation above to sync it here." : "No matching conversations."));
+  }
+
+  function brainSettings(brains) {
+    const saved = state.brain?.brain || "";
+    const fold = el("details", "signal-brain");
+    fold.open = brainOpen;
+    fold.ontoggle = () => { brainOpen = fold.open; };
+    const summary = el("summary", null, "Brain sync");
+    if (saved) summary.append(el("span", null, " · " + signal.titleOf(saved)));
+    fold.append(summary, el("p", "signal-hint", "Choose which shared conversations to sync to a folder in your Brain."));
+
+    if (state.brain.paused) fold.append(el("p", "signal-hint", "Brain sync is paused in the archive."));
+    const fields = el("fieldset", "signal-fields");
+    const destination = el("label", null, "Destination Brain");
+    const select = el("select");
+    const option = (value, name) => {
+      const opt = el("option", null, name);
+      opt.value = value;
+      select.append(opt);
+    };
+    option("", "Off");
+    for (const f of brains) option(f.name, signal.titleOf(f.name));
+    if (saved && !brains.some(f => f.name === saved)) option(saved, signal.titleOf(saved));
+    select.value = draft?.brain ?? saved;
+    destination.append(select);
+    const folder = el("label", null, "Wiki folder");
+    const wiki = el("input");
+    wiki.value = draft?.wiki ?? state.brain?.wiki ?? "wiki";
+    folder.append(wiki);
+    const save = button("Save", () => change(save, "Saving…", "destination", select.value ? { brain: select.value, wiki: wiki.value.trim() } : { brain: null, wiki: null }));
+    fields.append(destination, folder, save);
+    const chats = el("fieldset", "signal-list");
+    chats.setAttribute("aria-label", "Sync to Brain");
+    if (saved) chatList(chats, true);
+    function showFields() {
+      folder.hidden = !select.value;
+      save.disabled = pendingRevoke?.name !== state.fragment && select.value === saved && (!saved || wiki.value === state.brain.wiki);
+      // Chat switches write immediately, so never send to an unsaved destination.
+      chats.hidden = !saved || !save.disabled;
+    }
+    select.onchange = wiki.oninput = () => {
+      draft = { brain: select.value, wiki: wiki.value };
+      showFields();
+    };
+    showFields();
+    fold.append(fields, chats);
+    return fold;
+  }
+
+  function syncing(refresh) {
+    const sync = el("div", "signal-sync");
+    const heading = el("div", "signal-heading");
+    const title = el("h4", null, "Syncing conversations…");
+    title.setAttribute("role", "status");
+    title.prepend(spinner());
+    heading.append(title, refresh);
+    sync.append(heading, el("p", "signal-hint", "Signal is loading contacts and groups from your phone. The first sync can take a few seconds."));
+    const rows = el("div", "signal-skeleton");
+    rows.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 3; ++i) rows.append(el("div"));
+    inner.append(sync, rows);
+  }
+
+  function conversations(refresh, scrollTop, brainScrollTop, wasSearching) {
+    const heading = el("div", "signal-heading");
+    const title = el("h4", null, "Conversations");
+    title.append(el("span", null, state.chats.filter(c => c.optedIn).length + " shared"));
+    heading.append(title, refresh);
+    const filter = el("input", "signal-search");
+    filter.type = "search";
+    filter.placeholder = "Search conversations";
+    filter.setAttribute("aria-label", filter.placeholder);
+    filter.value = search;
+    const list = el("fieldset", "signal-list");
+    list.setAttribute("aria-label", "Share conversations");
+    filter.oninput = () => { search = filter.value; chatList(list); };
+    chatList(list);
+    inner.append(heading, filter, list);
+    const brains = signal.brains();
+    if (state.brain && (brains.length || state.brain.brain)) inner.append(brainSettings(brains));
+    list.scrollTop = scrollTop;
+    const brainList = inner.querySelector?.(".signal-brain .signal-list");
+    if (brainList) brainList.scrollTop = brainScrollTop;
+    if (wasSearching) filter.focus();
+  }
+
+  function render() {
+    update(state);
+    const key = JSON.stringify(state);
+    if (painting === key) return;
+    painting = key;
+    const focused = document.activeElement;
+    const wasSearching = focused?.className === "signal-search";
+    const scrollTop = inner.querySelector?.(".signal-list")?.scrollTop ?? 0;
+    const brainScrollTop = inner.querySelector?.(".signal-brain .signal-list")?.scrollTop ?? 0;
+    const offer = state.offer;
+    const linked = offer?.state === "linked";
+    inner.replaceChildren(alert);
+    const disconnect = event => {
+      if (confirm("Disconnect Signal and delete the private archive’s chats? Remove Finite Signal from Linked Devices on your phone too.")) return change(event.currentTarget, "Disconnecting…", "unlink");
+    };
+    if (offer?.state === "revoked") {
+      inner.append(el("p", null, offer.message || "This device was removed from Signal."),
+        button("Reconnect", event => change(event.currentTarget, "Reconnecting…", "reconnect")), button("Disconnect", disconnect));
+      return;
+    }
+    if (!linked) {
+      inner.append(el("p", "provider-about", "Link Signal so your agent can read only the chats you choose. It can never send messages as you."));
+      const box = el("div", "signal-code");
+      if (offer?.state === "qr" && offer.qr) box.append(signalQr(offer.qr, "Scan this QR code with Signal"));
+      else if (offer?.state === "linking") generating(box, "Linking your Signal account…");
+      else if (["expired", "error"].includes(offer?.state)) {
+        box.append(el("span", null, offer.message || "The QR code expired."), button("Try again", () => {
+          painting = null;
+          generating(box);
+          return read(visit, "start");
+        }));
+      } else generating(box);
+      const steps = el("ol", "signal-steps");
+      for (const step of ["Open Signal settings on your phone.", "Tap Linked Devices, then Link New Device.", "Scan the code and confirm on your phone."]) steps.append(el("li", null, step));
+      inner.append(box, steps);
+      return;
+    }
+    const status = el("div", "provider-status");
+    const off = button("Disconnect", disconnect);
+    off.dataset.action = "disconnect";
+    status.append(el("span", "provider-light on"), el("span", "provider-status-text", "Connected" + (state.accountHint ? " · •••• " + state.accountHint : "")), off);
+    inner.append(status, el("p", "signal-hint", "Your agents can read shared conversations in your private archive."));
+    if (state.archiveError) inner.append(el("p", "signal-error", "Couldn’t read Brain settings. " + state.archiveError));
+    const refresh = button("Refresh", () => refreshDirectory(refresh));
+    if (state.chats.length) conversations(refresh, scrollTop, brainScrollTop, wasSearching);
+    else syncing(refresh);
+    if (state.fragment) inner.append(el("p", "signal-hint", "Stopping sync, changing the destination or removing a conversation leaves files already delivered to your Brain in place."), button("Open archive", () => {
+      sheet.close();
+      signal.openArchive(state.fragment);
+    }, "quiet signal-archive"));
+  }
+
+  return async () => {
+    const id = ++visit;
+    alert.textContent = "";
+    render();
+    await warming;
+    if (active(id)) await read(id, state.offer ? "state" : "start");
+  };
 }

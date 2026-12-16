@@ -1,5 +1,5 @@
 //! Preview follows master's image inputs, not a mutable `latest` tag:
-//! each image it runs (image.rs, `IMAGES`: Hermes and the SimpleX door) by
+//! each image it runs (image.rs, `IMAGES`: Hermes, the SimpleX door and the Signal reader) by
 //! its own input key, in its own preview repository (`Image::preview`).
 //! The registry keeps the input-keyed tag even when BuildKit's cache is
 //! evicted. Only a missing tag authorizes a build; registry errors fail.
@@ -82,6 +82,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 let reference = reference.as_deref().expect("ready");
                 let uses = match image.runs {
                     Runs::Computers => format!("`{}` uses this image", image.name),
+                    Runs::SignalReader => "Configured Signal readers use this image".to_string(),
                     Runs::Doors => "The SimpleX doors use this image".to_string(),
                 };
                 writeln!(file, "### Preview image `{}`\n\nInputs: `{key}`\n\nDigest: `{}`\n\nReference: `{}`\n\n{uses}; production is pinned separately.\n",
@@ -344,7 +345,7 @@ mod tests {
     #[test]
     fn identity_is_inputs_not_the_commit_or_build_cache() {
         let root = std::env::temp_dir().join(format!("preview-inputs-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        for dir in ["cli", "images/bridge", "images/simplex-door"] {
+        for dir in ["cli", "images/bridge", "images/simplex-door", "images/signal-reader"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let git = |args: &[&str]| {
@@ -362,10 +363,11 @@ mod tests {
         fs::write(root.join("cli/main.rs"), "first").unwrap();
         fs::write(root.join("images/bridge/lib.rs"), "first").unwrap();
         fs::write(root.join("images/simplex-door/main.rs"), "first").unwrap();
+        fs::write(root.join("images/signal-reader/server.mjs"), "first").unwrap();
         git(&["add", "cli", "images"]);
         git(&["commit", "-qm", "first"]);
         let first = keys().unwrap();
-        assert_eq!(first.keys().copied().collect::<Vec<_>>(), ["door", "hermes"], "one key for each image preview follows");
+        assert_eq!(first.keys().copied().collect::<Vec<_>>(), ["door", "hermes", "signal-reader"], "one key for each image preview follows");
         assert_ne!(first["door"], first["hermes"]);
         fs::write(root.join("cell.txt"), "not in image").unwrap();
         assert_eq!(keys().unwrap(), first);
@@ -378,7 +380,13 @@ mod tests {
         let door = commit("images/simplex-door/main.rs", "second", "door changed");
         assert!(door["door"] != first["door"] && door["hermes"] == first["hermes"], "the door's runner moves the door alone");
         assert_eq!(commit("images/simplex-door/main.rs", "first", "door restored"), first);
+        let reader = commit("images/signal-reader/server.mjs", "second", "reader changed");
+        assert_ne!(reader["signal-reader"], first["signal-reader"]);
+        assert_eq!(reader["hermes"], first["hermes"]);
+        assert_eq!(reader["door"], first["door"]);
+        assert_eq!(commit("images/signal-reader/server.mjs", "first", "reader restored"), first);
         let bridge = commit("images/bridge/lib.rs", "second", "bridge changed");
+        assert_eq!(bridge["signal-reader"], first["signal-reader"]);
         assert!(bridge["door"] != first["door"] && bridge["hermes"] != first["hermes"], "the bridge moves both");
         fs::write(root.join("cli/untracked.rs"), "not keyed").unwrap();
         assert!(keys().is_err());

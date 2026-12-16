@@ -3279,6 +3279,7 @@ pub mod org;
 #[cfg(feature = "schema")]
 pub mod routes;
 pub mod search;
+pub mod signal;
 pub mod vault;
 pub mod wipe;
 

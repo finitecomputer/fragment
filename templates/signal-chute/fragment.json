@@ -1,0 +1,259 @@
+{
+  "name": "signal-chute",
+  "inbox": {
+    "hmac": {
+      "secret": "SIGNAL_BRIDGE_SECRET",
+      "header": "x-signal-bridge-signature",
+      "prefix": "sha256=",
+      "signed": "{body}"
+    }
+  },
+  "operations": {
+    "owner_state": {
+      "kind": "query",
+      "role": "owner",
+      "description": "Owner-only archive summary, Brain destination and per-chat sync settings.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "disconnect_wipe": {
+      "kind": "mutation",
+      "role": "owner",
+      "ephemeral": true,
+      "description": "Owner-only: wipe all Signal chat metadata, messages, reactions, attachments, and reader state from this fragment.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "configure": {
+      "kind": "mutation",
+      "role": "owner",
+      "ephemeral": true,
+      "description": "Owner-only: configure Brain Chute destination (brain fragment name, wiki folder) and background Brain sync pause state.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "brain": { "type": ["string", "null"], "maxLength": 64 },
+          "wiki": { "type": ["string", "null"], "maxLength": 64 },
+          "paused": { "type": "boolean" }
+        }
+      }
+    },
+    "list_chats": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "List Signal chats the owner has explicitly opted in for reading, with message counts, attachment counts, and sync freshness. Never exposes unchecked chats.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "read_chat": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Read chronological messages from one opted-in Signal chat, including emoji reactions, attachment metadata, edits, and reply quotes.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["chatId"],
+        "properties": {
+          "chatId": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "after": { "type": "string", "maxLength": 40 },
+          "before": { "type": "string", "maxLength": 40 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "newestFirst": { "type": "boolean" }
+        }
+      }
+    },
+    "search": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Search opted-in Signal chats by text, sender, attachment filename/caption, or reaction emoji, with optional chat and date filters.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "q": { "type": "string", "maxLength": 200 },
+          "chatId": { "type": "string", "maxLength": 160 },
+          "sender": { "type": "string", "maxLength": 120 },
+          "fromMe": { "type": "boolean" },
+          "after": { "type": "string", "maxLength": 40 },
+          "before": { "type": "string", "maxLength": 40 },
+          "hasAttachments": { "type": "boolean" },
+          "hasReactions": { "type": "boolean" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+        }
+      }
+    },
+    "read_attachment": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Fetch an attachment's metadata and base64 bytes (photo, voice note, PDF, file) for a message in an opted-in Signal chat.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["attachmentId"],
+        "properties": {
+          "attachmentId": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "startChunk": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "brain_sync_plan": {
+      "kind": "query",
+      "role": "editor",
+      "description": "Internal: build normalized Brain Ingest v1 daily snapshots (with reactions and attachment descriptors) for opted-in chats enabled for Brain sync.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "chatId": { "type": ["string", "null"], "maxLength": 160 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 16 }
+        }
+      }
+    },
+    "brain_sync_check": {
+      "kind": "query",
+      "role": "editor",
+      "description": "Recheck consent and the current revision before delivering each Brain batch.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["brain", "wiki", "items"],
+        "properties": {
+          "brain": { "type": "string" },
+          "wiki": { "type": "string" },
+          "items": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["chatId", "day", "epoch", "revision"],
+              "properties": {
+                "chatId": { "type": "string", "minLength": 1, "maxLength": 160 },
+                "day": { "type": "string", "minLength": 10, "maxLength": 10 },
+                "epoch": { "type": "integer", "minimum": 1 },
+                "revision": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "record_brain_sync": {
+      "kind": "mutation",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Internal: mark daily Signal snapshots synced after confirmed Brain ingest commits, verifying chat epoch matches.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["brain", "wiki", "synced"],
+        "properties": {
+          "brain": { "type": "string" },
+          "wiki": { "type": "string" },
+          "synced": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["chatId", "day", "epoch", "revision", "contentHash", "commit"],
+              "properties": {
+                "chatId": { "type": "string", "minLength": 1, "maxLength": 160 },
+                "day": { "type": "string", "minLength": 10, "maxLength": 10 },
+                "epoch": { "type": "integer", "minimum": 1 },
+                "revision": { "type": "integer", "minimum": 1 },
+                "contentHash": { "type": "string", "minLength": 8, "maxLength": 64 },
+                "commit": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "path": { "type": ["string", "null"], "maxLength": 260 }
+              }
+            }
+          },
+          "error": { "type": ["string", "null"], "maxLength": 400 }
+        }
+      }
+    },
+    "sync_brain": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Deliver updated daily snapshots of Brain-enabled opted-in Signal chats to the configured Brain's raw/signal/ via job.invoke under an explicit ingest grant.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "chatId": { "type": ["string", "null"], "maxLength": 160 },
+          "cron": { "type": "string" },
+          "at": { "type": "integer" }
+        }
+      }
+    },
+    "share_chat": {
+      "kind": "mutation",
+      "role": "owner",
+      "ephemeral": true,
+      "description": "Share one conversation from Settings or purge its archive and retire its inbox key.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["chat", "key", "sendToBrain", "confirm"],
+        "properties": {
+          "chat": {
+            "type": "object",
+            "required": ["chatId", "kind", "name"],
+            "properties": {
+              "chatId": { "type": "string" },
+              "kind": { "type": "string", "enum": ["dm", "group"] },
+              "name": { "type": "string" },
+              "memberCount": { "type": ["integer", "null"] }
+            }
+          },
+          "key": { "type": ["string", "null"] },
+          "sendToBrain": { "type": "boolean" },
+          "confirm": { "type": "boolean" }
+        }
+      }
+    },
+    "bridge_ingest_events": {
+      "kind": "mutation",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Internal: called by the HMAC-verified inbox trigger to ingest approved Signal events.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["events"],
+        "properties": {
+          "events": { "type": "array", "minItems": 1, "maxItems": 64 }
+        }
+      }
+    },
+    "intake": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Inbox trigger handler for sealed, HMAC-signed Signal events from the hosted SignalReader container."
+    }
+  },
+  "triggers": [
+    {
+      "channel": "inbox",
+      "run": "intake"
+    },
+    {
+      "cron": "*/15 * * * *",
+      "run": "sync_brain"
+    }
+  ],
+  "meta": {
+    "title": "Signal Chute",
+    "description": "Read-only, per-chat opt-in Signal reader and Brain Chute (messages, reactions, attachments)."
+  }
+}

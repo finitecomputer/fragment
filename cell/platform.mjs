@@ -201,6 +201,7 @@ class Call {
 
   constructor(meta, mutation) {
     this.principal = meta.principal;
+    this.selfJob = meta.selfJob === true;
     this.agent = meta.agent ?? null;
     this.role = meta.role;
     this.#channels = new Set(meta.channels || []);
@@ -336,6 +337,7 @@ class Job {
     if (typeof app !== "string" || typeof op !== "string") throw new TypeError("job.invoke(fragment, op, input, opts): a fragment's name and its operation's");
     const args = { fragment: app, op, input: JSON.parse(JSON.stringify(input ?? {})) };
     if (opts && opts.wait === true) args.wait = true;
+    if (opts && opts.noRetry === true) args.no_retry = true;
     return this.#step("invoke", args);
   }
 

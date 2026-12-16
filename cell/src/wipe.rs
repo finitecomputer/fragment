@@ -188,7 +188,7 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
     match step {
         Step::Computer => {
             let computer = fragment_core::computer::default_computer_of(person);
-            let mut deleted = 0u64;
+            let mut deleted = crate::signal::wipe(env, person, "end").await?.deleted;
             // when its disk is settled, as its last answer said
             let mut settled_at = None;
             // bounded: COMPUTER_CALLS_MAX calls, each its own pages, and
@@ -441,6 +441,7 @@ async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Fo
         agents: if state == WipeState::Wiped { vec![] } else { facts.agents.clone() },
         fragments: rules::listed(fragments),
         memberships: rules::listed(memberships),
+        signal_reader: crate::signal::wipe(env, &facts.identity, "view").await?.held,
         computer: Some(ComputerFound {
             computer,
             phase: c["phase"].as_str().map(str::to_string),

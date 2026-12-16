@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
+use crate::signal::{SignalAction, SignalChatChange, SignalState};
 use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
@@ -168,7 +169,7 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 10] = [
+pub const TAGS: [(&str, &str); 12] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
@@ -177,6 +178,8 @@ pub const TAGS: [(&str, &str); 10] = [
     ("channels", "A fragment's channels: its records, read, posted and drafted."),
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
+    ("connections", "A person’s connected accounts and available services."),
+    ("signal", "Manage a read-only linked device from the platform shell."),
     ("vault", "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered."),
     ("places", "A person's other places (their private home): its key paired with them, signed by that key."),
 ];
@@ -812,6 +815,94 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, RegistryUnavailable],
     },
     Route {
+        operation: "connections.list",
+        method: Method::Get,
+        path: "/api/connections",
+        summary: "The person’s providers and optional linked reader capability.",
+        auth: SIGNED,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<crate::computer::Providers>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.state",
+        method: Method::Get,
+        path: "/api/signal/state",
+        summary: "Read the pairing offer, directory and private archive name.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.warm",
+        method: Method::Post,
+        path: "/api/signal/warm",
+        summary: "Warm the device without requesting a pairing offer.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: Some(Body::Json(ty::<SignalAction>())),
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.start",
+        method: Method::Post,
+        path: "/api/signal/start",
+        summary: "Start pairing or restore a linked device.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: Some(Body::Json(ty::<SignalAction>())),
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.refresh",
+        method: Method::Post,
+        path: "/api/signal/refresh",
+        summary: "Request a directory refresh and return the current state.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: Some(Body::Json(ty::<SignalAction>())),
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.chat",
+        method: Method::Post,
+        path: "/api/signal/chat",
+        summary: "Share one conversation or confirm removal of its archived content.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: Some(Body::Json(ty::<SignalChatChange>())),
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.reconnect",
+        method: Method::Post,
+        path: "/api/signal/reconnect",
+        summary: "Pair a revoked device again with the same account.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: Some(Body::Json(ty::<SignalAction>())),
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
+        operation: "signal.unlink",
+        method: Method::Post,
+        path: "/api/signal/unlink",
+        summary: "Stop the device, remove its saves and clear its private archive.",
+        auth: &[Auth::Session],
+        params: &[],
+        request: Some(Body::Json(ty::<SignalAction>())),
+        answer: Answer::Json(ty::<SignalState>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge, BudgetUsedUp, RateLimited, RegistryUnavailable, ErrorCode::HostFailed, ErrorCode::UpstreamFailed],
+    },
+    Route {
         operation: "vault.list",
         method: Method::Get,
         path: "/api/vault",
@@ -966,6 +1057,7 @@ mod tests {
                 p if p.starts_with("/api/places/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/migrations/offers") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
                 p if p.starts_with("/api/migrations/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
+                p if p.starts_with("/api/signal/") => assert_eq!(r.auth, &[Auth::Session], "{}", r.operation),
                 p if p.starts_with("/api/") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
                 p if p.starts_with("/f/{name}/") => assert_eq!(r.auth, VISITOR, "{}", r.operation),
                 p => panic!("{} at {p}: say whose dispatch it is", r.operation),

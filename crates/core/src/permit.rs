@@ -969,6 +969,12 @@ pub fn guest(plan: Plan, seat: SeatState) -> bool {
     plan == Plan::Guest || seat == SeatState::Canceled
 }
 
+/// Linked devices can expose a person's private directory and pairing code.
+/// Only that person in the platform shell may manage one.
+pub fn manage_linked_device(kind: IdentityKind, shell_session: bool, guest: bool) -> bool {
+    kind == IdentityKind::Person && shell_session && !guest
+}
+
 /// Whose hand a use of a person's things is in (`may_use`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hand {
@@ -1087,6 +1093,18 @@ pub fn may_use(hand: Hand, what: What) -> Result<(), NotUsable> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_non_guest_person_in_the_shell_manages_a_linked_device() {
+        use fragment_proto::IdentityKind::{Agent, Person};
+        for kind in [Person, Agent] {
+            for session in [false, true] {
+                for guest in [false, true] {
+                    assert_eq!(super::manage_linked_device(kind, session, guest), (kind, session, guest) == (Person, true, false));
+                }
+            }
+        }
+    }
+
     use super::*;
     use Role::*;
     use Visibility as V;

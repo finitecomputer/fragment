@@ -6,7 +6,7 @@
 # Production remains manual: copy the exact preview digest a full round
 # proved (from), image by image, or explicitly build a new image not
 # proved by that round. Production's repositories are
-# fragment-computer-hermes and fragment-door.
+# fragment-computer-hermes, fragment-door and fragment-signal-reader.
 #
 # Each environment uses its own token and account ID; a production copy
 # also needs PREVIEW_REGISTRY_TOKEN and PREVIEW_ACCOUNT_ID. Only master may
@@ -34,10 +34,10 @@ on:
       image:
         description: "The image"
         type: choice
-        options: [hermes, door]
+        options: [hermes, door, signal-reader]
         default: hermes
       from:
-        description: "Production only: copy this proven preview image rather than build one (registry.cloudflare.com/<account>/<repository>@sha256:<64 hex>, <account> standing for the preview's; hermes's repository fragment-preview-computer-hermes-canary, the door's fragment-preview-door)"
+        description: "Production only: copy this proven preview image rather than build one (registry.cloudflare.com/<account>/<repository>@sha256:<64 hex>, <account> standing for the preview's; hermes's repository fragment-preview-computer-hermes-canary, the door's fragment-preview-door, the reader's fragment-preview-signal-reader)"
         type: string
         required: false
         default: ""
@@ -88,7 +88,7 @@ jobs:
     env:
       # production's repository for the image: Hermes's as it has always
       # been, the door's its own (a door is no computer)
-      REPOSITORY: ${{ inputs.image == 'door' && 'fragment-door' || 'fragment-computer-hermes' }}
+      REPOSITORY: ${{ inputs.image == 'signal-reader' && 'fragment-signal-reader' || inputs.image == 'door' && 'fragment-door' || 'fragment-computer-hermes' }}
     steps:
       - uses: actions/checkout@v4
         with:
