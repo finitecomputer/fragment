@@ -315,6 +315,9 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       return b;
     };
     const again = () => thread(w, id, x, y);
+    // while Resolve or Delete is on its way, the box's other actions wait
+    // (a Reply begun meanwhile would be closed under its words)
+    const busy = (on) => { for (const b of actions.querySelectorAll("button")) b.disabled = on; };
     if (!c.resolvedAt) {
       button("Reply", () => {
         actions.replaceWith(composer(w, { replyTo: c.id, onDone: again }));
@@ -324,16 +327,21 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     if (mayResolve(w.name)) {
       button(c.resolvedAt ? "Reopen" : "Resolve", async () => {
         const box = w.box;
-        if (await act(w, "PUT", `/api/f/${seg(w.name)}/comments/${c.id}`, { resolved: !c.resolvedAt }, "The comment was not changed") && w.box === box) closeBox(w);
+        busy(true);
+        if (!(await act(w, "PUT", `/api/f/${seg(w.name)}/comments/${c.id}`, { resolved: !c.resolvedAt }, "The comment was not changed"))) busy(false);
+        else if (w.box === box) closeBox(w);
       });
     }
     if (c.author === personId() || mayResolve(w.name)) {
       // one press: gone, in a puff of smoke (the box here, its pin in the page)
       button("Delete", async () => {
         const box = w.box;
+        busy(true);
         w.puff = c.id;
-        if (!(await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted"))) w.puff = null;
-        else if (w.box === box) vanish(w);
+        if (!(await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted"))) {
+          w.puff = null;
+          busy(false);
+        } else if (w.box === box) vanish(w);
       }, "text away");
     }
     if (actions.children.length) parts.push(actions);
