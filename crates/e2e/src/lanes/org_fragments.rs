@@ -74,6 +74,8 @@ fn look(dir: &Path, api: &Api, chrome: &mut Option<Lease>, session: &str, path: 
         for scheme in ["light", "dark"] {
             b.color_scheme(&page, scheme)?;
             let shown = b.until(&page, ready, Duration::from_secs(20));
+            // the shell's colors ease over 150 ms: let them land
+            std::thread::sleep(Duration::from_millis(400));
             if !scroll.is_empty() {
                 let _ = b.eval(&page, &format!("({scroll}, true)"));
             }
