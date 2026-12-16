@@ -44,6 +44,9 @@ const WAIT: Duration = Duration::from_secs(20);
 const HOME_SAYS: &str = "a private home";
 /// Where a home's pairing's ticket comes back (`fragment_core::places`).
 const PAIRED: &str = fragment_core::places::PAIRED_PATH;
+/// The home of the person `wiped_tickets` wipes: an origin alone, as no
+/// call of that check reaches it.
+const WIPED_DOOR: &str = "http://127.0.0.1:9";
 
 /// The operator's private home, for the run: its origin (the stand-in
 /// page's, the door's), where the door keeps its state, the key it trusts
@@ -52,6 +55,10 @@ pub struct PrivateHome {
     pub url: String,
     pub state: PathBuf,
     pub inviter: Keys,
+    /// The key of a second person the node lists a home for, at
+    /// `WIPED_DOOR`: one this lane wipes (`wiped_tickets`), never the
+    /// operator, whom other lanes need.
+    pub wiped: Keys,
     /// The page's `frame-ancestors`: `'none'`, a shell's own, until the
     /// lane names the node's origin.
     pub framed_by: Arc<Mutex<String>>,
@@ -102,12 +109,14 @@ impl PrivateHome {
         // client: this run starts no such cell, so its callback goes unused
         let client = Client::with_secret(crate::DOOR_CLIENT, crate::DOOR_KEY, &[format!("{url}/auth/callback").as_str()])?;
         let door = Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?;
-        Ok(PrivateHome { url, state, inviter, framed_by, _front: front, _door: door })
+        Ok(PrivateHome { url, state, inviter, wiped: Keys::generate(), framed_by, _front: front, _door: door })
     }
 
-    /// The node's `FRAGMENT_PRIVATE_HOMES` and key: this home, `operator`'s.
+    /// The node's `FRAGMENT_PRIVATE_HOMES` and key: this home, `operator`'s,
+    /// and the home of the person `wiped_tickets` wipes.
     pub fn vars(&self, operator: &Keys) -> devstack::PrivateHomesVars {
-        let homes = json!([{ "npub": fragment_core::npub::encode(operator.pubkey_hex()), "door": self.url }]).to_string();
+        let npub = |k: &Keys| fragment_core::npub::encode(k.pubkey_hex());
+        let homes = json!([{ "npub": npub(operator), "door": self.url }, { "npub": npub(&self.wiped), "door": WIPED_DOOR }]).to_string();
         devstack::PrivateHomesVars { homes, key: self.inviter.secret_hex() }
     }
 
@@ -161,7 +170,7 @@ pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok("the run's node lists the operator's private home", false, "no home started");
         return Ok(());
     };
-    let (door, state, framed_by) = (home.url.clone(), home.state.clone(), home.framed_by.clone());
+    let (door, state, framed_by, wiped) = (home.url.clone(), home.state.clone(), home.framed_by.clone(), home.wiped.clone());
     let invited = || invited_at(&state);
     let email = "operator@e2e.test";
     let session = api.sign_in(email)?;
@@ -202,7 +211,55 @@ pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("each answered ask is in the operators' log, naming the operator", noted == 2, format!("{noted} entries"));
 
     shell_offers(s, api, &operator, &session, &door, &framed_by)?;
-    places(s, api, &operator, &session, &door)
+    places(s, api, &operator, &session, &door)?;
+    wiped_tickets(s, api, &wiped)
+}
+
+/// A wipe ends its person's place tickets, as it ends their keys and
+/// sessions (registry wipe.rs `end_access`): a pairing ticket they were
+/// sent before it began is refused after (401), so no key is added to the
+/// identity being wiped, and no mail tells them of one. Valid: their
+/// ticket, before. Invalid: the same ticket, once the wipe began.
+fn wiped_tickets(s: &mut Suite, api: &Api, wiped: &Keys) -> Result<()> {
+    use crate::api::{url_enc, Call};
+    let Some(wiper) = s.wiper.clone() else {
+        return Ok(());
+    };
+    let npub = |k: &Keys| fragment_core::npub::encode(k.pubkey_hex());
+    let email = format!("places-wiped-{}@e2e.test", crate::api::now_s());
+    let session = api.sign_in(&email)?;
+    let approved = api.approve(&session, wiped)?;
+    let me = api.signed(wiped, "GET", "/api/identities/me", None)?;
+    let id = me.body["id"].as_str().unwrap_or_default().to_string();
+    let home = Keys::generate();
+    let state = "a-wiped-places-state-0123456789";
+    let url = format!("{}/places/pair?for={}&key={}&state={state}", api.base, url_enc(WIPED_DOOR), npub(&home));
+    let sent = api.call(Call { method: "GET", url, cookie: Some(format!("fragment_session={session}")), ..Call::default() })?;
+    let ticket = sent
+        .header("location")
+        .strip_prefix(&format!("{WIPED_DOOR}{PAIRED}#ticket="))
+        .and_then(|rest| rest.split_once("&state="))
+        .map(|(t, _)| t.to_string())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        approved.status == 200 && me.body["privateHome"] == json!({ "origin": WIPED_DOOR }) && fragment_core::places::ticket_ok(&ticket),
+        "the person to wipe has their home, and a pairing's ticket for it: {} {} {}",
+        approved.status,
+        me.body,
+        sent.header("location")
+    );
+    let wipe = api.signed(&wiper, "POST", &format!("/api/people/{id}/wipe"), Some(&json!({ "confirm": id })))?;
+    let redeemed = api.signed(&home, "POST", "/api/places/pair", Some(&json!({ "ticket": ticket })))?;
+    // a key added is mailed at once (the places lane's check waits for it)
+    std::thread::sleep(Duration::from_secs(2));
+    let tail = npub(&home)[npub(&home).len() - 8..].to_string();
+    let mailed = s.mail.sent_to(&email).into_iter().filter(|m| m.subject.contains(&tail)).count();
+    s.ok(
+        "a wipe ends its person's pairing tickets: one sent before it began is refused after (401), no key is added to the identity being wiped, and no mail says one was",
+        wipe.status == 200 && redeemed.status == 401 && mailed == 0,
+        json!([wipe.status, redeemed.status, redeemed.body, mailed]),
+    );
+    Ok(())
 }
 
 /// The operator's shell: Settings' New agent offers New private agent in
