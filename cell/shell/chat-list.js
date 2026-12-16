@@ -111,10 +111,11 @@ export function createChatList({ api, ui, data, selection, menus, navigation, li
   // their computer took one, their agent fragment. New chats are with it
   // unless the person picks another agent's New chat; the sidebar shows it
   // first, and each of their other agents on a row of its own below it.
-  function primaryAgent() {
-    const first = ownAgents()[0];
+  // `at`: of the agent fragments it names alone (a home's first run: its own).
+  function primaryAgent(at = () => true) {
+    const first = ownAgents().find((a) => at(a.fragment));
     if (first) return { fragment: first.fragment, identity: first.identity };
-    const f = allFragments().find((x) => x.kind === "agent" && own(x));
+    const f = allFragments().find((x) => x.kind === "agent" && own(x) && at(x.name));
     return f ? { fragment: f.name, identity: null } : null;
   }
   // What the person's agents are doing, from their chats' rows in the list

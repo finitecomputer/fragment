@@ -39,6 +39,7 @@ mod door;
 mod embed;
 mod passkeys;
 mod private_agent;
+mod home_places;
 pub(crate) use private_agent::PrivateHome;
 mod finite_private;
 mod search;
@@ -123,6 +124,7 @@ const LANES: &[Lane] = &[
     passkeys::passkeys,
     embed::embed,
     private_agent::private_agent,
+    home_places::home_places,
     native::native,
     connections::connections,
     vault::vault,
@@ -272,6 +274,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
         "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "home-places",
         "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],

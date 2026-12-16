@@ -54,6 +54,10 @@ concurrency:
 env:
   WORKER_BUILD_VERSION: 0.8.5
   CONFIG_FILE: branch-preview.jsonc
+  # pnpm's store (crates/devstack/src/pnpm.rs) inside target/cache, so the
+  # JavaScript caches' entry ci.yml's e2e-build saves (`js-cache-…`)
+  # carries the packages node_modules is installed from
+  PNPM_CONFIG_STORE_DIR: ${{ github.workspace }}/target/cache/pnpm-store
 
 jobs:
   reconcile:
@@ -289,13 +293,13 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
 
       - if: steps.guard_build.outputs.proceed == 'true'
         uses: actions/cache/restore@v4
         with:
           path: target/cache
-          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'package-lock.json') }}
+          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs', 'pnpm-lock.yaml') }}
 
       - if: steps.guard_build.outputs.proceed == 'true'
         run: worker-build --version | grep -qF "$WORKER_BUILD_VERSION" || cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
