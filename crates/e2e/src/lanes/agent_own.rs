@@ -9,7 +9,9 @@
 //! a bad name, an unknown field, someone else's agent; another agent on
 //! it; its agent moved off it, or onto another; a $200 seat keeps it
 //! awake, or covers its awake time (their own computer's alone: decision
-//! 25). Reverse: its agent deleted, it ends, its awake time charged; its
+//! 25). An agent made before its runtime ran alone, on its person's
+//! computer, goes to its own, its chat with it, and back to no other.
+//! Reverse: its agent deleted, it ends, its awake time charged; its
 //! person wiped, it is wiped too (their dry run finds it).
 //!
 //! The stub image's scripted runtime stands in for the agent's own
@@ -212,6 +214,49 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
         "their $200 seat covers their own computer's awake time: its rows under the seat reach their ledger priced, and charged nothing",
         slept && sent && covered.iter().all(|e| e["entry"]["priced"]["charge"].as_i64().is_some_and(|p| p > 0) && e["entry"]["charge"] == 0),
         json!({ "slept": slept, "entries": covered }),
+    );
+
+    // ---- an agent made before its runtime ran alone, on its person's own
+    // computer, goes to its own (the shell's move: agent-runtimes.js
+    // `moveAlone`): made, assigned there, then taken off theirs; its chat
+    // wakes its own computer from then, and it answers there; it goes
+    // back to no other
+    let mover = api.person()?;
+    let theirs = api.signed(&mover, "POST", "/api/computers", Some(&json!({})))?.body["computer"].as_str().unwrap_or("").to_string();
+    let birch = agent_of(s, api, &mover, "birch")?;
+    let before = assign(api, &mover, &theirs, &birch)?;
+    let birch_id = before.body["agents"][0]["identity"].as_str().unwrap_or("").to_string();
+    let birch_chat = s.named(api, &mover, "birch-chat")?;
+    let made = s.create(api, &mover, &birch_chat)?;
+    s.commit(&made, &[("fragment.json", Some(CHAT_JSON))]);
+    s.deploy(&made);
+    api.signed(&mover, "PUT", &format!("/api/f/{birch_chat}/members/{birch_id}"), Some(&json!({ "role": "editor" })))?;
+    let its = own_computer(api, &mover, &birch)?;
+    let birchs = its.body["computer"].as_str().unwrap_or("").to_string();
+    let moved = assign(api, &mover, &birchs, &birch)?;
+    let off = api.signed(&mover, "DELETE", &format!("/api/computers/{theirs}/agents/{birch}"), None)?;
+    let list = listed(api, &mover);
+    let (_, left) = view(api, &mover, &theirs);
+    s.ok(
+        "an agent on its person's own computer goes to its own: made by its name, assigned there, then taken off theirs; their list holds both, theirs with no agent",
+        before.status == 200
+            && its.status == 200
+            && birchs == fragment_core::computer::default_computer_of(&birch_id)
+            && moved.status == 200
+            && moved.body["agents"].as_array().map(|a| a.iter().map(|x| x["identity"].clone()).collect::<Vec<_>>()) == Some(vec![json!(birch_id)])
+            && off.status == 200
+            && list == vec![(theirs.clone(), false), (birchs.clone(), true)]
+            && left["agents"].as_array().is_some_and(Vec::is_empty),
+        json!({ "before": before.status, "made": its.to_string(), "moved": moved.to_string(), "off": off.to_string(), "list": list, "theirs": left["agents"] }),
+    );
+    let said = api.signed(&mover, "POST", &format!("/api/f/{birch_chat}/channels/chat"), Some(&json!({ "id": "moved-1", "body": { "text": "hello from your new computer" } })))?;
+    let answered = said.status == 200 && s.eventually(WAKE, || !agent_replies(&records(api, &mover, &birch_chat, "chat"), &birch_id).is_empty());
+    let (woke, stayed) = (phase(api, &mover, &birchs), phase(api, &mover, &theirs));
+    let back = assign(api, &mover, &theirs, &birch)?;
+    s.ok(
+        "moved, a message in its chat wakes its own computer and it answers from there, their own not woken; it goes back to no other computer (409)",
+        answered && woke == "awake" && stayed != "awake" && stayed != "starting" && back.status == 409,
+        json!({ "said": said.status, "phase": woke, "theirs": stayed, "back": back.to_string() }),
     );
 
     // ---- its agent deleted, it ends

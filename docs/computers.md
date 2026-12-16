@@ -21,9 +21,12 @@ between a runtime and the platform is the bridge (docs/bridge.md).
   person owns it and pays for it as for any computer: its awake time
   too, on a $200 seat, which covers their own computer's alone (decision
   25). It runs that agent
-  alone (`AGENTS_ON_OWN_MAX`), for the agent's life: the agent goes to no
-  other computer, and none comes to it (`fragment_core::computer::
-  may_run`). It is never always-on, a $200 seat's included (`may_be_
+  alone (`AGENTS_ON_OWN_MAX`), for the rest of the agent's life: the
+  agent goes to no other computer from it (cell/src/runs_on.rs
+  `for_life`), and no other agent comes to it (`fragment_core::computer::
+  may_run`). An agent on its person's computer may come to its own (one
+  made before its runtime ran alone: agent-runtimes.js `moveAlone`). It
+  is never always-on, a $200 seat's included (`may_be_
   always_on`): it sleeps when idle and wakes for its agent's work. The
   platform names no runtime: the shell's Add puts every runtime but
   Hermes on one (cell/shell/agent-runtimes.js `ownComputer`), so a Hermes

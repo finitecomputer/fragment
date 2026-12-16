@@ -508,6 +508,29 @@ we have not scheduled, and a move still under way carry no date.
 - **Retire by:** 2027-01-31: the operators narrow the ones `fragment
   operator reach` lists.
 
+## Agents made before their own computers
+
+- **Shortcut:** an agent whose runtime runs alone (every one but Hermes
+  and the platform's: agent-runtimes.js `ownComputer`) made before
+  FIN-1223 runs on its person's own computer. Each page of its person's
+  moves it to a computer of its own once it reads its runtime
+  (agent-runtimes.js `moveAlone`, shell.js `toOwn`): made, assigned
+  there, then taken off theirs. The cell's one-way move onto an agent's
+  own computer (runs_on.rs `for_life`) is the rule and stays.
+- **Why:** Paul (2026-12-16) wanted every existing Claude agent on a
+  computer of its own; its key, chats, skills, memories and grants are
+  its fragment's, so they go with it.
+- **Risk:** what its runtime kept in their computer's `/data` (Claude
+  Code's install, its sign-in, its sessions' transcripts, its working
+  files) stays there: the agent asks to install and sign in again on its
+  own computer, as a new one does. One whose person opens no page stays
+  on their computer, working as before.
+- **Delete when:** no agent of a runtime that runs alone is on its
+  person's own computer, in preview and production (the bridge's
+  `agent.runtime` lines from a person's own computer name none for a
+  week). Then drop `moveAlone`, `createRuntimes`' `read` and their tests.
+- **Retire by:** 2027-02-28.
+
 ## An app facet's subrequests are the account's, for the facet's life
 
 - **Shortcut:** Cloudflare counts a Durable Object facet's subrequests

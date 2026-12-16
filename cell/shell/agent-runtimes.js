@@ -28,12 +28,39 @@ export function ownComputer(runtime) {
   return runtime !== "hermes" && runtime !== "finite";
 }
 
-export function createRuntimes({ agentJson, agents, own, byName }) {
+// An agent made before its runtime ran alone (FIN-1223) runs on its
+// person's own computer: once a page reads its runtime, it goes to a
+// computer of its own, as Add puts one made now. Its computer is made, it
+// is assigned there, and only then taken off theirs, each again the same,
+// so a page closed midway is gone on with by the next. Its fragment goes
+// with it (its key, chats, skills, memories, what it may use); what its
+// runtime kept in their computer's `/data` stays there. Answers whether it
+// moved. A retirement: docs/technical-debt-ledger.md, "Agents made before
+// their own computers".
+export function moveAlone({ computerFor, computerOf, assign, unassign }) {
+  const moving = new Set();
+  return async (agent, runtime) => {
+    const theirs = computerFor(agent);
+    if (!ownComputer(runtime) || !theirs || theirs.agentsOwn || moving.has(agent)) return false;
+    moving.add(agent);
+    try {
+      const its = await computerOf(agent);
+      await assign(its.computer, agent);
+      await unassign(theirs.computer, agent);
+      return true;
+    } finally {
+      moving.delete(agent);
+    }
+  };
+}
+
+export function createRuntimes({ agentJson, agents, own, byName, read = () => {} }) {
   const runtimes = new Map();
   const reading = new Set();
   // Reads the runtime of each of the person's agents not read yet; each read
-  // that lands shows or hides what it offers (`renderOffers`). Answers once
-  // the reads it began have landed (none begun: at once).
+  // that lands shows or hides what it offers (`renderOffers`), and is told
+  // (`read`). Answers once the reads it began have landed (none begun: at
+  // once).
   function loadRuntimes() {
     const reads = [];
     for (const a of agents().values()) {
@@ -47,6 +74,7 @@ export function createRuntimes({ agentJson, agents, own, byName }) {
           if (!j) return;
           runtimes.set(agent, typeof j.runtime === "string" ? j.runtime : "hermes");
           renderOffers();
+          read(agent, runtimes.get(agent));
         }));
     }
     return Promise.all(reads);

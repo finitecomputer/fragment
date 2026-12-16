@@ -36,7 +36,7 @@ import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
-import { createRuntimes } from "./agent-runtimes.js";
+import { createRuntimes, moveAlone } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
 import { createSecrets } from "./secrets.js";
 import { createConnectorSetup } from "./connector-setup.js";
@@ -1195,8 +1195,18 @@ const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentF
   primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
-// from its agent.json as Settings reads it
-const { loadRuntimes, offers, markOffer } = createRuntimes({ agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName });
+// from its agent.json as Settings reads it; one read that runs alone, on
+// their own computer still, goes to its own (`moveAlone`), and failed is
+// tried again by the next page
+const toOwn = moveAlone({
+  computerFor, computerOf: (agent) => computerOf(agent),
+  assign: async (id, agent) => computerIs(await api("PUT", `/api/computers/${seg(id)}/agents/${seg(agent)}`, {})),
+  unassign: async (id, agent) => computerIs(await api("DELETE", `/api/computers/${seg(id)}/agents/${seg(agent)}`)),
+});
+const { loadRuntimes, offers, markOffer } = createRuntimes({
+  agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName,
+  read: (agent, runtime) => toOwn(agent, runtime).then((moved) => moved && load().catch(() => {}), (e) => console.error("Its own computer:", agent, e.message)),
+});
 const { chatTitle, moveChatOf, routineChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
   el, icon, named, actionLine, settingLabel, modelOption, savePick,
   agents: () => state.agents, chats, own, labelOf, byName, titleOf, agentsOwnChat,
