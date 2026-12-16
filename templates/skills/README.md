@@ -51,13 +51,14 @@ default agent. A fragment on it names it and holds nothing else:
 
 ## The managed set
 
-Ten are Fragment platform contracts:
+Eleven are Fragment platform contracts:
 
 | Skill | Why it is ours |
 |---|---|
 | apps-finite | Fragment publishing, operations, channels and sharing |
 | git-finite | Fragment repositories, sync, deploys and rollback |
 | brain-finite | The brain template's files, search and wiki contract |
+| calendar-finite | Routing across Finite native Calendar, Calendar Source v1 connectors (Google, Outlook, CalDAV), custom calendar apps, direct provider connections, timezone discipline, and agent routines |
 | google-workspace-finite | Connected Google access through per-agent placeholders; gws, no local OAuth |
 | image-generation-finite | Metered Workers AI images through a fragment job |
 | model-council-finite | Fragment model tiers through the computer's model intercept |
