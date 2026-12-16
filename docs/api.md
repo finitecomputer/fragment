@@ -2704,7 +2704,12 @@ states the mapping, which the platform's agent offers from too;
 cli/GUIDE.md, "Your operations as tools"). The platform serves
 nothing new for it: it reads `GET status` and calls `POST ops/{op}`, and
 its `fragment-search` and `fragment-quote` tools `POST /api/search` and
-`POST /api/ledger/quote`, signed as every CLI request is.
+`POST /api/ledger/quote`, signed as every CLI request is. Naming no
+fragment, it serves the platform's tools (`fragment_core::tools::agent`,
+the platform's agent's, read-only): `GET /api/fragments`, a fragment's
+`status`, `files` and `file`, `POST reads/{op}`, search and quote; with
+`--write`, `POST ops/{op}` (a mutation or a job) and `POST
+/api/fragments` (from `todo`, `inbox`, `calories` or `doc`) too.
 
 ## Connections (decisions 22 and 37)
 
