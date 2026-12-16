@@ -102,6 +102,7 @@ COPY templates/doc templates/doc
 COPY templates/google-calendar templates/google-calendar
 COPY templates/inbox templates/inbox
 COPY templates/notes templates/notes
+COPY templates/outlook-calendar templates/outlook-calendar
 COPY templates/slides templates/slides
 COPY templates/todo templates/todo
 COPY crates/devstack/Cargo.toml crates/devstack/Cargo.toml
