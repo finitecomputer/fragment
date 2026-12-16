@@ -44,6 +44,7 @@ import { el, section, line, actionLine, createSettings } from "./settings.js";
 import { createLauncher } from "./launcher.js";
 import { createThreads } from "./threads.js";
 import { KIND } from "./frame-messages.js";
+import { createComments } from "./comments.js";
 import { answerTo } from "./computer-answer.js";
 import { standIns } from "./frame-standin.js";
 import * as making from "./making.js";
@@ -1589,9 +1590,24 @@ function openFiles(name, folder = "") {
 }
 
 // A fragment window's actions, its app's or its files' (FIN-372: the files
-// view has the window's too): Share (its owner), its files (`files`, but on
-// the files pane itself), Reload, a tab of its own, and More. `frame`, the
-// pane's frame (its files', when none: found when asked).
+// view has the window's too): Share (its owner), Comments (an app's),
+// Reload, and More, which holds the rest, its files (`files`, but on the
+// files pane itself) and a tab of its own first. `frame`, the pane's frame
+// (its files', when none: found when asked).
+// An app window's comments (comments.js), made the first time a window asks
+let comments = null;
+// The person's agent a comment on `app` may be sent to (comments.js, Send
+// to): one of theirs in the app, else their main agent, when they may edit
+// it and the agent has its own chat; none otherwise.
+function commentAgent(app) {
+  const f = byName(app);
+  if (!f || !["owner", "editor"].includes(f.role)) return null;
+  const mine = [...state.agents.values()].filter((a) => own(byName(a.fragment) ?? {}));
+  const agent = mine.find((a) => (f.agents ?? []).includes(a.identity)) ?? primaryAgent();
+  const chat = agent?.fragment && agentsOwnChat(agent.fragment);
+  return chat ? { identity: agent.identity, title: titleOf(agent.fragment), chat: chat.name } : null;
+}
+const commentsOf = () => (comments ??= createComments({ api, el, icon, byName, originOf, personId: () => state.me?.id, notice, agentFor: commentAgent, titleOf }));
 function windowActions(name, frame, path, files) {
   const f = byName(name);
   // its own URL, for a tab of its own or the clipboard
@@ -1600,11 +1616,13 @@ function windowActions(name, frame, path, files) {
   const shown = () => frame || document.querySelector(`#stack .pane[data-key="${CSS.escape(`tree:${name}`)}"] iframe`);
   return [
     ...(f && own(f) ? [{ icon: "share", title: "Share…", onClick: () => share(name) }] : []),
-    ...(files ? [{ icon: "folder", title: "Files", onClick: files }] : []),
+    // comments on its pages: an app's (or a brain's) window, to its members
+    ...(files && f && ["app", "brain"].includes(f.kind ?? "app") ? [{ icon: "comment", title: "Comments", onClick: (e) => commentsOf().toggle(name, shown(), e.currentTarget), setup: (b) => commentsOf().menuOn(b, name, shown) }] : []),
     { icon: "reload", title: "Reload", onClick: () => shown() && go(shown(), framed(name, path)) },
-    { icon: "external", title: "Open in a new tab", onClick: () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`), "_blank", "noopener") },
     {
       icon: "more", title: "More", onClick: (e) => openMenu(e.currentTarget, [
+        ...(files ? [{ icon: "folder", text: "Files", onClick: files }] : []),
+        { icon: "external", text: "Open in a new tab", onClick: () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`), "_blank", "noopener") },
         { icon: "link", text: "Copy link", onClick: () => at.then((u) => navigator.clipboard.writeText(u)).catch((err) => notice("The link was not copied", err.message)) },
         // an app's, on a phone: never its files', which are the same app's
         ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`), "_blank", "noopener")) }] : []),
