@@ -269,13 +269,14 @@ impl FragmentCell {
         if let Some(door) = &door {
             self.door_ends(incarnation, door)?;
         }
-        // every member's list, and any a change still waits for (a member
+        // its owner's list (an org's, which holds no member row, too),
+        // every member's, and any a change still waits for (a member
         // removed whose list was not told yet)
         self.exec(
             "INSERT INTO ended_index (incarnation, principal, version, next_at)
-             SELECT ?, principal, ?, ? FROM (SELECT principal FROM members UNION SELECT principal FROM index_outbox) WHERE true
+             SELECT ?, principal, ?, ? FROM (SELECT ? AS principal UNION SELECT principal FROM members UNION SELECT principal FROM index_outbox) WHERE true
              ON CONFLICT (incarnation, principal) DO NOTHING",
-            vec![SqlStorageValue::Integer(incarnation), SqlStorageValue::Integer(version), now],
+            vec![SqlStorageValue::Integer(incarnation), SqlStorageValue::Integer(version), now, owner.as_str().into()],
         )?;
         // its repo, deleted by the alarm, however it is named; a life whose
         // repo was not made (a blessed fragment's, made at its first file:

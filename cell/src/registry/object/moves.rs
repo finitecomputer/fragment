@@ -4,6 +4,7 @@
 
 use crate::registry::moves::*;
 use fragment_core::owner::{self, Owner};
+use fragment_core::registry::asks;
 use fragment_core::{mail, npub, registry::said};
 use fragment_proto::notice::Notice;
 use fragment_proto::owner::{AppOwner, MoveAnswered, MoveTo, MoveWaiting, MovesWaiting, Moving, OwnerRef};
@@ -38,6 +39,23 @@ struct PersonRow {
 
 fn gone(fragment: &str) -> CellError {
     CellError::new(ErrorCode::NotFound, format!("no move of {fragment} waits on you: it was taken back, answered, or its app was deleted")).because(Reason::Gone)
+}
+
+fn answering(fragment: &str) -> CellError {
+    CellError::new(ErrorCode::Conflict, format!("the move of {fragment} is being accepted now: try again in a moment"))
+}
+
+/// A move's yes under way (`RegistryCell::answering`), let go however
+/// its answer ends.
+struct Answering<'a> {
+    held: &'a std::cell::RefCell<std::collections::BTreeSet<String>>,
+    fragment: String,
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.held.borrow_mut().remove(&self.fragment);
+    }
 }
 
 impl RegistryCell {
@@ -96,6 +114,9 @@ impl RegistryCell {
         let who = self.by(&super::calls::By::Identity(b.by.clone()))?;
         if who.kind != IdentityKind::Person {
             return Err(CellError::new(ErrorCode::Forbidden, "a person moves an app, in person: an agent does not"));
+        }
+        if self.answering.borrow().contains(&b.fragment) {
+            return Err(answering(&b.fragment));
         }
         let from = Owner::parse(&b.from).ok_or_else(|| CellError::host(format!("{} names its owner {:?}", b.fragment, b.from)))?;
         // the offerer speaks for its owner (the fragment let them in as
@@ -178,12 +199,19 @@ impl RegistryCell {
         if !owner::speaks_for(&to, &who.id, self.apps_admin_of(&who.id)?.as_deref()) {
             return Err(gone(&b.fragment));
         }
+        // another's yes to it under way decides it: no second answer
+        if self.answering.borrow().contains(&row.fragment) {
+            return Err(answering(&row.fragment));
+        }
         let forget = || self.exec("DELETE FROM moves_waiting WHERE fragment = ? AND life = ?", vec![row.fragment.as_str().into(), row.life.as_str().into()]);
         if !b.yes {
             forget()?;
             self.tell_move(&row).await;
             return Ok(MoveAnswered { fragment: row.fragment, owner: None });
         }
+        // held from here to its end, so its offer stands while it moves
+        self.answering.borrow_mut().insert(row.fragment.clone());
+        let _held = Answering { held: &self.answering, fragment: row.fragment.clone() };
         let apply = ApplyMove { life: row.life.clone(), from: row.from_owner.clone(), to: row.to_owner.clone(), mover: row.offered_by.clone() };
         match crate::fragment::call(&self.env, &row.fragment, &apply).await {
             Ok(()) => {}
@@ -194,14 +222,16 @@ impl RegistryCell {
             }
             Err(e) => return Err(e),
         }
-        forget()?;
-        self.tell_move(&row).await;
+        self.moved_here(&Moved { fragment: row.fragment.clone(), life: row.life.clone(), from: row.from_owner.clone(), to: row.to_owner.clone() }).await?;
         Ok(MoveAnswered { owner: Some(self.owner_ref(&row.to_owner)?), fragment: row.fragment })
     }
 
-    /// Its owner took its offer back, or it moved: forgotten, and whoever
-    /// it concerned told.
+    /// Its owner took its offer back: forgotten, and whoever it concerned
+    /// told. One whose yes is under way is 409: it may be moving.
     async fn withdraw_move(&self, b: WithdrawMove) -> CellResult<()> {
+        if self.answering.borrow().contains(&b.fragment) {
+            return Err(answering(&b.fragment));
+        }
         if let Some(row) = self.move_of(&b.fragment)? {
             self.exec("DELETE FROM moves_waiting WHERE fragment = ?", vec![b.fragment.as_str().into()])?;
             self.tell_move(&row).await;
@@ -209,9 +239,39 @@ impl RegistryCell {
         Ok(())
     }
 
-    /// The fragment ended (invites.rs `forget_invite`): its move forgotten.
-    pub(super) async fn moves_ended(&self, fragment: &str) -> CellResult<()> {
-        self.withdraw_move(WithdrawMove { fragment: fragment.to_string() }).await
+    /// It moved (a yes here, or the fragment's own move at once,
+    /// `Moved`): a move of it still waiting is spent; its life's requests
+    /// for access wait on its new owner, one from whoever speaks for that
+    /// owner met; and whoever any of it concerns told.
+    async fn moved_here(&self, b: &Moved) -> CellResult<()> {
+        let mut told = Vec::new();
+        if let Some(row) = self.move_of(&b.fragment)? {
+            self.exec("DELETE FROM moves_waiting WHERE fragment = ?", vec![b.fragment.as_str().into()])?;
+            told.extend(self.speakers(&row.to_owner)?);
+            told.push(row.offered_by);
+        }
+        self.exec(asks::MOVED, vec![b.fragment.as_str().into(), b.life.as_str().into(), b.to.as_str().into()])?;
+        let owners = self.speakers(&b.to)?;
+        for person in &owners {
+            self.exec(asks::MET_AS_OWNER, vec![b.fragment.as_str().into(), person.as_str().into()])?;
+        }
+        told.extend(owners);
+        told.extend(self.speakers(&b.from)?);
+        told.sort();
+        told.dedup();
+        join_all(told.iter().map(|p| self.tell_person(p))).await;
+        Ok(())
+    }
+
+    /// The fragment's life `life` ended (invites.rs `forget_invite`): its
+    /// move forgotten, never a newer life's; none named, whichever waits.
+    /// Its end decides it, a yes under way or not (that one's `ApplyMove`
+    /// finds it gone).
+    pub(super) async fn moves_ended(&self, fragment: &str, life: Option<&str>) -> CellResult<()> {
+        let Some(row) = self.move_of(fragment)?.filter(|m| life.is_none_or(|l| l == m.life)) else { return Ok(()) };
+        self.exec("DELETE FROM moves_waiting WHERE fragment = ? AND life = ?", vec![fragment.into(), row.life.as_str().into()])?;
+        self.tell_move(&row).await;
+        Ok(())
     }
 
     /// Who owns it, in words, with its move waiting, and the org its
@@ -293,6 +353,7 @@ impl RegistryCell {
             OfferMove::PATH => reply::<OfferMove>(async { self.offer_move(body(bytes)?).await }.await),
             AnswerMove::PATH => reply::<AnswerMove>(async { self.answer_move(body(bytes)?).await }.await),
             WithdrawMove::PATH => reply::<WithdrawMove>(async { self.withdraw_move(body(bytes)?).await }.await),
+            Moved::PATH => reply::<Moved>(async { self.moved_here(&body(bytes)?).await }.await),
             OwnerOf::PATH => reply::<OwnerOf>(body(bytes).and_then(|b| self.owner_of(b))),
             MovesFor::PATH => reply::<MovesFor>(body(bytes).and_then(|b| self.moves_for(b))),
             _ => return None,

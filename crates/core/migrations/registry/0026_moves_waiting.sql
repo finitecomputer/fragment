@@ -13,3 +13,5 @@ CREATE TABLE moves_waiting (
   offered_at INTEGER NOT NULL
 );
 CREATE INDEX moves_waiting_to ON moves_waiting (to_owner, offered_at);
+-- a wipe takes those its person offered
+CREATE INDEX moves_waiting_by ON moves_waiting (offered_by);

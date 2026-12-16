@@ -180,6 +180,10 @@ impl FragmentCell {
                 None
             }
         };
+        // it moved since the step began (moves.rs): whoever owned it then,
+        // who let the step start, pays for it (read in this turn, so no
+        // move lands between this and the charge)
+        let began_under = (self.meta(MetaKey::Owner).map_err(retry)?.as_deref() != Some(p.owner.as_str())).then(|| p.owner.clone());
         let (sql, key, reference, run, result) = (self.sql(), p.key.clone(), p.reference.clone(), p.run, result.to_string());
         let charged = charge.is_some();
         crate::js::transaction_sync(&self.raw, move || {
@@ -189,6 +193,11 @@ impl FragmentCell {
             )?;
             if let Some((row, micros)) = charge {
                 sql.exec(crate::meter::OUTBOX_INSERT, vec![reference.as_str().into(), row.into()])?;
+                if let Some(payer) = &began_under {
+                    let [batch, rows] = crate::meter::OUTBOX_BATCH_FOR;
+                    sql.exec(batch, vec![payer.as_str().into(), reference.as_str().into()])?;
+                    sql.exec(rows, vec![reference.as_str().into()])?;
+                }
                 sql.exec(
                     "INSERT INTO charges (ref, run, micros, held, at) VALUES (?, ?, ?, 0, ?) ON CONFLICT (ref) DO NOTHING",
                     vec![reference.as_str().into(), SqlStorageValue::Integer(run), SqlStorageValue::Integer(micros), SqlStorageValue::Integer(now)],

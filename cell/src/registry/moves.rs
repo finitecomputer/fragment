@@ -8,7 +8,9 @@
 //! offer waits a fragment; its owner takes it back, its new owner
 //! declines it, or its life's end forgets it (`ForgetInvite` with no
 //! email). The offer grants nothing: the fragment moves only on the yes,
-//! from the life and owner it was offered from.
+//! from the life and owner it was offered from; while that yes is under
+//! way, neither a no, a withdraw nor another offer of it is taken (409).
+//! Once it moved, its life's requests for access wait on its new owner.
 
 use fragment_proto::owner::{AppOwner, MoveAnswered, MoveTo, MovesWaiting};
 use fragment_proto::FragmentKind;
@@ -61,7 +63,8 @@ impl Call for AnswerMove {
 }
 
 /// `POST /moves/withdraw`: `fragment`'s owner took back its offer (the
-/// fragment checked). Nothing waiting is no fault.
+/// fragment checked). Nothing waiting is no fault; one whose yes is under
+/// way is 409.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WithdrawMove {
     pub fragment: String,
@@ -69,6 +72,23 @@ pub(crate) struct WithdrawMove {
 
 impl Call for WithdrawMove {
     const PATH: &'static str = "/moves/withdraw";
+    type Answer = ();
+}
+
+/// `POST /moves/moved`: `fragment`'s life `life` moved from `from` to
+/// `to` at once, its offerer speaking for both (the fragment moved it): a
+/// move of it still waiting is spent, and its requests for access wait on
+/// its new owner.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Moved {
+    pub fragment: String,
+    pub life: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl Call for Moved {
+    const PATH: &'static str = "/moves/moved";
     type Answer = ();
 }
 

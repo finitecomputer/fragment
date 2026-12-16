@@ -95,6 +95,10 @@ pub struct RegistryCell {
     /// import to make at each person's (connection_signin.rs `turn`). In
     /// memory, as `finishing`.
     deciding: RefCell<fragment_core::connection_accounts::Deciding>,
+    /// The fragments whose move's yes is under way (object/moves.rs
+    /// `answer_move`), its `ApplyMove` awaited: a no, a withdraw or another
+    /// offer of one waits for it (409). In memory, as `finishing`.
+    answering: RefCell<std::collections::BTreeSet<String>>,
     /// Its schema as it started (schema.rs): ready, or refused, which
     /// refuses every sign-in and key until newer code or a reset.
     schema: crate::schema::Schema,
@@ -124,6 +128,7 @@ impl DurableObject for RegistryCell {
             cli_begins,
             finishing: RefCell::default(),
             deciding: RefCell::default(),
+            answering: RefCell::default(),
             schema,
         }
     }

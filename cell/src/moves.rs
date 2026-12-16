@@ -10,7 +10,8 @@
 //! yes moves it here (`ApplyMove`), or moves it at once when its offerer
 //! speaks for them too. Its owner takes an offer back (`DELETE
 //! /api/owner/move`), the new owner declines it, or its life's end
-//! forgets it.
+//! forgets it. Once it moved, the registry hears so (`Moved`, or the yes
+//! it made): its life's requests for access wait on its new owner.
 //!
 //! A move happens in one turn under the plane lock, from the life and
 //! owner it was offered from: its outbox cut, so what it used before is
@@ -34,7 +35,7 @@ use crate::fragment::calls::ApplyMove;
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
 use crate::ledger::{self, MaySpend};
-use crate::registry::moves::{OfferMove, OwnerOf, WithdrawMove};
+use crate::registry::moves::{Moved, OfferMove, OwnerOf, WithdrawMove};
 
 impl FragmentCell {
     /// Its owner, asking in person: the person, or an admin of its org.
@@ -96,10 +97,12 @@ impl FragmentCell {
         };
         let offered = crate::ask_registry(&self.env, &offer).await?;
         if offered.now {
-            self.apply_move(ApplyMove { life, from, to: offered.to, mover: by.clone() }).await?;
-            // an earlier offer of it, to someone else, is spent
-            if let Err(e) = crate::ask_registry(&self.env, &WithdrawMove { fragment: self.name()? }).await {
-                console_error!("{}", json!({ "event": "owner.offer-not-forgotten", "code": e.code }));
+            self.apply_move(ApplyMove { life: life.clone(), from: from.clone(), to: offered.to.clone(), mover: by.clone() }).await?;
+            // an earlier offer of it, to someone else, is spent, and its
+            // requests for access wait on its new owner
+            let moved = Moved { fragment: self.name()?, life, from, to: offered.to };
+            if let Err(e) = crate::ask_registry(&self.env, &moved).await {
+                console_error!("{}", json!({ "event": "owner.moved-not-told", "code": e.code }));
             }
         }
         json_response(&self.owner_view(Some(&by)).await?)
@@ -124,9 +127,11 @@ impl FragmentCell {
         }
         // the new owner pays for it from now: one whose ledger takes
         // nothing new (an org with no credit of its own, a person past
-        // their overdraft) refuses it, and the offer waits
-        let pays = MaySpend { spend: Spend::Create, fragment: None, by_owner: true };
-        if let Err(e) = ledger::may(&self.env, &m.to, &pays).await {
+        // their overdraft) refuses it, and the offer waits. Asked now, and
+        // only its yes moves it: unlike a spend's gate (`ledger::may`,
+        // decision 62), no cached or missing answer lets a move through.
+        let pays = serde_json::to_string(&MaySpend { spend: Spend::Create, fragment: None, by_owner: true }).expect("a gate's question serializes");
+        if let Err(e) = ledger::asked(&self.env, &m.to, <MaySpend as ledger::Route>::PATH, pays).await {
             let who = if to.org().is_some() { "the org" } else { "they" };
             return Err(CellError::new(e.code, format!("it did not move: {who} cannot pay for it yet ({})", e.message)));
         }
@@ -163,6 +168,19 @@ impl FragmentCell {
     /// the rows of the people it concerns, its call grants, and its lists.
     fn move_rows(&self, from: &Owner, to: &Owner, mover: &str) -> CellResult<()> {
         let now = js::now_ms();
+        // every refusal before the first write: a full app refuses an
+        // org's move to a person, its owner unchanged
+        match (from, to) {
+            (Owner::Person(_), Owner::Org(_)) => {}
+            (Owner::Org(_), Owner::Person(next)) => {
+                let mut adding = 0;
+                for p in if mover == next.as_str() { vec![mover] } else { vec![next.as_str(), mover] } {
+                    adding += u64::from(self.member_role(p)?.is_none());
+                }
+                self.room_for(adding)?;
+            }
+            _ => return Err(CellError::host("a move is a person's to their org, or an org's to a person")),
+        }
         self.meter_cut(&from.name())?;
         self.set_meta(MetaKey::Owner, &to.name())?;
         match (from, to) {
@@ -175,8 +193,6 @@ impl FragmentCell {
             }
             // the person it goes to owns it; whoever offered it stays in, an editor
             (Owner::Org(org), Owner::Person(next)) => {
-                let adding = [next.as_str(), mover].iter().filter(|p| self.member_role(p).ok().flatten().is_none()).count();
-                self.room_for(adding as u64)?;
                 self.exec(
                     "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, 'owner', ?, ?, 'person')
                      ON CONFLICT (principal) DO UPDATE SET role = 'owner'",
@@ -191,7 +207,7 @@ impl FragmentCell {
                 }
                 self.index_change(&Owner::Org(org.clone()).name(), None)?;
             }
-            _ => return Err(CellError::host("a move is a person's to their org, or an org's to a person")),
+            _ => unreachable!("refused above"),
         }
         // what its owner lent it to call is theirs, never the next owner's
         self.exec("DELETE FROM call_grants", vec![])?;

@@ -8,9 +8,11 @@
 //! after it its new owner: its hosting and its own AI steps, an agent's
 //! start too, bill the org while it is the org's. It is lent nothing of
 //! anyone's (its call grants go at the move, and none is granted again),
-//! and it never becomes a person's kind. An offer is taken back, declined,
-//! answered once, and forgotten with its app; one waiting outlives a
-//! restart. Valid, invalid, replay and restart.
+//! and it never becomes a person's kind. Requests for access to it go
+//! with it to its new owner. An offer is taken back, declined, answered
+//! once, refused by a full app, and forgotten with its app, which its
+//! org's list drops; one waiting outlives a restart. Valid, invalid,
+//! replay and restart.
 
 use std::time::Duration;
 
@@ -243,19 +245,21 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     );
 
     // ---- a request for access to an org's app reaches its admins
-    let ask = |who: &Keys| -> Result<(String, Reply)> {
+    let ask_of = |who: &Keys, fragment: &str| -> Result<(String, Reply)> {
         let session = api.sign_in(&Api::email_of(who))?;
-        let page = format!("/auth/fragment/ask?name={name}&return=/");
+        let page = format!("/auth/fragment/ask?name={fragment}&return=/");
         let r = super::signin::with_session(api, "GET", &page, &session)?;
         std::thread::sleep(Duration::from_millis(fragment_core::form::DELAY_MS as u64 + 100));
         let fields = [("form", super::share::form_of(&r)), ("life", super::share::value_of(&r, "name=\"life\""))];
         let sent = super::share::post(api, &page, &session, &api.base, &fields.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())?;
         Ok((api.identity(who)?, sent))
     };
-    let asked_of = |who: &Keys, asker: &str| -> Vec<Value> {
+    let asked_on = |who: &Keys, fragment: &str, asker: &str| -> Vec<Value> {
         let r = api.signed(who, "GET", "/api/notices", None).map(|r| r.body).unwrap_or(Value::Null);
-        r["notices"].as_array().into_iter().flatten().filter(|n| n["kind"] == "access_asked" && n["id"] == format!("asked:{name}:{asker}").as_str()).cloned().collect()
+        r["notices"].as_array().into_iter().flatten().filter(|n| n["kind"] == "access_asked" && n["id"] == format!("asked:{fragment}:{asker}").as_str()).cloned().collect()
     };
+    let ask = |who: &Keys| ask_of(who, &name);
+    let asked_of = |who: &Keys, asker: &str| asked_on(who, &name, asker);
     let (asker, stranger) = (api.person()?, api.person()?);
     let (asker_id, sent) = ask(&asker)?;
     let (on_admin, on_second, on_member) = (asked_of(&admin, &asker_id), asked_of(&second, &asker_id), asked_of(&member, &asker_id));
@@ -285,6 +289,17 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "sent": sent.status, "admin": on_admin, "member": on_member, "shared": shared.body, "dismissed": dismissed.status, "by member": by_member.status }),
     );
 
+    // ---- a move takes the requests for access with it: at once
+    let (early_id, early) = ask_of(&api.person()?, &other_name)?;
+    let on_owner = asked_on(&admin, &other_name, &early_id).len();
+    let moved_other = api.signed(&admin, "POST", &format!("/api/f/{other_name}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
+    let followed = s.eventually(WAIT, || asked_on(&second, &other_name, &early_id).len() == 1);
+    s.ok(
+        "a request for access to a person's app waits on them; once they move it into their org, it waits on each of the org's admins, one who never owned it too",
+        early.status == 200 && on_owner == 1 && moved_other.status == 200 && followed && asked_on(&admin, &other_name, &early_id).len() == 1,
+        json!({ "asked": early.status, "on its owner": on_owner, "moved": moved_other.status, "second": asked_on(&second, &other_name, &early_id) }),
+    );
+
     // ---- it stays an app: no deploy makes it a person's kind
     let files = json!([{ "path": "fragment.json", "text": json!({ "kind": "agent" }).to_string() }]);
     let wrote = api.signed(&admin, "POST", &format!("/api/f/{name}/files"), Some(&json!({ "key": "kind-agent", "message": "a person's kind", "files": files })))?;
@@ -299,6 +314,10 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     // ---- a member's offer into their org waits for an admin's yes
     let made = api.create_with(&member, json!({ "label": s.name("orgmember"), "template": "calories" }))?;
     let mine = made.body["name"].as_str().context("the member's app")?.to_string();
+    // two ask for access to it: someone, and an admin of the org it goes to
+    let (outsider_id, _) = ask_of(&api.person()?, &mine)?;
+    let (second_id, _) = ask_of(&second, &mine)?;
+    let on_member_before = asked_on(&member, &mine, &outsider_id).len() + asked_on(&member, &mine, &second_id).len();
     let offered = api.signed(&member, "POST", &format!("/api/f/{mine}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
     let on_admins = moves(api, &admin);
     let on_second = moves(api, &second);
@@ -322,6 +341,15 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
             && late.status == 404
             && mine_status.body["role"] == "editor",
         json!({ "offered": offered.body, "notice": notice, "yes": yes.body, "late": late.status, "role": mine_status.body["role"] }),
+    );
+    let followed = s.eventually(WAIT, || asked_on(&admin, &mine, &outsider_id).len() == 1 && asked_on(&second, &mine, &outsider_id).len() == 1);
+    s.ok(
+        "the requests for access to it went with it: its person no longer has them, each admin has someone's, and an admin's own request asks no more (they manage it now)",
+        on_member_before == 2
+            && followed
+            && asked_on(&member, &mine, &outsider_id).is_empty()
+            && [&admin, &second, &member].iter().all(|who| asked_on(who, &mine, &second_id).is_empty()),
+        json!({ "before": on_member_before, "admin": asked_on(&admin, &mine, &outsider_id), "member": asked_on(&member, &mine, &outsider_id) }),
     );
 
     // ---- to a person, on their yes: declined, taken back, then taken
@@ -435,16 +463,36 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "org's": orgs, "theirs": taker_minutes }),
     );
 
-    // ---- deleting an app forgets its offer
+    // ---- a full app moves to no one: refused before anything changes
+    let filled = lever(api, &other_name, "members", json!({ "fill": fragment_proto::limits::MEMBERS_MAX }))?;
+    let offered = api.signed(&second, "POST", &format!("/api/f/{other_name}/owner"), Some(&to_taker))?;
+    let full = api.signed(&taker, "POST", &format!("/api/moves/{other_name}/accept"), Some(&json!({})))?;
+    let still = owner(api, &admin, &other_name);
+    let withdrawn = api.signed(&second, "DELETE", &format!("/api/f/{other_name}/owner/move"), None)?;
+    s.ok(
+        "an org's app with no room for the person it goes to and its offerer: their yes is refused, saying why, and it stays the org's, its offer waiting until taken back",
+        filled.status == 200
+            && offered.status == 200
+            && full.status == 400
+            && full.message().contains("members")
+            && still["owner"] == org_ref
+            && still["moving"]["to"]["id"] == taker_id.as_str()
+            && withdrawn.status == 200,
+        json!({ "full": [full.status, full.body], "owner": still }),
+    );
+
+    // ---- deleting an app forgets its offer, and its org lists it no more
     api.signed(&admin, "POST", &format!("/api/f/{mine}/owner"), Some(&json!({ "kind": "person", "email": Api::email_of(&taker) })))?;
     let had = moves(api, &taker).iter().any(|m| m["fragment"] == mine.as_str());
+    let listed_before = listed(api, &admin, "/api/org/apps", "apps", &mine).is_some();
     let deleted = api.signed(&admin, "DELETE", &format!("/api/f/{mine}"), None)?;
     let forgotten = s.eventually(WAIT, || moves(api, &taker).iter().all(|m| m["fragment"] != mine.as_str()));
     let answered = api.signed(&taker, "POST", &format!("/api/moves/{mine}/accept"), Some(&json!({})))?;
+    let unlisted = s.eventually(WAIT, || listed(api, &admin, "/api/org/apps", "apps", &mine).is_none());
     s.ok(
-        "its admin deletes an org's app: the offer of it waiting is forgotten, and a yes to it finds nothing (404)",
-        had && deleted.status == 200 && forgotten && answered.status == 404,
-        json!({ "deleted": deleted.status, "answered": answered.status }),
+        "its admin deletes an org's app: the offer of it waiting is forgotten, a yes to it finds nothing (404), and the org's apps list it no more",
+        had && listed_before && deleted.status == 200 && forgotten && answered.status == 404 && unlisted,
+        json!({ "deleted": deleted.status, "answered": answered.status, "listed before": listed_before, "unlisted": unlisted }),
     );
 
     // ---- refused: an org that cannot pay, and a person's own kinds

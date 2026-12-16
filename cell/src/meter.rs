@@ -59,6 +59,15 @@ pub const QUEUE: &str = "fragment-ledger";
 pub const QUEUE_BINDING: &str = "METERS";
 /// A row into the outbox, once by its reference: `(ref, row)`.
 pub(crate) const OUTBOX_INSERT: &str = "INSERT OR IGNORE INTO meter_rows (ref, row, batch) VALUES (?, ?, NULL)";
+/// The row just put in the outbox (`OUTBOX_INSERT`) of a spend that began
+/// under another owner (a move between, FIN-222), in a batch of its own
+/// named theirs, so whoever owns it now never pays for it: `(payer, ref)`
+/// for the batch, then `(ref)` for its row, in the caller's transaction.
+/// A row batched already (a replay) makes no batch.
+pub(crate) const OUTBOX_BATCH_FOR: [&str; 2] = [
+    "INSERT INTO meter_batches (sent_at, payer) SELECT NULL, ?1 WHERE EXISTS (SELECT 1 FROM meter_rows WHERE ref = ?2 AND batch IS NULL)",
+    "UPDATE meter_rows SET batch = (SELECT MAX(id) FROM meter_batches) WHERE ref = ?1 AND batch IS NULL",
+];
 /// A batch not acknowledged this long after it was sent is sent again.
 const RESEND_AFTER_MS: i64 = 5 * 60_000;
 /// Storage is sampled at most this often (from the alarm's daily pass).
@@ -231,7 +240,10 @@ impl FragmentCell {
 
     /// The first time `version` (a loader id: one fragment's code, as the
     /// runtime runs it) runs on a UTC day: one dynamic worker. The
-    /// activation remembers the last it noted, so a call costs no write.
+    /// activation remembers the last it noted, so a call costs no write;
+    /// its row (`DynamicWorkerNoted`) remembers it across restarts, so a
+    /// row sent to one owner's ledger is never made again for the next
+    /// (a move between: each ledger takes a reference once, its own).
     pub(crate) fn note_dynamic_worker(&self, version: &str) {
         let now = js::now_ms();
         let day = now / DAY_MS;
@@ -239,7 +251,15 @@ impl FragmentCell {
             return;
         }
         let id = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(version.as_bytes()))[..16];
-        let noted = self.meter_key().and_then(|key| self.outbox(&format!("dw:{key}:{id}:{day}"), Usage::DynamicWorkers { count: 1 }, now, None));
+        let mark = format!("{id}:{day}");
+        if self.meta(MetaKey::DynamicWorkerNoted).ok().flatten().as_deref() == Some(mark.as_str()) {
+            *self.dw_noted.borrow_mut() = Some((version.to_string(), day));
+            return;
+        }
+        let noted = self
+            .meter_key()
+            .and_then(|key| self.outbox(&format!("dw:{key}:{id}:{day}"), Usage::DynamicWorkers { count: 1 }, now, None))
+            .and_then(|()| self.set_meta(MetaKey::DynamicWorkerNoted, &mark));
         match noted {
             Ok(()) => *self.dw_noted.borrow_mut() = Some((version.to_string(), day)),
             Err(e) => console_error!("{}", json!({ "event": "meter.dw-failed", "error": e.code })),
@@ -365,8 +385,10 @@ impl FragmentCell {
         let key = self.meter_key()?;
         let now = js::now_ms();
         // the open minute, as this activation holds it (a move answers a
-        // request, which read it already)
-        if let Some(open) = self.meter_open.borrow().clone().flatten() {
+        // request, which read it already); its borrow ends before the fold
+        // takes it mutably
+        let open = self.meter_open.borrow().clone().flatten();
+        if let Some(open) = open {
             self.fold_open(&open)?;
         }
         let minutes: Vec<Minute> = self.typed("SELECT minute, count FROM meter_requests ORDER BY minute", vec![])?;

@@ -88,10 +88,17 @@ impl FragmentCell {
         Ok(id)
     }
 
+    /// Whether the caller sees and ends every subscription, not only its
+    /// own: its owner, a person, or an admin of the org that owns it
+    /// (FIN-222: `standing`'s role, as every other decision reads it).
+    fn sees_every_sub(&self, caller: &Caller, principal: &str) -> CellResult<bool> {
+        Ok(self.owned_by(principal)? || self.standing(caller, false)?.member == Some(Role::Owner))
+    }
+
     /// `GET /api/subscriptions`: the caller's (the owner sees every one).
     pub(crate) fn subscriptions(&self, caller: &Caller) -> CellResult<Response> {
         let principal = caller.principal().map(str::to_string).ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "listing subscriptions needs a signed request"))?;
-        let owner = self.owned_by(&principal)?;
+        let owner = self.sees_every_sub(caller, &principal)?;
         let rows = self.rows(
             "SELECT id, principal, channel, url, created_at FROM subs WHERE principal = ? OR ? ORDER BY id",
             vec![principal.as_str().into(), SqlStorageValue::Integer(owner as i64)],
@@ -116,7 +123,7 @@ impl FragmentCell {
     pub(crate) fn unsubscribe(&self, caller: &Caller, id: &str) -> CellResult<Response> {
         let principal = caller.principal().map(str::to_string).ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "unsubscribing needs a signed request"))?;
         let id: i64 = id.parse().map_err(|_| CellError::invalid("a subscription id is a number"))?;
-        let owner = self.owned_by(&principal)?;
+        let owner = self.sees_every_sub(caller, &principal)?;
         let gone = self.rows("DELETE FROM subs WHERE id = ? AND (principal = ? OR ?) RETURNING id", vec![SqlStorageValue::Integer(id), principal.as_str().into(), SqlStorageValue::Integer(owner as i64)])?;
         json_response(&json!({ "ok": true, "removed": gone.len() }))
     }

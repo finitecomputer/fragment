@@ -1161,15 +1161,17 @@ its own takes no app (`budget_used_up`, the offer kept).
 
 A move takes the app's owner's call grants with it (an org's app is lent
 nothing of anyone's), and bills what it used before the move to whoever
-owned it then. An agent moves nothing and answers no move, for anyone.
+owned it then. Its requests for access go to its new owner, and a request
+from someone who speaks for that owner is dropped. An agent moves nothing
+and answers no move, for anyone.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `GET /api/f/{name}/owner` | its members | → `AppOwner {owner, moving?, yourOrg?}`: `owner` is `{kind: "person", id, email?}` or `{kind: "org", id, name?}`; to its owner, the move waiting (`{to, by, at}`), and the org they could move it into (a person's own app or brain) |
 | `POST /api/f/{name}/owner` | its owner, in person | `{kind: "org", id}` (their own org; another's 403) or `{kind: "person", email}` (an org's app; no one signed in as it yet 404) → `AppOwner`. A kind that never moves 400; one waiting already 409; at `MOVES_WAITING_MAX` on its new owner 429 |
-| `DELETE /api/f/{name}/owner/move` | its owner, in person | → `AppOwner`, its offer taken back (none waiting is no fault) |
+| `DELETE /api/f/{name}/owner/move` | its owner, in person | → `AppOwner`, its offer taken back (none waiting is no fault; one being accepted now 409) |
 | `GET /api/moves` | a person, in person | → `MovesWaiting {moves: [{fragment, title, from, to, by, byEmail?, at}]}`: those waiting on them, or on the org whose apps they administer, newest first |
-| `POST /api/moves/{fragment}/accept` | whoever it waits on | `{}` or none (else 400) → `MoveAnswered {fragment, owner}`: it moved. None waiting on them, or one spent since (the app deleted, or its owner changed): 404 (`reason: gone`). The new owner's ledger refusing keeps it |
+| `POST /api/moves/{fragment}/accept` | whoever it waits on | `{}` or none (else 400) → `MoveAnswered {fragment, owner}`: it moved. None waiting on them, or one spent since (the app deleted, or its owner changed): 404 (`reason: gone`). The new owner's ledger refusing, or an app with no room for its new members, keeps it; another answer of it under way is 409 |
 | `POST /api/moves/{fragment}/decline` | whoever it waits on | the same → `MoveAnswered {fragment}`, forgotten |
 
 Each move waiting is also a notice of theirs (Notices, `move:<fragment>`),

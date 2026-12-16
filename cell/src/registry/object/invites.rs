@@ -323,7 +323,7 @@ impl RegistryCell {
                     self.asks_met(&f.fragment, super::asks::Met::Ended(life)).await?;
                 }
                 // nor a move of it (moves.rs)
-                self.moves_ended(&f.fragment).await?;
+                self.moves_ended(&f.fragment, f.life.as_deref()).await?;
                 gone.into_iter().take(limits::INVITES_MAX).map(|r| r.email).collect()
             }
         };

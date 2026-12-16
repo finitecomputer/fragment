@@ -549,6 +549,10 @@ pub(crate) enum MetaKey {
     /// The last minute whose open request count was folded into its row
     /// (meter.rs `fold_open`): a count at or below it is never folded again.
     MeterFolded,
+    /// The dynamic worker last noted, `<id>:<day>` (meter.rs
+    /// `note_dynamic_worker`): one a version and day across restarts, so a
+    /// move between never bills its next owner for it again.
+    DynamicWorkerNoted,
     /// When storage was last sampled (meter.rs).
     StorageSampledAt,
     /// The preview card and its schedule (card.rs: `fragment_core::card::Cards`, as JSON).
@@ -660,6 +664,7 @@ impl MetaKey {
 
             MetaKey::MeterClosed => "meter_closed",
             MetaKey::MeterFolded => "meter_folded",
+            MetaKey::DynamicWorkerNoted => "dynamic_worker_noted",
             MetaKey::StorageSampledAt => "storage_sampled_at",
             MetaKey::Cards => "cards",
             MetaKey::TestFailCards => "test_fail_cards",
