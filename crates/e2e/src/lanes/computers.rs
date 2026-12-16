@@ -2562,9 +2562,10 @@ const RECEIPT_PDF: &[u8] = include_bytes!("../../fixtures/chat-preview.pdf");
 /// attached in the chat is, then attached to the message their agent gets
 /// (the stub names the files it got, downloaded and checked), its reply
 /// going back; the chat shows them, at 1280 and 390, light and dark. The
-/// same update again imports nothing; every step of an intake whose
-/// answer was lost on its way back, as a crash or restart loses it, asks
-/// Telegram nothing more; a file past Telegram's 20 MB, said so or refused
+/// same update again imports nothing; an intake whose steps' answers were
+/// lost on their way back (its claim, its route, `getFile` and the kept
+/// file), as a crash or restart loses them, asks Telegram nothing more; a
+/// file past Telegram's 20 MB, said so or refused
 /// by `getFile`, is answered so there, nothing fetched or published; a
 /// voice message is answered so.
 fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
@@ -2610,9 +2611,11 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
         json!({ "run": twice, "asks": tg.file_asks("e2e-receipt"), "downloads": [downloads, tg.downloads("photos/file_1.jpg")] }),
     );
 
-    // a document with no caption, every step's answer lost on its way back
-    // once (as a crash or a restart loses it), each answered again from
-    // what the cell kept: Telegram asked once, its file stored once
+    // a document with no caption, its first four steps' answers (its
+    // claim, its route, `getFile` and the kept file) lost on their way back
+    // once (as a crash or a restart loses them), each answered again from
+    // what the cell kept: Telegram asked once, its file read twice (its
+    // hash, then its store) and no more
     tg.file("e2e-receipt-pdf", "documents/file_2.pdf", RECEIPT_PDF);
     // nothing else of its runs going (the photo's typing ends once its
     // answer went), so the answers lost are this intake's
@@ -2627,7 +2630,7 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
     let d = kept.first().map(|r| r["body"].clone()).unwrap_or_default();
     let blob = served(d["attachments"][0]["sha256"].as_str().unwrap_or(""));
     s.ok(
-        "a document with no caption goes as its file alone, named and typed as Telegram says (served as a PDF); with each step's answer lost on its way back once, as a restart loses it, Telegram is asked for it once and it is stored once",
+        "a document with no caption goes as its file alone, named and typed as Telegram says (served as a PDF); with its first four steps' answers lost on their way back, the kept file's among them, as a restart loses them, Telegram is asked for it once and its file read no more than its one keep reads it",
         run["output"]["relayed"] == true && kept.len() == 1 && d["text"] == ""
             && d["attachments"] == json!([{ "sha256": hex(RECEIPT_PDF), "size": RECEIPT_PDF.len(), "type": "application/pdf", "name": "receipt-march.pdf" }])
             && blob == (200, "application/pdf".to_string(), hex(RECEIPT_PDF))
