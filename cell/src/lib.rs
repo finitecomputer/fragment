@@ -478,13 +478,13 @@ async fn signer_of(env: &Env, req: &Request, url: &Url, payload: Payload<'_>, ma
         if let Some(named) = &acting_for {
             permit::may_act_for(identity.kind, identity.owner.as_deref(), named).map_err(|r| refused(r.message()))?;
         }
-        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None, life: None });
+        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None, life: None, embedder: None });
     };
     let m = fragment_core::mandate::open(&keys::mandate_keys(env).await?, &text, js::now_ms()).map_err(|r| refused(r.message()))?;
     if identity.kind != IdentityKind::Agent || m.agent != identity.id {
         return Err(refused("a mandate is carried only by the agent it names"));
     }
-    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text), life: None })
+    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text), life: None, embedder: None })
 }
 
 /// Who is asking a site request, unresolved: a signature names its key
@@ -1317,20 +1317,18 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // a frame's page shows only in the page its session was made for (and
     // in its own frames there): that session is asked for here, for the
     // page's origin (`bound`). Only the platform's page has one, or a
-    // place the deployment lists (its key's mint names it: places.rs): a
-    // session for any other is no one's, so no answer names another page.
+    // place the deployment lists (`Config::frame_page`): a session for any
+    // other is no one's, so no answer names another page.
     // Its identity goes with the life it was signed in to, which the
     // fragment holds it to (`Signed::life`). One from before lives were
     // kept names none, and is passed on unresolved for the fragment to ask
     // for within its own life (docs/technical-debt-ledger.md, "Sign-in
     // rows from before lives were kept").
-    let platform = cfg.platform();
     let (mut signed, mut framed, mut embedder) = (None, Framed::Stranger, None);
     if let (true, Some(Credential::Frame(token))) = (fetched.framed, &credential) {
         let mut unbound = false;
         if let Some(live) = routed::site_session(env, token.clone(), name, true).await? {
-            let shown_in = live.embedder.clone().filter(|e| *e == platform || fragment_core::places::listed(&cfg.private_homes, e).is_some());
-            if let Some(shown_in) = shown_in {
+            if let Some(shown_in) = cfg.frame_page(live.embedder.as_deref()) {
                 framed = Framed::Session;
                 embedder = Some(shown_in);
                 match live.life {
