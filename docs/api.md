@@ -2274,20 +2274,26 @@ steps:
   a job's or a mutation's files, an AI step's, or a token that writes the
   repo). An app someone else has written code into can't read your other
   apps. Else the step fails: "This app can read your other apps only
-  while it's yours alone." What it read is then the app's: sharing the
-  app later shares what it kept. The fragment read decides what its owner may read
-  there, and answers a query alone (`POST /api/f/{name}/reads/{op}`:
-  `ops/{op}` for a query, any other kind 403 once the caller may see the
-  fragment). Its `result`.
+  while it's yours alone." Nor while its link or public opens it, or once
+  it was a connector that runs other code: the same bound as what its
+  owner lends it (`permit::may_use`, FIN-1277), saying why ("…shared by
+  link or public: make it members only first"). What it read is then the
+  app's: sharing the app later shares what it kept. The fragment read
+  decides what its owner may read there, and answers a query alone
+  (`POST /api/f/{name}/reads/{op}`: `ops/{op}` for a query, any other kind
+  403 once the caller may see the fragment). Its `result`.
 - `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
   fragment's operation `op` (query, mutation, or job), routed directly
   inside the cell as this fragment's owner under an explicit per-target
   grant (`PUT /api/f/{name}/grants`, owner in person only; `DELETE
   /api/f/{name}/grants/{target}/{op}` revokes; `GET /api/f/{name}/grants`
-  lists; at most `CALL_GRANTS_MAX`). Works from background cron and trigger
-  runs (`own_key`) as well as direct editor/owner calls, while the source
-  fragment remains `only_you`, `!others_wrote`, and `!unmade`. Refuses runs
-  acting on someone else's mandated ask or below editor role. Bound to the
+  lists; at most `CALL_GRANTS_MAX`). A grant is what its owner lent the
+  app (`permit::may_use`, FIN-1277): it works for every run of the app,
+  its cron and trigger runs (`own_key`) and those of anyone its owner
+  shares it with, their agents' too, while the app is a person's, members
+  only and not an unmade connector; given only then. What is lent is the
+  call as its owner: whatever the target's own op does as them comes with
+  it. Bound to the
   target's life (`npub`) at grant time and checked against live membership
   and role on the target on every call, propagating `x-fragment-hops`
   (`depth + 1`). For queries and mutations, resolves to the operation's
