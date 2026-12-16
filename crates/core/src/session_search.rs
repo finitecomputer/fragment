@@ -85,7 +85,7 @@ fn line_of(m: &Message) -> Option<String> {
         return (!text.is_empty()).then(|| format!("{SUMMARY}{text}"));
     }
     let names = |names: Vec<String>| names.into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
-    let files = names(m.attachments.iter().map(|a| short(&a.name, NAME_MAX_BYTES)).collect());
+    let files = names(m.attachments.iter().map(|a| &a.name).chain(m.files_left.iter().map(|f| &f.name)).map(|n| short(n, NAME_MAX_BYTES)).collect());
     let files = (!files.is_empty()).then(|| format!("[{files}]"));
     let (who, used) = match m.role.as_str() {
         "user" => (PERSON, None),

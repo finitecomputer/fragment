@@ -1106,6 +1106,26 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
             &r.text[..r.text.len().min(400)],
         );
     }
+    // the install they show, from this platform's `/cli/`: a `302`, never
+    // cached, to that file of the exact CLI release the platform names
+    // (`x-fragment-cli`: a local node's crate::CLI_VERSION, a deployment's
+    // the one CI or finite.chat named as it deployed), never GitHub's
+    // latest; a file no release holds is 404
+    let named = api.unsigned("HEAD", "/healthz", None)?.header("x-fragment-cli");
+    let file = "fragment-Linux-x86_64.tar.gz";
+    let (got, head) = (api.unsigned("GET", &format!("/cli/{file}"), None)?, api.unsigned("HEAD", &format!("/cli/{file}"), None)?);
+    let other = api.unsigned("GET", "/cli/fragment-Windows-x86_64.tar.gz", None)?;
+    let to = format!("{}v{named}/{file}", fragment_core::release::CLI_DOWNLOADS);
+    let sent = |r: &crate::api::Reply| r.status == 302 && r.header("location") == to && r.header("cache-control") == "no-store";
+    s.ok(
+        "the install's /cli/<file> sends each machine to that file of the exact CLI release this platform names, uncached; a file no release holds is 404",
+        fragment_core::release::cli_version(&named).is_some()
+            && (s.hosted() || named == crate::CLI_VERSION)
+            && sent(&got)
+            && sent(&head)
+            && other.status == 404,
+        json!({ "named": named, "get": [got.status, got.header("location"), got.header("cache-control")], "head": [head.status, head.header("location")], "other": other.status }),
+    );
     s.login(api, &home);
     // `fragment login --host` names it once: with no FRAGMENT_HOST, the host
     // it logged in to is the CLI's from then on
@@ -1185,8 +1205,9 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "unnamed": unnamed, "bad": bad, "listed": listed, "room": room }),
     );
     // `fragment mcp`: the described operations as an MCP server's tools, over stdio
-    let mcp = |write: bool, calls: &[(&str, Value)]| -> Result<Vec<Value>> {
-        let mut args = vec!["mcp", name.as_str()];
+    let mcp_of = |s: &Suite, named: bool, write: bool, calls: &[(&str, Value)]| -> Result<Vec<Value>> {
+        let mut args = vec!["mcp"];
+        args.extend(named.then_some(name.as_str()));
         args.extend(write.then_some("--write"));
         let mut child = s.bare_cli().args(&args).env("HOME", &home).env("FRAGMENT_HOST", &api.base).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let mut stdin = child.stdin.take().expect("its stdin is piped");
@@ -1203,8 +1224,8 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
     };
     let tools = |list: &Value| list["result"]["tools"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default();
     let quote = json!({ "items": [{ "model": "cheap", "input": 1_000, "output": 100, "calls": 4 }] });
-    let read = mcp(false, &[("count", json!({})), ("measure", json!({})), ("say", json!({ "text": "from mcp" })), ("fragment-quote", quote)])?;
-    let wrote = mcp(true, &[("say", json!({ "text": "from mcp" }))])?;
+    let read = mcp_of(s, true, false, &[("count", json!({})), ("measure", json!({})), ("say", json!({ "text": "from mcp" })), ("fragment-quote", quote)])?;
+    let wrote = mcp_of(s, true, true, &[("say", json!({ "text": "from mcp" }))])?;
     let said = api.signed(&keys, "GET", &format!("/api/f/{name}/channels/room"), None)?;
     s.ok(
         "fragment mcp serves the described queries over stdio, a reader's search and a quote, signed with the CLI's key: a call answers, a refused one is the tool's error with the platform's code, and a write without --write is refused",
@@ -1227,6 +1248,48 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
             && wrote[2]["result"]["structuredContent"]["id"].is_u64()
             && said.body["records"].as_array().is_some_and(|r| r.iter().filter(|r| r["body"]["text"] == "from mcp").count() == 1),
         json!({ "mcp": wrote, "room": said.body }),
+    );
+    // `fragment mcp` naming no fragment: the platform's tools, every
+    // fragment the key's person reaches (fragment_core::tools::agent)
+    let text = |a: &Value| a["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+    let target = json!({ "fragment": name });
+    let call_say = json!({ "fragment": name, "operation": "say", "input": { "text": "from the platform's tools" } });
+    let platform_read = mcp_of(s, false, false, &[
+        ("fragment-list", json!({})),
+        ("fragment-describe", target.clone()),
+        ("fragment-query", json!({ "fragment": name, "operation": "count" })),
+        ("fragment-call", call_say.clone()),
+        ("fragment-query", json!({ "fragment": name, "operation": "say", "input": { "text": "x" } })),
+    ])?;
+    s.ok(
+        "fragment mcp naming no fragment serves the platform's tools read-only, signed with the CLI's key: the list names the fragment, describe its queries, a query answers; a write is no tool, and a mutation is no query",
+        platform_read.len() == 7
+            && platform_read[0]["result"]["instructions"].as_str().is_some_and(|i| i.contains("Nothing here changes them"))
+            && tools(&platform_read[1]) == ["fragment-list", "fragment-describe", "fragment-query", "fragment-read", "fragment-search", "fragment-quote"]
+            && text(&platform_read[2]).lines().any(|l| l.starts_with(&format!("{name} (app, owner)")))
+            && text(&platform_read[3]).contains("Its queries (fragment-query):\n- count")
+            && !text(&platform_read[3]).contains("- say")
+            && serde_json::from_str::<Value>(&text(&platform_read[4])).is_ok_and(|v| v["n"].is_u64())
+            && platform_read[5]["error"]["message"].as_str().is_some_and(|m| m.contains("--write"))
+            && platform_read[6]["result"]["isError"] == true
+            && text(&platform_read[6]).contains("only reads"),
+        json!(platform_read),
+    );
+    let platform_wrote = mcp_of(s, false, true, &[("fragment-describe", target), ("fragment-call", call_say), ("fragment-create", json!({ "template": "todo", "title": "From the platform's tools" }))])?;
+    let made = text(&platform_wrote[4]);
+    let made_name = made.strip_prefix("Made ").and_then(|m| m.split(',').next()).unwrap_or_default().to_string();
+    let room = api.signed(&keys, "GET", &format!("/api/f/{name}/channels/room"), None)?;
+    let made_status = api.signed(&keys, "GET", &format!("/api/f/{made_name}/status"), None)?;
+    s.ok(
+        "with --write it serves an operation that changes a fragment, run once, and a fragment made from a template, the person's own",
+        tools(&platform_wrote[1]).len() == 8
+            && text(&platform_wrote[2]).contains("Its operations that change it (fragment-call):\n- say")
+            && platform_wrote[3]["result"]["isError"] == false
+            && room.body["records"].as_array().is_some_and(|r| r.iter().filter(|r| r["body"]["text"] == "from the platform's tools").count() == 1)
+            && made_status.status == 200
+            && made_status.body["role"] == "owner"
+            && made_status.body["title"] == "From the platform's tools",
+        json!({ "mcp": platform_wrote, "made": made_status.body }),
     );
     // a quote of the vendors' units (FIN-616), through the CLI: each priced
     // as the ledger charges its row, a unit its vendor counts, none said,

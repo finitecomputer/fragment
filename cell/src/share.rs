@@ -20,7 +20,8 @@
 //! An email is mailed a link to the platform's page, where whoever signs
 //! in as it accepts the invite, or declines it (decision 63: the shell's
 //! sidebar, through `/api/invites`, below): nobody is made a member by an
-//! invite without their yes.
+//! invite without their yes. On a deployment that sends no mail (a
+//! self-hosted box) the invite waits unmailed, and the sheet says so.
 //!
 //!   GET  /api/invites                    the invites waiting on a person's emails
 //!   POST /api/invites/<name>/accept      their yes: a member now
@@ -349,6 +350,8 @@ struct SheetStatus {
     view_token: Option<String>,
     reach: Option<bool>,
     link_shut: Option<LinkShut>,
+    #[serde(default)]
+    members_only_here: bool,
 }
 
 /// Emails and pictures for identities, asked of the registry
@@ -369,7 +372,7 @@ pub(crate) async fn profiles(env: &Env, mut ids: Vec<String>) -> BTreeMap<String
     for answer in join_all(asked).await {
         match answer {
             Ok(a) => all.extend(a.profiles),
-            Err(e) => console_error!("sharing's profiles: {:?} {}", e.code, e.message),
+            Err(e) => console_error!("sharing's profiles: {:?}", e.code),
         }
     }
     name_agents(env, &mut all).await;
@@ -446,7 +449,7 @@ fn person(m: &Member, sheet: &Sheet) -> String {
     }
     if agent {
         under.push(match m.owner.as_deref() {
-            Some(o) if o == sheet.me => "Your agent".to_string(),
+            Some(o) if fragment_core::permit::owner_is(&sheet.me, o) => "Your agent".to_string(),
             Some(o) => format!("{}'s agent: they read what it reads", esc(&name_of(o, sheet.profiles.get(o)))),
             None => "An agent".to_string(),
         });
@@ -490,6 +493,10 @@ struct Sheet {
     /// saying why, and its Copy link is its address, never the share link.
     /// An agent's own (`Alone`) also adds no one.
     shut: Option<LinkShut>,
+    /// Nothing here is shared beyond its members (a private home's: its
+    /// status's `membersOnlyHere`): the sheet offers no link and no public,
+    /// and says so.
+    members_only_here: bool,
     profiles: BTreeMap<String, Profile>,
     /// The page's form token.
     form: String,
@@ -509,8 +516,9 @@ impl Sheet {
 /// What happened, shown above the sheet.
 enum Flash {
     /// An invite waits on the email for its person's yes, and they were
-    /// mailed (`again`: it waited already, and was renewed).
-    Invited { who: String, role: Role, again: bool },
+    /// mailed unless the deployment sends no mail (`again`: it waited
+    /// already, and was renewed).
+    Invited { who: String, role: Role, again: bool, mailed: bool },
     /// They are in already, at `role`: the list changes roles.
     Already { who: String, role: Role },
     /// A change the sheet shows no other way.
@@ -542,7 +550,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     // the list says a lend to its owner alone, of their own agents; one
     // matters in a chat, the one place an agent hears (no agent hears an
     // app's records)
-    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref() == Some(who.id.as_str())).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
+    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&who.id, o))).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
     let named = named_ids(&members).into_iter().chain(lends.iter().map(|(a, _)| a.clone())).collect();
     // an agent by its title and picture, as the shell shows it, read
     // beside the owner's invites (the sheet waits on both, not one by one)
@@ -568,6 +576,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         canonical,
         reach: status.reach == Some(true),
         shut: status.link_shut,
+        members_only_here: status.members_only_here,
         profiles,
         form: form::issue(session, &purpose("share", name), js::now_ms()),
     })
@@ -652,6 +661,11 @@ fn role_menu(sheet: &Sheet, m: &Member, who: &str) -> String {
 /// (reach.rs): the access switch's note, and a refused change's flash.
 const REACH_LINE: &str = "Apps that can reach your accounts can't be shared by link or made public for now.";
 
+/// Why the sheet offers no link and no public where nothing is shared
+/// beyond its members (a private home's): the access line's note, and a
+/// refused change's flash.
+const HOME_LINE: &str = "Only the people here can open it. Nothing here is shared by link or made public.";
+
 /// What its owner is told once, under the invite form, of a fragment with
 /// reach (Paul, 2026-11-11: "allow it and say so once").
 const KEYS_LINE: &str = "People you add can use this app's keys.";
@@ -665,14 +679,20 @@ fn shown_url(url: &str) -> &str {
 fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     let mut out = format!("<button type=\"button\" class=\"close\" aria-label=\"Close\" data-done>{}</button>", svg("i", CLOSE));
     match flash {
-        Some(Flash::Invited { who, role, again: false }) => out += &format!(
+        Some(Flash::Invited { who, role, again: false, mailed: true }) => out += &format!(
             "<div class=\"flash\"><p>Invited <b>{w}</b> as {r}: we mailed them a link.</p></div>",
             w = esc(&who),
             r = role_phrase(role),
         ),
-        Some(Flash::Invited { who, role, again: true }) => out += &format!(
+        Some(Flash::Invited { who, role, again: true, mailed: true }) => out += &format!(
             "<div class=\"flash\"><p>Invited <b>{w}</b> again, as {r}: we mailed them a new link.</p></div>",
             w = esc(&who),
+            r = role_phrase(role),
+        ),
+        Some(Flash::Invited { who, role, again, mailed: false }) => out += &format!(
+            "<div class=\"flash\"><p>Invited <b>{w}</b>{a} as {r}. This site sends no email, so tell them: they'll see the invite when they sign in.</p></div>",
+            w = esc(&who),
+            a = if again { " again," } else { "" },
             r = role_phrase(role),
         ),
         Some(Flash::Already { who, role: Role::Owner }) => out += &format!("<div class=\"flash\"><p><b>{}</b> is you: you own it.</p></div>", esc(&who)),
@@ -697,7 +717,9 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     let alone_now = alone && sheet.visibility == Visibility::Members;
     let locked = |v: Visibility| sheet.shut.is_some() && v != Visibility::Members;
     let why = if alone { crate::alone::AGENT } else { REACH_LINE };
-    if sheet.owner() && !alone_now {
+    // where nothing is shared beyond its members, there is no switch: no
+    // link and no public to offer (reach.rs `beyond_members`)
+    if sheet.owner() && !alone_now && !sheet.members_only_here {
         let option = |v: Visibility| {
             let (path, named, _) = general(v);
             let face = format!("{}{named}", svg("i", path));
@@ -712,7 +734,13 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     } else {
         out += &format!("<div class=\"access-now\">{}<span>{named}</span></div>", svg("i", path));
     }
-    let note = if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) { why } else { means };
+    let note = if sheet.members_only_here {
+        HOME_LINE
+    } else if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) {
+        why
+    } else {
+        means
+    };
     out += &format!("<p class=\"hint\" data-link-note>{note}</p>");
     // the share link: its owner's, while it is what opens it. With reach,
     // Copy link never gives it, though one from before the rule still
@@ -973,6 +1001,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             // sharing refused while it has reach says so in the sheet's words
             let why = match e.reason {
                 Some(fragment_proto::Reason::PrivateWhileReaching) => REACH_LINE.to_string(),
+                Some(fragment_proto::Reason::MembersOnlyHere) => HOME_LINE.to_string(),
                 _ => e.message,
             };
             shown(env, cfg, url, name, &who, &session, Some(Flash::Refused(why)), status).await
@@ -1011,7 +1040,7 @@ async fn invite(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, se
     }
     let again = before.invites.iter().any(|i| i.email == email);
     let flash = match ask::<Shared>(env, url, name, who, Method::Post, "/api/invites", body(&CreateInvite { email: email.to_string(), role })).await? {
-        Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again },
+        Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again, mailed: cfg.mail_from.is_some() },
         Shared::Member(_) => return Err(CellError::host("an invite made a member at once: invites wait for a yes (decision 63)")),
     };
     shown(env, cfg, url, name, who, session, Some(flash), 200).await
@@ -1113,7 +1142,7 @@ pub(crate) async fn access(env: &Env, url: &Url, who: &Signed) -> CellResult<Acc
                 }
                 // deleted since its row was read, or not answering now:
                 // its row keeps its counts
-                Err(e) => console_error!("the access view did not read {name} ({:?}): {}", e.code, e.message),
+                Err(e) => console_error!("the access view did not read {name} ({:?})", e.code),
             }
         }
     }

@@ -306,6 +306,7 @@ impl FragmentCell {
             let ids: Vec<String> = url.query_pairs().filter(|(k, _)| k == "id").map(|(_, v)| v.into_owned()).collect();
             // who asks decides the emails: resolved, though the page is anyone's
             let asker = self.identified(caller, &facts.name).await?;
+            // a membership, not a role (decision 48: a member asking of a member)
             let emails_of = match asker.principal() {
                 Some(p) if self.member_role(p)?.is_some() => self.members_among(&ids)?,
                 _ => vec![],
@@ -676,7 +677,7 @@ impl FragmentCell {
             let (t, release) = installed.split_once('@').unwrap_or((installed.as_str(), ""));
             for candidate in site::site_candidates(path) {
                 if let Some(file) = blessed::site_file(t, &candidate) {
-                    return self.blessed_page(req, caller, facts, file, release, public).await.and_then(app_owned);
+                    return self.blessed_page(req, caller, facts, file, t, release).await.and_then(app_owned);
                 }
             }
         }
@@ -789,14 +790,63 @@ fn kept_bytes(size: u64) -> bool {
 }
 
 impl FragmentCell {
+    /// A member's first pages, read with the same permissions as
+    /// __members, __channel and __live. No await between admission and the reads.
+    fn first_pages(&self, facts: &Facts, caller: &Caller, spec: &blessed::FirstPage) -> CellResult<Option<String>> {
+        use fragment_proto::{limits, ChannelPage, Member, UploadLimits};
+        let role = self.admit(facts, caller, false, Role::Public)?;
+        let Some(principal) = caller.principal() else {
+            return Ok(None);
+        };
+        if role < Role::Viewer {
+            return Ok(None);
+        }
+        #[derive(serde::Serialize)]
+        struct BootstrapMe<'a> {
+            principal: &'a str,
+            role: Role,
+            platform: String,
+            limits: UploadLimits,
+        }
+        #[derive(serde::Serialize)]
+        struct Pages<'a> {
+            me: BootstrapMe<'a>,
+            members: Vec<Member>,
+            channels: std::collections::BTreeMap<&'static str, ChannelPage>,
+        }
+        let mut channels = std::collections::BTreeMap::new();
+        for &(channel, count) in spec.channels {
+            if role < self.channel_read_role(channel)? {
+                return Ok(None);
+            }
+            // A window cut short by bytes can split a turn. Leave it to
+            // the live subscription, which pages through to the end.
+            let page = self.channel_page_with_budget(channel, 0, Some(i64::MAX), count, limits::CHANNEL_PAGE_MAX_BYTES)?;
+            if page.more && page.records.len() < count {
+                return Ok(None);
+            }
+            channels.insert(channel, page);
+        }
+        let pages = Pages {
+            me: BootstrapMe { principal, role, platform: self.cfg.platform(), limits: self.cfg.uploads },
+            members: self.member_list()?.members,
+            channels,
+        };
+        let json = serde_json::to_string(&pages).map_err(|e| CellError::host(e.to_string()))?;
+        // Script data is raw text, even for JSON. A post must never end the tag.
+        let safe = json.replace('<', "\\u003c");
+        Ok(Some(format!(r#"<script type="application/json" id="{}">{safe}</script>"#, spec.id)))
+    }
+
     /// A file of a blessed template's site, from the release: a page gets
     /// the fragment's own Open Graph tags, as a site's page does. A 304 and
     /// a HEAD are answered from the release's index, before any read.
-    async fn blessed_page(&self, req: &Request, caller: &Caller, facts: &Facts, file: &'static File, release: &str, public: bool) -> CellResult<Response> {
+    async fn blessed_page(&self, req: &Request, caller: &Caller, facts: &Facts, file: &'static File, template: &str, release: &str) -> CellResult<Response> {
         let path = file.path;
         let mime = site::mime_for_path(path);
         // the release's own files: kept for good by the platform's hash alone
-        let cache = site::cache_control(site::hashed(path), public);
+        let cache = site::cache_control(site::hashed(path), facts.visibility == Visibility::Public);
+        let spec = blessed::first_page(template, path).filter(|_| facts.visibility == Visibility::Members);
         let page = mime.starts_with("text/html");
         let og = if page { self.og()? } else { None };
         // an app's page carries the comment picker (docs/api.md, Comments)
@@ -807,30 +857,40 @@ impl FragmentCell {
             Some(meta) => format!("\"b-{release}-{}-{}{joined}\"", &live[..live.len().min(12)], site::og_tag(meta.title.as_deref())),
             None => format!("\"b-{release}{joined}\""),
         };
-        if let Some(resp) = not_modified(req, &etag, cache)? {
-            return Ok(resp);
-        }
         let h = Headers::new();
         h.set("content-type", mime)?;
-        h.set("cache-control", cache)?;
-        h.set("etag", &etag)?;
         h.set("x-fragment-ref", live)?;
+        if spec.is_some() {
+            h.set("cache-control", "no-store")?;
+        } else {
+            if let Some(resp) = not_modified(req, &etag, cache)? {
+                return Ok(resp);
+            }
+            h.set("cache-control", cache)?;
+            h.set("etag", &etag)?;
+            if req.method() == Method::Head {
+                h.set("content-length", &file.size.to_string())?;
+            }
+        }
         if req.method() == Method::Head {
-            h.set("content-length", &file.size.to_string())?;
             return Ok(Response::empty()?.with_headers(h));
         }
-        if og.is_some() || picker {
+        let first = if let Some(spec) = spec { self.first_pages(facts, caller, &spec)? } else { None };
+        if og.is_some() || first.is_some() || picker {
             let bytes = assets::read(&self.env, file).await?;
-            let html = String::from_utf8_lossy(&bytes);
+            let mut html = String::from_utf8_lossy(&bytes).into_owned();
             let canonical = self.cfg.canonical(&caller.url, &facts.name);
-            let mut page = match &og {
-                Some(meta) => site::inject_og(&html, &facts.name, meta, &format!("{canonical}__preview.svg")),
-                None => html.into_owned(),
-            };
-            if picker {
-                page = site::inject_comments(&page, &format!("{canonical}__comments.js"), &self.cfg.platform());
+            if let Some(meta) = og {
+                html = site::inject_og(&html, &facts.name, &meta, &format!("{canonical}__preview.svg"));
             }
-            return Ok(Response::from_html(page)?.with_headers(h));
+            if let Some(script) = first {
+                let at = html.find("</head>").expect("the release page has a head");
+                html.insert_str(at, &script);
+            }
+            if picker {
+                html = site::inject_comments(&html, &format!("{canonical}__comments.js"), &self.cfg.platform());
+            }
+            return Ok(Response::from_html(html)?.with_headers(h));
         }
         assets::body(&self.env, file, h).await
     }

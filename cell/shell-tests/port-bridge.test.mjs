@@ -18,8 +18,9 @@ const stubs = {
   "cloudflare:workers": "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export class WorkerEntrypoint {} export class WorkflowEntrypoint {}",
   "cloudflare:sockets": "export function connect() { throw new Error('no sockets in this test'); }",
   "@cloudflare/sandbox": "export class DirectoryBackup {} export class DirectoryBackupGateway {} export class SandboxBackupError extends Error {} export const SandboxFileError = { is: () => false };",
-  "./build/index.js":
-    "export default {}; export const InternalRoute = { request: (env, path, body) => ({ path, body: JSON.parse(body) }) }; export class ComputerCell { fetch(r) { globalThis.reports.push(r); return Promise.resolve({ ok: true }); } }",
+  "./build/index.js": "export default {}; export const InternalRoute = { request: (env, path, body) => ({ path, body: JSON.parse(body) }) };",
+  // the Computer's own Wasm module, which its class imports at its first start
+  "./build/computer/index.js": "export class ComputerCell { fetch(r) { globalThis.reports.push(r); return Promise.resolve({ ok: true }); } }",
 };
 const hooks = `const stubs = ${JSON.stringify(stubs)};
 export async function resolve(specifier, context, next) {
@@ -81,16 +82,20 @@ globalThis.reports = [];
 const { Computer } = await import("../entry.mjs");
 
 // A computer whose container's port answers its upgrades, oldest first,
-// as `answer` is called (which answers the container's end of that one).
-function computer() {
+// as `answer` is called (which answers the container's end of that one),
+// once its module is in place (`blockConcurrencyWhile` holds its events
+// until then, as the runtime does).
+async function computer() {
   const waiting = [];
   const upgrade = () => new Promise((r) => waiting.push(() => {
     const upstream = new End();
     r({ webSocket: upstream });
     return upstream;
   }));
-  const ctx = { id: "computer-under-test", exports: { DirectoryBackupGateway: class {} }, container: { running: true, getTcpPort: () => ({ fetch: upgrade }) } };
+  let started;
+  const ctx = { id: "computer-under-test", exports: { DirectoryBackupGateway: class {} }, container: { running: true, getTcpPort: () => ({ fetch: upgrade }) }, blockConcurrencyWhile: (f) => (started = f()) };
   new Computer(ctx, {});
+  await started;
   globalThis.reports.length = 0;
   return { host: ctx.computerHost, answer: () => waiting.shift()() };
 }
@@ -99,7 +104,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0));
 
 test("an upgrade under way as a sleep or a restart begins is closed with its why, never registered, and its page's words never reach the container", async () => {
   for (const why of ["asleep", "restarting"]) {
-    const { host, answer } = computer();
+    const { host, answer } = await computer();
     const asked = host.port(6080, {}, 60_000);
     await settle();
     assert.equal(host.closeTabs(why), 0, "no tab registered yet");
@@ -120,7 +125,7 @@ test("an upgrade under way as a sleep or a restart begins is closed with its why
 });
 
 test("an ordinary upgrade is a tab: opened, its page's words reach the container and are its use, and a sleep closes it with its why", async () => {
-  const { host, answer } = computer();
+  const { host, answer } = await computer();
   const asked = host.port(6080, {}, 60_000);
   await settle();
   const upstream = answer();

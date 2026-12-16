@@ -1,0 +1,18 @@
+# The Hermes image's own builds: files it compiles from this repository, in
+# its own stages of images/hermes/Dockerfile, from the repository's files
+# and crates.io alone. The secret scan (scan.sh) lets any match at these
+# exact paths through, whatever its detector or value: their strings move
+# with every commit (the linker's layout, images runs 47212844831 and
+# 47221426572), and none can be a secret not already public. That holds only
+# while each stage takes no secret input: xtask's host test
+# `own_builds_take_no_secret_input` fails the moment one gains an ARG, an
+# ENV from a variable, a secret, ssh or bind mount from elsewhere, an ADD or
+# a COPY from another stage or image, or a FROM not a fixed public image,
+# and holds each file to being copied into the image from its stage alone.
+# Nothing built elsewhere belongs here: Hermes' own files, the downloads and
+# sandbox-shim (Cloudflare's source) stay on the list, by value.
+#
+#   <the file in the image> <its stage> <the file in the stage>
+/usr/local/bin/fragment cli /out/fragment
+/opt/fragment/bin/fragment-bridge build /out/fragment-bridge
+/opt/fragment/bin/hermes-boot build /out/hermes-boot

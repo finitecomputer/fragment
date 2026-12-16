@@ -24,7 +24,7 @@ use crate::{Need, Suite};
 
 pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     // its operator's pin of a person's computer, where the run makes them
-    if !s.section_using("admin", &[Need::Deployment, Need::Operator], &[Need::Computers]) {
+    if !s.section_using("admin", &[Need::Deployment, Need::Operator], &[Need::Computers, Need::Node, Need::Fakes]) {
         return Ok(());
     }
     let op_session = api.sign_in("operator@e2e.test")?;
@@ -206,6 +206,131 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
         json!([refused.iter().map(|r| r.status).collect::<Vec<_>>(), unsigned.status]),
     );
 
+    // ---- broadcast notifications (`/api/admin/notifications`, `GET /api/notices`, read/dismiss)
+    let ann_before_guest = api.person()?;
+    let ann_created = api.signed(
+        &operator,
+        "POST",
+        "/api/admin/notifications",
+        Some(&json!({
+            "title": "New connection: Linear",
+            "text": "Connect Linear in Settings.",
+            "audience": "seats",
+            "level": "info",
+            "quiet": true,
+            "actionLabel": "Connections",
+            "actionOpen": "/settings#settings-connections",
+        })),
+    )?;
+    let ann_id = ann_created.body["id"].as_str().unwrap_or("").to_string();
+    let ann_notice_id = format!("announce:{ann_id}");
+    let ann_list = get(&operator, "/notifications")?;
+    // the shell's read, and a client's that asks nothing more (iOS's): one
+    // answer, the quiet broadcast in both (`?inbox=1` gated it until 2026-12-08)
+    let ivy_notices = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_plain = api.signed(&ivy, "GET", "/api/notices", None)?;
+    let ann_of = |r: &Reply| r.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
+    let ivy_hit = ann_of(&ivy_notices);
+    let ivy_plain_hit = ann_of(&ivy_plain);
+    let late_person = api.person()?;
+    let late_notices = api.signed(&late_person, "GET", "/api/notices?field=1", None)?;
+    let guest_seat = api.signed(&ann_before_guest, "GET", "/api/seat", None)?;
+    let is_guest = guest_seat.body["guest"] == true;
+    let guest_notices = api.signed(&ann_before_guest, "GET", "/api/notices?field=1", None)?;
+    let guest_saw = guest_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str());
+    // Also verify a guests-only broadcast is hidden from active seats (`ivy`).
+    let guest_only = api.signed(
+        &operator,
+        "POST",
+        "/api/admin/notifications",
+        Some(&json!({ "title": "Upgrade to a seat", "audience": "guests", "level": "info", "quiet": true })),
+    )?;
+    let guest_only_id = guest_only.body["id"].as_str().unwrap_or("").to_string();
+    let guest_only_notice_id = format!("announce:{guest_only_id}");
+    let ivy_sees_guest_only = api.signed(&ivy, "GET", "/api/notices?field=1", None)?.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["id"] == guest_only_notice_id.as_str());
+    if !guest_only_id.is_empty() {
+        let _ = api.signed(&operator, "DELETE", &format!("/api/admin/notifications/{guest_only_id}"), None);
+    }
+    let expected_open = format!("{}/settings#settings-connections", api.base.trim_end_matches('/'));
+    s.ok(
+        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users, the same to a client that asks with no parameter, absolute action URL, hidden from mismatched audiences and users who joined after",
+        ann_created.status == 200
+            && ann_list.status == 200
+            && ann_list.body["announcements"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == ann_id.as_str()))
+            && ivy_hit["quiet"] == true
+            && ivy_hit["dismissible"] == true
+            && !ivy_hit["read"].as_bool().unwrap_or(false)
+            && ivy_hit["actions"][0]["open"] == expected_open.as_str()
+            && ivy_plain.status == 200
+            && ivy_plain_hit["quiet"] == true
+            && ivy_plain_hit["id"] == ivy_hit["id"]
+            && (guest_saw != is_guest)
+            && !ivy_sees_guest_only
+            && !late_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str()),
+        json!({ "created": ann_created.body, "ivy": ivy_hit, "expected_open": expected_open, "plain": ivy_plain_hit, "is_guest": is_guest, "guest_saw": guest_saw, "ivy_sees_guest_only": ivy_sees_guest_only, "late": late_notices.body }),
+    );
+    let read_r = api.signed(&ivy, "POST", "/api/notices/read", Some(&json!({ "ids": [ann_notice_id] })))?;
+    let ivy_after_read = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_read_hit = ivy_after_read.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
+    let dismiss_r = api.signed(&ivy, "POST", "/api/notices/dismiss", Some(&json!({ "id": ann_notice_id })))?;
+    let ivy_after_dismiss = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let retracted = api.signed(&operator, "DELETE", &format!("/api/admin/notifications/{ann_id}"), None)?;
+    let cli_notify = s.cli_json(api, &home, &["operator", "notify", "--title", "Release Dec 4", "--changelog", "2026-12-04", "--key-file", &path, "--json"]);
+    let cli_ann_id = cli_notify.as_ref().ok().and_then(|v| v["id"].as_str()).unwrap_or("").to_string();
+    let cli_retract = if cli_ann_id.is_empty() { Ok(Value::Null) } else { s.cli_json(api, &home, &["operator", "unnotify", &cli_ann_id, "--key-file", &path, "--json"]) };
+    s.ok(
+        "marking read sets read:true, dismissing hides the broadcast for that user, retracting removes it, and CLI notify/unnotify work",
+        read_r.status == 200
+            && ivy_read_hit["read"] == true
+            && dismiss_r.status == 200
+            && !ivy_after_dismiss.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
+            && retracted.status == 200
+            && !retracted.body["retractedAt"].is_null()
+            && cli_notify.as_ref().is_ok_and(|v| v["actionOpen"] == "changelog#2026-12-04")
+            && cli_retract.as_ref().is_ok_and(|v| !v["retractedAt"].is_null()),
+        json!({ "read": ivy_read_hit, "dismiss": dismiss_r.status, "retracted": retracted.body, "cli": format!("{cli_notify:?} / {cli_retract:?}") }),
+    );
+
+    // ---- sign-in allowlist (`/api/admin/allowlist`)
+    let guest_email = "allowlist-guest@e2e.test";
+    let guest_unrestricted_session = api.sign_in(guest_email)?;
+    let al_before = get(&operator, "/allowlist")?;
+    let al_bad = api.signed(&operator, "POST", "/api/admin/allowlist", Some(&json!({ "email": "not-an-email" })))?;
+    let al_added = api.signed(&operator, "POST", "/api/admin/allowlist", Some(&json!({ "email": "  Allowlist-Guest@E2E.Test ", "note": "demo" })))?;
+    let al_listed = get(&operator, "/allowlist")?;
+    let al_forbid = api.signed(&ivy, "GET", "/api/admin/allowlist", None)?;
+    let al_removed = api.signed(&operator, "DELETE", &format!("/api/admin/allowlist?email={guest_email}"), None)?;
+    let al_after = get(&operator, "/allowlist")?;
+    let guest_still_signed_in = api.call(Call {
+        method: "GET",
+        url: format!("{}/api/identities/me", api.base),
+        cookie: Some(format!("fragment_session={guest_unrestricted_session}")),
+        extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
+        ..Call::default()
+    })?;
+    s.ok(
+        "operators can list, add (normalized), and remove sign-in allowlist guests without revoking sessions on unrestricted deployments, while invalid emails and non-operators are refused",
+        al_before.status == 200
+            && al_before.body["restricted"] == false
+            && al_bad.status == 400
+            && al_added.status == 200
+            && al_added.body["email"] == guest_email
+            && al_added.body["note"] == "demo"
+            && al_listed.status == 200
+            && al_listed.body["added"].as_array().into_iter().flatten().any(|e| e["email"] == guest_email)
+            && al_forbid.status == 403
+            && al_removed.status == 200
+            && al_removed.body["removed"] == true
+            && al_removed.body["sessionsRevoked"] == 0
+            && guest_still_signed_in.status == 200
+            && !al_after.body["added"].as_array().into_iter().flatten().any(|e| e["email"] == guest_email),
+        json!({ "before": al_before.body, "bad": al_bad.status, "added": al_added.body, "listed": al_listed.body, "forbid": al_forbid.status, "removed": al_removed.body, "stillSignedIn": guest_still_signed_in.status, "after": al_after.body }),
+    );
+
     // ---- its page, an operator's session's alone (shell.rs `admin_page`)
     let page = |path: &str, session: Option<&str>| api.call(Call { method: "GET", url: format!("{}{path}", api.base), cookie: session.map(|t| format!("fragment_session={t}")), ..Call::default() });
     let missing = page("/no-such-page", None)?;
@@ -229,7 +354,132 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
             && theirs.header("x-frame-options") == "DENY",
         &theirs,
     );
+    if s.runs("admin", &[Need::Node, Need::Fakes]) {
+        allowlist_restricted(s, &operator)?;
+    }
     Ok(())
+}
+
+/// Live enforcement of `FRAGMENT_ALLOWED_EMAILS`: configured emails sign in,
+/// unlisted emails are refused (403) before creating an identity/session,
+/// operator-added guests can sign in, and removing a guest revokes their
+/// active session immediately and blocks future sign-ins.
+fn allowlist_restricted(s: &mut Suite, operator: &Keys) -> Result<()> {
+    s.stop()?;
+    let checked = match s.start_allowlist() {
+        Ok(restricted) => {
+            let run = (|| -> Result<()> {
+                let list = restricted.signed(operator, "GET", "/api/admin/allowlist", None)?;
+                let team = restricted.workos_callback("team@e2e.test")?;
+                let outsider_blocked = restricted.workos_callback("outsider@e2e.test")?;
+                s.ok(
+                    "FRAGMENT_ALLOWED_EMAILS lets configured emails sign in and refuses unlisted emails with 403",
+                    list.status == 200
+                        && list.body["restricted"] == true
+                        && list.body["configured"] == json!(["team@e2e.test"])
+                        && team.status == 302
+                        && team.cookies().iter().any(|c| c.starts_with("fragment_session="))
+                        && outsider_blocked.status == 403
+                        && outsider_blocked.text.contains("not on this deployment"),
+                    json!({ "list": list.body, "team": team.status, "outsider": outsider_blocked.status, "outsiderText": outsider_blocked.text }),
+                );
+                let added = restricted.signed(
+                    operator,
+                    "POST",
+                    "/api/admin/allowlist",
+                    Some(&json!({ "email": "outsider@e2e.test", "note": "guest demo" })),
+                )?;
+                let guest_in = restricted.workos_callback("outsider@e2e.test")?;
+                let guest_session = guest_in
+                    .cookies()
+                    .into_iter()
+                    .find_map(|c| c.strip_prefix("fragment_session=").map(str::to_string))
+                    .unwrap_or_default();
+                let me_before = restricted.call(Call {
+                    method: "GET",
+                    url: format!("{}/api/identities/me", restricted.base),
+                    cookie: Some(format!("fragment_session={guest_session}")),
+                    extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
+                    ..Call::default()
+                })?;
+                // Approve a device key for the guest and mint+redeem a fragment
+                // session so an existing device-key parent row is live before
+                // guest removal.
+                let guest_key = Keys::generate();
+                restricted.approve(&guest_session, &guest_key)?;
+                let guest_frag = s.named(&restricted, &guest_key, "allowlist-key")?;
+                let guest_made = restricted.create_with(&guest_key, json!({ "name": guest_frag, "template": "brain", "visibility": "members" }))?;
+                let mint_before = restricted.signed(&guest_key, "POST", &format!("/api/f/{guest_frag}/session"), Some(&json!({})))?;
+                let redeem_before = if let Some(u) = mint_before.body["url"].as_str() {
+                    Some(restricted.call(Call { method: "GET", url: u.to_string(), ..Call::default() })?)
+                } else {
+                    None
+                };
+                let removed = restricted.signed(operator, "DELETE", "/api/admin/allowlist?email=outsider@e2e.test", None)?;
+                let me_after = restricted.call(Call {
+                    method: "GET",
+                    url: format!("{}/api/identities/me", restricted.base),
+                    cookie: Some(format!("fragment_session={guest_session}")),
+                    extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into())],
+                    ..Call::default()
+                })?;
+                let guest_blocked_again = restricted.workos_callback("outsider@e2e.test")?;
+                let readded = restricted.signed(
+                    operator,
+                    "POST",
+                    "/api/admin/allowlist",
+                    Some(&json!({ "email": "outsider@e2e.test", "note": "guest demo back" })),
+                )?;
+                let mint_after = restricted.signed(&guest_key, "POST", &format!("/api/f/{guest_frag}/session"), Some(&json!({})))?;
+                let redeem_after = if let Some(u) = mint_after.body["url"].as_str() {
+                    Some(restricted.call(Call { method: "GET", url: u.to_string(), ..Call::default() })?)
+                } else {
+                    None
+                };
+                let redeemed_ok = |r: &Option<Reply>| {
+                    r.as_ref().is_some_and(|rep| rep.status == 302 && rep.cookies().iter().any(|c| c.starts_with("fragment_site=")))
+                };
+                s.ok(
+                    "adding a guest lets them sign in, removing them immediately revokes their browser session and blocks re-login, and an existing approved device key still redeems after removal and re-addition",
+                    added.status == 200
+                        && guest_in.status == 302
+                        && !guest_session.is_empty()
+                        && me_before.status == 200
+                        && guest_made.status == 200
+                        && mint_before.status == 200
+                        && redeemed_ok(&redeem_before)
+                        && removed.status == 200
+                        && removed.body["removed"] == true
+                        && removed.body["sessionsRevoked"].as_u64().unwrap_or(0) >= 1
+                        && me_after.status == 401
+                        && guest_blocked_again.status == 403
+                        && readded.status == 200
+                        && mint_after.status == 200
+                        && redeemed_ok(&redeem_after),
+                    json!({
+                        "added": added.body,
+                        "guestIn": guest_in.status,
+                        "meBefore": me_before.status,
+                        "guestMade": guest_made.status,
+                        "mintBefore": mint_before.status,
+                        "redeemBefore": redeem_before.as_ref().map(|r| r.status),
+                        "removed": removed.body,
+                        "meAfter": me_after.status,
+                        "blockedAgain": guest_blocked_again.status,
+                        "readded": readded.body,
+                        "mintAfter": mint_after.status,
+                        "redeemAfter": redeem_after.as_ref().map(|r| r.status),
+                    }),
+                );
+                Ok(())
+            })();
+            s.stop()?;
+            run
+        }
+        Err(e) => Err(e.context("starting the node with FRAGMENT_ALLOWED_EMAILS")),
+    };
+    let _ = s.start(false)?;
+    checked
 }
 
 const START_FROM_CHECKS: [&str; 7] = [
@@ -396,10 +646,10 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         s.observability.log(now - 10_000, json!({ "$workers.scriptName": script, "computer": computer, "event": { "event": "save_failed", "generation": 1, "seq": 1, "why": "backup '/data': No space left on device (os error 28)" } }));
     }
     let page = b.open(&format!("{}/admin", api.base))?;
-    let tiles = b.until(&page, "document.querySelectorAll('#tiles .tile').length === 5 && /Updated/.test(document.getElementById('glance-at').textContent)", wait);
+    let tiles = b.until(&page, "document.querySelectorAll('#tiles .tile').length === 4 && /Updated/.test(document.getElementById('glance-at').textContent)", wait);
     let shown = b.eval(&page, "[...document.querySelectorAll('#tiles .tile')].map(t => t.querySelector('.label').textContent + ': ' + t.querySelector('.big').textContent)")?;
     let me = b.eval(&page, "document.getElementById('me').textContent")?;
-    s.ok("an operator's session opens the admin's page on its glance: five tiles, and says who they are", tiles && me == "operator@e2e.test", &shown);
+    s.ok("an operator's session opens the admin's page on its glance: four tiles, and says who they are", tiles && me == "operator@e2e.test", &shown);
     // the glance as an operator sees it, for review (`dir` clears it: once)
     let shots = s.dir("admin-page");
     let _ = b.screenshot(&page, &shots.join("glance.png"));
@@ -494,6 +744,146 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
     let orgs = b.until(&page, &format!("[...document.querySelectorAll('#org-rows tr')].some(r => r.textContent.includes({email:?}))"), wait);
     s.ok("its orgs list holds the comp's new org of one", orgs, "");
     org_acts(s, api, &mut b, &page, &email, &shots)?;
+
+    b.click(&page, "#tabs button[data-tab=notifications]")?;
+    b.eval(
+        &page,
+        "(() => { const f = document.getElementById('notify-new'); f.elements.title.value = 'New Linear connector'; f.elements.text.value = 'Connect Linear in Settings.'; f.elements.preset.value = 'connections'; f.dispatchEvent(new Event('input', { bubbles: true })); })()",
+    )?;
+    let previewed = b.until(
+        &page,
+        "document.getElementById('notify-preview-inbox').textContent.includes('New Linear connector') && document.getElementById('notify-preview-inbox').textContent.includes('Connections')",
+        wait,
+    );
+    if previewed {
+        let _ = b.screenshot(&page, &shots.join("admin-notifications-preview.png"));
+    }
+    b.eval(&page, "document.getElementById('notify-new').requestSubmit()")?;
+    let published = previewed
+        && b.until(
+            &page,
+            "document.getElementById('status').textContent.startsWith('published ann_') && [...document.querySelectorAll('#notify-rows tr')].some(r => r.textContent.includes('New Linear connector') && r.textContent.includes('live'))",
+            wait,
+        );
+    b.eval(&page, "window.confirm = () => true; [...document.querySelectorAll('#notify-rows tr')].find(r => r.textContent.includes('New Linear connector'))?.querySelector('button')?.click()")?;
+    let retracted = published
+        && b.until(
+            &page,
+            "document.getElementById('status').textContent.startsWith('retracted ann_') && [...document.querySelectorAll('#notify-rows tr')].some(r => r.textContent.includes('New Linear connector') && r.textContent.includes('retracted'))",
+            wait,
+        );
+    s.ok("its Notifications tab previews, publishes, lists, and retracts a broadcast", retracted, b.eval(&page, "[document.getElementById('status').textContent, document.getElementById('notify-rows').textContent]")?);
+
+    // End-to-end shell notifications inbox check in Chrome: first boot at phone width (390px)
+    // to verify narrow layout startup without TDZ crash and collapsed-sidebar
+    // toggle badge; then open the popover, verify clicking an unread item keeps
+    // the popover open while marking read, click Billing to open #settings-billing,
+    // and dismiss to empty state.
+    let inbox_ann = api.signed(
+        &s.operator,
+        "POST",
+        "/api/admin/notifications",
+        Some(&json!({
+            "title": "Billing check",
+            "text": "Review your monthly included credit in Settings.",
+            "audience": "all",
+            "level": "warn",
+            "quiet": true,
+            "actionLabel": "Billing",
+            "actionOpen": "/settings#settings-billing",
+        })),
+    )?;
+    let inbox_ann_id = inbox_ann.body["id"].as_str().unwrap_or("").to_string();
+    let phone_page = b.open("about:blank")?;
+    b.viewport(&phone_page, 390, 844, true)?;
+    b.navigate(&phone_page, &format!("{}/apps", api.base))?;
+    let phone_ok = inbox_ann.status == 200
+        && b.until(
+            &phone_page,
+            "!document.getElementById('layout')?.hidden && document.getElementById('layout').classList.contains('narrow') && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
+            wait,
+        );
+    if phone_ok {
+        let _ = b.screenshot(&phone_page, &shots.join("shell-phone-390-badge.png"));
+    }
+    s.ok(
+        "the shell boots cleanly at phone width (390px) and mirrors unread count onto #toggle-left",
+        phone_ok,
+        b.eval(&phone_page, "[document.getElementById('layout')?.className, document.getElementById('notifications-toggle-badge')?.textContent, document.getElementById('notifications-toggle-badge')?.hidden]")?,
+    );
+    let shell_page = b.open(&format!("{}/apps", api.base))?;
+    b.viewport(&shell_page, 1280, 900, false)?;
+    let badged = inbox_ann.status == 200
+        && b.until(
+            &shell_page,
+            "!document.getElementById('layout')?.hidden && !document.getElementById('notifications-badge')?.hidden && document.getElementById('notifications-badge').textContent.trim() === '1' && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
+            wait,
+        );
+    if badged {
+        let left_open = b.eval(&shell_page, "document.getElementById('layout').classList.contains('left-open')")?.as_bool().unwrap_or(false);
+        if !left_open {
+            b.click(&shell_page, "#toggle-left")?;
+            let _ = b.until(&shell_page, "document.getElementById('layout').classList.contains('left-open')", wait);
+        }
+        b.click(&shell_page, "#notifications-button")?;
+    }
+    let popover_ok = badged
+        && b.until(
+            &shell_page,
+            "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-popover').textContent.includes('Billing check')",
+            wait,
+        );
+    if popover_ok {
+        for scheme in ["dark", "light"] {
+            let _ = b.color_scheme(&shell_page, scheme);
+            let _ = b.eval(&shell_page, "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))");
+            let _ = b.screenshot(&shell_page, &shots.join(format!("shell-inbox-popover-{scheme}.png")));
+        }
+        let _ = b.color_scheme(&shell_page, "dark");
+    }
+    // Click the unread item row itself: must mark read AND keep the popover open.
+    let stayed_open_on_read = if popover_ok {
+        b.click(&shell_page, "#notifications-popover .notif-item.unread .notif-title")?;
+        b.until(
+            &shell_page,
+            "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !document.querySelector('#notifications-popover .notif-item.unread')",
+            wait,
+        )
+    } else {
+        false
+    };
+    if stayed_open_on_read {
+        b.eval(
+            &shell_page,
+            "[...document.querySelectorAll('#notifications-popover .notif-action')].find(a => a.textContent.trim() === 'Billing')?.click()",
+        )?;
+    }
+    let billing_opened = stayed_open_on_read
+        && b.until(
+            &shell_page,
+            "document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !!document.getElementById('settings-billing')",
+            wait,
+        );
+    if billing_opened {
+        b.click(&shell_page, "#notifications-button")?;
+        let _ = b.until(&shell_page, "!document.getElementById('notifications-popover').hidden && !!document.querySelector('#notifications-popover .notif-dismiss')", wait);
+        b.click(&shell_page, "#notifications-popover .notif-dismiss")?;
+    }
+    let dismissed_ok = billing_opened
+        && b.until(
+            &shell_page,
+            "document.getElementById('notifications-popover').textContent.includes('all caught up')",
+            wait,
+        );
+    if !inbox_ann_id.is_empty() {
+        let _ = api.signed(&s.operator, "DELETE", &format!("/api/admin/notifications/{inbox_ann_id}"), None);
+    }
+    s.ok(
+        "the shell notifications inbox badges a broadcast, keeps the popover open when clicking unread to mark read, opens Settings at #settings-billing, and dismisses to empty state",
+        dismissed_ok,
+        b.eval(&shell_page, "[document.getElementById('notifications-badge')?.textContent, document.getElementById('notifications-badge')?.hidden, !!document.getElementById('settings-billing'), document.getElementById('notifications-popover')?.textContent]")?,
+    );
+
     b.click(&page, "#tabs button[data-tab=health]")?;
     let health = b.until(&page, "document.querySelectorAll('#health-facts dt').length >= 8", wait);
     s.ok("it shows billing's health", health, "");
@@ -647,9 +1037,6 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
     let (ours, foreign) = (crate::OBSERVABILITY_SCRIPT, "fragment-elsewhere");
     s.observability.log(now - 60_000, of(ours, json!({ "computer": theirs, "event": { "event": "alarm" }, "phase": { "phase": "awake" } })));
     s.observability.log(now - 2 * 3_600_000, of(ours, json!({ "computer": stranger, "phase": { "phase": "awake" } })));
-    for (id, ago) in [("frag-a", 1_000), ("frag-a", 2_000), ("frag-b", 3_000)] {
-        s.observability.log(now - ago, of(ours, json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": id })));
-    }
     for ago in [10_000, 20_000] {
         s.observability.log(now - ago, of(ours, json!({ "computer": theirs, "phase": { "phase": "failed", "why": "its container kept stopping" } })));
     }
@@ -663,7 +1050,6 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
     s.observability.log(now - 5_000, of(foreign, json!({ "computer": theirs, "phase": { "phase": "failed" } })));
     s.observability.log(now - 5_000, of(foreign, json!({ "computer": theirs, "event": { "event": "save_failed", "why": "another deployment's" } })));
     s.observability.log(now - 1_000, of(foreign, json!({ "computer": saver, "event": { "event": "save_failed", "why": "another deployment's" } })));
-    s.observability.log(now - 5_000, of(foreign, json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": "frag-elsewhere" })));
     let asked_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let r = ask(operator, day)?;
     let b = &r.body;
@@ -683,12 +1069,11 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
     let read = &b["logs"];
     let trouble = read["trouble"].as_array().cloned().unwrap_or_default();
     s.ok(
-        "its logs' numbers, of this deployment's Worker's lines alone: computers awake now (a line in ten minutes), today and this week, fragments that ran, and computers in trouble, each named with its person when it is one's, a failed save with why its newest did, a person's file left out (another deployment's lines about the same computers count for nothing)",
+        "its logs' numbers, of this deployment's Worker's lines alone: computers awake now (a line in ten minutes), today and this week, and computers in trouble, each named with its person when it is one's, a failed save with why its newest did, a person's file left out (another deployment's lines about the same computers count for nothing)",
         read["state"] == "read"
             && read["computersAwakeNow"] == 1
             && read["computersAwakeToday"] == 1
             && read["computersAwakeWeek"] == 2
-            && read["fragmentsAwakeNow"] == 2
             && trouble.first() == Some(&json!({ "computer": theirs, "kind": "wont_wake", "lines": 2, "npub": ivy_id, "email": ivy_email }))
             && trouble.get(1) == Some(&json!({ "computer": saver, "kind": "saves_failing", "lines": 2, "npub": null, "email": null, "why": { "at": now - 15_000, "text": "backup …: Permission denied (os error 13)" } }))
             && trouble.get(2) == Some(&json!({ "computer": stranger, "kind": "disk_filling", "lines": 1, "npub": null, "email": null }))

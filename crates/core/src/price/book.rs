@@ -127,8 +127,10 @@ pub struct Priced {
 
 impl PriceBook {
     /// The default book (`DEFAULT_BOOK_VERSION`): the consts above, the
-    /// default fee and margin, and no operator keys (decision 37 names
-    /// services, not prices; the operator adds each key with its price).
+    /// default fee and margin, the keys the platform prices itself
+    /// (`platform_keys`: a computer's disk writes), and no operator keys
+    /// (decision 37 names services, not prices; the operator adds each key
+    /// with its price).
     pub fn defaults() -> PriceBook {
         PriceBook {
             version: DEFAULT_BOOK_VERSION,
@@ -142,7 +144,7 @@ impl PriceBook {
             dynamic_workers: DEFAULT_DYNAMIC_WORKERS,
             browser: DEFAULT_BROWSER,
             images: DEFAULT_IMAGES,
-            keys: Vec::new(),
+            keys: super::defaults::platform_keys(),
         }
     }
 
@@ -221,6 +223,55 @@ impl PriceBook {
             }
         };
         priced(numerator, per, fee_bp, self.margin_bp)
+    }
+}
+
+/// What a deployment charges over a usage's list price (`FRAGMENT_PRICES`;
+/// docs/ledger.md, "The price book"): a setting of the deployment, which
+/// says which rates its book charges with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Prices {
+    /// List, with the credits fee on AI and the margin: the hosted
+    /// platform's, which pays its vendors and sells the credit people spend.
+    #[default]
+    Marked,
+    /// List alone, no fee and no margin: a self-hosted box's, whose client
+    /// pays each provider directly, so its people's credit is spent at the
+    /// client's own cost (FIN-1238).
+    List,
+}
+
+impl Prices {
+    /// `FRAGMENT_PRICES` for `List`. `Marked` is the variable unset.
+    pub const LIST: &'static str = "list";
+
+    /// `FRAGMENT_PRICES` (a fleet passes none for unset or blank): unset is
+    /// `Marked`, `list` is `List`, and anything else is refused.
+    pub fn parse(var: Option<&str>) -> Result<Prices, String> {
+        match var {
+            None => Ok(Prices::Marked),
+            Some(Prices::LIST) => Ok(Prices::List),
+            Some(other) => Err(format!("FRAGMENT_PRICES is {:?} or unset, not {other:?}", Prices::LIST)),
+        }
+    }
+
+    /// Its `FRAGMENT_PRICES`: none for `Marked`.
+    pub fn var(self) -> Option<&'static str> {
+        match self {
+            Prices::Marked => None,
+            Prices::List => Some(Prices::LIST),
+        }
+    }
+
+    /// `book` as a deployment with these prices charges with it: as it is
+    /// (`Marked`), or with no credits fee and no margin (`List`), so each
+    /// usage's charge is its list price.
+    pub fn book(self, mut book: PriceBook) -> PriceBook {
+        if self == Prices::List {
+            book.credits_fee_bp = 0;
+            book.margin_bp = 0;
+        }
+        book
     }
 }
 
@@ -303,6 +354,65 @@ mod tests {
         assert_eq!(book.price(&turn).unwrap().charge, 8_400);
         book.credits_fee_bp = 0;
         assert_eq!(book.price(&turn).unwrap(), Priced { list: 4_000, cost: 4_000, charge: 8_000 });
+    }
+
+    /// Goal (FIN-1238): a self-hosted box's book charges what its provider
+    /// lists, and the hosted book is the book it was. Method: the defaults
+    /// as each setting makes them. Unset (`Marked`) keeps every byte, so
+    /// its digest (`book:<digest>`) is the same and a hosted ledger keeps
+    /// no new book. `list` changes only the fee and the margin, and charges
+    /// every kind of usage its list: $50 of a Tinfoil slot's tokens is $50,
+    /// where the hosted rates charge $78.75 (a $50 credit bought $31.75 of
+    /// calls). Invalid: any other value of the setting.
+    #[test]
+    fn a_box_charges_list_and_the_hosted_book_is_unchanged() {
+        let hosted = PriceBook::defaults();
+        let marked = Prices::parse(None).unwrap().book(hosted.clone());
+        assert_eq!(serde_json::to_vec(&marked).unwrap(), serde_json::to_vec(&hosted).unwrap(), "the hosted book, byte for byte");
+        assert_eq!(marked.digest(), hosted.digest());
+        assert_eq!(Prices::Marked.var(), None, "a hosted deployment sets nothing");
+
+        let at_list = Prices::parse(Some("list")).unwrap().book(hosted.clone());
+        assert_eq!((at_list.credits_fee_bp, at_list.margin_bp), (0, 0));
+        assert_eq!(PriceBook { credits_fee_bp: hosted.credits_fee_bp, margin_bp: hosted.margin_bp, ..at_list.clone() }, hosted, "only the rates differ");
+        assert_ne!(at_list.digest(), hosted.digest(), "a box's ledger keeps its book apart");
+
+        // a Tinfoil slot's price (its `price`, as `Models::priced` adds it)
+        let tinfoil = ModelPrice { model: "deepseek-v4-1-flash".into(), price: TokenPrices { input: 650_000, cached_input: 130_000, cache_write: 650_000, output: 1_450_000 } };
+        let with = |mut book: PriceBook| {
+            book.models.push(tinfoil.clone());
+            assert_eq!(book.validate(), Ok(()));
+            book
+        };
+        let (box_book, hosted_book) = (with(at_list), with(hosted.clone()));
+        // 10M tokens in ($6.50) and 30M out ($43.50): $50 at list
+        let fifty = tokens("deepseek-v4-1-flash", 10_000_000, 0, 0, 30_000_000);
+        assert_eq!(box_book.price(&fifty).unwrap(), Priced { list: 50 * USD, cost: 50 * USD, charge: 50 * USD });
+        assert_eq!(hosted_book.price(&fifty).unwrap(), Priced { list: 50 * USD, cost: 52_500_000, charge: 78_750_000 }, "1.575× list");
+
+        let key = &hosted.keys[0];
+        let every_kind = [
+            tokens(FLASH, 26_000, 1_000, 0, 200),
+            Usage::Neurons { milli: 15_330 },
+            Usage::Awake { instance: hosted.instances[0].instance.clone(), ms: 3_600_000 },
+            Usage::Storage { class: StorageClass::Sqlite, byte_hours: 1_000_000_000 * 720 },
+            Usage::Requests { count: 1_000_000 },
+            Usage::DynamicWorkers { count: 3 },
+            Usage::Browser { ms: 60_000 },
+            Usage::Images { count: 7 },
+            Usage::Key { key: key.key.clone(), units: key.per },
+        ];
+        for usage in &every_kind {
+            let (at_box, at_hosted) = (box_book.price(usage).unwrap(), hosted_book.price(usage).unwrap());
+            assert_eq!((at_box.cost, at_box.charge), (at_box.list, at_box.list), "{usage:?} at list on a box");
+            assert_eq!(at_box.list, at_hosted.list, "{usage:?}: the same list");
+            assert!(at_hosted.charge > at_hosted.list, "{usage:?}: marked up when hosted");
+        }
+
+        assert_eq!(Prices::parse(Prices::List.var()), Ok(Prices::List));
+        for bad in ["", "List", "LIST", "marked", "list ", "at-list", "0"] {
+            assert!(Prices::parse(Some(bad)).is_err(), "{bad:?} is no setting");
+        }
     }
 
     /// Goal: what the book cannot price is refused, typed, never charged

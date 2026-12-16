@@ -28,6 +28,11 @@ pub fn invite(fragment: &str, edit: bool, title: &str, from: Option<&str>) -> No
         must_answer: false,
         image: None,
         field: None,
+        agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -37,7 +42,7 @@ pub fn invite(fragment: &str, edit: bool, title: &str, from: Option<&str>) -> No
 /// the role they pick (`POST /api/f/{fragment}/invites`), which also takes
 /// the request away; Dismiss takes it away alone (FIN-502).
 pub fn access_asked(fragment: &str, requester: &str, from: &str, title: &str) -> Notice {
-    let share = |label: &str, role: &str| NoticeAction::post(label, format!("/api/f/{fragment}/invites"), serde_json::json!({ "email": from, "role": role }));
+    let share = |label: &str, role: &str| NoticeAction::post(label, format!("/api/f/{fragment}/invites"), serde_json::json!({ "email": from, "role": role })).grants();
     Notice {
         id: format!("asked:{fragment}:{requester}"),
         kind: "access_asked".into(),
@@ -54,6 +59,11 @@ pub fn access_asked(fragment: &str, requester: &str, from: &str, title: &str) ->
         must_answer: false,
         image: None,
         field: None,
+        agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -74,6 +84,11 @@ pub fn seat_lapsed(admin: bool, pay_again: bool) -> Notice {
         must_answer: false,
         image: None,
         field: None,
+        agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 
@@ -110,6 +125,11 @@ pub fn seat_ends(ending: Ending, at_ms: i64, now_ms: i64, portal: bool) -> Optio
         must_answer: false,
         image: None,
         field: None,
+        agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     })
 }
 
@@ -148,6 +168,10 @@ mod tests {
                 ("Dismiss", "/api/access-requests/garden--k3x9/dismiss", json!({ "requester": "npub1bea" })),
             ]
         );
+        // sharing grants access, so a client in another site's page takes
+        // it in the platform's own tab alone (NoticeAction::grants); Dismiss
+        // grants nothing
+        assert_eq!(n.actions.iter().map(|a| a.grants).collect::<Vec<_>>(), [true, true, false]);
     }
 
     /// Goal: a lapsed seat is told in Settings' words, Pay again for its

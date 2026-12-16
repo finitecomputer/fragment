@@ -12,6 +12,10 @@ use serde_json::Value;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NoticeList {
     pub notices: Vec<Notice>,
+    /// The deployment's changelog fragment URL, when configured (`changelog_fragment`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub changelog: Option<String>,
 }
 
 /// One thing a person is told, in the server's words, with what they may do
@@ -65,6 +69,131 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub field: Option<NoticeField>,
+    /// The agent it is about, by its fragment's name (a Vault ask's: the
+    /// agent asking, FIN-1056): a client may show it in that agent's open
+    /// chat, above where the person types to it, rather than in its list.
+    /// A client from before it shows it in its list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub agent: Option<String>,
+    /// Shown in a notifications inbox alone, never in a banner: a client
+    /// with no inbox shows it nowhere. Every client is sent it.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub quiet: bool,
+    /// Whether the person has already read this notice in the inbox.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub read: bool,
+    /// Whether the person may dismiss this notice (`POST /api/notices/dismiss`).
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub dismissible: bool,
+    /// When the notice was created (ms since the epoch), for relative time in the inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub at: Option<i64>,
+}
+
+/// Who receives a broadcast announcement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AnnouncementAudience {
+    #[default]
+    All,
+    Seats,
+    Guests,
+}
+
+impl AnnouncementAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AnnouncementAudience::All => "all",
+            AnnouncementAudience::Seats => "seats",
+            AnnouncementAudience::Guests => "guests",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "all" => Some(AnnouncementAudience::All),
+            "seats" => Some(AnnouncementAudience::Seats),
+            "guests" => Some(AnnouncementAudience::Guests),
+            _ => None,
+        }
+    }
+}
+
+/// `POST /api/admin/notifications`: an operator creates a broadcast announcement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnnouncementCreate {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub audience: AnnouncementAudience,
+    #[serde(default)]
+    pub level: NoticeLevel,
+    #[serde(default = "crate::default_true")]
+    pub quiet: bool,
+    #[serde(default, rename = "actionLabel", skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, rename = "actionOpen", skip_serializing_if = "Option::is_none")]
+    pub action_open: Option<String>,
+    #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+/// One broadcast announcement stored in the Registry (`/api/admin/notifications`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Announcement {
+    pub id: String,
+    pub kind: String,
+    pub audience: AnnouncementAudience,
+    pub level: NoticeLevel,
+    pub quiet: bool,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, rename = "actionLabel", skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(default, rename = "actionOpen", skip_serializing_if = "Option::is_none")]
+    pub action_open: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+    #[serde(rename = "createdBy")]
+    pub created_by: String,
+    #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, rename = "retractedAt", skip_serializing_if = "Option::is_none")]
+    pub retracted_at: Option<i64>,
+}
+
+/// `GET /api/admin/notifications`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AnnouncementList {
+    pub announcements: Vec<Announcement>,
+}
+
+/// `POST /api/notices/read`: mark these notice IDs as read in the inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MarkNoticesRead {
+    pub ids: Vec<String>,
+}
+
+/// `POST /api/notices/dismiss`: dismiss a dismissible notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DismissNotice {
+    pub id: String,
 }
 
 /// A notice's secret field: what it says while empty.
@@ -78,12 +207,13 @@ pub struct NoticeField {
 ///
 /// Open (`x-fragment-open`, docs/wire): a level a reader does not know is
 /// shown as `info`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(extend("x-fragment-open" = true)))]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeLevel {
     /// Something to know.
+    #[default]
     Info,
     /// Something wrong, or about to be.
     Warn,
@@ -127,12 +257,26 @@ pub struct NoticeAction {
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub field: bool,
+    /// What a client may say a moment once the post is taken ("github
+    /// saved to your Vault"), in the server's words. None: it says nothing
+    /// of its own, or a word of its own ("Done").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub done: Option<String>,
+    /// It grants access: a post that shares something or lets a secret go
+    /// to an agent, or the page where that is pressed. A client in another
+    /// site's page, which could lay controls of its own over it and steer
+    /// the press (the platform embedded: docs/api.md, "Embedded"), takes
+    /// it only in the platform's own tab.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub grants: bool,
 }
 
 impl NoticeAction {
     /// An action that posts `body` to `route`.
     pub fn post(label: impl Into<String>, route: impl Into<String>, body: Value) -> NoticeAction {
-        NoticeAction { label: label.into(), post: Some(route.into()), body: Some(body), open: None, field: false }
+        NoticeAction { label: label.into(), post: Some(route.into()), body: Some(body), open: None, field: false, done: None, grants: false }
     }
 
     /// An action that posts `body` with the notice's field as `value`.
@@ -142,7 +286,17 @@ impl NoticeAction {
 
     /// An action that opens `url`.
     pub fn open(label: impl Into<String>, url: impl Into<String>) -> NoticeAction {
-        NoticeAction { label: label.into(), post: None, body: None, open: Some(url.into()), field: false }
+        NoticeAction { label: label.into(), post: None, body: None, open: Some(url.into()), field: false, done: None, grants: false }
+    }
+
+    /// The same action, with what a client says once it is taken.
+    pub fn done(self, said: impl Into<String>) -> NoticeAction {
+        NoticeAction { done: Some(said.into()), ..self }
+    }
+
+    /// The same action, marked as one that grants access (`grants`).
+    pub fn grants(self) -> NoticeAction {
+        NoticeAction { grants: true, ..self }
     }
 }
 
@@ -165,6 +319,11 @@ mod tests {
             must_answer: false,
             image: None,
             field: None,
+            agent: None,
+            quiet: false,
+            read: false,
+            dismissible: false,
+            at: None,
         };
         let v = serde_json::to_value(&n).unwrap();
         assert_eq!(

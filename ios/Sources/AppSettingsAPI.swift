@@ -16,7 +16,12 @@ struct AppDetails: Decodable, Sendable {
     let urls: URLs
     var viewToken: String?
     var page: Page?
+    /// Nothing here is shared beyond its members (a private home's).
+    var membersOnlyHere: Bool?
     var canEdit: Bool { role == "owner" || role == "editor" }
+    /// What its owner may set it to: members only where nothing is shared
+    /// beyond its members; else every choice.
+    var access: [AppAccess] { membersOnlyHere == true ? [.members] : AppAccess.allCases }
     var shareURL: URL? {
         if visibility == "public" { return urls.canonical }
         guard visibility == "link", role == "owner", let viewToken else { return nil }

@@ -515,11 +515,17 @@ async fn the_bridge_runs_a_linked_core() {
     }
 
     // not always on: no core; always on again: its core again
-    fake.with(|w| w.computer["alwaysOn"] = json!(false));
+    fake.with(|w| {
+        w.computer["alwaysOn"] = json!(false);
+        w.view_changed();
+    });
     let v = c.state_until(Duration::from_secs(75), "stopped, not always on", |v| v["running"] == false && v["alwaysOn"] == false).await;
     assert!(v["why"].as_str().is_some_and(|w| w.contains("always-on")), "{v}");
     assert_eq!(c.cores(), 0);
-    fake.with(|w| w.computer["alwaysOn"] = json!(true));
+    fake.with(|w| {
+        w.computer["alwaysOn"] = json!(true);
+        w.view_changed();
+    });
     c.state_until(Duration::from_secs(75), "running, always on again", |v| v["running"] == true).await;
 
     // a planned restart (SIGTERM, as a sleep's stop), then its save: kept as it was
@@ -701,7 +707,7 @@ async fn messages_go_both_ways_through_the_chat() {
     received(&mut person, Duration::from_secs(60), |got| got.iter().any(|t| t == "echo: [paul] typed on the web")).await;
     // a routine with no chat, its owner's home that chat: on the phone
     fake.with(|w| {
-        w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
+        w.put_file("juniper--k3x9", "agent.json", bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
         w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": "remind me to water the basil" }));
     });
     received(&mut person, Duration::from_secs(60), |got| got.iter().any(|t| t == "echo: [your routine] remind me to water the basil")).await;

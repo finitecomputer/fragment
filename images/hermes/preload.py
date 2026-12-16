@@ -10,6 +10,9 @@ import os
 import sys
 import time
 
+import start_timing
+
+began = time.monotonic()
 RUN = os.environ.get("FRAGMENT_RUN", "/var/lib/fragment-run")
 GO = os.path.join(RUN, "go")
 
@@ -20,9 +23,15 @@ import hermes_cli.gateway  # noqa: E402,F401
 import gateway.relay.adapter  # noqa: E402,F401
 import gateway.relay.ws_transport  # noqa: E402,F401
 
+# Each step's time on stderr (start_timing.py): the imports, the wait for
+# go, then what the gateway's main program needs before it runs.
+start_timing.say("hermes.preloaded", ms=int((time.monotonic() - began) * 1000))
+preloaded = time.monotonic()
 # Bounded by the boot: hermes-boot either says go or the container stops.
 while not os.path.exists(GO):
     time.sleep(0.01)
+went = time.monotonic()
+start_timing.say("hermes.go", waited_ms=int((went - preloaded) * 1000))
 
 # The environment the main program would have from with-contenv, then the
 # gateway's own (its Relay's URL, id, and this boot's secret).
@@ -45,11 +54,21 @@ os.environ.update(HOME=home, HERMES_HOME=home)
 os.chdir(home)
 
 import hermes_cli.main  # noqa: E402
+import dashboard_lazy  # noqa: E402
+import hook_gate  # noqa: E402
 import relay_stop  # noqa: E402
 import tool_threads  # noqa: E402
 
+dashboard_lazy.install()
+hook_gate.install()
 relay_stop.install()
 tool_threads.install()
+# timing only: a start whose timing could not be set up starts all the same
+try:
+    start_timing.install()
+except Exception:
+    start_timing.say("hermes.timing_failed")
+start_timing.say("hermes.main", ms=int((time.monotonic() - went) * 1000))
 
 sys.argv = ["hermes", "gateway", "run"]
 sys.exit(hermes_cli.main.main())

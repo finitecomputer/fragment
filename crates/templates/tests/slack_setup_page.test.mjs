@@ -3,6 +3,8 @@
 // module (`__fragment.js`: its owner, its calls), the clock mocked (FIN-943):
 // - the app its link makes takes Slack's events at its Request URL, this
 //   chat's inbox, with Socket Mode off: no app-level token is asked for;
+//   where the platform names an inbox origin (a self-hosted box's public
+//   inbox, `me().inbox`), the Request URL is there, else on the platform;
 // - each field says where in Slack its value is, in the order Slack shows
 //   them (the app opens on Basic Information, its signing secret; then it
 //   is installed, its bot token);
@@ -71,15 +73,16 @@ const settled = async () => {
 const NEW = { bot: null, verified: false, paired: null, pairing: null, answered: [] };
 const PAIRED = { ...NEW, bot: { name: "juniper", team: "Acme" }, verified: true, paired: { user: "U0E2EROBIN", name: "Robin" } };
 
-// a page opened by its owner (new, or as `state` says); its calls and fetches kept
-async function opened(state = NEW) {
+// a page opened by its owner (new, or as `state` says), its platform's
+// hello less or more (`hello`); its calls and fetches kept
+async function opened(state = NEW, hello = {}) {
   const w = { calls: [], fetched: [], root: new El("main"), state };
   globalThis.fetch = async (url, init) => {
     w.fetched.push(`${init?.method ?? "GET"} ${new URL(url).pathname}`);
     return new Response(JSON.stringify(String(url).includes("__door") ? { bound: { door: "slack", agent: "juniper--k3x9" } } : { ok: true }), { status: 200 });
   };
   globalThis.__fragment = {
-    me: async () => ({ role: "owner", platform: "https://platform.example" }),
+    me: async () => ({ role: "owner", platform: "https://platform.example", ...hello }),
     call: async (op, input) => {
       w.calls.push(op);
       // its job checks the token, and answers this attempt
@@ -126,6 +129,17 @@ test("the app its link makes takes Slack's events at this chat's inbox, Socket M
   assert.equal(`${link.origin}${link.pathname}`, "https://api.slack.com/apps");
   assert.equal(link.searchParams.get("new_app"), "1");
   assert.deepEqual(JSON.parse(link.searchParams.get("manifest_json")), m, "the manifest, whole");
+});
+
+test("its link's app takes Slack's events where outside senders reach this chat: a self-hosted box's public inbox where the platform names one, else the platform", async () => {
+  const requestUrl = (w) => {
+    const create = all(w.root).find((n) => n.tag === "a" && n.textContent.startsWith("Create"));
+    assert.ok(create, "the link that makes the app");
+    return JSON.parse(new URL(create.href).searchParams.get("manifest_json")).settings.event_subscriptions.request_url;
+  };
+  assert.equal(requestUrl(await opened()), INBOX, "hosted: the platform's, as before");
+  assert.equal(requestUrl(await opened(NEW, { inbox: "https://inbox.tailnet.ts.net" })), "https://inbox.tailnet.ts.net/api/f/juniper-slack--m4p7/inbox");
+  assert.equal(requestUrl(await opened(NEW, { inbox: null })), INBOX, "none named: the platform's");
 });
 
 test("each field says where in Slack its value is, in the order Slack shows them", async () => {

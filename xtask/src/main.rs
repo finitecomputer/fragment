@@ -30,10 +30,22 @@
 //!                    target/devstack/macrofiche; external, in a store
 //!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
 //!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
+//!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
+//!       [--cli <version>] [--out <dir>] [--version <id>]
+//!                    a self-hosted box's release from this checkout: its
+//!                    directory and tarball under target/box (the release
+//!                    cell, fragment-box, the celld named, esbuild and
+//!                    OpenBao, the agents' image by its pinned name, and
+//!                    the CLI release its people install, finite.chat's
+//!                    unless named),
+//!                    which a box runs with no cargo or checkout
+//!                    (xtask/src/box_pack.rs; docs/self-host.md, "The box")
 //!   try <template> [name]
 //!                    on the running dev stack: a fragment from a template
 //!                    (todo, inbox, notes), scaffolded under target/devstack/try
 //!                    so nothing lands in the repo; prints what to open and paste
+//!   preview         deploy or reuse a branch preview (preview --help)
+//!   scenario        run a Calendar scenario (scenario --help)
 //!   e2e [args...]    build, then run crates/e2e (args pass through: --only <section>[,...],
 //!                    --except <section>[,...], or --shard <k>/<n> (the table's, as CI
 //!                    splits it); --rehearse keeps the hosted lane's rules on the
@@ -143,6 +155,7 @@ use anyhow::{bail, Context, Result};
 use fragment_devstack as devstack;
 
 mod audit;
+mod box_pack;
 mod build;
 mod built_paths;
 #[cfg(test)]
@@ -162,6 +175,7 @@ mod inputs;
 mod js_syntax;
 mod prepare;
 mod remote_loads;
+mod retire;
 #[cfg(test)]
 mod markdown_dom;
 #[cfg(test)]
@@ -221,6 +235,9 @@ const DEV_CONNECTION: &str = "sample";
 /// Their hosts are `.test` names: a call to one goes nowhere.
 const DEV_OPERATOR_KEYS: [(&str, i64, &str); 2] = [("web-search", 5_000, "dev-web-search-key"), ("page-reader", 10_000, "dev-page-reader-key")];
 const DEV_OWN_KEY: &str = "mailbox";
+/// Optional file holding a real Firecrawl API key for local dev / `--real-agent`
+/// runs (read from a file, like `FRAGMENT_DEV_MODEL_KEY_FILE`, never a CLI arg).
+const DEV_FIRECRAWL_KEY_FILE_ENV: &str = "FRAGMENT_DEV_FIRECRAWL_KEY_FILE";
 
 /// A command as errors show it: the program and its arguments only
 /// (`{cmd:?}` would print the environment set on it, where a deploy may
@@ -264,17 +281,19 @@ fn dev_models() -> Result<String> {
 
 /// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
 /// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam
-/// 1); `--codestore` (seam 5).
+/// 1); `--codestore` (seam 5); `--sharing members`, a private home's
+/// (`FRAGMENT_SHARING`).
 struct DevArgs {
     clean: bool,
     real_agent: bool,
     models: Option<std::path::PathBuf>,
     celld: bool,
     codestore: devstack::codestore::Kind,
+    shareable: fragment_core::permit::Shareable,
 }
 
 fn dev_args(args: &[String]) -> Result<DevArgs> {
-    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake };
+    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake, shareable: fragment_core::permit::Shareable::AsSet };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -289,7 +308,13 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
                 }
             }
             "--codestore" => out.codestore = devstack::codestore::Kind::parse(it.next().map(String::as_str).unwrap_or_default())?,
-            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld> and --codestore <fake|macrofiche|external>, not {other:?}"),
+            "--sharing" => {
+                out.shareable = match it.next() {
+                    Some(v) if !v.trim().is_empty() => fragment_core::permit::Shareable::parse(Some(v)).map_err(|e| anyhow::anyhow!("--sharing: {e}"))?,
+                    _ => bail!("--sharing names how far its fragments are shared: members"),
+                }
+            }
+            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld>, --codestore <fake|macrofiche|external> and --sharing members, not {other:?}"),
         }
     }
     if out.models.is_some() && !out.real_agent {
@@ -380,6 +405,21 @@ fn dev(args: &[String]) -> Result<()> {
         (Some(u), None) => format!("{u} (the fake)"),
         (None, _) => format!("WorkOS {}", workos.client_id),
     };
+    let firecrawl_key = match std::env::var_os(DEV_FIRECRAWL_KEY_FILE_ENV) {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {} ({DEV_FIRECRAWL_KEY_FILE_ENV})", Path::new(&path).display()))?;
+            let key = text.trim().to_string();
+            if key.is_empty() {
+                bail!("{DEV_FIRECRAWL_KEY_FILE_ENV} points to an empty file");
+            }
+            Some(key)
+        }
+        None => None,
+    };
+    let mut operator_key_values: Vec<(String, String)> = DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect();
+    if let Some(key) = firecrawl_key.clone() {
+        operator_key_values.push(("firecrawl".to_string(), key));
+    }
     let fleet = devstack::Fleet {
         host_secret: devstack::dev_secret("host-secret", || devstack::random_hex(32))?,
         codestorage_org: store.org.clone(),
@@ -411,6 +451,11 @@ fn dev(args: &[String]) -> Result<()> {
         mail_from: Some(DEV_MAIL_FROM.into()),
         // a dev person is a seat, with the month's included credit
         default_plan: Some("seat".into()),
+        // the hosted platform's fee and margin, as a deployment charges
+        prices: fragment_core::price::Prices::Marked,
+        // as each owner sets it, or (`--sharing members`) nothing beyond
+        // its members, as a private home shares
+        shareable: args.shareable,
         delivery_retry_s: None,
         workos: Some(workos),
         stripe: Some(devstack::StripeVars {
@@ -422,9 +467,18 @@ fn dev(args: &[String]) -> Result<()> {
         }),
         // dev's glance reads no logs: it says they are not configured
         observability: None,
+        private_homes: None,
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
+        inbox_url: None,
+        embedded_by: None,
+        // dev's one release, the cell's `dev`
+        deploy_id: None,
+        // the CLI release finite.chat names, for its `/cli/` install; none
+        // offline, and that install answers 404
+        cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
+        allowed_emails: None,
         // dev runs no move (docs/migrations.md)
         migrations: None,
         signins_pending_max: None,
@@ -444,16 +498,20 @@ fn dev(args: &[String]) -> Result<()> {
         doors: false,
         computer_internet: true,
         door_internet: true,
+        // workerd's sidecar's address for the platform's names; celld's
+        // engine answers each name itself
+        computer_pin: celld.is_none().then(|| devstack::containers::WORKERD_PIN.into()),
         computer_unsaved_max_ms: None,
         computer_disks: None,
         // with the WorkOS fake (dev's default), its stand-in provider; a real
         // WorkOS environment has no such provider, so then none
-        providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
-        operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
+        providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()), firecrawl_key.is_some())),
+        operator_key_values,
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
+        connection_tokens: None,
         swap_upstream: None,
         // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-        connectors: celld.as_ref().map(|_| devstack::celld::connectors()),
+        connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
         // wrangler's local store under cell/.wrangler/state; on celld, its
         // node's backend: a file of their values, or OpenBao (seam 12)
         secrets: match (&celld, &openbao) {
@@ -462,7 +520,7 @@ fn dev(args: &[String]) -> Result<()> {
             (Some(_), Some((bao, _))) => devstack::Secrets::OpenBao(bao.target()),
         },
     };
-    fleet.configure(&tools, &devstack::cell_dir())?;
+    fleet.configure(Some(&tools), &devstack::cell_dir())?;
     // the cell's token, renewed while the stack runs (each start renews it too)
     let _renewer = openbao.as_ref().map(|(bao, _)| devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY));
     let opts = devstack::NodeOptions {
@@ -483,6 +541,9 @@ fn dev(args: &[String]) -> Result<()> {
         Some(c) => println!("  runtime:      celld dev ({}): no computers, no cards, no icons drawn (docs/self-host.md)", c.celld.display()),
     }
     println!("  node log:     {}", node.log.display());
+    if args.shareable == fragment_core::permit::Shareable::MembersOnly {
+        println!("  sharing:      nothing beyond members, as a private home's (FRAGMENT_SHARING=members)");
+    }
     println!("  fragments:    http://<name>.fragment.localhost:{DEV_PORT}/");
     println!("  code.storage: {}", store.said);
     match &real {
@@ -494,6 +555,11 @@ fn dev(args: &[String]) -> Result<()> {
             Some(f) => println!("  models:       {} on {}'s models (its key: {}); the rest on the Workers AI fake at {}", f.slots.join(", "), f.from.display(), dev_agent::MODEL_KEY_FILE_ENV, ai.url),
             None => println!("  models:       {} (the Workers AI fake: echoes, never a real model; --real-agent for real ones)", ai.url),
         },
+    }
+    // models read from a file that names no transcription slot transcribe nothing
+    let models = real.as_ref().map(|r| &r.models).or(file.as_ref().map(|f| &f.models));
+    if models.is_some_and(|m| serde_json::from_str::<serde_json::Value>(m).ok().and_then(|v| v.get(fragment_core::transcribe::TRANSCRIPTION).cloned()).is_none()) {
+        println!("  transcription: none (its models name no `transcription` slot: a voice memo's transcription answers 404)");
     }
     println!("  seats:        {} (the Stripe fake: its Checkout is a Pay button)", stripe.url);
     match &openbao {
@@ -513,6 +579,9 @@ fn dev(args: &[String]) -> Result<()> {
         println!("  connections:  {DEV_CONNECTION} (the WorkOS fake's stand-in: connects at once, nothing real)");
     }
     println!("  keys:         {}, and your own {DEV_OWN_KEY} (stand-ins: their hosts are .test names)", DEV_OPERATOR_KEYS.map(|(name, _, _)| name).join(", "));
+    if firecrawl_key.is_some() {
+        println!("  firecrawl:    api.firecrawl.dev (operator key from {DEV_FIRECRAWL_KEY_FILE_ENV})");
+    }
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
     println!("  wipe someone: fragment --host http://127.0.0.1:{DEV_PORT} operator wipe <email> --yes --key-file {}", operator_file.display());
     // Ctrl-C stops the node, and xtask outlives it to remove the containers
@@ -688,8 +757,9 @@ fn dev_door(port: u16) -> Result<DevDoor> {
 
 /// Dev's provider catalog: its connection (`DEV_CONNECTION`) where its
 /// authorization is, at `oauth` (the WorkOS fake's `connection_oauth`), its
-/// operator keys (`DEV_OPERATOR_KEYS`) and its own key (`DEV_OWN_KEY`).
-fn dev_providers(oauth: Option<serde_json::Value>) -> String {
+/// operator keys (`DEV_OPERATOR_KEYS`), optional real `firecrawl` row when
+/// `FRAGMENT_DEV_FIRECRAWL_KEY_FILE` is set, and its own key (`DEV_OWN_KEY`).
+fn dev_providers(oauth: Option<serde_json::Value>, firecrawl: bool) -> String {
     let bearer = serde_json::json!([{ "header": "authorization", "format": "Bearer {}" }]);
     let env = |name: &str| format!("{}_API_KEY", name.to_uppercase().replace('-', "_"));
     let notes = ["A stand-in web search.", "A stand-in page reader."];
@@ -707,6 +777,20 @@ fn dev_providers(oauth: Option<serde_json::Value>) -> String {
         .collect();
     for ((name, micros, _), note) in DEV_OPERATOR_KEYS.iter().zip(notes) {
         rows.push(serde_json::json!({ "name": name, "kind": "operator", "hosts": [format!("{name}.test")], "placements": bearer, "env": [env(name)], "price": { "micros": micros, "per": 1 }, "note": note }));
+    }
+    if firecrawl {
+        rows.push(serde_json::json!({
+            "name": "firecrawl",
+            "kind": "operator",
+            "hosts": ["api.firecrawl.dev"],
+            "placements": bearer,
+            "env": ["FIRECRAWL_API_KEY"],
+            "deny": [
+                "* /*/team/**", "GET /*/crawl/active", "GET /*/crawl/ongoing",
+                "GET /v2/agent", "GET /v2/interact", "GET /v2/browser",
+                "GET /v2/monitor", "* /*/slack/**"
+            ]
+        }));
     }
     rows.push(serde_json::json!({ "name": DEV_OWN_KEY, "kind": "own", "hosts": [format!("{DEV_OWN_KEY}.test")], "placements": bearer, "env": [env(DEV_OWN_KEY)], "note": "Your own key for a stand-in mail service." }));
     serde_json::Value::Array(rows).to_string()
@@ -932,6 +1016,21 @@ fn javascript_tests(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
+/// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
+/// and the node_modules its npm installs. esbuild only strips types as it
+/// bundles (crates/templates/bundle.rs): this is where they are held.
+fn typescript_checks(root: &Path) -> Result<()> {
+    let tools = root.join(devstack::TOOLS_DIR);
+    let cache = root.join(devstack::CACHE_DIR);
+    let node = devstack::node::locate(&tools)?;
+    devstack::node::ensure_modules(&node, root, &tools, &cache)?;
+    let started = std::time::Instant::now();
+    run(node.script(&root.join("node_modules/typescript/bin/tsc"), &cache)?.args(["--project", "cell/shell"]).current_dir(root))?;
+    println!("TypeScript: cell/shell type-checks (tsc, {:.1?})", started.elapsed());
+    Ok(())
+}
+
 /// No first-party JavaScript turns a string into markup
 /// (xtask/src/html_sinks.rs): text becomes DOM only by the DOM's own
 /// constructors, so no file or message can script a fragment's origin.
@@ -979,21 +1078,38 @@ fn check() -> Result<()> {
     no_eval_sinks(&root)?;
     no_remote_loads(&root)?;
     no_built_paths(&root)?;
+    no_latest_release(&root)?;
     schema_lock::holds(&root)?;
     wire::holds(&root)?;
     let read = |path: &str| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"));
-    let copies = ["cli/GUIDE.md", "README.md", "cell/shell/settings.js"].map(|path| read(path).map(|text| (path, text)));
-    let copies: Vec<(&str, String)> = copies.into_iter().collect::<Result<_>>()?;
+    let copies = INSTALL_COPIES.map(|(path, platform)| read(path).map(|text| (path, platform, text)));
+    let copies: Vec<(&str, &str, String)> = copies.into_iter().collect::<Result<_>>()?;
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
+    typescript_checks(&root)?;
     run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    // the cell's build, then the admin Worker's and SearchIndex's module's
-    // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports
-    for features in [&[][..], &["--no-default-features", "--features", "admin"], &["--no-default-features", "--features", "search_index"]] {
+    // the platform's runtime, a workspace of its own (crates/finite-agent:
+    // oi-kit's serde_json features stay out of the root's)
+    let engine = root.join("crates/finite-agent");
+    run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&engine))?;
+    run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))?;
+    // the cell's build, then the admin Worker's, SearchIndex's module's, the
+    // Computer's, the Registry's, FiniteAgent's and the disks' cleaner Worker's
+    // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
+    // the object's code linted in its own build
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "registry"],
+        &["--no-default-features", "--features", "finite_agent"],
+        &["--no-default-features", "--features", "cleaner"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)
@@ -1001,11 +1117,45 @@ fn check() -> Result<()> {
             .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
             .current_dir(Path::new(&devstack::cell_dir())))?;
     }
+    // last, so its warnings are the last lines a reader sees; never fails
+    retire::warn(&root);
     Ok(())
 }
 
-/// Where the one-line install fetches the CLI from.
-const RELEASES: &str = "https://github.com/finitecomputer/fragment/releases/latest/download/";
+/// No committed file names GitHub's latest release (its downloads' or its
+/// API's): that is one flag per repository, which any release there takes
+/// by default, so an install that follows it breaks the day another
+/// release takes it. Each install names the exact version it fetches
+/// (`fragment_core::release::CLI_DOWNLOADS`, or a platform's `/cli/`).
+fn no_latest_release(root: &Path) -> Result<()> {
+    // spelled in two, so this file does not name it
+    let latest = concat!("releases/", "latest");
+    let out = Command::new("git").args(["grep", "-n", "-I", "-F", "-e", latest]).current_dir(root).output().context("git grep")?;
+    match out.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => bail!("{latest} follows whichever release last took GitHub's one `latest` flag: name the exact version (releases/download/v<version>/…, or a platform's /cli/):\n{}", String::from_utf8_lossy(&out.stdout)),
+        _ => bail!("git grep: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+/// The CLI's one-line install (cli/SKILL.md), `{{from}}` where its file
+/// comes from: a platform's `/cli/`, which answers with the exact release
+/// that platform names (the cell's `cli_download`, `FRAGMENT_CLI_VERSION`).
+const INSTALL: &str = "mkdir -p ~/.local/bin && curl -fsSL {{from}}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
+/// The skill's: its platform's `/cli/`.
+const INSTALL_FROM: &str = "{{platform}}/cli/";
+/// The exact release the README and the self-host guide fetch, on GitHub,
+/// until finite.chat and a box release serve `/cli/`
+/// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
+/// by hand", which says by when it goes).
+const PINNED_CLI: &str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/";
+/// Each copy of the install, and where it fetches from.
+const INSTALL_COPIES: [(&str, &str); 4] = [
+    ("cli/GUIDE.md", INSTALL_FROM),
+    ("cell/shell/settings.js", "${origin}/cli/"),
+    ("README.md", PINNED_CLI),
+    ("docs/self-host/install.md", PINNED_CLI),
+];
 /// Each target the release builds, and its asset's name: the `uname -s` and
 /// `uname -m` of the machines it runs on, which the install command names.
 const RELEASE_ASSETS: [(&str, &str); 4] = [
@@ -1015,24 +1165,29 @@ const RELEASE_ASSETS: [(&str, &str); 4] = [
     ("aarch64-unknown-linux-musl", "Linux-aarch64"),
 ];
 
-/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install,
-/// which the shell's settings, GUIDE.md, and the README copy, fetches
-/// the latest release's `fragment-$(uname -s)-$(uname -m).tar.gz`: the
-/// release workflow (`.github/workflows/release.yml`) must build exactly
-/// those assets, each a tarball of `fragment` alone. Otherwise a renamed
-/// asset or a stale copy breaks the install, and nothing says so until
-/// someone runs it.
-fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, String)]) -> Result<()> {
+/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install
+/// (`INSTALL`), which GUIDE.md, the README, the shell's settings and the
+/// self-host guide copy, fetches `fragment-$(uname -s)-$(uname -m).tar.gz`
+/// of the release its platform names: the release workflow
+/// (`.github/workflows/release.yml`) must build exactly the assets the
+/// platform sends it to (`fragment_core::release::CLI_ASSETS`), each a
+/// tarball of `fragment` alone. Otherwise a renamed asset or a stale copy
+/// breaks the install, and nothing says so until someone runs it.
+fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, &str, String)]) -> Result<()> {
     anyhow::ensure!(skill.starts_with("---\nname: fragment\ndescription: "), "cli/SKILL.md opens with a skill's name and description");
-    let install = skill.lines().map(str::trim).find(|l| l.contains(RELEASES)).context("cli/SKILL.md shows no install command")?;
-    let fetched = format!("{RELEASES}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin");
-    anyhow::ensure!(install.ends_with(&fetched), "the install command unpacks {fetched}, not: {install}");
-    for (path, text) in copies {
-        anyhow::ensure!(text.contains(install), "{path} does not show cli/SKILL.md's install command: {install}");
+    let install = INSTALL.replace("{{from}}", INSTALL_FROM);
+    anyhow::ensure!(skill.lines().any(|l| l.trim() == install), "cli/SKILL.md does not show the install command: {install}");
+    let pinned = PINNED_CLI.strip_prefix(fragment_core::release::CLI_DOWNLOADS).and_then(|v| v.strip_prefix('v')?.strip_suffix('/'));
+    anyhow::ensure!(pinned.and_then(fragment_core::release::cli_version).is_some(), "{PINNED_CLI} is no CLI release's downloads");
+    for (path, from, text) in copies {
+        let install = INSTALL.replace("{{from}}", from);
+        anyhow::ensure!(text.contains(&install), "{path} does not show cli/SKILL.md's install command: {install}");
     }
     let field = |key: &str| workflow.lines().filter_map(|l| l.trim().strip_prefix(key)).collect::<Vec<_>>();
     let built: Vec<(&str, &str)> = field("target: ").into_iter().zip(field("asset: ")).collect();
     anyhow::ensure!(built == RELEASE_ASSETS, "the release builds {built:?}, not the assets the install fetches: {RELEASE_ASSETS:?}");
+    let assets = RELEASE_ASSETS.map(|(_, asset)| asset);
+    anyhow::ensure!(assets == fragment_core::release::CLI_ASSETS, "the platform's /cli/ sends installs to {:?}, not the assets the release builds: {assets:?}", fragment_core::release::CLI_ASSETS);
     let packed = r#"tar -czf "$RUNNER_TEMP/fragment-${{ matrix.asset }}.tar.gz" -C "target/${{ matrix.target }}/release" fragment"#;
     anyhow::ensure!(workflow.contains(packed), "each release asset is a tarball of `fragment` alone: {packed}");
     // called from ci.yml, the release shares its run, and its artifacts
@@ -1046,8 +1201,11 @@ fn main() -> Result<()> {
         Some("build") => build_cmd(&args[1..]),
         Some("dev") => dev(&args[1..]),
         Some("try") => try_template(&args[1..]),
+        Some("preview") => deploy::preview::run(&args[1..]),
+        Some("scenario") => deploy::preview::scenario::run(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
         Some("check") => check(),
+        Some("box") => box_pack::run(&args[1..]),
         Some("audit") => audit::run(&args[1..]),
         Some("schema-lock") => schema_lock::write(&devstack::repo_root()),
         Some("wire") => wire::write(&devstack::repo_root()),
@@ -1058,7 +1216,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
@@ -1072,9 +1230,11 @@ mod tests {
         let args = |a: &[&str]| super::dev_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let none = args(&[]).unwrap();
         assert!(!none.clean && !none.real_agent && none.models.is_none());
+        assert_eq!(none.shareable, fragment_core::permit::Shareable::AsSet, "shared as each owner sets it, unless asked");
         let all = args(&["--real-agent", "--clean", "--models", "preview.jsonc"]).unwrap();
         assert!(all.clean && all.real_agent && all.models.as_deref() == Some(std::path::Path::new("preview.jsonc")));
-        for bad in [&["--hermes"][..], &["--real-agent", "--models"], &["--models", "preview.jsonc"]] {
+        assert_eq!(args(&["--sharing", "members"]).unwrap().shareable, fragment_core::permit::Shareable::MembersOnly);
+        for bad in [&["--hermes"][..], &["--real-agent", "--models"], &["--models", "preview.jsonc"], &["--sharing"], &["--sharing", "public"], &["--sharing", ""]] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
     }
@@ -1095,7 +1255,7 @@ mod tests {
     fn dev_providers_is_a_valid_catalog() {
         let access = serde_json::json!({ "read": { "scopes": ["mail.read", "openid"] }, "write": { "scopes": ["mail.read", "mail.send", "openid"] } });
         let oauth = serde_json::json!({ "authorize": "http://127.0.0.1:8794/test-oauth/authorize", "exchange": "http://127.0.0.1:8794/test-oauth/token", "client_id": "mock-connection-client", "access": access, "revoke": "http://127.0.0.1:8794/test-oauth/revoke" });
-        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(Some(oauth))).expect("rows");
+        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(Some(oauth), false)).expect("rows");
         let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog");
         assert!(catalog.get(super::DEV_CONNECTION).is_some_and(|p| p.connection_oauth.is_some()));
         // its scopes are named as a real row's are, but for its sign-in's
@@ -1109,9 +1269,13 @@ mod tests {
         }
         assert!(catalog.get(super::DEV_OWN_KEY).is_some_and(|p| p.kind == fragment_core::catalog::Kind::Own));
         // with a real WorkOS environment: its keys, and no connection
-        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(None)).expect("rows");
+        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(None, false)).expect("rows");
         let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog, no WorkOS fake");
         assert!(catalog.get(super::DEV_CONNECTION).is_none() && catalog.providers().len() == super::DEV_OPERATOR_KEYS.len() + 1);
+        // with optional local Firecrawl key: includes the real Firecrawl operator row and its default credit charges
+        let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(None, true)).expect("rows with firecrawl");
+        let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog with firecrawl");
+        assert!(catalog.get("firecrawl").is_some_and(|p| p.kind == fragment_core::catalog::Kind::Operator && !p.charges.is_empty() && p.hosts == ["api.firecrawl.dev"]));
     }
 
     /// Git's markers, the diff3 base's included, are caught at a line's
@@ -1132,12 +1296,23 @@ mod tests {
     fn the_install_fetches_what_the_release_builds() {
         let read = |path: &str| std::fs::read_to_string(super::devstack::repo_root().join(path)).unwrap();
         let (skill, workflow) = (read("cli/SKILL.md"), read(".github/workflows/release.yml"));
-        let copies = [("README.md", read("README.md"))];
+        let copies: Vec<_> = super::INSTALL_COPIES.iter().map(|(path, platform)| (*path, *platform, read(path))).collect();
         assert!(super::skill_installs_release(&skill, &workflow, &copies).is_ok());
         assert!(super::skill_installs_release(&skill, &workflow.replace("asset: Darwin-arm64", "asset: Darwin-aarch64"), &copies).is_err());
-        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", read("README.md").replace("uname -m", "arch"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", super::PINNED_CLI, read("README.md").replace("uname -m", "arch"))]).is_err());
+        // a copy that fetches from elsewhere than its own, or a skill that names one platform
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://preview.example/cli/", read("README.md"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("cell/shell/settings.js", super::PINNED_CLI, read("cell/shell/settings.js"))]).is_err());
+        assert!(super::skill_installs_release(&skill.replace("{{platform}}/cli/", "https://finite.chat/cli/"), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill.replacen("name: fragment", "title: fragment", 1), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill, &workflow.replace("pattern: fragment-*", "pattern: '*'"), &copies).is_err());
+    }
+
+    /// No committed file follows GitHub's latest release: each install
+    /// names the exact version it fetches. Fails on a tree that still has one.
+    #[test]
+    fn nothing_follows_the_latest_release() {
+        super::no_latest_release(&super::devstack::repo_root()).unwrap();
     }
 
     /// Goal: `--build-only` takes a run's selection, which picks the

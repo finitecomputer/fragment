@@ -30,6 +30,23 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Answer: [`Docked`](#docked)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+#### `fragments.grant`
+
+`PUT /api/f/{name}/grants`: Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`PutCallGrant`](#putcallgrant)
+- Answer: [`CallGrant`](#callgrant)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.grants`
+
+`GET /api/f/{name}/grants`: The cross-fragment operation calls (`job.invoke`) granted to this fragment.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`CallGrantList`](#callgrantlist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.list`
 
 `GET /api/fragments`: The signer's fragments, a row each.
@@ -73,17 +90,43 @@ A signer's list of the fragments they hold a role on, and their own view of each
 - Answer: [`FragmentStatus`](#fragmentstatus)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+#### `fragments.ungrant`
+
+`DELETE /api/f/{name}/grants/{target}/{op}`: Revoke a cross-fragment operation grant; owner in person only.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`CallGrantRemoved`](#callgrantremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.watch`
 
 `GET /api/fragments/watch`: A socket that says when the signer's list, or what they are told, changes.
 
-- Credentials: NIP-98, the shell's session
+- Credentials: NIP-98, the shell's session, none
+- Query `ticket` (`string`, optional): A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).
 - A WebSocket; receives: [`ListWatchFrame`](#listwatchframe)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.watchTicket`
+
+`POST /api/fragments/watch/ticket`: A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.
+
+- Credentials: NIP-98
+- Answer: [`WatchTicket`](#watchticket)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 ### notices
 
 What the platform tells a person, each in its own words, with what they may do about it.
+
+#### `notices.dismiss`
+
+`POST /api/notices/dismiss`: Dismiss a dismissible notice for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`DismissNotice`](#dismissnotice)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 #### `notices.list`
 
@@ -93,6 +136,15 @@ What the platform tells a person, each in its own words, with what they may do a
 - Query `field` (`string`, optional): `1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.
 - Answer: [`NoticeList`](#noticelist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
+#### `notices.read`
+
+`POST /api/notices/read`: Mark one or more notice IDs as read for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`MarkNoticesRead`](#marknoticesread)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ### search
 
@@ -127,6 +179,44 @@ Who is in a fragment.
 - Credentials: NIP-98, the shell's session
 - Answer: [`MemberList`](#memberlist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+### schedules
+
+A fragment's scheduled records, with optional pre-fire guards and manual triggers.
+
+#### `schedules.add`
+
+`POST /api/f/{name}/schedules`: Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AddSchedule`](#addschedule)
+- Answer: [`ScheduleAdded`](#scheduleadded)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 413 `too_large`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.fire`
+
+`POST /api/f/{name}/schedules/{id}/fire`: Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).
+
+- Credentials: NIP-98, the shell's session
+- Body: [`FireSchedule`](#fireschedule)
+- Answer: [`ScheduleFired`](#schedulefired)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.list`
+
+`GET /api/f/{name}/schedules`: A fragment's scheduled records whose channels the caller may read, oldest first.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ScheduleList`](#schedulelist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
+
+#### `schedules.remove`
+
+`DELETE /api/f/{name}/schedules/{id}`: Remove a scheduled record.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`ScheduleRemoved`](#scheduleremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
 ### channels
 
@@ -415,20 +505,45 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Answer: [`SecretRemoved`](#secretremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
+### places
+
+A person's other places (their private home): its key paired with them, signed by that key.
+
+#### `places.pair`
+
+`POST /api/places/pair`: A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.
+
+- Credentials: NIP-98
+- Body: [`PairPlace`](#pairplace)
+- Answer: [`PlacePaired`](#placepaired)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
 ## Shapes
 
 Each says who writes it: the cell (out: a client reads it), a client
 (in: the cell reads it), or both. An open one's readers read past a
 value they do not know; a closed object refuses a field it does not know.
 
+### `AddSchedule`
+
+in, closed. `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md, "Scheduled records"): at each minute `cron` names (UTC), the fragment appends `record` to its channel `channel`, as itself (when `when`, if set, matches).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` | required |  |
+| `cron` | `string` | required |  |
+| `record` | `any` | required |  |
+| `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard evaluated as the schedule's asker. |
+
 ### `AnswerAsk`
 
-in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, or `allow: true` to share or widen a secret they already keep.
+in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a new secret, `allow: true` to share or widen a secret they already keep, or `replace: true` with what they pasted to swap its value.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `allow` | `boolean` | optional | True on an Allow card for an existing secret: keeps its sealed value and place, adds the asking agent, and unions any asked hosts. |
 | `held` | `string` | required | Which secret its card showed held under the ask's name (its revision, `"none"` for none), as the card's action carries it: the answer grants what the card said, or nothing (409). |
+| `replace` | `boolean` | optional | True for Replace on a card for an existing secret (FIN-1144), with `value`: swaps its sealed value and keeps its place, hosts and grants, adds the asking agent and unions any asked hosts, as Allow. |
 | `value` | `string` or `null` | optional | What the person pasted (required for a new secret; refused with `allow`). |
 
 ### `AppUse`
@@ -457,6 +572,7 @@ in, closed. `POST /api/vault/asks`: an agent asks its person for a secret. The p
 | --- | --- | --- | --- |
 | `hosts` | `array` of `string` | optional | The hosts it would go to (exact DNS names, at most 8); none, kept and sent nowhere until its person says where. |
 | `name` | `string` | required | The secret's name in its person's Vault (1 to 32 of `a-z0-9-`). |
+| `replace` | `boolean` | optional | A secret its person keeps already (its value refused, say): its card leads with a masked field and Replace, which swaps the sealed value and keeps the rest (FIN-1144). For a new name, no different. Written only when true, so an ask without it reads as before. |
 | `why` | `string` | required | Why, in the agent's words, shown on the card: 1 to 200 characters. |
 
 ### `AskState`
@@ -470,6 +586,35 @@ Values: `waiting`, `saved`, `declined`, `expired`.
 out, open. Who wrote a record, as the platform stamps it as it appends one, never as its caller says (FIN-615): its principal is whom it was written as, and this is what wrote the words. Only a person's or an agent's own post is its principal's own words. Open (`x-fragment-open`, docs/wire): an author this build does not know reads as `Other`.
 
 Values: `person`, `agent`, `code`, `platform`, `door`, `other`.
+
+### `CallGrant`
+
+out. One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `grantedAt` | `integer` | required |  |
+| `grantedBy` | `string` | required |  |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
+
+### `CallGrantList`
+
+out. `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `grants` | `array` of [`CallGrant`](#callgrant) | required |  |
+
+### `CallGrantRemoved`
+
+out. `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | required |  |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
 
 ### `ChannelNewest`
 
@@ -505,6 +650,7 @@ out. One record in a channel. Records are appended by the platform (`events`, `o
 | `kind` | `string` | required |  |
 | `mandate` | `string` or `null` | optional | Proof that its asker asked the agent reading it (docs/api.md, "Who asked: mandates"): on a channel read by an agent member as itself, a record a person wrote to it (or a door relayed for them, or a schedule fired for them) carries one, which its calls carry in place of `for`. Absent elsewhere. |
 | `principal` | `string` | required | npub, `anon:…`, or `platform` |
+| `schedule` | `integer` or `null` | optional | The schedule id that fired this record (`record_schedules.id`; FIN-1081), stamped only on platform-appended schedule fires. Absent on all other records. |
 | `seq` | `integer` | required |  |
 
 ### `CodeStatus`
@@ -549,6 +695,14 @@ out.
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
 
+### `DismissNotice`
+
+in, closed. `POST /api/notices/dismiss`: dismiss a dismissible notice.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+
 ### `Docked`
 
 out. Its answer: the fragment, and whether it is on their dock now.
@@ -583,6 +737,14 @@ out, open. Every refusal the platform answers with, as `{"error": code, "message
 
 Values: `invalid_request`, `unauthenticated`, `forbidden`, `not_found`, `unknown_operation`, `no_code`, `already_exists`, `conflicting_body`, `conflict`, `too_large`, `app_failed`, `rate_limited`, `host_failed`, `upstream_failed`, `registry_unavailable`, `budget_used_up`, `storage_full`, `node_full`, `wont_wake`, `not_connected`, `schema_refused`, `deploying`.
 
+### `FireSchedule`
+
+in, closed. `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled record immediately outside its regular cron tick.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `force` | `boolean` | optional | When true, bypass the `when.field` truthiness check while still enforcing live target access and role checks. |
+
 ### `FragmentKind`
 
 out, open. What a fragment is to the people who use it (`fragment.json`'s `kind`, decision 6): the shell lists each kind in its own place. An app unless it says otherwise. Open (`x-fragment-open`, docs/wire): a kind this build does not know reads as `Other`.
@@ -611,6 +773,7 @@ out. `GET /api/f/<name>/status` (viewer and up).
 | `inboxToken` | `string` or `null` | required | Editors and up see the inbox token. |
 | `kind` | [`FragmentKind`](#fragmentkind) | required | What it is, as its live `fragment.json` last said (an app until it has), and its title, its face's (`PUT /api/f/{name}/face`). |
 | `linkShut` | [`LinkShut`](#linkshut) or `null` | optional | Why its link and public stay shut, if they do (`LinkShut`): the reason its visibility refuses them with, which its share sheet shows. Left out while they may open it. |
+| `membersOnlyHere` | `boolean` | optional | This deployment shares nothing beyond its members (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its `visibility` is `members` whatever its owner set before, and link and public are refused (`Reason::MembersOnlyHere`), so a client offers neither. Add-only: left out when false. |
 | `name` | `string` | required |  |
 | `npub` | `string` | required |  |
 | `owner` | `string` | required |  |
@@ -790,11 +953,12 @@ Exactly one of these holds:
 
 out, open. A frame the fragment sends. Open (`x-fragment-open`, docs/wire): a reader skips a frame it does not know (the CLI's `channel --follow`, cell/client.mjs, the iOS app).
 
-`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform).
+`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform). `inbox`: the origin outside senders reach apps' inboxes at, where it is not the platform's (a self-hosted box's public inbox; add-only, and absent where senders use the platform's).
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `id` | `string` | required |  |
+| `inbox` | `string` or `null` | optional |  |
 | `limits` | [`UploadLimits`](#uploadlimits) or `null` | optional |  |
 | `platform` | `string` | required |  |
 | `presence` | `array` of [`Present`](#present) | required |  |
@@ -900,6 +1064,14 @@ out. How a retired old agent is marked on the old platform.
 
 Values: `migrated`, `archived`.
 
+### `MarkNoticesRead`
+
+in, closed. `POST /api/notices/read`: mark these notice IDs as read in the inbox.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ids` | `array` of `string` | required |  |
+
 ### `Member`
 
 out. 
@@ -966,13 +1138,18 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | field | type | | |
 | --- | --- | --- | --- |
 | `actions` | `array` of [`NoticeAction`](#noticeaction) | required | What the person may do about it; the first is the main one. |
+| `agent` | `string` or `null` | optional | The agent it is about, by its fragment's name (a Vault ask's: the agent asking, FIN-1056): a client may show it in that agent's open chat, above where the person types to it, rather than in its list. A client from before it shows it in its list. |
+| `at` | `integer` or `null` | optional | When the notice was created (ms since the epoch), for relative time in the inbox. |
 | `detail` | `string` or `null` | optional | The platform's own words, small, for whoever helps (why a start failed, as it said it). |
+| `dismissible` | `boolean` | optional | Whether the person may dismiss this notice (`POST /api/notices/dismiss`). |
 | `field` | [`NoticeField`](#noticefield) or `null` | optional | A field the person pastes a secret into (a Vault ask's, FIN-466): masked, never shown again, kept nowhere but the page's own input; an action that takes it (`NoticeAction::field`) sends what it holds. A client from before it shows none, so such an action is refused. |
 | `id` | `string` | required | Unique among the person's notices, and the same across reads while it tells the same thing: what a client keys its row by. |
 | `image` | `string` or `null` | optional | A picture beside its words (an agent's): a platform path, read with the person's own credential. A client from before it shows none. |
 | `kind` | `string` | required | What it is about (`spending`), for tests and logs. No client reads it to decide what to draw. |
 | `level` | [`NoticeLevel`](#noticelevel) | required |  |
 | `mustAnswer` | `boolean` | optional | It must be answered (FIN-458): a client shows it alone, over everything, until one of its actions goes through, and the read after no longer has it. The first such in the list first: its owner lists its own oldest first. A client from before it shows it as any other. |
+| `quiet` | `boolean` | optional | Shown in a notifications inbox alone, never in a banner: a client with no inbox shows it nowhere. Every client is sent it. |
+| `read` | `boolean` | optional | Whether the person has already read this notice in the inbox. |
 | `text` | `string` or `null` | optional | A sentence or two under it. |
 | `title` | `string` | required | One short line. |
 | `until` | [`Until`](#until) or `null` | optional | When what it tells ends by the clock alone (a paused key resumes). |
@@ -984,7 +1161,9 @@ out. What a person may do about a notice: `post` its `body` to a platform route 
 | field | type | | |
 | --- | --- | --- | --- |
 | `body` | `any` | optional | The JSON `post` sends (none: `{}`). |
+| `done` | `string` or `null` | optional | What a client may say a moment once the post is taken ("github saved to your Vault"), in the server's words. None: it says nothing of its own, or a word of its own ("Done"). |
 | `field` | `boolean` | optional | A post that sends its notice's field (`Notice::field`): what the person typed, as `value` beside `body`'s own fields. Empty, the client posts nothing and says so. |
+| `grants` | `boolean` | optional | It grants access: a post that shares something or lets a secret go to an agent, or the page where that is pressed. A client in another site's page, which could lay controls of its own over it and steer the press (the platform embedded: docs/api.md, "Embedded"), takes it only in the platform's own tab. |
 | `label` | `string` | required |  |
 | `open` | `string` or `null` | optional | An `https:` page or a `mailto:` address. |
 | `post` | `string` or `null` | optional | A platform path (`/api/computers/{id}/restart`). |
@@ -1009,6 +1188,7 @@ out. `GET /api/notices`: the signer's notices, the most pressing first.
 
 | field | type | | |
 | --- | --- | --- | --- |
+| `changelog` | `string` or `null` | optional | The deployment's changelog fragment URL, when configured (`changelog_fragment`). |
 | `notices` | `array` of [`Notice`](#notice) | required |  |
 
 ### `Offer`
@@ -1018,6 +1198,7 @@ out. One old agent of the person's, and where its move is.
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` or `null` | optional | The new agent it is brought into, after Yes. |
+| `chat` | `string` or `null` | optional | The chat its import runs in, as its Yes named it (`OfferYes::chat`, FIN-702). None for a Yes that named none: its import runs in its agent's home, as any routine naming no chat does. |
 | `image` | `string` or `null` | optional | Its picture, a platform path (`…/offers/{old}/picture`), when the roster has one. |
 | `name` | `string` | required | Its name on finite.computer. |
 | `old` | `string` | required |  |
@@ -1031,6 +1212,7 @@ in. `POST /api/migrations/offers/{old}/yes`: the person's Yes, bound to an agent
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` | required | The agent: its identity's id or npub. |
+| `chat` | `string` or `null` | optional | The chat its import is to run in (a fragment's full name; FIN-702): its routine names it, so it runs there whatever the agent's home. None: in its agent's home, as it fires. |
 
 ### `Offers`
 
@@ -1104,6 +1286,14 @@ out. The errors a page reported as the platform loaded it for its preview card, 
 | `errors` | `array` of [`PageError`](#pageerror) | required | The first it reported, in order (at most `fragment_core::card::ERRORS_MAX`). |
 | `live` | `string` | required | The live commit the shot loaded. |
 
+### `PairPlace`
+
+in, closed. `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket this deployment sent the place's page, redeemed signed by the key it names.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ticket` | `string` | required |  |
+
 ### `Phase`
 
 both. Which phase a stage is of: one the person asked for (`p1`), or one we made at the cutoff for someone who never answered (`p2`).
@@ -1139,6 +1329,15 @@ both, closed. Where a secret goes on a request: one of a header in a format (`{"
 | `header` | `string` or `null` | optional |  |
 | `query` | `string` or `null` | optional |  |
 | `sign` | `string` or `null` | optional | `nip98`: a NIP-98 signature over the request (kind 27235, its URL, method and body), in `Authorization: Nostr …`. |
+
+### `PlacePaired`
+
+out. `POST /api/places/pair`'s answer: whose the key is now, as which place's.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `identity` | `string` | required |  |
+| `origin` | `string` | required |  |
 
 ### `PostRecord`
 
@@ -1184,6 +1383,15 @@ out. One socket's presence (`data` is never `null` in a `hello`).
 | `id` | `string` | required |  |
 | `principal` | `string` | required |  |
 
+### `PutCallGrant`
+
+in, closed. `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs permission to invoke `op` on `target` as this fragment's owner, while this fragment remains theirs alone (`only_you`, never written by others, not unmade). Checked live at use time.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `op` | `string` | required |  |
+| `target` | `string` | required |  |
+
 ### `PutDraft`
 
 in. `PUT /api/f/<name>/channels/<channel>/draft`, by whoever may post there: a record not written yet, as it is written (a reply as it streams), shown to the channel's readers live and never stored (a `draft` frame on `__live`); `text: null` stops it. The record its poster then writes with the same `turn` replaces it on a page.
@@ -1209,9 +1417,9 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 ### `Reason`
 
-out, open. A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.
+out, open. A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.
 
-Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`.
+Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`, `members_only_here`.
 
 ### `Report`
 
@@ -1309,6 +1517,73 @@ out. The roster's answer: the rows it offered at once (new rows of a person boun
 | `bound` | `integer` | required |  |
 | `replay` | `boolean` | required |  |
 | `withdrawn` | `integer` | required |  |
+
+### `Schedule`
+
+out. A scheduled record, as a fragment's viewers read it.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `channel` | `string` | required |  |
+| `createdAt` | `integer` | required |  |
+| `createdBy` | `string` | required | Who added it (an editor). |
+| `cron` | `string` | required |  |
+| `id` | `integer` | required |  |
+| `lastAt` | `integer` or `null` | optional | When it last fired; none before its first. |
+| `nextAt` | `integer` or `null` | optional | When it fires next (ms since the epoch); none while paused. |
+| `paused` | `boolean` | required |  |
+| `record` | `any` | required | The record's body each fire appends. |
+| `said` | `string` | required | Its schedule in words (`fragment_core::schedule::said`). |
+| `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard, when set. |
+
+### `ScheduleAdded`
+
+out. An add's answer: the schedule, and whether the same one was there already (the same cron, channel, record, and `when` guard: added again, it is that one).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `replayed` | `boolean` | required |  |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+
+### `ScheduleFired`
+
+out. `POST /api/f/<name>/schedules/<id>/fire` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fired` | `boolean` | required |  |
+| `reason` | `string` or `null` | optional |  |
+| `record` | [`ChannelRecord`](#channelrecord) or `null` | optional |  |
+| `schedule` | [`Schedule`](#schedule) | required |  |
+| `skipped` | `boolean` | required |  |
+
+### `ScheduleList`
+
+out. `GET /api/f/<name>/schedules` (viewer): oldest first.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `schedules` | `array` of [`Schedule`](#schedule) | required |  |
+
+### `ScheduleRemoved`
+
+out. `DELETE /api/f/<name>/schedules/<id>` answer.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | required |  |
+| `removed` | `integer` | required |  |
+
+### `ScheduleWhen`
+
+both, closed. Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`, `Schedule.when`): before a tick appends its record, the platform runs read-only query `op` on `fragment` (or this fragment when omitted) as the schedule's asker, and fires only when `field` in the query's JSON answer is truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `field` | `string` | required | Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`). |
+| `fragment` | `string` or `null` | optional | Target fragment (`<label>--<suffix>`). Omit to query this fragment itself. |
+| `input` | `any` | optional | Optional JSON object passed as input to the query (defaults to `{}`). |
+| `op` | `string` | required | Declared `query` operation on the target fragment. |
 
 ### `SearchAnswer`
 
@@ -1525,6 +1800,7 @@ out.
 | field | type | | |
 | --- | --- | --- | --- |
 | `canonical` | `string` | required | Its own origin, where its page is served. |
+| `inbox` | `string` or `null` | optional | Where outside senders send its inbox's webhooks instead, when that is not the platform's origin: a self-hosted box's public inbox (add-only; absent, `platform`). |
 | `platform` | `string` | required | The platform's own origin, where people open its join links and send its inbox's webhooks: a client inside a computer reaches the API at an internal host, so a link for a person names this one. |
 
 ### `Visibility`
@@ -1532,3 +1808,12 @@ out.
 out. Who can see a fragment: everyone, holders of its share link, or members.
 
 Values: `public`, `link`, `members`.
+
+### `WatchTicket`
+
+out. `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that opens the signer's live list (`GET /api/fragments/watch?ticket=`) from their place's page, which a browser's socket cannot sign.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `expiresAt` | `integer` | required |  |
+| `ticket` | `string` | required |  |

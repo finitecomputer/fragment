@@ -32,7 +32,7 @@ FIN-588 (deletion). Sessions are in docs/security/sessions.md (FIN-581).
 | --- | --- | --- |
 | The browser | the platform session cookie and, for ten minutes, the `state` cookie | `cell/src/auth.rs` |
 | The cell (Cloudflare Worker) | the Google client secret and the WorkOS API key, both in Cloudflare Secrets Store (docs/secrets.md) | `cell/src/connections.rs`, `cell/src/keys.rs` |
-| The registry (a Durable Object) | each pending connect: the `state`'s SHA-256, the PKCE verifier sealed, the session's hash, the WorkOS user, the provider, the access asked for, ten minutes | `cell/src/registry/connection_signin.rs` |
+| The registry (a Durable Object) | each pending connect: the `state`'s SHA-256, the PKCE verifier sealed, the session's hash, the WorkOS user, the provider, the access asked for, ten minutes | `cell/src/registry/object/connection_signin.rs` |
 | WorkOS Pipes | the access and refresh tokens, per WorkOS user | `cell/src/keys.rs` (`pipes_import`, `pipes_token`, `pipes_delete`) |
 | The person's computer (a container) | a placeholder per agent (`fcx_google_<tag>`), never a token | `crates/core/src/swap.rs` |
 
@@ -52,7 +52,7 @@ FIN-588 (deletion). Sessions are in docs/security/sessions.md (FIN-581).
 - The body must say which access the person picked:
   `{"access": "read"}` or `{"access": "write"}`. The platform never picks
   for them (`connections.rs:298-301`).
-- The registry makes the round trip (`registry/connection_signin.rs:49`,
+- The registry makes the round trip (`registry/object/connection_signin.rs:49`,
   `begin_connection`):
   - `state`: 32 random bytes from the platform's CSPRNG, hex
     (`registry/signin.rs:90`, `fresh_token`). Only its SHA-256 is stored.
@@ -71,9 +71,10 @@ FIN-588 (deletion). Sessions are in docs/security/sessions.md (FIN-581).
   `authorize_url`) with `client_id`, `redirect_uri`, `response_type=code`,
   `scope`, `state`, `code_challenge` and `code_challenge_method=S256`.
   The catalog row may add only non-protocol parameters
-  (`access_type=offline`, `include_granted_scopes=true`,
-  `prompt=select_account consent`); a row that tries to set a protocol
-  parameter is refused when the catalog loads
+  (`access_type=offline`, `prompt=select_account consent`;
+  `include_granted_scopes` is omitted per FIN-1236 so read-only connects
+  never inherit earlier unrevoked write grants); a row that tries to set
+  a protocol parameter is refused when the catalog loads
   (`connection_signin.rs:71`, `check`).
 - The same answer sets the `state` cookie: `__Host-fragment_connection`,
   `HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600`
@@ -88,7 +89,7 @@ only the sign-in scopes (`openid`, `email`, `profile`) connects nothing
 
 ### 3. Callback: `GET /api/connections/google/callback?code=&state=`
 
-`connections.rs:605-658`, then `registry/connection_signin.rs:83-218`.
+`connections.rs:605-658`, then `registry/object/connection_signin.rs:83-218`.
 
 - Served only on the platform's own host (`connections.rs:607`).
 - **Bound to the browser:** the `state` in the URL must equal the
@@ -110,7 +111,7 @@ only the sign-in scopes (`openid`, `email`, `profile`) connects nothing
   logged (`keys.rs:378`, `confidential_request`).
 - Before the import the registry checks again that the session is still
   live, that it is still the same WorkOS user, and that the attempt has
-  not expired (`registry/connection_signin.rs:132-134`). A sign-out or
+  not expired (`registry/object/connection_signin.rs:132-134`). A sign-out or
   account wipe during the exchange connects nothing.
 - The grant must include a refresh token. Its scopes are recorded as
   Google granted them, not as asked (`connection_signin.rs:205`, `tokens`).
@@ -133,7 +134,7 @@ One function makes it: `connections.rs:415`, `callback_url`, which is
 deployment's configured origin, never a request's `Host`. The authorize
 request and the code exchange both use it, so Google compares the same
 string twice. The registry rebuilds it the same way at the exchange
-(`registry/connection_signin.rs`, `finish_taken`).
+(`registry/object/connection_signin.rs`, `finish_taken`).
 
 Outside the code, in Google Cloud Console (not checkable from the
 repository; FIN-580 lists it): the Google OAuth client should list only
@@ -164,11 +165,14 @@ The deployed list is in the private deploy config.)
 What Settings shows is read from the grant, never from what was asked
 (`connection_signin::access_of`). Two things to know:
 
-- `include_granted_scopes=true` makes Google keep earlier grants. A
-  person who connected with Read and write and then reconnects with Read
-  only still holds the write scopes, and Settings says Read and write.
-  Going back to Read only is a disconnect, then a connect
-  (docs/pipes-browser-binding.md, "Access").
+- Google's row omits `include_granted_scopes=true` (FIN-1236), so
+  connecting as Read only requests and receives only the read-only
+  scopes even if an earlier write grant was not revoked at Google.
+  Going back to Read only from an active Read and write connection is
+  still a disconnect, then a connect, so the earlier write grant is also
+  revoked (docs/pipes-browser-binding.md, "Access"). If a provider does
+  return write scopes anyway, Settings reports Read and write because it
+  reads the granted scopes directly.
 - An unticked scope is shown as missing. "Reconnect to add" asks Google
   again for the whole scope set of the access the person picked (Read
   only or Read and write), not only the missing scopes
@@ -292,7 +296,7 @@ container can reach link-local or cloud metadata addresses
 1. **Fence first.** The registry ends every pending connect for that
    account in every session, cancels any callback still exchanging a
    code, and records a lasting fence. An import that lands later is
-   never treated as connected (`registry/connection_signin.rs:250`,
+   never treated as connected (`registry/object/connection_signin.rs:250`,
    `fence_connection`).
 2. **Revoke at Google.** The cell asks Pipes for a current access token
    and posts it to `https://oauth2.googleapis.com/revoke` (RFC 7009;
@@ -391,12 +395,12 @@ step does not wait that out (FIN-659).
 | # | Ticket | Severity | Finding | Where | Status |
 | --- | --- | --- | --- | --- | --- |
 | 1 | FIN-588 | High | An account wipe left the person's Google grant live at Google and its tokens at WorkOS, and the next sign-in found them connected again | `cell/src/wipe.rs`, docs/api.md | Fixed in PR #1480 (not merged yet): revoked before deleted, a failed revoke holds the wipe, given up only after 5 calls over a day (said in the report) |
-| 2 | FIN-588 | Low | A connect cancelled after Google issued tokens (a disconnect, sign-out or wipe during the code exchange) drops the tokens without revoking them. No one holds the refresh token, but Google keeps listing Finite under the account's third-party access | `registry/connection_signin.rs:132-182` | Filed, FIN-645 |
+| 2 | FIN-588 | Low | A connect cancelled after Google issued tokens (a disconnect, sign-out or wipe during the code exchange) drops the tokens without revoking them. No one holds the refresh token, but Google keeps listing Finite under the account's third-party access | `registry/object/connection_signin.rs:132-182` | Filed, FIN-645 |
 | 3 | FIN-588 | Medium | No written process for deleting Google-derived data an agent saved (chats, files, fragments) when someone asks | process | Filed, FIN-646 |
 | 4 | FIN-585 | Low | `FRAGMENT_SWAP_UPSTREAM` sends every swapped request, tokens included, to another URL; the cell does not refuse it outside a local fleet | `cell/src/config.rs:460`, `computer.rs:4912` | Filed, FIN-647 (defence in depth) |
 | 5 | FIN-585 | Info | Reachability of link-local and metadata addresses from a computer was not tested | Cloudflare Containers | Filed, FIN-648 (needs the real platform) |
 | 6 | FIN-580 | Info | The Google client in Cloud Console should list only the cell's callback, without the WorkOS redirect URI or `workos.com` domain | Google Cloud Console | Manual, on FIN-580 |
-| 7 | FIN-580 | Info | A reconnect as Read only keeps earlier write scopes (`include_granted_scopes`); Settings shows the true access, and going back is disconnect then connect | docs/pipes-browser-binding.md | By design, documented |
+| 7 | FIN-580 | Info | A reconnect or read-only connect kept earlier write scopes while `include_granted_scopes=true` was set | `deploy/providers/google.jsonc`, docs/pipes-browser-binding.md | Fixed (FIN-1236): omitted `include_granted_scopes=true` from Google's authorize URL; Settings still reports the granted scopes directly |
 | 8 | FIN-585 | Low | Google's answers to swapped requests, redirect headers included, reach the agent without the token being redacted; the cell relies on Google never echoing it | `computer.rs:4990-4998` | Filed, FIN-657 |
 
 Checked and found sound: `state` (random, one use, hashed at rest, bound

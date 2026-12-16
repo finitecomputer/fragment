@@ -505,10 +505,6 @@ pub enum GlanceLogs {
         computers_awake_now: u64,
         computers_awake_today: u64,
         computers_awake_week: u64,
-        /// Distinct fragments' Durable Objects that ran: in the last ten
-        /// minutes, and since `dayStart`.
-        fragments_awake_now: u64,
-        fragments_awake_today: u64,
         /// Computers whose lines in the last day say they are in trouble,
         /// the most lines first.
         trouble: Vec<GlanceTrouble>,
@@ -679,6 +675,50 @@ pub struct PayerNamed {
 pub struct NewContentAdmin {
     pub id: String,
     pub email: String,
+}
+
+/// One operator-added entry in the deployment's sign-in allowlist
+/// (`GET /api/admin/allowlist`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowlistEntry {
+    pub email: String,
+    pub added_at: i64,
+    pub added_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// `GET /api/admin/allowlist`: whether this deployment restricts sign-in to an
+/// allowlist, the read-only emails from its deploy config, and any guest emails
+/// added live by operators.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowlistView {
+    pub restricted: bool,
+    pub configured: Vec<String>,
+    pub added: Vec<AllowlistEntry>,
+}
+
+/// `POST /api/admin/allowlist`: an operator adds a guest email to this
+/// deployment's sign-in allowlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AllowlistAdd {
+    pub email: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `DELETE /api/admin/allowlist?email=...`: result of removing an
+/// operator-added email (revoking any active sessions if the email is no
+/// longer allowed by deploy config either).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AllowlistRemoved {
+    pub email: String,
+    pub removed: bool,
+    pub sessions_revoked: u64,
 }
 
 #[cfg(test)]

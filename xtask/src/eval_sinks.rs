@@ -66,17 +66,19 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 
 /// Where runtime code is: what ships or runs for people.
-pub const RUNTIME: [(&str, &str); 10] = [
+pub const RUNTIME: [(&str, &str); 12] = [
     ("ios/", "the native iOS client (its Tests and UITests are tests)"),
     ("cell/", "the Worker: its Rust, entry.mjs and the platform's JavaScript, and the shell"),
     ("templates/", "the templates' apps, sites and skills, which fragments and computers run"),
     ("images/", "the computer images: the bridge, Hermes' boot, plugins and hooks, the screen pages"),
     ("cli/", "the CLI"),
     ("crates/core/", "the cell's pure logic"),
+    ("crates/finite-agent/", "the platform's agent runtime, in FiniteAgent's Wasm module"),
     ("crates/proto/", "the wire types"),
     ("crates/templates/", "the release's files, embedded in the cell and the CLI"),
     ("crates/nip98/", "NIP-98 signatures, the cell's and the CLI's"),
     ("crates/identity-door/", "the identity door: a self-hosted box's sign-in service"),
+    ("crates/box/", "a self-hosted box: its release, config and stack"),
 ];
 
 /// The repo's other directories, each with why its code is not runtime code.
@@ -150,7 +152,8 @@ pub fn lang(path: &str) -> Option<Lang> {
     match name.rsplit_once('.').map(|(_, ext)| ext) {
         Some("rs") => Some(Lang::Rust),
         Some("swift") => Some(Lang::Swift),
-        Some("js" | "mjs" | "cjs") => Some(Lang::JavaScript),
+        // TypeScript is JavaScript with types, read the same way
+        Some("js" | "mjs" | "cjs" | "ts") => Some(Lang::JavaScript),
         Some("html") => Some(Lang::Html),
         Some("py" | "sh") => Some(Lang::Hash),
         _ if name == "Dockerfile" => Some(Lang::Hash),

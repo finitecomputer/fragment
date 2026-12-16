@@ -43,13 +43,13 @@ const TRIGGERS_JSON: &[u8] = br#"{
 }"#;
 /// DeepSeek V4.1 Flash: the cheap tier's model and the route's vision model
 /// (fragment_core::models::CHEAP_MODEL, VISION_MODEL_DEFAULT).
-const CHEAP: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
+pub(super) const CHEAP: &str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017";
 const VISION: &str = CHEAP;
 /// The route's fallback, Inkling 2 Small
 /// (fragment_core::models::FALLBACK_MODEL_DEFAULT).
 const FALLBACK: &str = "@cf/thinkingmachines/inkling-2-small";
 /// The model route, as an agent calls it (its computer's model intercept).
-const MODEL_ROUTE: &str = "/api/models/v1/chat/completions";
+pub(super) const MODEL_ROUTE: &str = "/api/models/v1/chat/completions";
 /// The ids the model route takes (`fragment_core::models::Models::listed`).
 const MODELS_ROUTE: &str = "/api/models/v1/models";
 /// Its transcriptions (decision 9).
@@ -607,6 +607,57 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "held": held["costMicros"], "done": done["costMicros"], "rows": rows }),
     );
 
+    // ---- FIN-1112: quiet 20% low-credit warning (every client is told it, its own `quiet: true` keeping it to an inbox; clears on top-up)
+    let v = ledger(api, &owner);
+    let included = m(&v, "includedGrantedMicros");
+    let target_spend = (m(&v, "balanceMicros") - included / 10).max(USD);
+    let n_low = tokens_costing(GLM, 10, target_spend);
+    s.ai.set_usage(&[Used { prompt: 10, cached: 0, completion: n_low }]);
+    let r = api.op(&owner, &name, "summarize", "t-low-credit", json!({ "text": "near twenty percent", "tier": "medium" }))?;
+    let run_low = settle(api, &owner, &name, started(&r), &["succeeded", "held"], wait);
+    s.eventually(wait, || {
+        let b = m(&ledger(api, &owner), "balanceMicros");
+        b > 0 && b <= included / 5
+    });
+    // the shell's read, and a client's that asks nothing more (iOS's): one
+    // answer, the quiet notice in both (`?inbox=1` gated it until 2026-12-08)
+    let shell_low = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let plain_low = api.signed(&owner, "GET", "/api/notices", None)?;
+    let low_of = |r: &crate::api::Reply| r.body["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "credit_low").cloned().unwrap_or(Value::Null);
+    let low_hit = low_of(&shell_low);
+    let plain_hit = low_of(&plain_low);
+    let low_billing_ok = low_hit["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|a| a["label"] == "Billing" && a["open"].as_str().is_some_and(|u| u.ends_with("/settings#settings-billing")));
+    // each read answered with its list: an error has none, and would pass
+    // an absence check by saying nothing
+    let listed = |r: &crate::api::Reply| r.status == 200 && r.body["notices"].is_array();
+    command(&owner_id, "grant", json!({ "id": "g-low-clear", "micros": included / 2, "by": op_id, "why": "above 20% again" }))?;
+    let after_topup = api.signed(&owner, "GET", "/api/notices?field=1", None)?;
+    let cleared_after_topup = !after_topup.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["kind"] == "credit_low");
+    s.ok(
+        "crossing at or below 20% of monthly credit surfaces a quiet, dismissible credit_low notice with a #settings-billing link, the same to a client that asks with no parameter, and clears after top-up",
+        run_low["status"] == "succeeded"
+            && low_hit["id"].as_str().is_some_and(|id| id.starts_with("credit_low:"))
+            && low_hit["level"] == "warn"
+            && low_hit["quiet"] == true
+            && low_hit["dismissible"] == true
+            && !low_hit["read"].as_bool().unwrap_or(false)
+            && low_billing_ok
+            && listed(&shell_low)
+            && listed(&plain_low)
+            && plain_hit == low_hit
+            && listed(&after_topup)
+            && cleared_after_topup,
+        json!({ "low_hit": low_hit, "plain_hit": plain_hit, "statuses": [shell_low.status, plain_low.status, after_topup.status], "after_topup": after_topup.body }),
+    );
+
     // ---- zero credit: agents and AI steps stop; fragments keep taking writes
     let v = ledger(api, &owner);
     let n = tokens_costing(GLM, 10, m(&v, "balanceMicros") + USD / 2);
@@ -1030,6 +1081,17 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         r.status == 200 && tried(s, calls) == [CHEAP, FALLBACK] && settled,
         json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
     );
+    // a third route (FIN-1185), by its name, a name no code knows, its route said: its slot's model, at its price
+    let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
+    s.ai.set_usage(&[Used { prompt: 12, cached: 0, completion: 5 }]);
+    let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(crate::THIRD_ROUTE).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", crate::THIRD_ROUTE.into())], ..Call::default() })?;
+    let priced = charge(&tokens(FALLBACK, 12, 0, 5));
+    let settled = s.eventually(wait, || aig().len() == before + 1 && settled_at(priced, FALLBACK));
+    s.ok(
+        "a call naming a third route by its name, its route said, runs on that route's model, charged at its price",
+        r.status == 200 && tried(s, calls) == [FALLBACK] && settled,
+        json!({ "status": r.status, "tried": tried(s, calls), "entries": aig().len() - before }),
+    );
     let (calls, before) = (s.ai.calls().len(), quiet(api, owner_id, "aig:"));
     let r = api.signed(hand, "POST", MODEL_ROUTE, Some(&say("gpt-4o")))?;
     let said = r.message().to_string();
@@ -1039,7 +1101,7 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         &r,
     );
     let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(GLM).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", "cheapest".into())], ..Call::default() })?;
-    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains("x-fragment-tier names one of this deployment's routes: cheap, medium"), &r);
+    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains(&format!("x-fragment-tier names one of this deployment's routes: cheap, medium, {}", crate::THIRD_ROUTE)), &r);
     let r = api.signed(hand, "GET", MODELS_ROUTE, None)?;
     let listed: Vec<&str> = r.body["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
     s.ok(

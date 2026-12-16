@@ -8,6 +8,7 @@ mod agent_sharing;
 mod agent_smoke;
 mod ai_tools;
 mod app;
+mod awake;
 mod appfiles;
 mod blobs;
 mod board;
@@ -18,8 +19,12 @@ mod codestore;
 mod author;
 mod billing;
 mod checkout;
+mod box_connections;
+mod box_engine_cut;
+mod box_prices;
 mod computers;
 mod disks;
+pub(crate) mod dns;
 mod control;
 mod credentials;
 mod connections;
@@ -30,6 +35,10 @@ mod deliver;
 mod doc;
 mod doc_for;
 mod door;
+mod embed;
+mod passkeys;
+mod private_agent;
+pub(crate) use private_agent::PrivateHome;
 mod finite_private;
 mod search;
 mod search_across;
@@ -49,6 +58,7 @@ mod levers;
 mod ledger;
 mod limits;
 mod members;
+mod members_only;
 mod migrations;
 mod moves;
 mod native;
@@ -59,7 +69,9 @@ mod offload;
 mod orgs;
 mod seat_history;
 mod plane;
+mod platform_agents;
 mod posts;
+mod public_inbox;
 mod schedules;
 mod restart;
 mod sessions;
@@ -101,9 +113,13 @@ const LANES: &[Lane] = &[
     keys::keys,
     members::members,
     idor::idor,
+    public_inbox::public_inbox,
     identities::identities,
     signin::signin,
     door::door,
+    passkeys::passkeys,
+    embed::embed,
+    private_agent::private_agent,
     native::native,
     connections::connections,
     vault::vault,
@@ -171,6 +187,8 @@ const LANES: &[Lane] = &[
     deliver::ai,
     ledger::ledger_lane,
     ledger::transcribe_lane,
+    box_prices::box_prices,
+    members_only::members_only,
     finite_private::finite_private,
     orgs::orgs,
     seat_history::seat_history,
@@ -181,11 +199,15 @@ const LANES: &[Lane] = &[
     trials::trial_seats,
     admin::admin,
     admin::admin_page,
+    platform_agents::platform_agents,
     shell::shell_platform,
     computers::computers,
     computers::computer_room,
     computers::computer_damage,
+    awake::awake,
     disks::disks,
+    box_connections::box_connections,
+    box_engine_cut::box_engine_cut,
     export::export,
     search::search,
     search_across::search_across,
@@ -210,13 +232,14 @@ const LANES: &[Lane] = &[
     moves::move_ui,
     moves::move_comp,
     restart::restart,
+    dns::dns,
 ];
 
 /// The suite split for CI (`--shard k/n`): each shard runs on a runner of
 /// its own, with its own build and node, the sections it lists in the
 /// lanes' order. Every section is in exactly one shard (a test below), so
-/// the shards together run what one whole run does. `hermes` runs only by
-/// name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
+/// the shards together run what one whole run does. `hermes` and
+/// `computer-dns` run only by name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
 /// on a preview, so their shard reports each as the whole run does: one
 /// skip.
 ///
@@ -235,8 +258,8 @@ const LANES: &[Lane] = &[
 /// fragment's deploy (after `effects`) up to it, so its first cron minute
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
-    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench"],
-    &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks"],
+    &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
+    &["shell-ui", "export", "computer-room", "computer-damage", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
@@ -244,12 +267,14 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
-        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "trials",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "public-inbox", "platform-agents", "box-prices", "members-only",
     ],
 ];
 

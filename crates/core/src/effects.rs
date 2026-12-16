@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use fragment_proto::{limits, valid_kind, ChannelDecl, RepoPath, BUILTIN_CHANNELS};
+use fragment_proto::{canonical_json, kept_raw, limits, valid_kind, ChannelDecl, RepoPath, BUILTIN_CHANNELS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -96,6 +96,10 @@ pub fn check_record(channel: &str, kind: &str, body: &Value, decl: Option<&Chann
     if size > limits::RECORD_BODY_MAX_BYTES {
         return Err(format!("a record's body is at most {} bytes", limits::RECORD_BODY_MAX_BYTES));
     }
+    // one serde_json will not keep as raw JSON (fragment_proto::RESERVED_KEY)
+    // would be refused at its append, after the effects before it: refused
+    // here, with the rest
+    kept_raw(&canonical_json(body)).map_err(|why| format!("a record's body: {why}"))?;
     Ok(())
 }
 
@@ -190,6 +194,18 @@ mod tests {
     }
 
     const SHA: &str = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393";
+
+    /// A record serde_json will not keep as raw JSON (an object whose least
+    /// key is `fragment_proto::RESERVED_KEY`) refuses the effects whole,
+    /// the records before it too: none is applied. With a key before it,
+    /// it is kept.
+    #[test]
+    fn a_record_serde_json_will_not_keep_refuses_the_effects() {
+        let named = |before: &str| -> Value { serde_json::from_str(&format!(r#"{{"{before}":1,"{}":2}}"#, fragment_proto::RESERVED_KEY)).unwrap() };
+        let why = refusal(json!([{ "channel": "room", "kind": "said", "body": { "text": "fine" } }, { "channel": "room", "kind": "said", "body": { "x": named("b") } }]));
+        assert!(why.contains(fragment_proto::RESERVED_KEY), "{why}");
+        assert!(decode(&json!([{ "channel": "room", "kind": "said", "body": { "x": named("!") } }]), &declared(), None).is_ok());
+    }
 
     #[test]
     fn decodes_each_kind() {

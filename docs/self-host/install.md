@@ -1,7 +1,9 @@
 # Install
 
-This guide installs Fragment on Studio A, step by step. Each step ends
-with a check. Don't go on until the check passes; if it fails, look in
+This guide installs Fragment on Studio A, step by step, then says how
+to add a Mac for agents' computers
+([Another Mac for agents' computers](#another-mac-for-agents-computers)).
+Each step ends with a check. Don't go on until the check passes; if it fails, look in
 [troubleshoot.md](troubleshoot.md).
 
 Have everything in [prepare.md](prepare.md) ready first.
@@ -27,6 +29,7 @@ on the Mac is shared into the box.
 | `apps.example.net` | Your apps' domain (each app is `<name>.apps.example.net`) |
 | `models.example.net` | Your own model servers' name, if you run any (Step 10) |
 | `TAILNET_IP` | Studio A's tailnet address, 100.x.y.z (Step 1) |
+| `STUDIO_B_IP` | The tailnet address of a Mac you add for agents' computers ([Another Mac](#another-mac-for-agents-computers)) |
 | `<tailnet>` | Your tailnet's DNS name, such as `tail1234.ts.net` (admin console, DNS) |
 
 ## Step 0. macOS (each Mac)
@@ -129,10 +132,12 @@ Every later `limactl` command on the Mac relies on that line.
 
 Write `~/fragment-box/box.yaml`. Size `cpus`,
 `memory` and `disk` from [prepare.md](prepare.md#hardware). The image is
-pinned by its digest. Nothing on the Mac is shared in, and only the front
-door's port, 8791, leaves the VM, and only to the Mac's own loopback
-address. pf sends the tailnet's port 443 there
-([Step 8](#step-8-the-front-door)), so the VM never waits for Tailscale:
+pinned by its digest. Nothing on the Mac is shared in, and only two
+ports leave the VM, and only to the Mac's own loopback address: the
+front door's, 8791, and 7301, where Macs you add hand their agents'
+computers' requests back to Fragment. pf sends the tailnet's ports 443
+and 7301 there ([Step 8](#step-8-the-front-door)), so the VM never waits
+for Tailscale:
 
 ```yaml
 minimumLimaVersion: "2.0.0"
@@ -153,6 +158,9 @@ portForwards:
   - guestPort: 8791
     hostIP: "127.0.0.1"
     hostPort: 8791
+  - guestPort: 7301
+    hostIP: "127.0.0.1"
+    hostPort: 7301
   - guestPortRange: [1, 65535]
     guestIP: "0.0.0.0"
     ignore: true
@@ -193,13 +201,13 @@ echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /
 Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
-The box builds Fragment, celld and the engine from source, so it needs
-Rust: rustup-init, checked against its published SHA-256, then the
-pinned toolchain. Each line runs only if the one before it worked. The
+The box builds the engine and macrofiche from source (Steps 4 and 6),
+so it needs Rust:
+rustup-init, checked against its published SHA-256, then the pinned
+toolchain. Each line runs only if the one before it worked. The
 `~/.profile` line puts Rust on the path of each later login shell, such
-as a new `limactl shell box`. Fragment's code runs in celld as
-WebAssembly, so add that target and `worker-build`, the tool that builds
-it:
+as a new `limactl shell box`. Fragment and celld come built, in Finite's
+release (Step 6).
 
 ```sh
 d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init \
@@ -208,14 +216,11 @@ d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rust
   && "$d/rustup-init" -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl \
   && echo '. "$HOME/.cargo/env"' >> ~/.profile
 . ~/.cargo/env
-rustup target add wasm32-unknown-unknown
-cargo install worker-build --version 0.8.5 --locked
 ```
 
-**Check:** `clang --print-targets | grep wasm32` lists wasm32;
-`rustc -V` prints `rustc 1.99.0`; in a new `limactl shell box`, `cargo
--V` works; and `cat /sys/kernel/mm/transparent_hugepage/enabled` shows
-`[always]`.
+**Check:** `rustc -V` prints `rustc 1.99.0`; in a new `limactl shell
+box`, `cargo -V` works; and `cat
+/sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
 
 ## Step 4. The sandcastle engine
 
@@ -223,19 +228,27 @@ The engine starts each agent's computer as a microVM. In the box, follow
 sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 `main`), steps 4 to 6:
 
-- build sandcastle from `main` at the commit Finite gives you, and
-  libkrun and libkrunfw at its pins;
+- build sandcastle from `main` at the commit your Fragment release's
+  notes name ([Step 6](#step-6-fragment)), and
+  libkrun and libkrunfw at its pins. Its step 5 builds the engine and
+  the placer (`sandcastle-placer`, below);
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
-Skip its step 7. Fragment talks to the engine's socket directly.
+Skip its step 7: Fragment reaches this engine through the placer
+(below), and computers on other Macs come to it through their nodes.
 
-Set these in `/etc/sandcastle/engine.json`:
+Set these in `/etc/sandcastle/engine.json`. Keep the file owned by root
+and readable by everyone (`0644`, as `docs/mac.md` writes it): it holds
+no secrets, and `fragment-box check` reads it as `fragment`.
 
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
-  MiB ([prepare.md](prepare.md#hardware)).
+  MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
+  and apps, and 2 GiB of it for the system. `fragment-box check` shows
+  this split, and refuses a budget that leaves chats and pages less than
+  2 GiB.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:
@@ -253,8 +266,20 @@ Set these in `/etc/sandcastle/engine.json`:
   internet is off can't reach these names either.
 
   The engine won't start with a `front_door` that breaks these rules.
+- `trusted_images`: `"/etc/sandcastle/release-images.json"`, the file
+  where each Fragment release lists the agents' system image it names
+  (Step 6 writes it). The engine then prepares that image on the box
+  itself, in a few minutes, rather than in a virtual machine of its own,
+  which on a Mac runs nested and takes about half an hour. It reads the
+  file only while it is root's and writable by root alone, as Step 6
+  makes it, and trusts nothing else by it.
 
-The engine reads `engine.json` only when it starts. Write all three
+Leave out `kernel_args`. If your copy of `docs/mac.md` writes
+`"kernel_args": ["page_reporting.page_reporting_order=0"]`, remove that
+line. On a Mac it makes agents' computers many times slower, their web
+browsers most of all.
+
+The engine reads `engine.json` only when it starts. Write all four
 settings before `docs/mac.md` starts the engine; if it is already
 running (its step 6 starts it), restart it now: `sudo systemctl restart
 sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
@@ -265,52 +290,144 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
   /var/lib/sandcastle/engine.sock`, then `front door:
   chat.example.net, door.example.net, code.example.net, *.apps.example.net;
   443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
-  this nor `no front door`: build it from the commit Finite gives you;
+  this nor `no front door`: build it from the commit the release's notes name;
+- `sudo grep -c page_reporting /etc/sandcastle/engine.json` prints `0`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
-## Step 5. celld
-
-celld is the runtime that runs Fragment. In the box, build it from its
-`selfhost` branch. On arm64 Linux, the build must name its target's
-config, which pins the V8 engine it links:
+**The placer.** Fragment reaches the engine through sandcastle's placer.
+It starts each agent's computer on the Mac with the most room for it,
+and keeps the record of where each one runs. Until you add a Mac
+([Another Mac for agents' computers](#another-mac-for-agents-computers)),
+that is always this one. In the box, write its settings:
 
 ```sh
-git clone -b selfhost https://github.com/finitecomputer/celld ~/src/celld && cd ~/src/celld
-git log -1 --format='%h %cs'     # note it: a rollback names this
-cargo --config .cargo/aarch64-unknown-linux-gnu.toml build --release --locked -p celld
-install -D -m 0755 target/release/celld ~/fragment-box/bin/celld-$(git rev-parse --short HEAD)
-ln -sfn celld-$(git rev-parse --short HEAD) ~/fragment-box/bin/celld
+sudo install -d -m 0755 /etc/sandcastle-placer
+sudo tee /etc/sandcastle-placer/placer.json >/dev/null <<'EOF'
+{
+  "listen": "/run/sandcastle-placer",
+  "state_dir": "/var/lib/sandcastle-placer",
+  "egress_listen": "127.0.0.1:7301",
+  "engines": [
+    { "id": "studio-a", "socket": "/var/lib/sandcastle/engine.sock" }
+  ]
+}
+EOF
 ```
 
-**Check:** `~/fragment-box/bin/celld --version` prints `celld` and its V8
-version. A build that stops with "no pinned V8 archive for
-aarch64-unknown-linux-gnu" is missing the `--config`.
+The file holds no secrets: keep it root's, readable by everyone.
+`egress_listen` is where Macs you add hand their computers' requests
+back to Fragment, through the VM's port 7301 (Step 2).
+
+The placer runs as `fragment`, the engine's client. Write
+`/etc/systemd/system/sandcastle-placer.service`, with the user and group
+`id -un; id -gn` print:
+
+```ini
+[Unit]
+Description=sandcastle placer
+After=network-online.target sandcastle-engine.service
+Wants=network-online.target sandcastle-engine.service
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/opt/sandcastle/bin/sandcastle-placer serve --config /etc/sandcastle-placer/placer.json
+RuntimeDirectory=sandcastle-placer
+StateDirectory=sandcastle-placer
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now sandcastle-placer
+```
+
+**Check** the placer too:
+
+- `journalctl -u sandcastle-placer -n 5` says `serving
+  /run/sandcastle-placer`, then `studio-a` and `intercepts on
+  127.0.0.1:7301`;
+- `curl -s --unix-socket /run/sandcastle-placer/engine.sock
+  http://placer/v1/health | jq -c '.placer.engines[] | [.id, .reach]'`
+  prints `["studio-a","up"]`.
+
+## Step 5. celld
+
+celld is the runtime that runs Fragment. It comes inside each Fragment
+release, built by Finite for your box's architecture: there is nothing
+to build or install in this step. Step 6 installs it with the rest of the
+release.
+
+**Check:** after Step 6, `/opt/fragment-box/current/bin/fragment-box
+version` names the celld the release carries.
 
 ## Step 6. Fragment
 
-In the box. Check out the release commit Finite gives you:
+Each Fragment release is on
+[github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases),
+named `box-` and its date (for example `box-2026.12.04`). Download its
+file, `fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the
+same name ending `.sha256`. Its notes name the sandcastle commit to build
+([Step 4](#step-4-the-sandcastle-engine)) and the macrofiche commit
+(below). A release holds everything Fragment runs: Fragment
+itself, celld, OpenBao (which keeps Fragment's own secrets) and the
+name of the agents' system image, which Finite builds for your box's
+architecture and the box downloads at its first start. It holds none of
+your data.
+
+In the box, download both files into `~/fragment-box/`, with the
+release's name (`<release>`, such as `box-2026.12.04`) and its file's
+version:
 
 ```sh
-git clone https://github.com/finitecomputer/fragment ~/src/fragment && cd ~/src/fragment
-git checkout <the release commit>
+mkdir -p ~/fragment-box && cd ~/fragment-box \
+  && curl -fLO https://github.com/finitecomputer/fragment-in-a-box/releases/download/<release>/fragment-box-<version>-linux-aarch64.tar.gz \
+  && curl -fLO https://github.com/finitecomputer/fragment-in-a-box/releases/download/<release>/fragment-box-<version>-linux-aarch64.tar.gz.sha256
 ```
 
-**All of Fragment's data lives inside this folder:**
+Then check and unpack the release under `/opt/fragment-box/releases/`,
+and make it current:
 
-- `cell/.celld/dev/` holds every person's data, apps' data and
-  computers' saves;
-- `target/devstack/` holds the host secret, OpenBao and the operator key.
+```sh
+cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
+  && sudo install -d -m 0755 /opt/fragment-box/releases \
+  && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+  && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
+```
 
-Never run `cargo xtask dev --clean`, `cargo clean` or `git clean` here.
-Each one deletes data ([operate.md](operate.md#never-run-these)).
+Each line runs only if the one before it worked, so a release whose
+checksum fails is never unpacked. `--keep-old-files` makes `tar` stop
+rather than write over a release already there. `activate` checks every
+file of the release against the list it shipped with, writes the
+release's image to `/etc/sandcastle/release-images.json` for the engine
+(Step 4), then points `/opt/fragment-box/current` at it.
 
-**Check:** `cargo xtask build --dev` finishes without an error.
+Then make the two folders Fragment keeps its own files in:
+
+```sh
+sudo install -d -m 0755 /etc/fragment-box
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/fragment-box
+```
+
+- `/etc/fragment-box/box.jsonc` holds the box's settings (Step 11).
+- `/var/lib/fragment-box/` holds all of Fragment's data: every person's
+  data, apps' data and computers' saves, and the secrets Fragment makes
+  for itself, among them the host secret, which seals every person's
+  Vault. Nothing replaces or deletes it: a new release, or the one before,
+  runs on the same data.
+
+**Check:** `/opt/fragment-box/current/bin/fragment-box version` prints
+the release's version, and the celld it carries.
 
 **The code store, macrofiche.** Every app's source and history is git,
 kept in the box by macrofiche. It runs as the `fragment` user, as a
 service of its own, so restarting Fragment never restarts it. In the
-box, build it and its own copy of git at the commit Finite gives you:
+box, build it and its own copy of git at the commit the release's notes
+name:
 
 ```sh
 sudo apt-get install -y zlib1g-dev
@@ -386,7 +503,8 @@ refuses to.
   service runs: `~/fragment-box/bin/macrofiche serve --config
   ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
   is held`. If it starts serving instead, stop it (Ctrl-C): that
-  macrofiche is older than the commit Finite gives, so build that commit.
+  macrofiche is older than the commit the release's notes name, so build
+  that commit.
 
 ## Step 7. Names, DNS and the certificate
 
@@ -411,7 +529,7 @@ refuses to.
    token, press Enter, then Ctrl-D:
 
    ```sh
-   sudo install -d -m 0700 /etc/fragment-box
+   sudo install -d -m 0755 /etc/fragment-box
    sudo install -d -m 0755 /etc/nginx/fragment
    sudo sh -c 'umask 077 && cat > /etc/fragment-box/dns-token'
    ```
@@ -432,7 +550,7 @@ refuses to.
    LEGO_FORCE_CERT_DOMAINS=true
    LEGO_DNS=cloudflare
    LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
-   LEGO_PATH=/var/lib/fragment-box/lego
+   LEGO_PATH=/var/lib/fragment-box-cert/lego
    LEGO_CERT_NAME=fragment-box
    # your DNS host's token, by its file: Cloudflare's variable, here
    CF_DNS_API_TOKEN_FILE=/etc/fragment-box/dns-token
@@ -521,7 +639,7 @@ refuses to.
    EnvironmentFile=/etc/fragment-box/cert.env
    ExecStart=/usr/local/sbin/fragment-box-cert
    TimeoutStartSec=30min
-   StateDirectory=fragment-box
+   StateDirectory=fragment-box-cert
    StateDirectoryMode=0700
    ProtectSystem=full
    ReadWritePaths=/etc/nginx/fragment
@@ -529,6 +647,11 @@ refuses to.
    PrivateTmp=yes
    NoNewPrivileges=yes
    ```
+
+   The service keeps lego's account and certificates in a folder of its
+   own, `/var/lib/fragment-box-cert`. It must not be Fragment's data
+   folder (Step 6): systemd gives a service's `StateDirectory` to the
+   service's user, root here, at every run.
 
    `/etc/systemd/system/fragment-box-cert.timer` runs it every day between
    14:00 and 15:00, away from the night's backup, and after a start if
@@ -650,15 +773,21 @@ sudo nginx -t && sudo systemctl restart nginx
 ```
 
 **pf, on the Mac.** pf sends the tailnet's port 443 to the VM's port
-8791 on the Mac's loopback, and lets nothing else reach 8791. Write
+8791 on the Mac's loopback, and the tailnet's port 7301 to the VM's 7301
+(Step 2), and lets nothing else reach either. Write
 `/etc/pf.anchors/fragment-box`, with `TAILNET_IP` replaced:
 
 ```
 rdr inet proto tcp from any to TAILNET_IP port 443 -> 127.0.0.1 port 8791
-pass in quick on lo0 proto tcp from any to any port 8791
-pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port 8791
-block drop in quick proto tcp from any to any port 8791
+rdr inet proto tcp from any to TAILNET_IP port 7301 -> 127.0.0.1 port 7301
+pass in quick on lo0 proto tcp from any to any port { 8791, 7301 }
+pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port { 8791, 7301 }
+block drop in quick proto tcp from any to any port { 8791, 7301 }
 ```
+
+Your tailnet's rules let only the Macs you add reach port 7301
+([prepare.md](prepare.md#tailscale)), and the placer believes only what
+each one signs.
 
 A LaunchDaemon loads it at every boot. Write
 `/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`:
@@ -689,14 +818,14 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 
 **Check:**
 
-- on the Mac, `sudo pfctl -a com.apple/fragment-box -s nat` shows the
-  `rdr` line;
+- on the Mac, `sudo pfctl -a com.apple/fragment-box -s nat` shows both
+  `rdr` lines;
 - from a tailnet device, `curl -sS -o /dev/null -w '%{http_code}\n'
   https://chat.example.net/` prints `502` (nginx answers with a valid
   certificate; the stack isn't running yet). It prints `200` after
   Step 11;
 - from another machine on your office network, Studio A's LAN address
-  refuses ports 443 and 8791;
+  refuses ports 443, 8791 and 7301;
 - in the box, `sudo systemctl start fragment-box-cert` logs "nginx
   serves: serial=…": Step 7's certificate, and the renewal sees it.
 
@@ -753,21 +882,20 @@ jq -r .client_id ~/fragment-box/secrets/registration.json      # note the client
 rm ~/fragment-box/secrets/registration.json
 ```
 
-**The box's settings.** Step 11 gives the stack these:
+**The box's settings.** Step 11's `box.jsonc` names these:
 
-| Setting | Value |
-|---|---|
-| The platform's URL | `https://chat.example.net` |
-| The apps' domain | `apps.example.net` |
-| The door's URL | `https://door.example.net` |
-| The provider | tsidp's issuer, `https://idp.<tailnet>` |
-| The door's client id | from the registration above |
-| The door's client secret | the file `~/fragment-box/secrets/tsidp-client-secret` |
-| The trusted email domains | from [prepare.md](prepare.md#sign-in) |
-| The first operator | their email address, from [prepare.md](prepare.md#sign-in) |
+| Setting | In `box.jsonc` | Value |
+|---|---|---|
+| The platform's URL | `platform_url` | `https://chat.example.net` |
+| The apps' domain | `fragments` | `apps.example.net` |
+| The door's URL | `door.public_url` | `https://door.example.net` |
+| The provider | `door.provider.issuer` | tsidp's issuer, `https://idp.<tailnet>` |
+| The door's client id | `door.provider.client_id` | from the registration above |
+| The door's client secret | `door.provider.client_secret_file` | the file `~/fragment-box/secrets/tsidp-client-secret`, by its full path |
+| The trusted email domains | `door.vouched_domains` | from [prepare.md](prepare.md#sign-in) |
 
-The stack makes the door's own secrets, and its client at the platform,
-at its first start.
+Fragment makes the door's own secrets, its client at the platform, and an
+operator key, at its first start (Step 12 uses the key).
 
 **Check:** in the box, `curl -s
 https://idp.<tailnet>/.well-known/openid-configuration | jq -r .issuer`
@@ -775,12 +903,13 @@ prints the issuer. Step 12 then signs someone in.
 
 ## Step 10. Models
 
-In the box. Write `~/fragment-box/models.jsonc`, which names every slot.
-[prepare.md](prepare.md#models) has a complete one to start from, and the
-rules it follows. Put the model key alone in
+In the box. Write the `models` block for Step 11's `box.jsonc`, naming
+every slot. [prepare.md](prepare.md#models) has a complete one to start
+from, and the rules it follows. Put the model key alone in
 `~/fragment-box/secrets/model-key` (mode 0600). If all your models are
-your own, put any word there: your servers ignore it. The stack checks the
-file when it starts, and refuses to start if a slot breaks a rule.
+your own, put any word there: your servers ignore it. Fragment checks the
+models when it starts, refuses to start if a slot breaks a rule, and
+names in its log any slot you left out (each use of it then fails).
 
 **Your own model servers** need an HTTPS name the box can reach. nginx in
 the box serves `models.example.net` and passes each request to the right
@@ -840,48 +969,77 @@ checked by a voice memo in Step 12.
 
 ## Step 11. The stack as a service
 
-**In the box,** write `~/fragment-box/run.sh`. It sets the stack's
-settings and runs it:
+**In the box,** write `/etc/fragment-box/box.jsonc`, the box's settings
+(JSON, with `//` comments allowed). Use the values from Steps 6, 9 and 10,
+and the box's home folder (`echo $HOME`, such as `/home/fragment.guest`)
+in each file's path:
 
-```sh
-#!/bin/bash
-set -euo pipefail
-. "$HOME/.cargo/env"
-cd "$HOME/src/fragment"
-export CELLD_BIN=$HOME/fragment-box/bin/celld
-export CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock
-export FRAGMENT_DEV_MODEL_KEY_FILE=$HOME/fragment-box/secrets/model-key
-# apps' source: the box's macrofiche (Step 6)
-export CODESTORAGE_API_URL=https://code.example.net CODESTORAGE_ORG=fragment-box
-export CODESTORAGE_PRIVATE_KEY_FILE=$HOME/fragment-box/secrets/codestore-key.pem
-# The box's settings from Step 9: the platform's URL, the apps' domain,
-# the door's URL, tsidp's issuer, the door's client id and secret file,
-# the trusted email domains and the first operator.
-exec cargo xtask dev --runtime celld --codestore external \
-  --real-agent --models "$HOME/fragment-box/models.jsonc"
+```jsonc
+{
+  // where Fragment keeps all of its data (Step 6)
+  "state_dir": "/var/lib/fragment-box",
+  "platform_url": "https://chat.example.net",
+  // each app is <name>.apps.example.net
+  "fragments": "apps.example.net",
+  // Step 9
+  "door": {
+    "public_url": "https://door.example.net",
+    "provider": {
+      "issuer": "https://idp.<tailnet>",
+      "client_id": "<the door's client id>",
+      "client_secret_file": "/home/fragment.guest/fragment-box/secrets/tsidp-client-secret"
+    },
+    "vouched_domains": ["example.com"]
+  },
+  // the placer's socket, in front of the engine (Step 4)
+  "engine": "/run/sandcastle-placer/engine.sock",
+  // the code store (Step 6)
+  "codestore": {
+    "url": "https://code.example.net",
+    "org": "fragment-box",
+    "key_file": "/home/fragment.guest/fragment-box/secrets/codestore-key.pem"
+  },
+  // Step 10: the models block, and the file holding each key it names
+  "models": { "cheap": { "provider": "openai", "base_url": "https://models.example.net/v1",
+                         "key": "fragment-model-key", "model": "<a fast text model>",
+                         "price": { "input": 0, "output": 0 }, "private": true } },
+  "model_keys": { "fragment-model-key": "/home/fragment.guest/fragment-box/secrets/model-key" }
+}
 ```
 
+The file holds no secrets: it names the files that do, and each of those
+must be readable by the `fragment` user alone (mode 0600). Fragment
+refuses to start without a provider or a code store, and never stands in
+for either.
+
+To let people connect Google, Salesforce or Slack, add a `connections`
+block, now or any time later: [connections.md](connections.md).
+
+Check it, as `fragment`. This reads every file the settings name, checks
+the release's files, and asks the engine, changing nothing:
+
 ```sh
-chmod 0700 ~/fragment-box/run.sh
-echo $HOME     # the box's home folder, such as /home/fragment.guest
+sudo chown root:"$(id -gn)" /etc/fragment-box/box.jsonc && sudo chmod 0640 /etc/fragment-box/box.jsonc
+/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
 id -un; id -gn # the user and group the service runs as
 ```
 
-Write `/etc/systemd/system/fragment-box.service`. Use the user and group
-`id` printed, and point `ExecStart` at `run.sh` in that home folder:
+Write `/etc/systemd/system/fragment-box.service`, with the user and group
+`id` printed:
 
 ```ini
 [Unit]
 Description=Fragment
-After=network-online.target sandcastle-engine.service macrofiche.service nginx.service tsidp.service
-Wants=network-online.target sandcastle-engine.service macrofiche.service
+After=network-online.target sandcastle-engine.service sandcastle-placer.service macrofiche.service nginx.service tsidp.service
+Wants=network-online.target sandcastle-engine.service sandcastle-placer.service macrofiche.service
 
 [Service]
 User=fragment
 Group=fragment
-ExecStart=/home/fragment.guest/fragment-box/run.sh
+ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
 # A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
-# celld and the agents' computers, then exits cleanly
+# celld, then exits cleanly. The agents' computers keep running, and each
+# agent takes its own back when Fragment starts again
 KillMode=control-group
 KillSignal=SIGINT
 TimeoutStopSec=90
@@ -899,12 +1057,121 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fragment-box
 journalctl -fu fragment-box      # follow the first start
 ```
 
-The first start builds the agents' system image, and takes much longer
-than later starts, which take about a minute.
+The first start downloads the agents' system image the release names (a
+few GB), once, and the engine prepares it on the box: a few minutes.
+Nothing is built from source on the box. `fragment-box check` stops if
+`engine.json` names no `trusted_images` or `front_door` (Step 4), and
+warns if the engine would still prepare the image in its own virtual
+machine, which on a Mac takes about half an hour. Later starts, and the first
+start of a release with the same image, take about a minute. Don't
+restart Fragment while it prepares: the log says `still starting after N
+min` each minute until then, and `ready` when Fragment answers.
 
 **On the Mac,** a LaunchDaemon starts the VM at boot, as `fragment`,
-before anyone logs in, and starts it again if it stops. Write it in your
-home folder first, as `chat.finite.fragment-box-vm.plist`:
+before anyone logs in, and starts it again if it stops. It runs Lima
+through a short script, which also ends Lima when the VM's own process
+dies. Lima keeps running then and still lists the VM as `Running`, so
+without the script the box would stay down. Write the script as
+`~/fragment-box/fragment-box-vm`:
+
+```sh
+#!/bin/sh
+# The box's VM, as its LaunchDaemon runs it: Lima in the foreground, ended
+# when the VM's own process has died, so launchd starts the VM again.
+#
+# The VM runs in Virtualization.framework's process
+# (com.apple.Virtualization.VirtualMachine), apart from Lima's host agent.
+# When that process dies (killed, or ended by macOS under memory pressure),
+# Lima's host agent outlives it: it answers each use of the VM with "Invalid
+# virtual machine state" and `limactl list` still says Running, so
+# `limactl start --foreground` never returns and launchd never starts it
+# again. This script watches that one process, and ends Lima when it's gone.
+#
+# Usage, as the LaunchDaemon's program: fragment-box-vm <instance>
+set -u
+INSTANCE=${1:-box}
+DIR=${LIMA_HOME:-$HOME/.lima}/$INSTANCE
+LOOK_S=5     # how often the VM's process is looked at
+EXIT_S=10    # how long Lima may take to end by itself once it's gone
+BOOT_S=300   # how long the VM's process may take to appear after a start
+HALT_S=15    # how long the VM's process may take to end after Lima did
+
+say() { echo "$(date '+%Y-%m-%d %H:%M:%S') fragment-box-vm: $*"; }
+nap() { sleep "$1" & wait $!; }
+# The VM's process: the one holding the VM's disk (<instance>/disk, as Lima
+# 2 names it) open. Lima's host agent doesn't; Virtualization.framework's
+# process does.
+vm_pid() { lsof -t "$DIR/disk" 2>/dev/null | head -n 1; }
+# Lima's host agent for this VM, running
+lima_runs() { p=$(cat "$DIR/ha.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# A VM process that outlived its Lima holds the disk, so no start can
+# follow: it gets $1 seconds to end by itself, then it ends.
+end_left() {
+  left=$(vm_pid)
+  [ -n "$left" ] || return 0
+  i=0
+  while [ "$(vm_pid)" = "$left" ] && [ "$i" -lt "$1" ]; do nap 1; i=$((i + 1)); done
+  [ "$(vm_pid)" = "$left" ] || return 0
+  say "the VM's process $left outlived Lima: ending it"
+  kill -KILL "$left"
+  i=0
+  while [ -n "$(vm_pid)" ] && [ "$i" -lt 10 ]; do nap 1; i=$((i + 1)); done
+}
+
+lima= vm=
+# A stop asked for (launchd's SIGTERM): Lima stops the VM as it always did.
+stop_asked() {
+  say "asked to stop: stopping Lima"
+  if [ -n "$lima" ]; then
+    kill -TERM "$lima" 2>/dev/null
+    wait "$lima"
+    say "Lima ended ($?)"
+  fi
+  end_left "$HALT_S"
+  exit 0
+}
+trap stop_asked TERM INT
+
+lima_runs || end_left 0
+limactl start "$INSTANCE" --foreground --tty=false &
+lima=$!
+
+waited=0
+while kill -0 "$lima" 2>/dev/null; do
+  nap "$LOOK_S"
+  if [ -z "$vm" ]; then
+    vm=$(vm_pid)
+    if [ -n "$vm" ]; then
+      say "watching the VM's process $vm"
+      continue
+    fi
+    waited=$((waited + LOOK_S))
+    [ "$waited" -ge "$BOOT_S" ] || continue
+    say "no VM process $BOOT_S s after the start: stopping Lima, so launchd starts the VM again"
+  elif [ "$(vm_pid)" = "$vm" ]; then
+    continue
+  else
+    # a VM that stopped (shut down from inside) ends Lima by itself; one
+    # whose process died doesn't
+    i=0
+    while kill -0 "$lima" 2>/dev/null && [ "$i" -lt "$EXIT_S" ]; do nap 1; i=$((i + 1)); done
+    if ! kill -0 "$lima" 2>/dev/null; then
+      say "the VM stopped, and Lima with it"
+      wait "$lima"; exit $?
+    fi
+    say "the VM's process $vm died, and Lima still runs: stopping Lima, so launchd starts the VM again"
+  fi
+  kill -KILL "$lima"
+  wait "$lima"
+  end_left 0
+  exit 1
+done
+wait "$lima"
+```
+
+Make it executable: `chmod 0755 ~/fragment-box/fragment-box-vm`. Then
+write the LaunchDaemon in your home folder, as
+`chat.finite.fragment-box-vm.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -915,11 +1182,9 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>UserName</key><string>fragment</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/fragment/fragment-box/lima/bin/limactl</string>
-    <string>start</string>
+    <string>/bin/sh</string>
+    <string>/Users/fragment/fragment-box/fragment-box-vm</string>
     <string>box</string>
-    <string>--foreground</string>
-    <string>--tty=false</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -930,6 +1195,7 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
   <key>WorkingDirectory</key><string>/Users/fragment/fragment-box</string>
   <key>StandardOutPath</key><string>/Users/fragment/fragment-box/vm.log</string>
   <key>StandardErrorPath</key><string>/Users/fragment/fragment-box/vm.log</string>
@@ -937,9 +1203,16 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
 </plist>
 ```
 
-The VM is already running from Step 2. Stop it, then install the
-LaunchDaemon and let it start the VM. This works in Terminal or over
-SSH:
+`ExitTimeOut` lets the box's Linux shut down cleanly when you stop or
+restart the VM. Without it, macOS ends the VM 5 seconds after asking it
+to stop, in the middle of that shutdown. Linux still has at most 30
+seconds, so stop Fragment in the box before you stop the VM
+([operate.md](operate.md#start-stop-and-restart)).
+
+The VM is already running from Step 2. Once the log says `ready`, stop
+Fragment in the box (`sudo systemctl stop fragment-box`). Then, on the
+Mac, stop the VM, install the LaunchDaemon and let it start the VM.
+Fragment starts again with it. This works in Terminal or over SSH:
 
 ```sh
 limactl stop box
@@ -953,8 +1226,10 @@ rm ~/chat.finite.fragment-box-vm.plist
 - on the Mac, `sudo launchctl print system/chat.finite.fragment-box-vm |
   grep 'state ='` prints `state = running`, and `limactl list` shows
   `box` as `Running`;
-- in the box, `systemctl is-active sandcastle-engine macrofiche nginx
-  tsidp fragment-box` prints `active` five times;
+- on the Mac, `grep fragment-box-vm: ~/fragment-box/vm.log | tail -1`
+  says `watching the VM's process` and a number;
+- in the box, `systemctl is-active sandcastle-engine sandcastle-placer
+  macrofiche nginx tsidp fragment-box` prints `active` six times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
   `0`;
 - `https://chat.example.net/` answers `200` from a tailnet device;
@@ -979,8 +1254,8 @@ watching:
 2. Make an agent. It answers, on your model.
 3. Ask it to run `uname -m` on its computer. It says `aarch64`.
 4. Ask it to write a file. Then, in the box, restart Fragment (`sudo
-   systemctl restart fragment-box`), which stops every computer. Ask the
-   agent again: the file is still there.
+   systemctl restart fragment-box`). Its computer keeps running through
+   the restart. Ask the agent again: the file is still there.
 5. Ask it to publish an app. The app opens at
    `https://<name>.apps.example.net`. Then ask the agent to open
    `https://chat.example.net` and the app's share link in its own
@@ -990,7 +1265,7 @@ watching:
 7. Install the Fragment CLI on the laptop, and sign in with it:
 
    ```sh
-   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
 
@@ -1009,7 +1284,7 @@ watching:
    ([operate.md](operate.md#operator-tasks)):
 
    ```sh
-   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=$HOME/src/fragment/target/devstack/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
+   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=/var/lib/fragment-box/secrets/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
    . ~/.profile
    fragment operator people
    ```
@@ -1096,9 +1371,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
    AWS_SECRET_ACCESS_KEY=<the key's secret>
    # The box
    FRAGMENT_BOX_BACKUP=/etc/fragment-box/backup
-   FRAGMENT_BOX_CHECKOUT=/home/fragment.guest/src/fragment
+   FRAGMENT_BOX_RELEASE=/opt/fragment-box/current
    FRAGMENT_BOX_SANDCASTLE=<the folder Step 4 built sandcastle in>
-   FRAGMENT_BOX_CELLD=/home/fragment.guest/fragment-box/bin/celld
    FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/fragment-box/bin/macrofiche
    FRAGMENT_BOX_PORT=8790
    FRAGMENT_BOX_STORE_PORT=8792
@@ -1113,11 +1387,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
    ```
    # Fragment's data, and its secrets: the host secret seals every person's Vault
-   /home/fragment.guest/src/fragment/cell/.celld/dev
-   /home/fragment.guest/src/fragment/target/devstack
+   /var/lib/fragment-box
    # every app's source and history: macrofiche's state (Step 6)
    /home/fragment.guest/fragment-box/macrofiche/state
-   # the box's settings, secrets and certificate
+   # Fragment's settings; the box's secrets and certificate
+   /etc/fragment-box/box.jsonc
    /home/fragment.guest/fragment-box
    /etc/nginx/fragment
    /etc/nginx/conf.d/fragment.conf
@@ -1133,7 +1407,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
    # the certificate's settings, DNS token, lego's account, and its script
    /etc/fragment-box/cert.env
    /etc/fragment-box/dns-token
-   /var/lib/fragment-box/lego
+   /var/lib/fragment-box-cert/lego
    /usr/local/sbin/fragment-box-cert
    ```
 
@@ -1143,20 +1417,21 @@ Everything in this step runs in the box, as root: `sudo -i`.
    Then `/etc/fragment-box/backup/exclude`, what it leaves out:
 
    ```
-   # built again at Steps 5 and 6, from the commits the backup names
+   # Fragment's releases: installed again at restore, from Finite's file
+   /home/fragment.guest/fragment-box/fragment-box-*.tar.gz*
+   # macrofiche and its git: built again at Step 6, at the commit the backup names
    /home/fragment.guest/fragment-box/bin
    /home/fragment.guest/fragment-box/macrofiche/git-2.55.0
    # logs, by name: OpenBao's data folder holds .log files that are data
-   /home/fragment.guest/src/fragment/target/devstack/node-*.log
-   /home/fragment.guest/src/fragment/target/devstack/openbao-*/openbao.log
-   /home/fragment.guest/src/fragment/target/devstack/openbao-*/audit.log
+   /var/lib/fragment-box/logs
+   /var/lib/fragment-box/openbao/openbao.log
    ```
 
 6. **Write `/usr/local/sbin/fragment-box-backup`** (mode 0755). It
    refuses to back up while Fragment or macrofiche runs, or when a path
    in `paths` matches nothing (restic alone would skip it and still
-   succeed). It records which commits of Fragment, sandcastle, macrofiche
-   and celld wrote the data, beside it. A snapshot restic saved without reading every file is tagged
+   succeed). It records which Fragment release (and its celld), and which
+   commits of sandcastle and macrofiche, wrote the data, beside it. A snapshot restic saved without reading every file is tagged
    `fragment-box-unfinished`: it is never kept, copied or restored, and
    the next tidy drops it.
 
@@ -1192,14 +1467,12 @@ Everything in this step runs in the box, as root: `sudo -i`.
                exit 1
            fi
        done < "$conf/paths"
-       # the code that wrote this data, kept with it: a restore checks it out
+       # the code that wrote this data, kept with it: a restore installs it
        commit() { git -c safe.directory="$1" -C "$1" rev-parse HEAD; }
-       fragment=$(commit "$FRAGMENT_BOX_CHECKOUT")
+       fragment=$("$FRAGMENT_BOX_RELEASE/bin/fragment-box" version)
        sandcastle=$(commit "$FRAGMENT_BOX_SANDCASTLE")
        macrofiche=$(readlink -f "$FRAGMENT_BOX_MACROFICHE")
-       celld=$(readlink -f "$FRAGMENT_BOX_CELLD")
-       celld_version=$("$celld" --version)
-       printf 'fragment %s\nsandcastle %s\nmacrofiche %s\ncelld %s %s\n' "$fragment" "$sandcastle" "$macrofiche" "$celld" "$celld_version" > "$conf/versions"
+       printf '%s\nsandcastle %s\nmacrofiche %s\n' "$fragment" "$sandcastle" "$macrofiche" > "$conf/versions"
        # a snapshot counts only once restic read every file: one it saved
        # with files it couldn't read (exit 3) keeps the "unfinished" tag
        restic backup --host fragment-box --tag fragment-box-unfinished \
@@ -1318,13 +1591,22 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
 ## Step 14. A reboot on purpose
 
-Reboot Studio A the way you will in future (with FileVault on: `sudo
-fdesetup authrestart`, as `fragment`). Have someone at the Mac this
-first time, in case it stops at the unlock screen. Time it.
+Reboot Studio A the way you will in future, as
+[operate.md](operate.md#after-a-mac-restarts) says for a planned
+reboot, as `fragment`. Have someone at the Mac this first time, in case
+it stops at the unlock screen. Time it.
 
 **Check:** with nobody at the Mac and nobody logged in to it,
 `https://chat.example.net/` answers `200` again, and the person from
-Step 12 is still signed in. If it
+Step 12 is still signed in. In the box, this prints `Stopped
+fragment-box.service - Fragment.`, Fragment's last start or stop before
+the reboot:
+
+```sh
+journalctl -b -1 -u fragment-box -o cat | grep -E '^(Started|Stopped) ' | tail -n 1
+```
+
+If it
 doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
 
@@ -1335,5 +1617,286 @@ doesn't come back, see
   Read one back to be sure it's whole.
 - Put the [daily health check](operate.md#the-daily-health-check) on a
   schedule.
-- Tell your people what a self-hosted Fragment doesn't do
-  ([README.md](README.md#what-a-self-hosted-fragment-doesnt-do)).
+- Tell your people what works differently on your own Macs
+  ([README.md](README.md#what-works-differently-on-your-own-macs)).
+
+## Another Mac for agents' computers
+
+Each Mac you add runs more agents' computers, so more agents can be
+awake at once ([prepare.md](prepare.md#what-each-mac-does)). Add one at
+any time after the install. Here it is Studio B. Give each further Mac
+its own name in place of `studio-b`, and its own tailnet address in
+place of `STUDIO_B_IP`. Add its rules to your tailnet policy first
+([prepare.md](prepare.md#tailscale)).
+
+Studio A's box must take port 7301 from the tailnet: Studio B's
+computers save their work, and reach Fragment, through it. A box
+installed before it had a placer adds port 7301 at a planned VM restart
+([operate.md](operate.md#upgrades)). On Studio A, check that `sudo pfctl
+-a com.apple/fragment-box -s nat` shows an `rdr` line for port 7301, and
+that `lsof -nP -iTCP:7301 -sTCP:LISTEN` shows `127.0.0.1:7301`.
+
+### On Studio B: macOS, Tailscale and a VM
+
+Steps 0 and 1, as for Studio A. Then Step 2, with these changes:
+
+- the VM is called `computers`: write `~/fragment-box/computers.yaml`,
+  and start it with `limactl start --name=computers --tty=false
+  ./computers.yaml`;
+- its `memory` is the Mac's less 16 GB, and its `disk` is `"200GiB"`;
+- only port 7300 leaves it, where Studio A reaches its computers:
+
+  ```yaml
+  portForwards:
+    - guestPort: 7300
+      hostIP: "127.0.0.1"
+      hostPort: 7300
+    - guestPortRange: [1, 65535]
+      guestIP: "0.0.0.0"
+      ignore: true
+    - guestPortRange: [1, 65535]
+      guestIP: "127.0.0.1"
+      ignore: true
+  ```
+
+In the VM (`limactl shell computers`), Step 3, as written.
+
+**Check:** as Step 2's, with `computers` in place of `box`.
+
+### In Studio B's VM: the engine and the node
+
+**The engine:** Step 4's, up to the placer, with these settings in
+`/etc/sandcastle/engine.json`:
+
+- `client_uid` and `client_gid`: this VM's user's ids (`id -u`, `id -g`);
+- `memory_mib_max`: the VM's memory less 4 GB, in MiB;
+- `front_door`: the same names as Studio A's, sent to Studio A over the
+  tailnet, so these agents reach your platform and apps as Studio A's do:
+
+  ```json
+  "front_door": { "hosts": ["chat.example.net", "door.example.net", "code.example.net", "*.apps.example.net"],
+                  "ports": { "443": "TAILNET_IP:443" } }
+  ```
+
+- `trusted_images`: as on Studio A. You copy Studio A's list here below.
+
+Leave out `kernel_args`, as on Studio A. Skip Step 4's placer: Studio
+A's places computers here.
+
+**The node** offers this VM's engine to Studio A on port 7300, and
+believes only calls signed with a secret the two Macs share. Make the
+secret, without showing it:
+
+```sh
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /etc/sandcastle-node
+(umask 077; openssl rand -hex 32 > /etc/sandcastle-node/node.secret)
+```
+
+Write its settings, with Studio A's `TAILNET_IP`:
+
+```sh
+sudo tee /etc/sandcastle-node/node.json >/dev/null <<'EOF'
+{
+  "listen": "127.0.0.1:7300",
+  "engine": "/var/lib/sandcastle/engine.sock",
+  "ports": "/var/lib/sandcastle/ports.sock",
+  "egress": "/run/sandcastle-node/egress.sock",
+  "secret_file": "/etc/sandcastle-node/node.secret",
+  "platform": "http://TAILNET_IP:7301",
+  "labels": { "node": "studio-b" }
+}
+EOF
+```
+
+The node runs as the engine's client, as the placer does on Studio A.
+Write `/etc/systemd/system/sandcastle-node.service`, with the user and
+group `id -un; id -gn` print:
+
+```ini
+[Unit]
+Description=sandcastle node
+After=network-online.target sandcastle-engine.service
+Wants=network-online.target sandcastle-engine.service
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/opt/sandcastle/bin/sandcastle-node serve --config /etc/sandcastle-node/node.json
+RuntimeDirectory=sandcastle-node
+NoNewPrivileges=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload && sudo systemctl enable --now sandcastle-node
+```
+
+**Check:**
+
+- `journalctl -u sandcastle-engine -n 5` says `serving on
+  /var/lib/sandcastle/engine.sock`, then `front door:` with your names
+  and `443 to TAILNET_IP:443`;
+- `journalctl -u sandcastle-node -n 5` says `serving on 127.0.0.1:7300`
+  and `to http://TAILNET_IP:7301`;
+- `curl -s -o /dev/null -w '%{http_code}\n' http://TAILNET_IP:7301/`
+  prints `404`: Studio A's placer answers, where this VM's computers'
+  saves go.
+
+### On Studio B: pf, and the VM at boot
+
+pf sends the tailnet's port 7300 to the VM's, and lets nothing else
+reach it. Write `/etc/pf.anchors/fragment-computers`, with
+`STUDIO_B_IP` replaced:
+
+```
+rdr inet proto tcp from any to STUDIO_B_IP port 7300 -> 127.0.0.1 port 7300
+pass in quick on lo0 proto tcp from any to any port 7300
+pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port 7300
+block drop in quick proto tcp from any to any port 7300
+```
+
+Then a LaunchDaemon that loads it at every boot,
+`/Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>chat.finite.fragment-computers-pf</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>sleep 20; /sbin/pfctl -a com.apple/fragment-computers -f /etc/pf.anchors/fragment-computers; /sbin/pfctl -E</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+```sh
+sudo chown root:wheel /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+sudo chmod 0644 /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+```
+
+The VM starts at boot as Studio A's does (Step 11): the same script,
+`~/fragment-box/fragment-box-vm`, and a LaunchDaemon written as Step 11's,
+with `computers` in place of `box` in its label and its last argument:
+`chat.finite.fragment-computers-vm`. Then:
+
+```sh
+limactl stop computers
+sudo install -o root -g wheel -m 0644 ~/chat.finite.fragment-computers-vm.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-computers-vm.plist
+rm ~/chat.finite.fragment-computers-vm.plist
+```
+
+**Check:**
+
+- `sudo pfctl -a com.apple/fragment-computers -s nat` shows the `rdr`
+  line;
+- `limactl list` shows `computers` as `Running`;
+- from Studio A's box, `curl -s -o /dev/null -w '%{http_code}\n'
+  http://STUDIO_B_IP:7300/v1/health` prints `401`: the node answers, and
+  refuses a call that isn't signed;
+- from another machine on your office network, Studio B's LAN address
+  refuses port 7300.
+
+### The agents' system image list
+
+Studio B's engine trusts the same agents' system image as Studio A's.
+From a computer of yours that reaches both Macs by SSH, copy Studio A's
+list into Studio B's VM, with your Macs' MagicDNS names:
+
+```sh
+ssh fragment@<Studio A> '. ~/.zprofile; limactl shell box -- cat /etc/sandcastle/release-images.json' \
+  | ssh fragment@<Studio B> '. ~/.zprofile; limactl shell computers -- sh -c "sudo tee /etc/sandcastle/release-images.json.new >/dev/null && sudo jq -e .images /etc/sandcastle/release-images.json.new >/dev/null && sudo mv /etc/sandcastle/release-images.json.new /etc/sandcastle/release-images.json && echo copied"'
+```
+
+It prints `copied`. If it doesn't, Studio B keeps the list it had: run
+it again. Do this again at each upgrade, after `activate` and before
+Fragment starts on the new release ([operate.md](operate.md#upgrades)).
+
+**Check:** `sha256sum /etc/sandcastle/release-images.json` prints the
+same in Studio B's VM as in Studio A's box.
+
+### On Studio A: add Studio B to the placer
+
+Copy the node's secret into the box, the same way, without showing it:
+
+```sh
+ssh fragment@<Studio B> '. ~/.zprofile; limactl shell computers -- cat /etc/sandcastle-node/node.secret' \
+  | ssh fragment@<Studio A> '. ~/.zprofile; limactl shell box -- sh -c "umask 077; cat > ~/fragment-box/secrets/studio-b.secret"'
+```
+
+In the box, `wc -c < ~/fragment-box/secrets/studio-b.secret` prints
+`65`. Then add Studio B to `engines` in
+`/etc/sandcastle-placer/placer.json` (`sudo nano` it), with the box's
+home folder in the path, as in Step 11:
+
+```json
+  "engines": [
+    { "id": "studio-a", "socket": "/var/lib/sandcastle/engine.sock" },
+    { "id": "studio-b", "node": "http://STUDIO_B_IP:7300",
+      "secret_file": "/home/fragment.guest/fragment-box/secrets/studio-b.secret" }
+  ]
+```
+
+The placer reads its settings only when it starts. Restart it in a
+quiet hour, in the box, with Fragment running:
+
+```sh
+sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null \
+  && sudo systemctl restart sandcastle-placer \
+  && sleep 10 \
+  && /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
+```
+
+Awake agents' computers keep running while the placer restarts, and
+their agents pause for a few seconds
+([operate.md](operate.md#start-stop-and-restart)).
+
+**Check:**
+
+- `check` prints a line for each Mac: `machine studio-a (this Mac): up`,
+  and `machine studio-b (over the tailnet): up`, each with its room for
+  computers;
+- within 10 minutes, Studio A has Studio B download the agents' system
+  image, which can take up to half an hour. From then on, a computer
+  starts again on the Mac it ran on last while that Mac has room, and
+  otherwise on the Mac with the most room. A person's agents share one
+  computer, and one that has never run goes to the Mac with the most
+  room. So have someone who has never used an agent make one and open
+  its chat, then run `check` again: it counts the computers placed on
+  each Mac.
+
+### Taking a Mac out
+
+In a quiet hour, first stop the Mac's VM, on that Mac, and keep it from
+starting again:
+
+```sh
+sudo launchctl bootout system/chat.finite.fragment-computers-vm
+sudo launchctl bootout system/chat.finite.fragment-computers-pf
+sudo rm /Library/LaunchDaemons/chat.finite.fragment-computers-vm.plist /Library/LaunchDaemons/chat.finite.fragment-computers-pf.plist
+```
+
+Its computers end with its VM, so none runs in two places. After up to
+2 minutes, those that were at work or always on start again on a Mac
+that remains, from their last saves. The others start there the next
+time their agents are used.
+
+Then, in the box on Studio A, remove the Mac's line from `engines` in
+`/etc/sandcastle-placer/placer.json`, and run the same `jq … &&
+systemctl restart sandcastle-placer …` commands as above. Delete its
+secret from `~/fragment-box/secrets/`. In your tailnet policy, remove
+the two rules for its computers: port 7300 from Studio A's rule to it,
+and its own rule to Studio A ([prepare.md](prepare.md#tailscale)). If
+it holds your backups, keep its `hosts` entry and port 22.
+
+**Check:** `check` no longer names it.

@@ -112,10 +112,12 @@ export function wrongKind(field, value, typing = false) {
 export async function setup(root) {
   const me = await signedIn();
   const platform = me.platform;
-  // the agent's name, as Settings names it, and this chat's inbox
+  // the agent's name, as Settings names it, and this chat's inbox: where
+  // outside senders reach it (a self-hosted box's public inbox, `me.inbox`),
+  // else on the platform
   const agent = new URLSearchParams(location.search).get("name") ?? "";
   const mine = location.hostname.match(NAME_AT)?.[0];
-  const inbox = mine ? `${new URL(platform).origin}/api/f/${mine}/inbox` : null;
+  const inbox = mine ? `${new URL(me.inbox ?? platform).origin}/api/f/${mine}/inbox` : null;
 
   let state = null;
   let error = "";

@@ -78,8 +78,8 @@ mod tests {
         assert!(calls.contains("pub(crate) fn of(bound: crate::auth::Bound,"), "from a Bound");
         assert!(calls.contains("#[derive(Serialize)]\npub(crate) struct FinishConnection {\n    state: String,"), "connection completion is Serialize only with private fields");
         assert_eq!(uses(&files, "FinishConnection::of("), only("connections.rs", 1));
-        assert_eq!(uses(&files, "keys::connection_exchange("), only("registry/connection_signin.rs", 1));
-        assert_eq!(uses(&files, "keys::pipes_import("), only("registry/connection_signin.rs", 1));
+        assert_eq!(uses(&files, "keys::connection_exchange("), only("registry/object/connection_signin.rs", 1));
+        assert_eq!(uses(&files, "keys::pipes_import("), only("registry/object/connection_signin.rs", 1));
         assert!(uses(&files, "pipes_authorize(").is_empty(), "no legacy authorization bypass");
         // an own key's sign-in is its person's Vault's (M16): a SignedIn derives nothing
         let vault = &files["vault.rs"];
@@ -92,6 +92,46 @@ mod tests {
         assert_eq!(uses(&files, "calls::SignedIn {"), only("computer.rs", 1), "the computer's signed-in is asked through signed_in alone (and answered by the computer)");
         assert_eq!(uses(&files, "computer::signed_in("), only("vault.rs", 1), "the computer's signed-in is asked for a sign-in its person's Vault holds none of");
         assert!(Path::new(&crate::devstack::repo_root().join("crates/core/src/roundtrip.rs")).exists());
+    }
+
+    /// Goal: the Computer's object and the Registry's, which each build
+    /// into a Wasm module of its own (cell/src/lib.rs, "One Worker, several
+    /// Wasm modules"), read their deployment through their own settings (`config::Computer`, `config::Registry`) and their
+    /// calls' release through `config::Release`: never the cell's whole
+    /// `Config`, whose build parses every setting the router needs, and
+    /// never the router. Method: each object's files, read.
+    #[test]
+    fn objects_read_their_own_settings() {
+        let files = cell_sources();
+        for (prefix, main, reads) in [("computer/object", "computer/object.rs", "crate::config::Computer::from_env(&env)"), ("registry/object", "registry/object.rs", "crate::config::Registry::from_env(&env)")] {
+            let object: BTreeMap<String, String> = files.iter().filter(|(path, _)| path.starts_with(prefix)).map(|(p, s)| (p.clone(), s.clone())).collect();
+            assert!(object.contains_key(main), "the object is {main}");
+            for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+                assert!(uses(&object, needle).is_empty(), "{main}'s object names no {needle}");
+            }
+            assert_eq!(uses(&object, reads), BTreeMap::from([(main.to_string(), 1)]), "{main} reads its settings once, as it starts");
+        }
+    }
+
+    /// Goal: the platform's runtime is a module of its own (cell/src/lib.rs,
+    /// "One Worker, several Wasm modules"): its object reads its release
+    /// (`config::Release`), never the cell's whole `Config` or its router,
+    /// and its engine (crates/finite-agent) depends on no crate of
+    /// Fragment's or of Workers', so it runs in host tests. Method: the
+    /// sources and the engine's manifest, read.
+    #[test]
+    fn the_platform_runtime_stays_its_own() {
+        let files = cell_sources();
+        let object: BTreeMap<String, String> = files.into_iter().filter(|(path, _)| path.starts_with("finite_agent/object")).collect();
+        assert!(object.contains_key("finite_agent/object.rs"), "FiniteAgent's object is finite_agent/object.rs");
+        for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+            assert!(uses(&object, needle).is_empty(), "FiniteAgent's object names no {needle}");
+        }
+        let manifest = std::fs::read_to_string(crate::devstack::repo_root().join("crates/finite-agent/Cargo.toml")).expect("the engine's manifest reads");
+        let deps: Vec<&str> = manifest.lines().map(str::trim).filter(|l| !l.starts_with('#') && l.contains('=')).collect();
+        for dep in deps {
+            assert!(!dep.starts_with("fragment") && !dep.starts_with("worker"), "the engine depends on no crate of Fragment's or Workers': {dep}");
+        }
     }
 
     /// Goal: a platform object's schema changes only through its class's
@@ -122,7 +162,7 @@ mod tests {
     /// JavaScript's as `js::to_js`, never made a `serde_json::Value` first
     /// only to be written out again. What may make one is what edits it or
     /// hands it on as one: a computer's saves and a job's trigger, fields
-    /// added (computer.rs, jobs.rs); a job step's results and a file's
+    /// added (computer/object/levers.rs, jobs.rs); a job step's results and a file's
     /// content, the facet's arguments and a step's answer (jobs.rs,
     /// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
     /// sorted, byte for byte across releases (meter.rs, pipe.rs,
@@ -133,7 +173,7 @@ mod tests {
     fn a_type_is_made_a_value_only_to_be_edited() {
         // the name alone: `to_value::<T>(…)` is one too
         let made = uses(&cell_sources(), "to_value");
-        let edited = BTreeMap::from([("computer.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
+        let edited = BTreeMap::from([("computer/object/levers.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
         assert_eq!(made, edited, "write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again");
     }
 
@@ -154,14 +194,15 @@ mod tests {
         assert_eq!(uses(&files, "fetch_with_request("), only("routed.rs", 1), "and called there alone, stamped");
         // each class with the build that exports it (cell/src/lib.rs, "Two
         // Workers, one crate"): the cell's, or a Wasm module of its own; the
-        // admin Worker's exports none
+        // admin's and the cleaner's Workers export none
         let objects = [
             ("fragment.rs", "FragmentCell", "cell"),
-            ("registry.rs", "RegistryCell", "cell"),
+            ("registry/object.rs", "RegistryCell", "registry"),
             ("principal.rs", "PrincipalCell", "cell"),
             ("ledger.rs", "LedgerCell", "cell"),
-            ("computer.rs", "ComputerCell", "cell"),
+            ("computer/object.rs", "ComputerCell", "computer"),
             ("search_index/object.rs", "SearchIndexCell", "search_index"),
+            ("finite_agent/object.rs", "FiniteAgentCell", "finite_agent"),
             ("vault.rs", "VaultCell", "cell"),
             ("migrations.rs", "MigrationsCell", "cell"),
         ];
@@ -226,7 +267,7 @@ mod tests {
         let jobs = std::fs::read_to_string(root.join("cell/src/jobs.rs")).expect("the cell's jobs read");
         assert_eq!(constant(&jobs, "const", "TURN_IDLE_MS_MAX", ": i64 = "), constant(&bridge, "pub const", "TURN_IDLE_MS_MAX", ": u64 = "), "the cell's TURN_IDLE_MS_MAX is the bridge's");
         let settings = std::fs::read_to_string(root.join("cell/shell/agent-settings.js")).expect("the shell's agent settings read");
-        let computer = std::fs::read_to_string(root.join("cell/src/computer.rs")).expect("the cell's computer reads");
+        let computer = std::fs::read_to_string(root.join("cell/src/computer/object.rs")).expect("the cell's computer reads");
         assert_eq!(constant(&settings, "const", "ROLE_MAX_CHARS", " = "), fragment_proto::limits::ROLE_MAX_CHARS as i64);
         assert_eq!(constant(&settings, "const", "AGENTS_MAX", " = "), constant(&computer, "const", "AGENTS_MAX", ": u64 = "), "the shell's AGENTS_MAX is a computer's");
         let launcher = std::fs::read_to_string(root.join("cell/shell/launcher.js")).expect("the shell's launcher reads");
@@ -239,7 +280,9 @@ mod tests {
     /// bounds them: its `ATTACHMENT_MAX_BYTES` is proto's `BLOB_MAX_BYTES`
     /// (a computer's files never meet a zone's limit) and its
     /// `ATTACHMENTS_MAX` is `FILES_PER_MESSAGE`; it asks a chat of at most
-    /// `HELD_IDS_MAX` post ids at once, as the platform answers. Its
+    /// `HELD_IDS_MAX` post ids at once, as the platform answers; and it
+    /// reads a page of a channel cut where the platform cuts one
+    /// (`CHANNEL_PAGE_MAX_BYTES`: `CHANNEL_HTTP_PAGE_MAX_BYTES`). Its
     /// `HERMES_MEDIA_MAX_BYTES` is Hermes' own, and no platform limit.
     /// Method: its file, read and evaluated.
     #[test]
@@ -248,6 +291,7 @@ mod tests {
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENT_MAX_BYTES", ": u64 = "), fragment_proto::limits::BLOB_MAX_BYTES as i64);
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENTS_MAX", ": usize = "), i64::from(fragment_proto::limits::FILES_PER_MESSAGE));
         assert_eq!(constant(&bridge, "pub const", "HELD_IDS_MAX", ": usize = "), fragment_proto::limits::HELD_IDS_MAX as i64);
+        assert_eq!(constant(&bridge, "pub const", "CHANNEL_PAGE_MAX_BYTES", ": usize = "), fragment_proto::limits::CHANNEL_HTTP_PAGE_MAX_BYTES as i64);
     }
 
     /// Goal: a SimpleX door carries a reply's files as the platform bounds a
@@ -328,7 +372,7 @@ mod tests {
                     if !["target", "build", "node_modules", "fixtures"].contains(&name) && !name.starts_with('.') {
                         dirs.push(path);
                     }
-                } else if ["rs", "js", "mjs", "swift"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) {
+                } else if ["rs", "js", "mjs", "ts", "swift"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) {
                     let rel = path.strip_prefix(&root).expect("under the root").to_string_lossy().into_owned();
                     if rel == "xtask/src/guards.rs" {
                         continue;

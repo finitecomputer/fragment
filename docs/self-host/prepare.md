@@ -2,14 +2,28 @@
 
 Have everything here ready before you start [install.md](install.md).
 Most of it is ordering hardware, setting up accounts, and four decisions
-that are yours to make.
+that are yours to make, with a fifth you can leave for later.
 
 ## Decisions you make
 
 ### What each Mac does
 
-Fragment runs on one Mac, Studio A. The second Mac, Studio B, is the
-spare. It can do any of these:
+Fragment runs on one Mac, Studio A: the platform, all its data, and
+agents' computers. **Each Mac you add runs more agents' computers,** so
+more agents can be awake at once ([Hardware](#hardware) says how many).
+Studio A starts each computer on a Mac with room for it: the one it ran
+on last, while that one has room, and otherwise the one with the most
+room. A computer on a Mac that goes away starts again on another Mac,
+from its last save. An added Mac keeps no data of its own: only the computers
+running on it. Give it to Fragment alone, with nobody using it as a
+desktop ([Hardware](#hardware) says why).
+
+You can add a Mac at any time after the install
+([install.md](install.md#another-mac-for-agents-computers)), and take
+one out again.
+
+A second Mac, Studio B, can also do any of these, beside running
+computers or instead:
 
 - **Run your own models**, if you choose local models (below).
 - **Hold the backups' first copy** (below).
@@ -32,7 +46,7 @@ needs to stay logged in to the Mac. Choose one:
 | | After a reboot | Data at rest |
 |---|---|---|
 | FileVault off | Comes back by itself | Not encrypted |
-| FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until someone unlocks it: over SSH from your office network on macOS 26 and later, or at the Mac | Encrypted |
+| FileVault on | A planned reboot, which ends with `sudo fdesetup authrestart`, comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until someone unlocks it: over SSH from your office network on macOS 26 and later, or at the Mac | Encrypted |
 
 With FileVault on, `fragment` must be one of the users who can unlock
 the disk, and you run `fdesetup authrestart` as `fragment`. After an
@@ -45,8 +59,9 @@ someone must be at the Mac. Have someone at the Mac for the first planned
 reboot too ([Step 14](install.md#step-14-a-reboot-on-purpose)), in case it
 stops at the unlock screen.
 
-**Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
-authrestart` for every planned reboot.
+**Recommended:** FileVault on, a UPS on each Mac, and for every planned
+reboot, Fragment and the VM stopped first, then `sudo fdesetup
+authrestart` ([operate.md](operate.md#after-a-mac-restarts)).
 
 ### Where models run
 
@@ -80,10 +95,20 @@ changes each day. Backups are kept for 7 days, then weekly for 5 weeks,
 then monthly for a year. [operate.md](operate.md#backups) says how they
 run.
 
+### Webhooks and Slack
+
+Decide whether outside services may deliver events to your apps:
+**webhooks**, which Slack needs to bring agents into your team's Slack,
+and which GitHub, Linear and others use. It's off unless you turn on the
+**public inbox**: one public name, such as `inbox.tail1234.ts.net`, that takes
+deliveries to apps' inboxes and nothing else. You can turn it on at any
+time after the install. [webhooks.md](webhooks.md) says what it opens,
+and how.
+
 ## Hardware
 
-- **Apple silicon M3 or later** in Studio A, and in Studio B if it may
-  ever serve. An M1 or M2 Mac can't run agents' computers: they need
+- **Apple silicon M3 or later** in Studio A, and in each Mac that runs
+  agents' computers or may ever serve. An M1 or M2 Mac can't run agents' computers: they need
   nested virtualization, which Apple offers from M3 on. Check with
   `sysctl -n machdep.cpu.brand_string`.
 - **macOS 15 or later.** Check with `sw_vers -productVersion`.
@@ -107,14 +132,30 @@ run.
   50 people.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
-- **Disk.** The box needs 64 GB for building agents' system images, plus
+
+  **Each Mac you add** gives its own VM the Mac's memory less 16 GB, and
+  its computers' budget is that VM's memory less 4 GB, since nothing else
+  runs there. It runs at most 16 computers too. So a second Mac Studio
+  with 128 GB adds 16 agents awake at once: enough for about 100 people
+  in all: Studio A counts each added Mac's budget as room for
+  computers.
+
+  Keep each Mac you add for Fragment alone: nobody signed in at its
+  desktop, and no other apps. Its macOS needs the 16 GB the VM leaves
+  it, so don't give the VM more. On a test Mac whose macOS ran short of
+  memory, with a desktop session open, pages in agents' browsers there
+  loaded 10 to 25 times slower than on a Mac with memory to spare. A
+  Mac with 32 GB adds room for two computers; one with less adds none.
+- **Disk.** The box needs 64 GB for agents' system images (a few GB for
+  each release it has run), plus
   about 20 GB per person, and should stay under 70% full. So give it 64
   GB plus 20 GB per person, plus a half again: about 1.6 TB for 50
   people, and never less than 500 GB. The box's disk is a file on the
   Mac's disk that grows as it fills, so the Mac's free space must cover
   it. You can make it bigger later
   ([troubleshoot.md](troubleshoot.md#the-boxs-disk-is-more-than-70-full)),
-  but never smaller.
+  but never smaller. A Mac you add needs 200 GB free for its VM: the
+  agents' system images, and what its computers write between saves.
 - **Wired Ethernet** for both Macs, each with a fixed address on your
   office network (a DHCP reservation), so you can reach it there when the
   tailnet can't. A Mac at its FileVault unlock screen can't sign in to a
@@ -129,7 +170,8 @@ advance, since some need a person at the Mac.
 - **Never sleeps.** A sleeping Mac takes Fragment down.
 - **Starts again after a power failure.**
 - **Automatic macOS updates off.** They reboot the Mac. Update by hand,
-  in a quiet hour, after a backup.
+  in a quiet hour, after a backup, with Fragment and the VM stopped
+  first ([operate.md](operate.md#keeping-software-up-to-date)).
 - **A dedicated macOS admin user, `fragment`,** which owns and runs the
   box. Not anyone's personal account.
 
@@ -142,13 +184,13 @@ advance, since some need a person at the Mac.
 - **People's devices are not tagged.** tsidp refuses sign-in from tagged
   devices. Leave Studio A untagged too: the box's calls to tsidp come
   from it.
-- **Tailscale's open-source `tailscaled` on both Macs,** not Tailscale's
+- **Tailscale's open-source `tailscaled` on each Mac,** not Tailscale's
   Mac apps. It starts at boot, before anyone logs in; the apps connect
   only once someone logs in ([Step 1](install.md#step-1-tailscale-each-mac)).
 - **MagicDNS on, and HTTPS certificates on** (admin console, DNS). Note
   that HTTPS certificates are public record, so your tailnet's name is
   too.
-- **Key expiry disabled** for both Macs and for the `idp` device you add
+- **Key expiry disabled** for each Mac and for the `idp` device you add
   in [Step 9](install.md#step-9-sign-in-tsidp-and-the-door). By default a
   device's key expires after 180 days and the device drops off the
   tailnet.
@@ -170,13 +212,22 @@ advance, since some need a person at the Mac.
     { "src": ["autogroup:member"], "dst": ["studio-a", "idp"], "ip": ["tcp:443"] },
     // admins reach both Macs by SSH and Screen Sharing
     { "src": ["autogroup:admin"], "dst": ["studio-a", "studio-b"], "ip": ["tcp:22", "tcp:5900"] },
-    // Studio A reaches Studio B: the backups, and your model servers' ports
-    { "src": ["studio-a"], "dst": ["studio-b"], "ip": ["tcp:22", "tcp:<model server ports>"] },
+    // Studio A reaches Studio B: the backups, its agents' computers, and
+    // your model servers' ports
+    { "src": ["studio-a"], "dst": ["studio-b"], "ip": ["tcp:22", "tcp:7300", "tcp:<model server ports>"] },
+    // Studio B's agents' computers reach your platform and apps, and hand
+    // their requests back to Fragment
+    { "src": ["studio-b"], "dst": ["studio-a"], "ip": ["tcp:443", "tcp:7301"] },
     // Studio A reaches tsidp, and may register clients there
     { "src": ["studio-a"], "dst": ["idp"], "ip": ["tcp:443"],
       "app": { "tailscale.com/cap/tsidp": [{ "allow_dcr": true, "users": ["*"], "resources": ["*"] }] } },
   ],
   ```
+
+  Leave out what Studio B doesn't do: port 7300 and Studio B's own rule
+  if it runs no computers, port 22 if it holds no backups. Each other Mac
+  you add for computers gets a `hosts` entry and the same two rules as
+  Studio B, with its own name.
 
   Remove the policy's allow-all rule (a new tailnet's default lets every
   device reach every other) and any rule broader than these. Then check
@@ -193,12 +244,15 @@ allow-list of hosts, isn't supported. The box reaches:
 
 - GitHub, Debian's package mirrors, and Rust's servers
   (`static.rust-lang.org`, `crates.io`), to install and upgrade;
-- the package registries that agents' system image is built from, at the
-  first start and at upgrades;
+- the registry Finite publishes the agents' system image to (`ghcr.io`),
+  at the first start and after an upgrade;
 - Let's Encrypt and your DNS host's API, for the certificate;
 - your off-site backups' storage service;
 - Tailscale's coordination servers;
 - your hosted model provider, if you use one;
+- each provider your people connect, if you set any up
+  ([connections.md](connections.md)): its sign-in and API addresses, such
+  as `oauth2.googleapis.com`, `login.salesforce.com` and `slack.com`;
 - the public internet, for the web pages and public services your agents
   and their apps use.
 
@@ -234,8 +288,10 @@ wildcard certificates. That is why you need your own domain.
   address was verified, so the door trusts the domains you name, such as
   `example.org`. Anyone signed in to your tailnet with an address at those
   domains can sign in.
-- **The first operator:** the email address of your Fragment
-  administrator. An operator can see everyone who has signed in, remove a
+- **The first operator:** your Fragment administrator. Fragment makes an
+  operator key at its first start, and whoever holds it in the box is an
+  operator ([install.md Step 12](install.md#step-12-first-sign-in-and-a-smoke-test)).
+  An operator can see everyone who has signed in, remove a
   person and their data, and manage people's plans and credit
   ([operate.md](operate.md#operator-tasks)).
 
@@ -249,10 +305,10 @@ them.
 |---|---|---|---|
 | The DNS API token | You | `/etc/fragment-box/dns-token`, root only | |
 | The model key | You, or Finite for Finite Private | `~/fragment-box/secrets/model-key` | |
-| The host secret | The stack, at its first start | `~/src/fragment/target/devstack/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
-| OpenBao's state and seal key | The stack | `~/src/fragment/target/devstack/openbao-8802/` | **Yes** |
-| The operator key | The stack | `~/src/fragment/target/devstack/operator-key` | **Yes** |
-| The door's secrets | The stack | `~/src/fragment/target/devstack/` | |
+| The host secret | Fragment, at its first start | `/var/lib/fragment-box/secrets/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
+| OpenBao's state and seal key | Fragment | `/var/lib/fragment-box/openbao/` | **Yes** |
+| The operator key | Fragment | `/var/lib/fragment-box/secrets/operator-key` | **Yes** |
+| The door's secrets | Fragment | `/var/lib/fragment-box/secrets/` (`door-secret`, `door-client-secret`) | |
 | The code-store key, which Fragment signs its calls to macrofiche with | [Step 6](install.md#step-6-fragment) | `~/fragment-box/secrets/codestore-key.pem` | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
 | The backups' passphrase | You, at [Step 13](install.md#step-13-the-first-backup-and-a-restore) | `/etc/fragment-box/backup/password` | **Yes.** Without it, no backup can be opened |
@@ -277,8 +333,9 @@ The rules:
 - Each model server offers the OpenAI-compatible API over HTTPS, at a
   host name with no port. A server of your own gets such a name inside the
   box ([Step 10](install.md#step-10-models)).
-- The box holds one model key, so every slot names the same `key`. Your
-  own servers ignore it.
+- Each slot names its `key`, and the box's settings say which file
+  holds each key (`model_keys`, [Step 11](install.md#step-11-the-stack-as-a-service)).
+  Slots on one provider name the same key. Your own servers ignore it.
 - A model Fragment doesn't know names its `price`: zero for your own
   servers.
 - Mark a slot `"private": true` only when its provider keeps your data
@@ -286,8 +343,10 @@ The rules:
   is private, Fragment transcribes voice memos only with a private
   transcription model, and refuses them otherwise.
 
-This is a complete `~/fragment-box/models.jsonc` for models on your own
-servers, behind `models.example.net` ([Step 10](install.md#step-10-models)).
+This is a complete `models` block, for the box's settings
+(`/etc/fragment-box/box.jsonc`, [Step 11](install.md#step-11-the-stack-as-a-service)),
+for models on your own servers behind `models.example.net`
+([Step 10](install.md#step-10-models)).
 Replace each model id with the one your server serves:
 
 ```jsonc
@@ -334,7 +393,9 @@ and its transcription slot is:
 ```
 
 Prices are in US dollars: per million tokens for text, per minute or per
-request for transcription. For Finite Private, Finite gives you the base
+request for transcription. A model call spends a person's credit at
+its model's price, with nothing added, so give each model the price your
+provider charges you. For Finite Private, Finite gives you the base
 URL and model ids. If your hosted provider has no embeddings model, run
 one on Studio B (for example Hugging Face's text-embeddings-inference with
 `BAAI/bge-m3`) and keep the rest hosted.
@@ -364,15 +425,19 @@ After the install, you decide whether Finite keeps that access.
 
 You are ready when you have:
 
-- [ ] Studio A (and Studio B), M3 or later, macOS 15 or later, wired, on
+- [ ] Studio A (and each Mac you add), M3 or later, macOS 15 or later, wired, on
       a UPS;
 - [ ] decided what Studio B does, FileVault, models and backups;
 - [ ] the tailnet set up as above, with both Macs on it;
 - [ ] the domain, its DNS API token, and the four names planned;
-- [ ] the email domains to trust and the first operator's address;
+- [ ] the email domains to trust, and who your Fragment administrator is;
 - [ ] the model key, or your own model servers running;
 - [ ] the backups' two places: SSH to Studio B (or another machine),
       and an S3-compatible bucket off site with an access key for it;
+- [ ] the newest release on
+      [github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases):
+      its file, its checksum, and the sandcastle and macrofiche commits its
+      notes name;
 - [ ] access to Finite's repositories on GitHub: `git ls-remote` works
       for `https://github.com/finitecomputer/fragment`,
       `https://github.com/finitecomputer/celld` and

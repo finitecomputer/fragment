@@ -11,7 +11,8 @@ routes are docs/api.md, Ledger; seats and Stripe are docs/billing.md.
 
 - **Integer micro-dollars, UTC months.** A row's charge is
   `ceil(list × (1 + fee) × (1 + margin))`, exact in 128 bits and rounded
-  up once per row.
+  up once per row. On a self-hosted box the fee and the margin are zero,
+  so a row's charge is its list price ("The price book").
 - **Idempotent by id.** Every mutation (a grant, a plan, a seat, an
   overdraft, a cap, a budget, a meter batch) carries its own id. The same
   id again answers as the first did and changes nothing; the same id with
@@ -86,6 +87,7 @@ the ledger queue under a batch id of its own until the ledger has them.
 | An operator key's call the provider answered (under 500) | `key` | `key:<computer>:` | the agent's owner |
 | A computer's awake time | `awake` | `awake:<computer>:` | its owner |
 | What a computer keeps in the bucket (its saves, its disk) | `storage` | `stored:<computer>:` | its owner |
+| What a computer's disk writes to the bucket (its bytes, its puts) | `key` (`disk-writes/byte`, `disk-writes/put`) | `written:<computer>:`, `puts:<computer>:` | its owner |
 | A job's AI step | `tokens`, `neurons` | `step:<step's key>` | the fragment's owner |
 | A fragment's requests, dynamic workers and storage | `requests`, `dynamic_workers`, `storage` | `req:`, `dw:`, `store:` | the fragment's owner |
 | A preview card's shot, stale or failed too | `browser` | `card:` | the fragment's owner |
@@ -138,6 +140,33 @@ next looks at it. A release before it counts nothing; once one that
 counts runs again, its next count charges the hours since the last, the
 release before's included (the bytes were kept then too). Records let go
 of and not deleted yet are the platform's, not counted.
+
+**A computer's disk writes** (FIN-783; Paul, 2026-12-01: "meter GB
+written too", at what the writes cost us with the margin). The same daily
+count lists its disk's objects by life (`e<epoch>/…`: written once, each
+life's fenced to it by its epoch), and charges what its lives put there
+since its last count: their bytes at Containers' egress ($0.025 a GB),
+since every byte its guest ships leaves its container, and their number
+at R2's Class A operations ($4.50 a million), one for each object put;
+with the margin, a GB in 128 objects is $0.038364
+(`price::DEFAULT_DISK_WRITES`, with their sources). They are two keys,
+`disk-writes/byte` and `disk-writes/put`, every book's whatever its
+operator keys (`price::platform_keys`), not a usage kind of their own: a
+release before them refuses the rows as unpriced, charging nothing, where
+a kind it did not know would be a row it could not read. No bill shows
+them grouped, so they read as those two lines. What was charged is kept
+as the newest life counted and how much of it
+(`fragment_core::computer::written::Written`, its own meta row); a count
+charges the lives after it and the rest of that one (a life still
+writing, or one its sleep left part shipped), as one row a key under
+where the count started, kept owed and sent as the storage rows are, so
+each byte is charged once. Its first count charges nothing: nothing
+written before a release that counts it, and nothing the platform writes
+by itself: a move's copy (FIN-851) lands before its computer is on a
+disk and so before its first count, and a disk's compaction writes as a
+life its DO marks the platform's as it mints it (`Written::platform`:
+open at the most there could be, so none of it is ever charged). A life the cleaner has deleted from
+is never a credit.
 
 Not metered: a person's own keys (decisions 37 and 60: their provider
 bills them); a computer's time kept for its failed saves, and a disk's
@@ -196,6 +225,22 @@ it, and each book a ledger priced with is kept once as a command,
 `book:<digest>`, for the audit. The book's version (`priceBook`) is
 informational. The fee is AI Gateway's on credits, so it applies to
 `tokens` and `neurons` only.
+
+**A self-hosted box charges list** (FIN-1238). Its client pays each
+model provider directly, with its own key, so its book has no fee and
+no margin (`FRAGMENT_PRICES=list`, `price::Prices::List`, which
+crates/box sets and no deploy config names): a person's credit is spent
+at the prices the box's config names. It keeps the ledger whole: plans,
+included credit, caps, budgets and standing work as on the hosted
+platform. Unset, a deployment charges the defaults' fee and margin, and
+its book is the one it was, byte for byte. A box that takes the setting
+in a new release keeps its rows as they were charged; each batch after
+it, one queued before it included, is priced with the new book, kept
+under its own `book:<digest>`. OpenRouter's own fee on its credits is
+the client's cost too, so a box charges it whole: a call's reported cost
+at $1.055 a dollar, and a slot's ceiling (a quote's, and a call's whose
+answer names no cost) grossed up against the book's own credits fee
+(`price::openrouter`), none on a box.
 
 - **A video's seconds** (crate::media's video model, a third party's in
   Cloudflare's catalog, paid by Unified Billing): `tokens` of a row per

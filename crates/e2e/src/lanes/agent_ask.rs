@@ -58,9 +58,6 @@ pub const SECTION: &str = "agent-ask";
 /// (Maple's turn between 4 and 21); the run's default `--max-paid-calls`,
 /// so the section runs by name alone.
 const PAID_CALLS: u64 = crate::hosted::MAX_PAID_CALLS_DEFAULT;
-/// The tier the shell makes a new agent on (cell/shell/shell.js,
-/// `DEFAULT_AGENT_TIER`), so the agents answer as a person's would.
-const AGENT_TIER: &str = "cheap";
 /// How long the chats are watched after Juniper tells the person, for
 /// what either says again (a second relay, an acknowledgement).
 const SETTLE: Duration = Duration::from_secs(90);
@@ -92,27 +89,29 @@ fn within<T>(bound: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     }
 }
 
-/// An agent of the person's on `tier`: its fragment, made with its SOUL,
-/// and assigned to the computer; its identity.
-pub(super) fn agent(api: &Api, keys: &Keys, computer: &str, label: &str, title: &str, soul: &str, tier: &str) -> Result<(String, String)> {
+/// An agent of the person's on the route `tier` names, or the deployment's
+/// default when it names none: its fragment, made with its SOUL, and
+/// assigned to the computer; its identity.
+pub(super) fn agent(api: &Api, keys: &Keys, computer: &str, label: &str, title: &str, soul: &str, tier: Option<&str>) -> Result<(String, String)> {
     let made = api.create_with(keys, json!({ "label": label, "template": "agent", "title": title }))?;
     anyhow::ensure!(made.status == 200, "the agent {label}: {made}");
     let name = made.body["name"].as_str().context("a fragment's name")?.to_string();
     let assigned = api.signed(keys, "PUT", &format!("/api/computers/{computer}/agents/{name}"), Some(&json!({})))?;
     let identity = assigned.body["agents"].as_array().and_then(|a| a.iter().find(|x| x["fragment"] == name.as_str())).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
     anyhow::ensure!(fragment_core::npub::is_identity(&identity), "{name} assigned: {assigned}");
-    let files = json!({ "key": "agent-ask", "message": "its job", "files": [{ "path": "SOUL.md", "text": soul }, { "path": "agent.json", "text": format!("{{\n  \"tier\": \"{tier}\"\n}}\n") }] });
+    let files = json!({ "key": "agent-ask", "message": "its job", "files": [{ "path": "SOUL.md", "text": soul }, { "path": "agent.json", "text": format!("{:#}\n", tier.map_or(json!({}), |tier| json!({ "tier": tier }))) }] });
     let wrote = api.signed(keys, "POST", &format!("/api/f/{name}/files"), Some(&files))?;
     let deployed = api.signed(keys, "POST", &format!("/api/f/{name}/deploy"), Some(&json!({})))?;
     anyhow::ensure!(wrote.status == 200 && deployed.status == 200, "{name}'s SOUL: {wrote} {deployed}");
     Ok((name, identity))
 }
 
-/// An agent of the person's, made as the shell makes one: `agent` on the
-/// shell's tier, and its own chat with it in it. Its fragment, identity
-/// and chat.
+/// An agent of the person's, made as the shell makes one: `agent` naming
+/// no route (cell/shell/onboarding.js), so it runs the deployment's
+/// default as a person's would, and its own chat with it in it. Its
+/// fragment, identity and chat.
 fn agent_with_chat(api: &Api, keys: &Keys, computer: &str, label: &str, title: &str, soul: &str) -> Result<(String, String, String)> {
-    let (name, identity) = agent(api, keys, computer, label, title, soul, AGENT_TIER)?;
+    let (name, identity) = agent(api, keys, computer, label, title, soul, None)?;
     let chat = api.create_with(keys, json!({ "label": format!("{label}-chat"), "template": "chat", "title": title }))?;
     let chat_name = chat.body["name"].as_str().context("its chat's name")?.to_string();
     let joined = api.signed(keys, "PUT", &format!("/api/f/{chat_name}/members/{identity}"), Some(&json!({ "role": "editor" })))?;

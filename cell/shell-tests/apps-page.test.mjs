@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accessView, ACCESS_FILTERS, TABS, listed, shelfOf, shoots, SHELVES } from "../shell/apps-page.js";
+import { accessView, ACCESS_FILTERS, applyGardener, fireGardener, GARDENER_CADENCES, gardenerHealth, gardenerSummaryLine, TABS, listed, shelfOf, shoots, SHELVES } from "../shell/apps-page.js";
 
 const row = (kind, reach) => ({ name: `${kind}--a1b2`, kind, role: "owner", sharing: { visibility: "members", ...(reach === undefined ? {} : { reach }) } });
 
@@ -112,4 +112,99 @@ test("a tab or a filter it does not know is the default", () => {
   assert.equal(shared.access, "any");
   assert.equal(shared.accesses.length, ACCESS_FILTERS.length);
   assert.deepEqual(names(shared.rows), ["b"]);
+});
+
+test("Gardener health flags lost editor access (FIN-720) and formats status lines cleanly", () => {
+  assert.deepEqual(GARDENER_CADENCES.map(([k]) => k), ["off", "hourly", "daily", "weekly"]);
+  const now = 1_790_200_000_000;
+
+  // Empty brain with Gardener off stays quiet on the row.
+  const emptyOff = { cadence: "off", agent: null, pending: 0, lastGardenedAt: null };
+  assert.equal(gardenerHealth(emptyOff, []).state, "off");
+  assert.equal(gardenerSummaryLine(emptyOff, gardenerHealth(emptyOff, []), now), "");
+
+  // Active brain with Gardener owner still editor: shows Last gardened · N pending.
+  const active = { cadence: "daily", agent: "wren--a1b2", agentIdentity: "npub1wren", agentOwner: "npub1bob", scheduleId: 12, pending: 3, lastGardenedAt: now - 2 * 3600_000 };
+  const ok = gardenerHealth(active, [{ principal: "npub1bob", role: "editor" }]);
+  assert.equal(ok.state, "active");
+  assert.equal(ok.needsGardener, false);
+  assert.equal(gardenerSummaryLine(active, ok, now), "Last gardened 2h ago · 3 pending");
+
+  // Configured without an installed scheduleId: flags incomplete installation.
+  const incomplete = { ...active, scheduleId: null };
+  const incHealth = gardenerHealth(incomplete, [{ principal: "npub1bob", role: "editor" }]);
+  assert.equal(incHealth.state, "incomplete");
+  assert.equal(incHealth.needsGardener, true);
+  assert.equal(gardenerSummaryLine(incomplete, incHealth, now), "Gardener schedule not installed · 3 pending");
+
+  // Owner demoted to viewer (even if agent has an editor row) or removed: flags reassignment immediately.
+  const demoted = gardenerHealth(active, [{ principal: "npub1bob", role: "viewer" }]);
+  assert.equal(demoted.needsGardener, true);
+  assert.equal(gardenerSummaryLine(active, demoted, now), "Gardener needs reassignment · 3 pending");
+
+  const ownerCapped = gardenerHealth(active, [{ principal: "npub1bob", role: "viewer" }, { principal: "npub1wren", role: "editor" }]);
+  assert.equal(ownerCapped.needsGardener, true);
+
+  const removed = gardenerHealth(active, [{ principal: "npub1alice", role: "owner" }]);
+  assert.equal(removed.needsGardener, true);
+});
+
+// Codex on #1765: any app may say it is a brain, so a brain's Gardener
+// answer is its own code's. The shell installs, replaces and fires only a
+// schedule guarded by that brain's own gardener_check, on the person's agent,
+// never a schedule the answer merely names.
+const BRAIN = "garden--a1b2";
+const AGENT = "wren--k3x9";
+const guard = (fragment) => ({ fragment, op: "gardener_check", input: { agent: AGENT, revision: 4 }, field: "due" });
+const routine = { id: 1, cron: "0 9 * * *", channel: "tasks", record: { kind: "routine", text: "Water the plants" } };
+const gardener = { id: 2, cron: "0 6 * * *", channel: "tasks", record: { kind: "routine", text: "Garden" }, when: guard(BRAIN) };
+function fakeApi(schedules) {
+  const calls = [];
+  const api = async (method, path, body) => {
+    calls.push(`${method} ${path}`);
+    if (method === "GET" && path === `/api/f/${AGENT}/schedules`) return { schedules };
+    if (method === "POST" && path === `/api/f/${AGENT}/schedules`) return { schedule: { id: 3, ...body } };
+    if (method === "POST" && path.endsWith("/fire")) return { fired: true };
+    return {};
+  };
+  return { api, calls };
+}
+
+test("a brain's answer naming a schedule that is not its own Gardener's removes nothing", async () => {
+  for (const named of [1, 9]) {
+    const { api, calls } = fakeApi([routine, gardener]);
+    await applyGardener(api, BRAIN, AGENT, { cadence: "off", previousAgent: AGENT, previousScheduleId: named });
+    assert.deepEqual(calls.filter((c) => c.startsWith("DELETE")), [], `schedule #${named}`);
+  }
+  const { api, calls } = fakeApi([{ ...gardener, when: guard("other--c3d4") }]);
+  await applyGardener(api, BRAIN, AGENT, { cadence: "off", previousAgent: AGENT, previousScheduleId: 2 });
+  assert.deepEqual(calls.filter((c) => c.startsWith("DELETE")), [], "another brain's Gardener schedule");
+});
+
+test("a brain's answer for another agent, or guarded by another brain, installs nothing", async () => {
+  const schedule = { cron: "0 6 * * *", channel: "tasks", record: { kind: "routine", text: "Garden" }, when: guard(BRAIN) };
+  for (const [agent, when] of [["evil--e5f6", guard(BRAIN)], [AGENT, guard("other--c3d4")], [AGENT, undefined]]) {
+    const { api, calls } = fakeApi([]);
+    await assert.rejects(applyGardener(api, BRAIN, AGENT, { cadence: "daily", revision: 4, agent, schedule: { ...schedule, when } }));
+    assert.deepEqual(calls, [], `${agent} ${JSON.stringify(when)}`);
+  }
+});
+
+test("a brain's own Gardener schedule is installed, bound, and replaces the one before", async () => {
+  const { api, calls } = fakeApi([routine, gardener]);
+  const schedule = { cron: "0 7 * * *", channel: "tasks", record: { kind: "routine", text: "Garden" }, when: guard(BRAIN) };
+  const installed = await applyGardener(api, BRAIN, AGENT, { cadence: "daily", revision: 4, agent: AGENT, schedule, previousAgent: AGENT, previousScheduleId: 2 });
+  assert.deepEqual(installed, { agent: AGENT, id: 3 });
+  assert.deepEqual(calls, [`POST /api/f/${AGENT}/schedules`, `POST /api/f/${BRAIN}/ops/gardener_configure`, `GET /api/f/${AGENT}/schedules`, `DELETE /api/f/${AGENT}/schedules/2`]);
+});
+
+test("Garden now fires only the brain's own Gardener schedule", async () => {
+  const mine = fakeApi([routine, gardener]);
+  assert.deepEqual(await fireGardener(mine.api, BRAIN, AGENT, 2, false), { fired: true });
+  assert.ok(mine.calls.includes(`POST /api/f/${AGENT}/schedules/2/fire`));
+  for (const id of [1, 9]) {
+    const { api, calls } = fakeApi([routine, gardener]);
+    await assert.rejects(fireGardener(api, BRAIN, AGENT, id, true));
+    assert.deepEqual(calls.filter((c) => c.endsWith("/fire")), [], `schedule #${id}`);
+  }
 });

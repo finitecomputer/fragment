@@ -25,14 +25,19 @@ struct AppSharingView: View {
             if loading { ProgressView("Loading permissions…") }
             if let details {
                 Section {
-                    if owner {
+                    // one choice is no choice: shown, as to a member (the web's sheet has no switch then)
+                    if owner && details.access.count > 1 {
                         Picker("General access", selection: Binding(
                             get: { AppAccess(rawValue: details.visibility) ?? .members },
                             set: { value in Task { await change { let _: JSONValue = try await api.request("api/f/\(fragment.name)/visibility", method: "PUT", body: .object(["visibility": .string(value.rawValue)])) } } }
-                        )) { ForEach(AppAccess.allCases, id: \.self) { Text($0.title).tag($0) } }
+                        )) { ForEach(details.access, id: \.self) { Text($0.title).tag($0) } }
                         .accessibilityIdentifier("appVisibility")
                     } else { LabeledContent("General access", value: AppAccess(rawValue: details.visibility)?.title ?? details.visibility) }
-                } footer: { Text(AppAccess(rawValue: details.visibility)?.explanation ?? "") }
+                } footer: {
+                    if details.membersOnlyHere == true {
+                        Text("Only people with access can open this app. Nothing here is shared by link or made public.")
+                    } else { Text(AppAccess(rawValue: details.visibility)?.explanation ?? "") }
+                }
                 if let url = details.shareURL {
                     Section("Share link") {
                         ShareLink(item: url) { Label("Share link", systemImage: "square.and.arrow.up") }

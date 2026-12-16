@@ -11,13 +11,8 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use fragment_proto::search::{Across, FoundAcross, Mode, Reached, IN_MAX};
 use fragment_proto::{FragmentKind, FragmentList};
-use serde_json::{json, Value};
 
 use crate::api::Client;
-
-/// `fragment mcp`'s search tool: a name no operation can have (an
-/// operation's is `a-z`, `0-9` and `_`: `valid_op_name`).
-pub const TOOL: &str = "fragment-search";
 
 /// The question `fragment search` asks: `fields` as `name=value`, each.
 pub fn across(q: String, fragments: Vec<String>, limit: Option<usize>, mode: Option<Mode>, fields: &[String], after: Option<String>, before: Option<String>) -> Result<Across, String> {
@@ -78,33 +73,10 @@ pub fn print(answer: &FoundAcross) {
     }
 }
 
-/// The tool's definition: a reader's, and a read. `in` is this fragment
-/// unless named.
-pub fn tool() -> Value {
-    json!({
-        "name": TOOL,
-        "description": "Search fragments' indexes by words and meaning, as one: this fragment's, or each named in `in` (a parent brain and its sources, say). Each result is a section of one of their sources (a page, a conversation), best first, named by its fragment, with a snippet of its best part. Each fragment searched is one you may read; `fragments` says how each answered. Your question is embedded once on the platform's model, paid as you.",
-        "inputSchema": {
-            "type": "object",
-            "required": ["q"],
-            "properties": {
-                "q": { "type": "string", "description": "What to find, in words" },
-                "in": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": IN_MAX, "description": "The fragments to search, each named in full (this one's, unless named)" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": fragment_proto::search::RESULTS_MAX, "description": "How many results, at most" },
-                "mode": { "enum": ["hybrid", "lexical", "semantic"], "description": "By words and meaning (hybrid, the default), words alone, or meaning alone" },
-                "fields": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Only sources with each of these fields (\"kind\": \"chat\")" },
-                "after": { "type": "string", "description": "Only sections at or after this time (RFC 3339)" },
-                "before": { "type": "string", "description": "Only sections before this time" }
-            },
-            "additionalProperties": false
-        },
-        "annotations": { "readOnlyHint": true, "openWorldHint": false }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use fragment_proto::{ListedFragment, Role};
 
     #[test]
@@ -116,11 +88,11 @@ mod tests {
         assert_eq!(across("x".into(), vec![], None, None, &[], None, None).unwrap().mode, Mode::Hybrid);
     }
 
+    /// Goal: the shared search tool's arguments, with `in`, are the route's
+    /// question as they are.
     #[test]
-    fn the_tool_is_one_no_operation_can_be() {
-        assert!(!fragment_proto::valid_op_name(TOOL));
-        assert_eq!(tool()["inputSchema"]["required"], json!(["q"]));
-        // its arguments, with `in`, are the route's question as they are
+    fn the_tools_arguments_are_the_routes_question() {
+        assert_eq!(fragment_core::tools::search(fragment_core::tools::SearchIn::Served)["inputSchema"]["required"], json!(["q"]));
         let args = json!({ "q": "ferry", "in": ["notes--k3x9"], "mode": "semantic", "limit": 3 });
         assert!(serde_json::from_value::<Across>(args).is_ok());
     }

@@ -73,6 +73,10 @@
 //! agent shares is recorded as the agent's, for its owner, so its owner
 //! sees it did.
 //!
+//! **A deployment may share nothing beyond its members** (`Shareable`, a
+//! private home's): `decide` is asked with the visibility it serves, never
+//! wider than it allows, and a visibility it does not allow is never set.
+//!
 //! **A question is answered only by whom it asks** (`may_answer`). A
 //! record whose body names whom it `asks` is a question (a card: an agent
 //! asking its owner to confirm), and a record whose `answers` names it is
@@ -93,9 +97,51 @@
 //!   myself in the UI"): the asker's, when they own it, else the agent's
 //!   own owner's (`decide`'s rule 8). Its Confirm is the owner's own
 //!   request, in person; the agent never holds the right.
-//! - **Someone else's ask needs what its place doesn't lend** (`lend_asks`):
+//! - **Someone else's ask needs what its place doesn't lend** (`may_use`):
 //!   asked of the agent's owner, who answers Allow once (the asker's next
 //!   request there), Always here (the place's lend) or No.
+//!
+//! **What may be used of a person's** (`may_use`, FIN-1277). `decide`
+//! says what role a caller has on a fragment; `may_use` says whether a use
+//! of a person's things goes: what they lent, or their own reach. Its
+//! rule is the person's, so no one is surprised (Paul, 2026-12-15: "if I
+//! build an app that has a token my agent doesn't have, but my agent has
+//! access to the app, my agent can use the app"):
+//!
+//! - **Their app holds what they lent it** (a Vault key bound to its life,
+//!   docs/secrets.md; a call grant, `job.invoke`), for everyone its owner
+//!   shares it with, through its own operations: its runs, whoever's ask
+//!   started them, its triggers' too. Who may start a run is `decide`'s.
+//!   Its bound: a person's app, members only (a key is reach: no link
+//!   opens it, reach.rs), never a connector that runs other code now.
+//! - **Their agent holds what they granted it** (their credit for paid
+//!   tools, their accounts and keys), narrowed to what they named
+//!   (decision 44: its specialization, not a wall). On someone else's ask
+//!   it uses of theirs only what that ask's place lends (FIN-720), and asks
+//!   them on a card for the rest: their choice, made once where they lend.
+//! - **Their reach, lent to nothing** (their other apps, read as them:
+//!   `job.read`), goes through it only while it is theirs alone: no one
+//!   else in it, its code never written at anyone else's ask, and the run
+//!   theirs in person. Acting as them is not a lend: it lends nothing to
+//!   the people it is shared with, nor to code they wrote.
+//!
+//! **What stays outside** (FIN-1277). `decide` gives a caller's role on a
+//! fragment, and `owner_is` says whose a thing is. These answer other
+//! questions, and stay where they are:
+//!
+//! - Comparing a role `decide` gave (`role >= read`): ordering, not a
+//!   second decision.
+//! - A membership (only a member subscribes; decision 48's emails): a fact
+//!   `decide` reads, not a role it gives.
+//! - Who pays: One Pipe's (cell/src/pipe.rs).
+//! - Which kind of signer a route takes (a person's, an agent's): the
+//!   route's shape, said at its door.
+//! - Orgs, seats, billing, operators and wipes: `org`, `governance`,
+//!   `wipe` and `registry`, with `operator`, `org_admin` and `guest` here.
+//! - A fragment's shape (an agent's fragment is never shared, a chat keeps
+//!   its lead agent): invariants, not who may.
+//! - Transport and credentials (Origin checks, egress allowlists, sign-in),
+//!   and the facts `decide` reads (`mandate`, a life).
 
 use fragment_proto::ledger::{Plan, SeatState};
 use fragment_proto::{valid_channel_name, Author, FragmentKind, IdentityKind, Lend, Member, Role, Visibility};
@@ -215,7 +261,7 @@ pub enum Verdict {
 /// (docs/api.md, "One ask"). The grant and device rules will add theirs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
-    /// Someone else's ask needs what its place does not lend (`lend_asks`):
+    /// Someone else's ask needs what its place does not lend (`may_use`):
     /// asked of the agent's owner.
     Lend(Lent),
     /// A dangerous action, asked of `of` each time (rule 8).
@@ -339,8 +385,8 @@ impl Answer {
 
 /// Whether someone else's ask may use `needs` of its agent's owner's,
 /// where its places lend `lend` now: `None` lent, else what it asks the
-/// owner (FIN-720; the swap, computer.rs).
-pub fn lend_asks(lend: Lend, needs: Lent) -> Option<Ask> {
+/// owner (FIN-720): `may_use`'s, for an agent.
+fn lend_asks(lend: Lend, needs: Lent) -> Option<Ask> {
     (!needs.in_lend(lend)).then_some(Ask::Lend(needs))
 }
 
@@ -716,6 +762,15 @@ pub fn acts_as_itself(owner: Option<Role>, agent: Option<Role>) -> bool {
     owner.is_none() && agent.is_some_and(|role| role <= AGENT_ROLE_MAX)
 }
 
+/// Whether `who` is `owner`: the one owner test (FIN-1277), of a fragment,
+/// an agent or a computer. A principal is spelled as an identity's npub or
+/// as the 64 hex of the key it was made with (`npub`), so each is compared
+/// as `npub::display` writes it. It says whose a thing is; the role anyone
+/// acts with is `decide`'s.
+pub fn owner_is(who: &str, owner: &str) -> bool {
+    crate::npub::display(who) == crate::npub::display(owner)
+}
+
 /// The question a record answers, as its body names it (docs/api.md,
 /// "Questions and answers"): `answers`, the question's own record in the
 /// same fragment. A question is a record whose body names whom it `asks`.
@@ -767,6 +822,65 @@ pub fn may_answer(asks: Option<&str>, poster: &str, author: Author, acts_for: Op
 pub fn wakes(visibility: Visibility, standing: Standing) -> bool {
     let standing = Standing { link: false, ..standing };
     standing.signed && matches!(decide(&Facts { visibility, standing, action: Action::Read(Role::Public) }), Verdict::Allow(_))
+}
+
+/// How far a deployment lets its fragments be shared (`FRAGMENT_SHARING`;
+/// FIN-1254, gap 6). A private home is a whole cell run for one owner and
+/// the people they invite, and it makes nothing public (Paul, 2026-12-11:
+/// "Public apps shouldn't be on the home they should be on finite.place").
+/// The one rule for it: a fragment is served with `served`'s visibility,
+/// which every decision, page and answer reads, and its owner sets only
+/// what `allows`, at its making and after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shareable {
+    /// As each owner sets it: members, link or public (unset).
+    #[default]
+    AsSet,
+    /// Nothing beyond its members (`members`): a fragment set to link or
+    /// public before is served as members only, and setting either is
+    /// refused. What its owner set is kept, not rewritten: unset again,
+    /// each is served as its owner last set it.
+    MembersOnly,
+}
+
+impl Shareable {
+    /// `FRAGMENT_SHARING`'s value, trimmed: unset or blank shares as each
+    /// owner sets it, `members` nothing beyond members; anything else is a
+    /// broken deploy.
+    pub fn parse(var: Option<&str>) -> Result<Shareable, String> {
+        match var.map(str::trim) {
+            None | Some("") => Ok(Shareable::AsSet),
+            Some("members") => Ok(Shareable::MembersOnly),
+            Some(other) => Err(format!("FRAGMENT_SHARING is members or unset, not {other:?}")),
+        }
+    }
+
+    /// Its `FRAGMENT_SHARING` value, as a fleet writes it (`parse` reads
+    /// it back): none where each owner sets it.
+    pub fn var(self) -> Option<&'static str> {
+        match self {
+            Shareable::AsSet => None,
+            Shareable::MembersOnly => Some("members"),
+        }
+    }
+
+    /// The visibility a fragment its owner set to `set` is served with here.
+    pub fn served(self, set: Visibility) -> Visibility {
+        let served = match self {
+            Shareable::AsSet => set,
+            Shareable::MembersOnly => Visibility::Members,
+        };
+        assert!(self.allows(served), "a deployment serves only what it allows");
+        served
+    }
+
+    /// Whether its owner may set a fragment to `v` here, or make one with it.
+    pub fn allows(self, v: Visibility) -> bool {
+        match self {
+            Shareable::AsSet => true,
+            Shareable::MembersOnly => v == Visibility::Members,
+        }
+    }
 }
 
 /// Why a membership change is refused, or `None` when it is allowed. Only
@@ -842,6 +956,122 @@ pub fn org_admin(admin: bool, of: &str, org: Option<&str>) -> bool {
 /// and the seat page's for someone who holds no seat (`GET /api/seat`).
 pub fn guest(plan: Plan, seat: SeatState) -> bool {
     plan == Plan::Guest || seat == SeatState::Canceled
+}
+
+/// Whose hand a use of a person's things is in (`may_use`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hand {
+    /// One of their apps, as it stands now.
+    App(App),
+    /// Their agent, for the one provider a use takes, as its fragment
+    /// answers at this use (`computer/grants`).
+    Agent(Agent),
+}
+
+/// An agent as `may_use` reads it, for one provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Agent {
+    /// What someone else's open ask lends of its owner's there, its
+    /// place's word (runs_on.rs `lent_now`); `None`, its owner's own ask or no one's:
+    /// all they granted it.
+    pub lend: Option<Lend>,
+    /// What the provider takes of theirs: their credit (an operator key)
+    /// or their accounts and keys (a connection, their own key, a Vault's).
+    pub takes: Lent,
+    /// Its owner narrowed it to providers other than this one
+    /// (`Grants::may_use`).
+    pub narrowed: bool,
+}
+
+/// An app as `may_use` reads it: its own metas, read once by its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct App {
+    /// Its owner is a person: an org's app has no Vault, and is lent nothing.
+    pub person_owned: bool,
+    /// What opens it.
+    pub visibility: Visibility,
+    /// It was a connector that runs other code now (`MetaKey::Unmade`):
+    /// what was lent it then is not the new code's to use.
+    pub unmade: bool,
+}
+
+/// What a use takes of the owner's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    /// What they lent it (an app: a Vault key bound to its life, a call
+    /// grant) or granted it (an agent: its `takes`).
+    Lent,
+    /// Their reach, lent to nothing: their other apps, read as them
+    /// (`job.read`). Asked only of it, since only it needs to know:
+    Reach {
+        /// the run is theirs in person (not their agent's, nor a trigger's);
+        in_person: bool,
+        /// and the app theirs alone: no one else in it (`Sharing::only_you`),
+        /// its code never written at anyone else's ask (`MetaKey::OthersWrote`).
+        alone: bool,
+    },
+}
+
+/// Why `may_use` refused: each its own words, the same on every path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotUsable {
+    /// Its owner is no person.
+    NoPerson,
+    /// Its link or public opens it.
+    Linked,
+    /// It was a connector that runs other code now.
+    Unmade,
+    /// Their reach, while it is not theirs alone or the run not theirs.
+    NotAlone,
+    /// Someone else's ask, where its place does not lend this of theirs:
+    /// asked of them on a card (`owner_ask::lend_card(Ask::Lend(..))`).
+    Unlent(Lent),
+    /// Their agent, narrowed to providers other than this one.
+    Narrowed,
+}
+
+impl NotUsable {
+    pub fn message(self) -> &'static str {
+        match self {
+            NotUsable::NoPerson => "this app's owner is no person, so it is lent nothing",
+            NotUsable::Linked => "its owner lends nothing to an app shared by link or public: make it members only first",
+            NotUsable::Unmade => "this app was a connector that runs other code now, so it is lent nothing of its owner's",
+            NotUsable::NotAlone => "This app can read your other apps only while it's yours alone.",
+            NotUsable::Unlent(Lent::Spend) => "its owner hasn't lent it their credit for someone else's ask here",
+            NotUsable::Unlent(Lent::Accounts) => "its owner hasn't lent it their accounts and keys for someone else's ask here",
+            NotUsable::Narrowed => "its owner narrowed what it may use",
+        }
+    }
+}
+
+/// Whether `what` of a person's goes through `hand` (the module's "What
+/// may be used of a person's"). Pure: its caller reads each fact from
+/// its one home (the app's metas, the run), and asks again as it sends.
+pub fn may_use(hand: Hand, what: What) -> Result<(), NotUsable> {
+    let app = match hand {
+        Hand::App(app) => app,
+        // their agent acts as itself: it never reads as them
+        Hand::Agent(_) if matches!(what, What::Reach { .. }) => return Err(NotUsable::NotAlone),
+        Hand::Agent(agent) => {
+            if lend_asks(agent.lend.unwrap_or(Lend::OWNER), agent.takes).is_some() {
+                return Err(NotUsable::Unlent(agent.takes));
+            }
+            return if agent.narrowed { Err(NotUsable::Narrowed) } else { Ok(()) };
+        }
+    };
+    if !app.person_owned {
+        return Err(NotUsable::NoPerson);
+    }
+    if app.unmade {
+        return Err(NotUsable::Unmade);
+    }
+    if app.visibility != Visibility::Members {
+        return Err(NotUsable::Linked);
+    }
+    match what {
+        What::Lent | What::Reach { in_person: true, alone: true } => Ok(()),
+        What::Reach { .. } => Err(NotUsable::NotAlone),
+    }
 }
 
 #[cfg(test)]
@@ -1683,6 +1913,22 @@ mod tests {
         assert!(!operator(&[], Some(&ana), [k1.as_str()]), "a deployment that lists none");
     }
 
+    /// Goal: one owner test (FIN-1277). Method: the owner as an npub or as
+    /// the hex of the key it was made with, either way round; someone else,
+    /// and an anonymous visitor.
+    #[test]
+    fn the_owner_is_one_identity_however_it_is_spelled() {
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
+        let ana = crate::npub::identity_of(&k1);
+        assert!(owner_is(&ana, &ana), "the same npub");
+        assert!(owner_is(&k1, &ana) && owner_is(&ana, &k1), "its key's hex, on either side");
+        assert!(owner_is(&k1, &k1), "the same hex");
+        assert!(!owner_is(&crate::npub::identity_of(&k2), &ana) && !owner_is(&k2, &ana), "someone else, spelled either way");
+        let anon = "anon:0123456789abcdef0123456789abcdef";
+        assert!(owner_is(anon, anon) && !owner_is(anon, &ana), "an anonymous visitor is only itself");
+        assert!(!owner_is("", &ana), "no one");
+    }
+
     /// Goal: one billing-admin test (FIN-615). Method: an admin's row, of
     /// their own org or another, and a seat holder's.
     #[test]
@@ -1862,5 +2108,116 @@ mod tests {
         assert_eq!(decided(V::Members, person(Some(Owner)), Action::Act(Owner)), Verdict::Allow(Owner));
         assert_eq!(decided(V::Public, person(None), Action::Read(Public)), Verdict::Allow(Public));
         assert!(matches!(decided(V::Members, person(None), Action::Read(Public)), Verdict::Refuse(_)), "a stranger reaches no members-only fragment");
+    }
+
+    // Goal: a deployment that shares nothing beyond its members (a private
+    // home, FIN-1254 gap 6) serves every fragment as members only, whatever
+    // its owner set, refuses link and public at its making and after, and
+    // makes a new app members only; unset, nothing changes.
+    #[test]
+    fn a_home_shares_nothing_beyond_its_members() {
+        const ALL: [Visibility; 3] = [V::Members, V::Link, V::Public];
+        // valid: unset, blank and `members`
+        assert_eq!(Shareable::parse(None), Ok(Shareable::AsSet));
+        assert_eq!(Shareable::parse(Some("  ")), Ok(Shareable::AsSet));
+        assert_eq!(Shareable::parse(Some(" members ")), Ok(Shareable::MembersOnly));
+        assert_eq!(Shareable::default(), Shareable::AsSet, "a deployment that names none shares as each owner sets it");
+        for s in [Shareable::AsSet, Shareable::MembersOnly] {
+            assert_eq!(Shareable::parse(s.var()), Ok(s), "{s:?} reads back as a fleet writes it");
+        }
+        // invalid: any other word is a broken deploy, said with its value
+        for bad in ["link", "public", "Members", "on", "members,link"] {
+            let e = Shareable::parse(Some(bad)).expect_err(bad);
+            assert!(e.contains("FRAGMENT_SHARING") && e.contains(bad), "{e}");
+        }
+        for v in ALL {
+            // unset: each is served and set as its owner says
+            assert_eq!(Shareable::AsSet.served(v), v);
+            assert!(Shareable::AsSet.allows(v));
+            // members only: served as members, and only members is set
+            assert_eq!(Shareable::MembersOnly.served(v), V::Members, "{v:?} is served as members only");
+            assert_eq!(Shareable::MembersOnly.allows(v), v == V::Members, "{v:?}");
+            for s in [Shareable::AsSet, Shareable::MembersOnly] {
+                assert!(s.allows(s.served(v)), "{s:?} serves only what it allows");
+            }
+        }
+        // a new app, whose template's default is its link, is members only
+        assert_eq!(Visibility::made_from(Some("todo")), V::Link);
+        assert_eq!(Shareable::MembersOnly.served(Visibility::made_from(Some("todo"))), V::Members);
+        assert_eq!(Shareable::AsSet.served(Visibility::made_from(None)), V::Link, "unset, a new app is still its link's");
+        // an app set to link or public before: no outsider reaches it, by
+        // its link or as anyone, and its members still do
+        let home = Shareable::MembersOnly;
+        for set in [V::Link, V::Public] {
+            let served = home.served(set);
+            assert_eq!(allowed(served, st(None, true, false), Action::Read(Public)), None, "{set:?}: its link opens nothing");
+            assert_eq!(allowed(served, st(None, true, true), Action::Read(Viewer)), None, "{set:?}: nor for someone signed in");
+            assert_eq!(allowed(served, st(None, false, false), Action::Read(Public)), None, "{set:?}: no one is let in as anyone");
+            assert_eq!(allowed(served, st(Some(Viewer), false, true), Action::Read(Viewer)), Some(Viewer), "{set:?}: a member still reads it");
+            assert_eq!(allowed(served, st(Some(Owner), false, true), Action::Act(Owner)), Some(Owner), "{set:?}: its owner still owns it");
+            // and as each owner sets it, the same standing was let in
+            assert!(allowed(Shareable::AsSet.served(set), st(None, true, false), Action::Read(Public)).is_some(), "{set:?} unset opens by its link");
+        }
+    }
+
+    /// `may_use` (FIN-1277): a person's members-only app holds what they
+    /// lent it on anyone's run, shared or not; their reach only while it
+    /// is theirs alone, on their own run in person; an org's, a linked or
+    /// public one, or an unmade connector, nothing.
+    #[test]
+    fn an_app_holds_what_its_owner_lent_it_for_everyone_it_is_shared_with() {
+        let app = |person_owned, visibility, unmade| Hand::App(App { person_owned, visibility, unmade });
+        let mine = app(true, V::Members, false);
+        let reach = |in_person, alone| What::Reach { in_person, alone };
+        // valid: what they lent it, whoever's run (a member's, an agent's
+        // for someone else, a trigger's), shared or not; and their reach
+        // on their own run in person, while it is theirs alone
+        assert_eq!(may_use(mine, What::Lent), Ok(()));
+        assert_eq!(may_use(mine, reach(true, true)), Ok(()));
+        // invalid: their reach on anyone else's run (their agent's too),
+        // or once it is not theirs alone (someone else in it, or their code)
+        for (in_person, alone) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(may_use(mine, reach(in_person, alone)), Err(NotUsable::NotAlone), "{in_person} {alone}");
+        }
+        // the bound, the same for each use: no person, unmade, linked
+        for what in [What::Lent, reach(true, true), reach(false, false)] {
+            assert_eq!(may_use(app(false, V::Members, false), what), Err(NotUsable::NoPerson), "{what:?}");
+            assert_eq!(may_use(app(true, V::Members, true), what), Err(NotUsable::Unmade), "{what:?}");
+            for v in [V::Link, V::Public] {
+                assert_eq!(may_use(app(true, v, false), what), Err(NotUsable::Linked), "{what:?} {v:?}");
+            }
+        }
+        // each refusal says itself, in its own words
+        let all = [NotUsable::NoPerson, NotUsable::Linked, NotUsable::Unmade, NotUsable::NotAlone, NotUsable::Unlent(Lent::Spend), NotUsable::Unlent(Lent::Accounts), NotUsable::Narrowed];
+        let words: std::collections::BTreeSet<_> = all.iter().map(|n| n.message()).collect();
+        assert_eq!(words.len(), all.len());
+    }
+
+    /// `may_use` (FIN-1277) for their agent: all they granted it on their
+    /// own ask or no one's (an overnight job they set up: no one else's
+    /// ask is open); on someone else's, only what its place lends, else a
+    /// card; never a provider they narrowed it from (decision 44), nor
+    /// reading as them. The lend is asked first: a card, then narrowing.
+    #[test]
+    fn an_agent_uses_what_its_owner_granted_it_and_on_another_ask_what_its_place_lends() {
+        let agent = |lend, takes, narrowed| Hand::Agent(Agent { lend, takes, narrowed });
+        let (spend_only, accounts_only) = (Lend { spend: true, accounts: false }, Lend { spend: false, accounts: true });
+        for takes in [Lent::Spend, Lent::Accounts] {
+            // valid: their own ask or no one's, and a place that lends it
+            assert_eq!(may_use(agent(None, takes, false), What::Lent), Ok(()), "{takes:?}");
+            assert_eq!(may_use(agent(Some(Lend::OWNER), takes, false), What::Lent), Ok(()), "{takes:?}");
+            // invalid: a place that lends none of it asks them; narrowed away, refused
+            assert_eq!(may_use(agent(Some(Lend::NONE), takes, false), What::Lent), Err(NotUsable::Unlent(takes)), "{takes:?}");
+            assert_eq!(may_use(agent(None, takes, true), What::Lent), Err(NotUsable::Narrowed), "{takes:?}");
+            // the card before the narrowing: the place's lend is asked first
+            assert_eq!(may_use(agent(Some(Lend::NONE), takes, true), What::Lent), Err(NotUsable::Unlent(takes)), "{takes:?}");
+            // never as them
+            assert_eq!(may_use(agent(None, takes, false), What::Reach { in_person: true, alone: true }), Err(NotUsable::NotAlone), "{takes:?}");
+        }
+        // each kind lent on its own
+        assert_eq!(may_use(agent(Some(spend_only), Lent::Spend, false), What::Lent), Ok(()));
+        assert_eq!(may_use(agent(Some(spend_only), Lent::Accounts, false), What::Lent), Err(NotUsable::Unlent(Lent::Accounts)));
+        assert_eq!(may_use(agent(Some(accounts_only), Lent::Accounts, false), What::Lent), Ok(()));
+        assert_eq!(may_use(agent(Some(accounts_only), Lent::Spend, false), What::Lent), Err(NotUsable::Unlent(Lent::Spend)));
     }
 }

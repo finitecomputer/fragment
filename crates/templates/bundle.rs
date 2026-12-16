@@ -135,22 +135,29 @@ fn repo_sources(map: &[u8], at: &Path, repo: &Path) -> Vec<u8> {
     serde_json::to_vec(&map).expect("a source map serializes")
 }
 
+/// A file beside the page, excluding the platform's own names.
+fn local_name(name: &str) -> bool {
+    !name.starts_with("__") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 /// The files of its own `page` names, each once, in the order it first
-/// names them: `"{link}<name>"`, a name of no folder ending in `.js` or
-/// `.css`, not the platform's (`__*`).
-fn own_files(text: &str, link: &str) -> (Vec<String>, Vec<String>) {
+/// names them: `"{link}<name>"`, a name of no folder ending in `.js`,
+/// `.css` or `.png`, not the platform's (`__*`).
+fn own_files(text: &str, link: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let open = format!("\"{link}");
-    let (mut scripts, mut styles) = (Vec::new(), Vec::new());
+    let (mut scripts, mut styles, mut images) = (Vec::new(), Vec::new(), Vec::new());
     for (at, _) in text.match_indices(&open) {
         let rest = &text[at + open.len()..];
         let Some(name) = rest.find('"').map(|end| &rest[..end]) else { continue };
-        if name.starts_with("__") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        if !local_name(name) {
             continue;
         }
         let list = if name.ends_with(".js") {
             &mut scripts
         } else if name.ends_with(".css") {
             &mut styles
+        } else if name.ends_with(".png") && link == "./" {
+            &mut images
         } else {
             continue;
         };
@@ -158,17 +165,37 @@ fn own_files(text: &str, link: &str) -> (Vec<String>, Vec<String>) {
             list.push(name.to_string());
         }
     }
-    (scripts, styles)
+    (scripts, styles, images)
+}
+
+/// Stamps `./__fonts/<font>` references in a built blessed page or stylesheet
+/// with `?v=<sha256[..20]>` so `fragment_font_asset` serves them immutable.
+fn version_fonts(mut text: String, shell_dir: &Path) -> String {
+    let prefix = "\"./__fonts/";
+    let mut names = BTreeSet::new();
+    for (at, _) in text.match_indices(prefix) {
+        let rest = &text[at + prefix.len()..];
+        let Some(name) = rest.find('"').map(|end| &rest[..end]) else { continue };
+        if (name.ends_with(".ttf") || name.ends_with(".woff2")) && !name.contains('/') && !name.contains('?') {
+            names.insert(name.to_string());
+        }
+    }
+    for name in names {
+        let bytes = fs::read(shell_dir.join(&name)).unwrap_or_else(|e| panic!("font {name}: {e}"));
+        let ver = &hex::encode(Sha256::digest(&bytes))[..20];
+        text = text.replace(&format!("{prefix}{name}\""), &format!("{prefix}{name}?v={ver}\""));
+    }
+    text
 }
 
 /// Builds `page` into `out`: a bundle and its map for each script it
-/// names, its stylesheets by their hashed names (their bytes as written),
-/// and its page naming them.
+/// names, its stylesheets and images by their hashed names, and its page
+/// naming them.
 pub fn build(esbuild: &Esbuild, page: &Page, repo: &Path, out: &Path) -> Made {
     let html = page.dir.join("index.html");
     let what = html.display().to_string();
     let mut text = fs::read_to_string(&html).unwrap_or_else(|e| panic!("{what}: {e}"));
-    let (entries, styles) = own_files(&text, page.link);
+    let (entries, styles, mut images) = own_files(&text, page.link);
     assert!(!entries.is_empty(), "{what} names no script of its own to bundle");
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out).expect("the build's directory");
@@ -220,16 +247,47 @@ pub fn build(esbuild: &Esbuild, page: &Page, repo: &Path, out: &Path) -> Made {
     let _ = fs::remove_dir_all(out.join("raw"));
     assert!(weight <= PAGE_BUNDLES_MAX_BYTES, "{what}'s bundles are {weight} bytes, past {PAGE_BUNDLES_MAX_BYTES}");
     assert!(externals.iter().all(|e| e.starts_with("./__") && !e[2..].contains('/')), "a bundle imports nothing of its own outside it: {externals:?}");
+    let shell_dir = repo.join("cell/shell");
     let mut renamed: Vec<(String, String)> = made.bundles.clone();
-    for style in &styles {
-        let source = page.dir.join(style);
-        let name = hashed_name(style, &fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display())));
+    // A template's stylesheet can be the only place an image is named.
+    // Discover those URLs before hashing the images and then the sheets.
+    let mut sheets = Vec::new();
+    for style in styles {
+        let source = page.dir.join(&style);
+        let raw = fs::read_to_string(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+        if page.link == "./" {
+            for url in raw.split("url(\"").skip(1) {
+                let Some((name, _)) = url.split_once("\")") else { continue };
+                if name.ends_with(".png") && local_name(name) && !images.iter().any(|n| n == name) {
+                    images.push(name.to_string());
+                }
+            }
+        }
+        sheets.push((style, raw));
+    }
+    let mut hashed_images: Vec<(String, String)> = Vec::new();
+    for image in &images {
+        let source = page.dir.join(image);
+        let name = hashed_name(image, &fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display())));
         made.files.push(Built { rel: name.clone(), path: source });
-        renamed.push((style.clone(), name));
+        hashed_images.push((image.clone(), name.clone()));
+        renamed.push((image.clone(), name));
+    }
+    for (style, raw) in sheets {
+        let mut rewritten = version_fonts(raw, &shell_dir);
+        for (from, to) in &hashed_images {
+            rewritten = rewritten.replace(&format!("url(\"{from}\")"), &format!("url(\"{to}\")"));
+        }
+        let name = hashed_name(&style, rewritten.as_bytes());
+        let path = out.join(&name);
+        fs::write(&path, rewritten).expect("write a built stylesheet");
+        made.files.push(Built { rel: name.clone(), path });
+        renamed.push((style, name));
     }
     for (from, to) in &renamed {
         text = text.replace(&format!("\"{}{from}\"", page.link), &format!("\"{}{to}\"", page.link));
     }
+    text = version_fonts(text, &shell_dir);
     // its bundles first, then the platform's modules they import, all asked at once
     let preloads: String = made
         .bundles
