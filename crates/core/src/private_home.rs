@@ -90,7 +90,14 @@ pub fn parse_homes(json: &str) -> Result<Vec<Home>, String> {
 /// keys, as an operator is (`permit::operator`, the one test of who a
 /// listed person is). None: they have no private home here.
 pub fn home_for<'a, 'k>(homes: &'a [Home], identity: Option<&str>, proven: impl IntoIterator<Item = &'k str> + Clone) -> Option<&'a Home> {
-    homes.iter().find(|h| crate::permit::operator(std::slice::from_ref(&h.key), identity, proven.clone()))
+    homes_for(homes, identity, proven).into_iter().next()
+}
+
+/// Every home `home_for` would find, in the list's order: a person may be
+/// listed for more than one (by their identity, or by keys they hold).
+/// At most `HOMES_MAX`.
+pub fn homes_for<'a, 'k>(homes: &'a [Home], identity: Option<&str>, proven: impl IntoIterator<Item = &'k str> + Clone) -> Vec<&'a Home> {
+    homes.iter().filter(|h| crate::permit::operator(std::slice::from_ref(&h.key), identity, proven.clone())).collect()
 }
 
 /// The ask's URL, as it is signed (NIP-98's `u`).
@@ -183,6 +190,11 @@ mod tests {
         assert_eq!(home_for(&homes, Some(&crate::npub::identity_of(&ada)), []).map(|h| h.door.as_str()), Some(DOOR));
         assert_eq!(home_for(&homes, Some("npub1someoneelse"), ["c".repeat(64).as_str()]), None);
         assert_eq!(home_for(&homes, None, []), None);
+        // every home listed for them, each a place of theirs: one by their
+        // identity's key and one by another key they hold
+        let both: Vec<&str> = homes_for(&homes, Some(&crate::npub::identity_of(&ada)), [bob.as_str()]).iter().map(|h| h.door.as_str()).collect();
+        assert_eq!(both, vec![DOOR, "https://h2.example.com/__door"]);
+        assert!(homes_for(&homes, Some("npub1someoneelse"), []).is_empty());
         for bad in [
             json!({ "npub": ada, "door": DOOR }).to_string(),
             json!([{ "npub": "npub1nope", "door": DOOR }]).to_string(),
