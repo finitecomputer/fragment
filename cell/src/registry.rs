@@ -562,7 +562,7 @@ impl RegistryCell {
             Some(row) => {
                 let holder = self.stored_identity(&row.identity, &format!("the key {}", b.key))?;
                 // a replay of the same registration answers the same agent
-                if holder.kind != IdentityKind::Agent || holder.owner.as_deref() != Some(owner.id.as_str()) {
+                if holder.kind != IdentityKind::Agent || !holder.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&owner.id, o)) {
                     return Err(conflict("this key already belongs to someone"));
                 }
                 (holder, false)
@@ -608,7 +608,7 @@ impl RegistryCell {
     fn hold(&self, b: Hold) -> CellResult<IdentityView> {
         let by = self.by(&b.by)?;
         let agent = self.named_identity(&b.agent)?;
-        if agent.kind != IdentityKind::Agent || agent.owner.as_deref() != Some(by.id.as_str()) {
+        if agent.kind != IdentityKind::Agent || !agent.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&by.id, o)) {
             return Err(CellError::new(ErrorCode::Forbidden, "only an agent's owner holds it"));
         }
         if b.held.is_some_and(|r| r == Role::Public || r > fragment_core::permit::AGENT_ROLE_MAX) {

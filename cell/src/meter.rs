@@ -428,7 +428,9 @@ impl FragmentCell {
         json_response(&json!({ "fragment": name, "capMicros": body.micros.unwrap_or(fragment_core::ledger::CAP_DEFAULT), "default": body.micros.is_none() }))
     }
 
-    /// Whose it is (`calls::Whose`).
+    /// Whose it is (`calls::Whose`), and whether `principal` is a member:
+    /// a membership, not a role (a model call names a fragment its agent
+    /// is in).
     pub(crate) fn whose(&self, principal: &str) -> CellResult<Owned> {
         Ok(Owned { owner: self.must(MetaKey::Owner)?, member: self.member_role(principal)?.is_some() })
     }

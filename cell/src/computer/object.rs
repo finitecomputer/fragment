@@ -4264,7 +4264,7 @@ impl ComputerCell {
     /// That `owner` owns it (an export's reads: anyone else finds none).
     fn owned_by(&self, owner: &str) -> CellResult<()> {
         match self.meta(MetaKey::Owner)? {
-            Some(o) if o == owner => Ok(()),
+            Some(o) if permit::owner_is(owner, &o) => Ok(()),
             _ => Err(CellError::new(ErrorCode::NotFound, "no such computer")),
         }
     }
@@ -5007,7 +5007,7 @@ impl ComputerCell {
     async fn make(&self, who: &str) -> CellResult<Response> {
         let id = fragment_core::computer::default_computer_of(who);
         match self.meta(MetaKey::Owner)? {
-            Some(owner) if owner != who => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
+            Some(owner) if !permit::owner_is(who, &owner) => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
             Some(_) => {}
             None => {
                 let image = self.cfg.computer_image.clone().ok_or_else(|| CellError::host("this deployment makes no computers (FRAGMENT_COMPUTER_IMAGE)"))?;
@@ -5805,7 +5805,7 @@ impl ComputerCell {
             (None, Some(signer)) => Some(signer),
             (None, None) => None,
         };
-        if who.as_deref() != Some(owner.as_str()) {
+        if !who.as_deref().is_some_and(|w| permit::owner_is(w, &owner)) {
             return Err(CellError::new(ErrorCode::Unauthenticated, "sign in to this computer: its owner opens it from the platform"));
         }
         let port: u16 = req.headers().get(PORT_HEADER)?.and_then(|p| p.parse().ok()).filter(|p| (1..=PORT_MAX).contains(p)).ok_or_else(|| CellError::invalid("name a port"))?;

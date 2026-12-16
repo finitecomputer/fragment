@@ -145,8 +145,9 @@ fn opt(v: Option<&str>) -> SqlStorageValue {
 
 /// Who changes a fragment's sharing in one request, and with what role.
 struct Actor {
-    /// A person's own membership (anyone's own, leaving); an agent sharing
-    /// for its owner, its owner's role, lent (`permit::agent_shares`).
+    /// A person's `owner` role, as `permit::decide` gives it, or none (a
+    /// member leaving: their own membership); an agent sharing for its
+    /// owner, its owner's role, lent (`permit::agent_shares`).
     role: Option<Role>,
     /// Who made the change: members' `added_by`, invites' `created_by`,
     /// the events' `by`.
@@ -491,7 +492,7 @@ impl FragmentCell {
                 }
                 // the owner's row: the sharing now, which no later change
                 // undoes (a later one sends a newer version, made after it)
-                if principal == owner {
+                if permit::owner_is(&principal, &owner) {
                     match self.sharing_counts() {
                         Ok(sharing) => change.sharing = Some(sharing),
                         Err(e) => console_error!("{name}: its sharing did not read ({:?})", e.code),
@@ -537,8 +538,8 @@ impl FragmentCell {
         }
     }
 
-    /// Who shares in this request (Paul, 2026-10-04): a person, with their
-    /// own membership; an agent, with its owner's role when
+    /// Who shares in this request (Paul, 2026-10-04): a person, with the
+    /// role `permit::decide` gives them; an agent, with its owner's role when
     /// `permit::agent_shares` lends it, and refused with why (403) when it
     /// does not, and on a connector always (`agents_share`). An agent's own
     /// membership never shares (it is at most `AGENT_ROLE_MAX`). The router refused what it could tell from who
@@ -552,7 +553,9 @@ impl FragmentCell {
         match signed.kind {
             IdentityKind::Person => {
                 assert!(signed.acting_for.is_none(), "a person acts as themselves (the router refuses `for` from one)");
-                Ok(Actor { role: self.member_role(&signed.id)?, by: signed.id.clone(), for_owner: None })
+                // the owner's role, as `decide` gives it: only an owner shares
+                let owns = crate::fragment::decide(self.visibility()?, self.standing(caller, false)?, permit::Action::Act(Role::Owner)).ok();
+                Ok(Actor { role: owns, by: signed.id.clone(), for_owner: None })
             }
             IdentityKind::Agent => {
                 self.agents_share()?;
@@ -664,7 +667,7 @@ impl FragmentCell {
         }
         // each agent's lend here, to its owner alone (the lend card)
         if let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person) {
-            for m in list.members.iter_mut().filter(|m| m.owner.as_deref() == Some(me.id.as_str())) {
+            for m in list.members.iter_mut().filter(|m| m.owner.as_deref().is_some_and(|o| permit::owner_is(&me.id, o))) {
                 m.lend = Some(self.lend_of(&m.principal)?);
             }
         }
@@ -698,7 +701,7 @@ impl FragmentCell {
     /// grants are its owner's). Answers the lend, as kept.
     pub(crate) async fn set_lend(&self, caller: &Caller, agent: &str, lend: Lend) -> CellResult<Response> {
         self.require(caller, false, Role::Viewer)?;
-        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+        let Some(me) = caller.signed.as_ref().filter(|s| s.in_person()) else {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend is its owner's to set, in person"));
         };
         let agent = npub::parse(agent).map(|k| npub::identity_of(&k)).ok_or_else(|| CellError::invalid(format!("{agent:?} names no agent (an npub)")))?;
@@ -711,7 +714,7 @@ impl FragmentCell {
         let Some(row) = rows.into_iter().next().filter(|r| r.kind.as_deref() == Some(IdentityKind::Agent.as_str())) else {
             return Err(CellError::new(ErrorCode::NotFound, "that agent is not in here"));
         };
-        if row.owner.as_deref() != Some(me.id.as_str()) {
+        if !row.owner.as_deref().is_some_and(|o| permit::owner_is(&me.id, o)) {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend is its owner's to set"));
         }
         self.writable().await?;
@@ -793,7 +796,7 @@ impl FragmentCell {
     /// `create`), as `put_member` would refuse anyone else's.
     pub(crate) async fn own_agent(&self, who: &str, owner: &str) -> CellResult<Identity> {
         let target = self.named(who).await?;
-        if target.kind != IdentityKind::Agent || target.owner.as_deref() != Some(owner) {
+        if target.kind != IdentityKind::Agent || !target.owner.as_deref().is_some_and(|o| permit::owner_is(owner, o)) {
             return Err(CellError::new(ErrorCode::Forbidden, "a fragment's agent at its making is one of its maker's own: anyone else's joins with its owner, invited once it is made"));
         }
         Ok(target)
@@ -846,7 +849,8 @@ impl FragmentCell {
         if let Some(why) = permit::refuse_set_role(actor.role, current, body.role) {
             return Err(refusal(true, why));
         }
-        let theirs = target.owner.as_deref() == Some(self.must(MetaKey::Owner)?.as_str());
+        let owner = self.must(MetaKey::Owner)?;
+        let theirs = target.owner.as_deref().is_some_and(|o| permit::owner_is(o, &owner));
         // on an agent's own, no one but its owner's agents comes in or is
         // raised (alone.rs)
         if !theirs && current.is_none_or(|was| body.role > was) {
@@ -933,7 +937,8 @@ impl FragmentCell {
         if is_self && caller.signed.as_ref().is_some_and(|s| s.other_asker().is_some()) {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent leaves only on its owner's word, never on someone else's ask"));
         }
-        // leaving is any member's own; removing anyone else is sharing
+        // leaving is any member's own (a membership, not a role `decide`
+        // gives); removing anyone else is sharing
         let actor = match is_self {
             true => Actor { role: self.member_role(&me)?, by: me.clone(), for_owner: None },
             false => self.sharer(caller)?,

@@ -96,6 +96,24 @@
 //! - **Someone else's ask needs what its place doesn't lend** (`lend_asks`):
 //!   asked of the agent's owner, who answers Allow once (the asker's next
 //!   request there), Always here (the place's lend) or No.
+//!
+//! **What stays outside** (FIN-1277). `decide` gives a caller's role on a
+//! fragment, and `owner_is` says whose a thing is. These answer other
+//! questions, and stay where they are:
+//!
+//! - Comparing a role `decide` gave (`role >= read`): ordering, not a
+//!   second decision.
+//! - A membership (only a member subscribes; decision 48's emails): a fact
+//!   `decide` reads, not a role it gives.
+//! - Who pays: One Pipe's (cell/src/pipe.rs).
+//! - Which kind of signer a route takes (a person's, an agent's): the
+//!   route's shape, said at its door.
+//! - Orgs, seats, billing, operators and wipes: `org`, `governance`,
+//!   `wipe` and `registry`, with `operator`, `org_admin` and `guest` here.
+//! - A fragment's shape (an agent's fragment is never shared, a chat keeps
+//!   its lead agent): invariants, not who may.
+//! - Transport and credentials (Origin checks, egress allowlists, sign-in),
+//!   and the facts `decide` reads (`mandate`, a life).
 
 use fragment_proto::ledger::{Plan, SeatState};
 use fragment_proto::{valid_channel_name, Author, FragmentKind, IdentityKind, Lend, Member, Role, Visibility};
@@ -714,6 +732,15 @@ pub fn may_act_for(kind: IdentityKind, owner: Option<&str>, named: &str) -> Resu
 /// (`AGENT_ROLE_MAX`), so that stays its owner's request.
 pub fn acts_as_itself(owner: Option<Role>, agent: Option<Role>) -> bool {
     owner.is_none() && agent.is_some_and(|role| role <= AGENT_ROLE_MAX)
+}
+
+/// Whether `who` is `owner`: the one owner test (FIN-1277), of a fragment,
+/// an agent or a computer. A principal is spelled as an identity's npub or
+/// as the 64 hex of the key it was made with (`npub`), so each is compared
+/// as `npub::display` writes it. It says whose a thing is; the role anyone
+/// acts with is `decide`'s.
+pub fn owner_is(who: &str, owner: &str) -> bool {
+    crate::npub::display(who) == crate::npub::display(owner)
 }
 
 /// The question a record answers, as its body names it (docs/api.md,
@@ -1681,6 +1708,22 @@ mod tests {
         assert!(!operator(&listed, Some("npub1ben"), [k2.as_str()]), "someone else, with a key it doesn't list");
         assert!(!operator(&listed, None, []), "nothing proven");
         assert!(!operator(&[], Some(&ana), [k1.as_str()]), "a deployment that lists none");
+    }
+
+    /// Goal: one owner test (FIN-1277). Method: the owner as an npub or as
+    /// the hex of the key it was made with, either way round; someone else,
+    /// and an anonymous visitor.
+    #[test]
+    fn the_owner_is_one_identity_however_it_is_spelled() {
+        let (k1, k2) = ("1".repeat(64), "2".repeat(64));
+        let ana = crate::npub::identity_of(&k1);
+        assert!(owner_is(&ana, &ana), "the same npub");
+        assert!(owner_is(&k1, &ana) && owner_is(&ana, &k1), "its key's hex, on either side");
+        assert!(owner_is(&k1, &k1), "the same hex");
+        assert!(!owner_is(&crate::npub::identity_of(&k2), &ana) && !owner_is(&k2, &ana), "someone else, spelled either way");
+        let anon = "anon:0123456789abcdef0123456789abcdef";
+        assert!(owner_is(anon, anon) && !owner_is(anon, &ana), "an anonymous visitor is only itself");
+        assert!(!owner_is("", &ana), "no one");
     }
 
     /// Goal: one billing-admin test (FIN-615). Method: an admin's row, of

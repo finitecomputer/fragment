@@ -153,7 +153,7 @@ impl FragmentCell {
         if let Some(agent_id) = self.meta(MetaKey::AgentIdentity)? {
             if let Ok(agent) = crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: agent_id }).await {
                 if agent.kind == fragment_proto::IdentityKind::Agent
-                    && agent.owner.as_deref().map(npub::display) == Some(npub::display(asker))
+                    && agent.owner.as_deref().is_some_and(|o| permit::owner_is(asker, o))
                 {
                     let mut signed = crate::routed::Signed::new(agent, None);
                     signed.acting_for = Some(asker.to_string());
@@ -475,13 +475,16 @@ impl FragmentCell {
         // through their own agent, as `add_schedule` names the asker. Another
         // editor could otherwise run someone's routine (and its guard) at will.
         let caller_asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref()).unwrap_or(by.as_str());
-        if npub::display(caller_asker) != npub::display(row.asker()) {
+        if !permit::owner_is(caller_asker, row.asker()) {
             return Err(CellError::new(ErrorCode::Forbidden, format!("schedule #{id} fires early only for whoever asked for it")));
         }
+        // its asker's hold, where one applies: its own request's, firing its
+        // own as itself (an asker named in `for` is a person, held by no one)
+        let held = caller.signed.as_ref().filter(|s| s.acting_for.is_none()).and_then(|s| s.held);
         let builtin = BUILTIN_CHANNELS.contains(&row.channel.as_str());
         let decl = if builtin { None } else { self.declared_channel(&row.channel)? };
         let record = row.record();
-        self.member_role(row.asker())?
+        self.asker_role(row.asker(), held)?
             .ok_or(schedule::Refusal::AskerGone)
             .and_then(|r| schedule::admit_channel(&row.channel, decl.as_ref(), builtin, r))
             .and_then(|()| schedule::fires(&record))
@@ -508,7 +511,7 @@ impl FragmentCell {
                 return json_response(&ScheduleFired { fired: false, skipped: true, reason: Some(reason), record: None, schedule: fresh.view() });
             }
             let decl_now = if builtin { None } else { self.declared_channel(&fresh.channel)? };
-            self.member_role(fresh.asker())?
+            self.asker_role(fresh.asker(), held)?
                 .ok_or(schedule::Refusal::AskerGone)
                 .and_then(|r| schedule::admit_channel(&fresh.channel, decl_now.as_ref(), builtin, r))
                 .and_then(|()| schedule::fires(&fresh.record()))
@@ -574,6 +577,8 @@ impl FragmentCell {
         let life = self.life()?;
         for snapshot in &due {
             let at = snapshot.next_at.expect("a due schedule names its minute");
+            // its asker's hold, asked before the read that decides (`asker_hold`)
+            let held = self.asker_hold(snapshot.asker()).await?;
             // Re-read immediately before admission/append so an edit, pause, or
             // removal that landed while an earlier row awaited `append_own` is
             // never overwritten with stale instructions or channel.
@@ -581,7 +586,9 @@ impl FragmentCell {
                 &format!("SELECT {COLUMNS} FROM record_schedules WHERE id = ? AND next_at = ?"),
                 vec![SqlStorageValue::Integer(snapshot.id), SqlStorageValue::Integer(at)],
             )?;
-            let Some(r) = fresh.into_iter().next() else {
+            // one another asker edited meanwhile, its minute kept, is not the
+            // one whose hold was asked: the next pass fires it, asking theirs
+            let Some(r) = fresh.into_iter().next().filter(|r| r.asker() == snapshot.asker()) else {
                 continue;
             };
             let builtin = BUILTIN_CHANNELS.contains(&r.channel.as_str());
@@ -592,7 +599,7 @@ impl FragmentCell {
             // gone, and it fires no more); and its record relays no one
             // (one kept by a release before `check` refused it)
             // a skipped fire moves on without claiming it fired (`lastAt` keeps the last real one)
-            let admitted = self.member_role(r.asker())?.ok_or(schedule::Refusal::AskerGone).and_then(|role| schedule::admit_channel(&r.channel, decl.as_ref(), builtin, role));
+            let admitted = self.asker_role(r.asker(), held)?.ok_or(schedule::Refusal::AskerGone).and_then(|role| schedule::admit_channel(&r.channel, decl.as_ref(), builtin, role));
             let fired = match admitted.and_then(|()| schedule::fires(&record)) {
                 Ok(()) => {
                     let proceed = match r.when() {
@@ -613,7 +620,7 @@ impl FragmentCell {
                                         .is_empty();
                                     let decl_now = if builtin { None } else { self.declared_channel(&r.channel)? };
                                     let still_admitted = self
-                                        .member_role(r.asker())?
+                                        .asker_role(r.asker(), held)?
                                         .ok_or(schedule::Refusal::AskerGone)
                                         .and_then(|role| schedule::admit_channel(&r.channel, decl_now.as_ref(), builtin, role))
                                         .is_ok();
@@ -651,6 +658,25 @@ impl FragmentCell {
             self.record_moves_on(&r, now, fired)?;
         }
         Ok(())
+    }
+
+    /// The role `asker` posts with here now, as itself, as `permit::decide`
+    /// gives it (`held`: its hold, where one applies), as if it asked now
+    /// (FIN-720): `None`, no member, and it fires no more for them, as a
+    /// subscription delivers to members alone (`subscription::delivers`).
+    fn asker_role(&self, asker: &str, held: Option<Role>) -> CellResult<Option<Role>> {
+        let Some(standing) = self.as_itself(asker)? else { return Ok(None) };
+        Ok(decide(self.visibility()?, permit::Standing { held, ..standing }, permit::Action::Act(Role::Public)).ok())
+    }
+
+    /// `asker`'s hold, where one applies (permit rule 4): an agent's beside
+    /// its person here, the registry's; anyone else holds none. Asking lets
+    /// other requests run, so the read that decides comes after it.
+    async fn asker_hold(&self, asker: &str) -> CellResult<Option<Role>> {
+        match self.as_itself(asker)? {
+            Some(standing) if standing.beside_person => self.registry_hold(asker).await,
+            _ => Ok(None),
+        }
     }
 
     /// A due schedule's next minute after now (`Cron::next_fire`); one that

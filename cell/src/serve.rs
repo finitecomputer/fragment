@@ -306,6 +306,7 @@ impl FragmentCell {
             let ids: Vec<String> = url.query_pairs().filter(|(k, _)| k == "id").map(|(_, v)| v.into_owned()).collect();
             // who asks decides the emails: resolved, though the page is anyone's
             let asker = self.identified(caller, &facts.name).await?;
+            // a membership, not a role (decision 48: a member asking of a member)
             let emails_of = match asker.principal() {
                 Some(p) if self.member_role(p)?.is_some() => self.members_among(&ids)?,
                 _ => vec![],
