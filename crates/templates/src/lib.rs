@@ -510,6 +510,9 @@ pub(crate) mod tests {
         assert!(SHELL.iter().chain([&SKILL_MD, &GUIDE_MD]).all(|f| hashes.contains(f.sha256)));
         assert!(NOTES.files.iter().all(|f| !hashes.contains(f.sha256)), "notes is the CLI's alone");
         assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc"]);
+        // the platform's tools make only from the catalog (`fragment-create`)
+        let made = fragment_core::tools::agent::TEMPLATES.map(|(t, _)| t);
+        assert!(made.iter().all(|t| CATALOG.iter().any(|c| c.name == *t)), "{made:?}");
     }
 
     /// A doc's text with each run of whitespace one space, so a list it
