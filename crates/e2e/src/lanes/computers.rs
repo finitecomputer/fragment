@@ -2640,10 +2640,10 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
 
     // past Telegram's 20 MB: said so, with what to do; nothing fetched or published
     tg.too_big("e2e-big");
-    let big = json!({ "document": { "file_id": "e2e-big", "file_unique_id": "b", "file_name": "holiday.mov", "mime_type": "video/quicktime", "file_size": 25 * 1024 * 1024 } });
+    let big = json!({ "document": { "file_id": "e2e-big", "file_unique_id": "b", "file_name": "holiday.mov", "mime_type": "video/quicktime", "file_size": 30 * 1024 * 1024 } });
     let sized = ran(&deliver(Telegram::media(62, paul, "Paul", big, Some("our trip")), Some(hook))?);
     let unsaid = ran(&deliver(Telegram::media(63, paul, "Paul", json!({ "document": { "file_id": "e2e-big", "file_unique_id": "b", "file_name": "archive.zip" } }), None), Some(hook))?);
-    let told = sent("That file is 25 MB: your agent takes files up to 20 MB from Telegram. Send a smaller one, or attach it in your agent's chat in Finite.").is_some()
+    let told = sent("That file is 30 MB: your agent takes files up to 20 MB from Telegram. Send a smaller one, or attach it in your agent's chat in Finite.").is_some()
         && sent("That file is too big: your agent takes files up to 20 MB from Telegram.").is_some();
     s.ok(
         "a file past Telegram's 20 MB, said so in the message or refused by getFile, is answered so in Telegram with what to do instead, and nothing of it is published",
