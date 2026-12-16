@@ -1473,7 +1473,7 @@
         "description": "A frame the fragment sends.\n\nOpen (`x-fragment-open`, docs/wire): a reader skips a frame it does not\nknow (the CLI's `channel --follow`, cell/client.mjs, the iOS app).",
         "oneOf": [
           {
-            "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the platform's origin (the one\npage that frames it with its person's session, whose messages a\nframed page may take: docs/api.md, The shell), and everyone on the\npage who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not the\nplatform's (a self-hosted box's public inbox; add-only, and absent\nwhere senders use the platform's).",
+            "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the origin of the one page that\nframes it with its person's session, whose messages a framed page\nmay take (`platform`: the platform's, or a private home's for a\nframe session made for that home; docs/api.md, The shell), and\neveryone on the page who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not `platform`\n(a self-hosted box's public inbox, or the platform's own when\n`platform` names a private home; add-only, and absent where senders\nuse `platform`).",
             "properties": {
               "id": {
                 "type": "string"

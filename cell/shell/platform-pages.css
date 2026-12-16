@@ -58,10 +58,22 @@
 /* The share sheet (share.rs, `main.share`): a dialog's quiet list, not a
    card's one call to action. The link first (who can open it, as a
    three-way switch, then its address and Copy), then the people, the
-   invite form under their label; a role is a small menu. --track and
-   --tile are the switch's groove and its selected tile. */
-:root{--track:rgba(43,59,40,.09);--tile:#fff}
-@media(prefers-color-scheme:dark){:root{--track:rgba(0,0,0,.24);--tile:rgba(255,255,255,.12)}}
+   invite form under their label; a role is a small menu.
+   It is the shell's (FIN-1269), not the onboarding's: the shell's neutral
+   palette and blue (shell.css), its root `.share` (share.rs
+   `sheet_framable`) outranking the onboarding's tokens above, light or
+   dark as the shell is (framed, its data-theme, taken from the shell's
+   root and its theme messages), else as the system is. Framed it is
+   transparent, the shell's panel or dialog its ground; its fields and
+   menus are the shell's cards. --track and --tile are the switch's
+   groove and its selected tile; --hover and --press a quiet control's
+   ground under a pointer and pressed (the shell's --bg-hover). */
+:root.share{color-scheme:light dark;--fg:light-dark(#171717,#ececec);--muted:light-dark(#66615b,#a6a19d);--bg:light-dark(#f7f6f3,#212121);--surface:light-dark(#fffdfa,#212121);--field:light-dark(#fffdfa,#171615);--menu:light-dark(#fffdfa,#171615);--soft:light-dark(rgba(20,20,20,.04),rgba(255,255,255,.04));--line:light-dark(rgba(20,20,20,.105),rgba(255,255,255,.085));--line-strong:light-dark(rgba(20,20,20,.18),rgba(255,255,255,.16));--accent:light-dark(#315fbd,#8ab4ff);--danger:light-dark(#81112f,#f3b3b3);--hover:light-dark(rgba(20,20,20,.055),rgba(255,255,255,.065));--press:light-dark(rgba(20,20,20,.1),rgba(255,255,255,.12));--track:light-dark(rgba(20,20,20,.055),rgba(0,0,0,.24));--tile:light-dark(#fffdfa,rgba(255,255,255,.12))}
+:root.share[data-theme=light]{color-scheme:light}
+:root.share[data-theme=dark]{color-scheme:dark}
+.platform-page.share.framed,.platform-page.share.framed body,.platform-page.share.framed main.share{background:transparent}
+.platform-page.share:not(.framed) main.share{background:light-dark(rgba(255,253,250,.9),rgba(33,33,33,.9));box-shadow:0 12px 36px rgba(0,0,0,.12)}
+.platform-page.share :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .platform-page main.share{display:flex;flex-direction:column;gap:14px;padding:20px 22px;font-size:14px;line-height:1.4;text-align:left}
 .platform-page:not(.framed) main.share{max-width:34rem}
 .platform-page main.share h1{font-size:20px;font-weight:500;letter-spacing:-.3px;line-height:1.3;margin:0;padding-right:32px}
@@ -69,7 +81,7 @@
 .platform-page main.share>form,.platform-page main.share>p,.platform-page main.share p{margin:0}
 .platform-page main.share .i,.platform-page main.share .tick{flex:none;width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .platform-page main.share .hint{font-size:13px;line-height:1.4;color:var(--muted)}
-.platform-page main.share button{min-height:36px;padding:0 14px;border:0;font-size:14px;line-height:1.2;white-space:nowrap}
+.platform-page main.share button{min-height:36px;padding:0 14px;border:0;font-size:14px;line-height:1.2;white-space:nowrap;transition:opacity .15s,background-color .15s,color .15s}
 .platform-page main.share .close{position:absolute;top:14px;right:14px;display:grid;place-items:center;width:32px;min-height:32px;height:32px;padding:0;border-radius:50%;background:none;color:var(--muted)}
 .platform-page main.share .close .i{width:18px;height:18px}
 .platform-page main.share .flash{margin:0;padding:8px 12px;border-radius:10px;background:var(--soft);font-size:14px}
@@ -82,7 +94,9 @@
 .platform-page main.share .access-now{display:flex;align-items:center;gap:8px}
 .platform-page main.share .access-now .i{width:16px;height:16px;stroke-width:1.8;color:var(--accent)}
 .platform-page main.share .link-row,.platform-page main.share .add{display:flex;align-items:center;gap:8px}
-.platform-page main.share .field{flex:1;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:4px;height:36px;border:1px solid var(--line-strong);border-radius:10px;background:var(--surface)}
+.platform-page main.share .field{flex:1;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:4px;height:36px;border:1px solid var(--line-strong);border-radius:10px;background:var(--field);transition:border-color .15s,box-shadow .15s}
+/* the email's field, as the shell's: its edge and a soft ring while it is typed in */
+.platform-page main.share .add .field:focus-within{border-color:color-mix(in srgb,var(--fg) 45%,transparent);box-shadow:0 0 0 3px color-mix(in srgb,var(--fg) 8%,transparent)}
 .platform-page main.share .link-row .field{padding:0 3px 0 12px;border-color:var(--line)}
 .platform-page main.share .url{flex:1;min-width:0;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .platform-page main.share .copy{gap:6px;min-width:118px}
@@ -95,10 +109,27 @@
 /* people: no rules between them */
 .platform-page main.share .people{margin:8px 0 0}
 .platform-page main.share .people li{gap:10px;min-height:48px;box-sizing:border-box;padding:6px 0;border-top:0;flex-wrap:nowrap}
-.platform-page main.share .av{width:28px;height:28px;font-size:13px}
+.platform-page main.share .av{width:28px;height:28px;font-size:13px;background:var(--hover)}
 .platform-page main.share .av .i{stroke-width:1.8}
 .platform-page main.share .who{flex:1;min-width:0;line-height:1.35}
 .platform-page main.share .who small{font-size:12px}
+/* who the owner might add, as they type (share-people.js): the field's
+   box goes on down (or up) into a list of its width, over the sheet, so
+   the sheet and its frame keep their size */
+.platform-page main.share .add .field{position:relative}
+.platform-page main.share .add .field[data-open]{border-color:color-mix(in srgb,var(--fg) 45%,transparent);box-shadow:none}
+.platform-page main.share .add .field[data-open=down]{border-bottom-left-radius:0;border-bottom-right-radius:0}
+.platform-page main.share .add .field[data-open=up]{border-top-left-radius:0;border-top-right-radius:0}
+.platform-page main.share .suggest{position:absolute;z-index:7;left:-1px;right:-1px;top:100%;box-sizing:border-box;margin:0;padding:4px;list-style:none;overflow-y:auto;overscroll-behavior:contain;border:1px solid color-mix(in srgb,var(--fg) 45%,transparent);border-top-color:var(--line);border-radius:0 0 10px 10px;background:var(--field);box-shadow:0 12px 28px light-dark(rgba(0,0,0,.1),rgba(0,0,0,.35))}
+.platform-page main.share .suggest.up{top:auto;bottom:100%;border-top-color:color-mix(in srgb,var(--fg) 45%,transparent);border-bottom-color:var(--line);border-radius:10px 10px 0 0;box-shadow:0 -12px 28px light-dark(rgba(0,0,0,.1),rgba(0,0,0,.35))}
+.platform-page main.share .suggest[hidden]{display:none}
+.platform-page main.share .suggest li{display:flex;align-items:center;gap:10px;min-height:44px;padding:4px 10px;box-sizing:border-box;border-radius:8px;cursor:pointer;font-size:13px}
+.platform-page main.share .suggest li[aria-selected=true]{background:var(--hover)}
+@media(hover:hover){.platform-page main.share .suggest li:hover{background:var(--hover)}}
+.platform-page main.share .suggest li:active{background:var(--press)}
+.platform-page main.share .suggest .who span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.platform-page main.share .suggest .who b{font-weight:600}
+.platform-page main.share .suggest .who small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .platform-page main.share .role{flex:none;padding-right:6px;font-size:13px;color:var(--muted)}
 .platform-page main.share .who .role{padding:0}
 .platform-page main.share button.text{min-height:32px;padding:0 6px;background:none;color:var(--muted);font-size:13px;font-weight:400}
@@ -110,7 +141,7 @@
 .platform-page main.share .menu summary::-webkit-details-marker{display:none}
 .platform-page main.share .add .menu summary{min-height:28px;padding:0 6px 0 8px;margin-right:3px;color:var(--muted)}
 .platform-page main.share .menu summary .i{width:14px;height:14px}
-.platform-page main.share .menu-panel{position:absolute;z-index:6;top:calc(100% + 4px);right:0;box-sizing:border-box;width:152px;padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--surface);box-shadow:0 8px 28px rgba(0,0,0,.2)}
+.platform-page main.share .menu-panel{position:absolute;z-index:6;top:calc(100% + 4px);right:0;box-sizing:border-box;width:152px;padding:4px;border:1px solid var(--line-strong);border-radius:12px;background:var(--menu);box-shadow:0 10px 28px light-dark(rgba(0,0,0,.14),rgba(0,0,0,.4))}
 .platform-page main.share .menu.up .menu-panel{top:auto;bottom:calc(100% + 4px)}
 .platform-page main.share .menu-panel hr{height:1px;margin:4px 6px;border:0;background:var(--line)}
 .platform-page main.share .menu-panel button,.platform-page main.share .menu-radio{display:flex;align-items:center;justify-content:space-between;box-sizing:border-box;width:100%;min-height:34px;padding:0 10px;border-radius:8px;background:none;color:var(--fg);font-size:13px;font-weight:400;cursor:pointer}
@@ -120,6 +151,26 @@
 .platform-page main.share .tick{width:14px;height:14px;color:var(--accent);visibility:hidden}
 .platform-page main.share .tick.on,.platform-page main.share .menu-radio input:checked~.tick{visibility:visible}
 .platform-page main.share footer{display:flex;margin:0}
+/* Its buttons, as the shell's: a solid one dims under a pointer and more
+   pressed; a quiet one (outlined, an icon's, a word's, a menu's) takes
+   the shell's hover ground, then a deeper one pressed, as an open menu's
+   summary keeps. None answers while it arms (disabled) or once sent: the
+   one sent turns a ring before its words (`aria-busy`, share.rs SCRIPT)
+   until the sheet comes back. */
+@media(hover:hover){
+ .platform-page main.share button:not(:disabled):hover{opacity:.88}
+ .platform-page main.share :is(.close,.icon-button,button.text,button.quiet,.access button[aria-pressed=false],.menu-panel button):not(:disabled):hover,.platform-page main.share .add:has(input:placeholder-shown)>button:not(:disabled):hover,.platform-page main.share .menu-radio:hover,.platform-page main.share .menu summary:hover{opacity:1;background:var(--hover);color:var(--fg)}
+}
+.platform-page main.share button:not(:disabled):active{opacity:.76}
+.platform-page main.share :is(.close,.icon-button,button.text,button.quiet,.access button[aria-pressed=false],.menu-panel button):not(:disabled):active,.platform-page main.share .add:has(input:placeholder-shown)>button:not(:disabled):active,.platform-page main.share .menu-radio:active,.platform-page main.share .menu summary:active,.platform-page main.share .menu[open]>summary{opacity:1;background:var(--press);color:var(--fg)}
+.platform-page main.share .menu summary{transition:background-color .15s}
+.platform-page main.share button[aria-busy=true]{opacity:1;cursor:progress}
+.platform-page main.share button[aria-busy=true]::before{content:"";flex:none;box-sizing:border-box;width:13px;height:13px;border:2px solid color-mix(in srgb,currentColor 35%,transparent);border-top-color:currentColor;border-radius:50%;animation:share-turn .8s linear infinite}
+.platform-page main.share button[aria-busy=true] .i{display:none}
+.platform-page main.share .menu-panel button[aria-busy=true]{justify-content:flex-start;gap:8px}
+.platform-page main.share form[aria-busy=true] .switch input{opacity:.6;cursor:progress}
+@keyframes share-turn{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.platform-page main.share button,.platform-page main.share .field,.platform-page main.share .menu summary{transition:none}.platform-page main.share button[aria-busy=true]::before{animation:none}}
 /* An invite's answer (auth/invite.rs): its two buttons centered in the card, as its words are. */
 .platform-page main footer.answer{justify-content:center}
 /* with reach (reach.rs), With link and Public show, unavailable */
