@@ -1187,10 +1187,10 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 // never by its agent: the agent's name is its fragment's alone.
 // `at`: of the chats it names alone (a home's first run: its own)
 const agentsOwnChat = (agent, at = () => true) => chats().find((f) => own(f) && at(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
-const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
+const { faceControls, renderAgentFaces, renderDiagnose, mailReview, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
   computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
-  primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
+  primaryAgent: () => primaryAgent(), chats, agentsOwnChat, own, me: () => state.me,
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it
@@ -1215,7 +1215,10 @@ function newView() {
   stepMaking({ type: "left" });
   // a notice docked in the chat left goes back to the band, or to the
   // chat opened (once the view is given: computer.js `drawDock`)
-  queueMicrotask(() => renderComputer());
+  queueMicrotask(() => {
+    refreshMailReviews();
+    renderComputer();
+  });
 }
 // `path`: the page of it to show (the session archive's list, or one of
 // its conversations: session-archive.js), its frame sent there.
@@ -2465,9 +2468,29 @@ const launcher = createLauncher({
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 let renderNotifications = () => {};
+// Only the current private chat can show a mailbox card. The owner's
+// list socket invalidates it like other asks, including changes in other
+// tabs. A late read from a chat we left can never populate the next one.
+let mailReviews = [];
+let reviewChat = null;
+let reviewRead = 0;
+async function refreshMailReviews() {
+  const mine = ++reviewRead;
+  const chat = state.current;
+  const f = !state.page && chat && byName(chat);
+  const eligible = f && own(f) && f.onlyYou && isChat(chat);
+  if (!eligible || reviewChat !== chat) mailReviews = [];
+  reviewChat = eligible ? chat : null;
+  if (!eligible) return;
+  const agents = agentsOf(chat).map((id) => state.agents.get(id)?.fragment).filter(Boolean);
+  const cards = await Promise.all(agents.map((agent) => mailReview(agent, chat).catch(() => null)));
+  if (mine !== reviewRead || chat !== state.current || state.page) return;
+  mailReviews = cards.filter(Boolean);
+  renderComputer();
+}
 const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
-  notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
+  notices: () => reviewChat === state.current && !state.page ? [...state.notices, ...mailReviews] : state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
   reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
@@ -3129,6 +3152,7 @@ async function load(changed = false) {
   // what they are told (FIN-458): failed, what the last read said stays,
   // and the band says it couldn't refresh, with Try again (computer.js)
   applyNotices(told, noticeTicket);
+  refreshMailReviews();
   renderChats();
   threads.refresh().catch(() => {});
   sessionArchive.load().catch(() => {});

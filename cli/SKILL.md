@@ -5,19 +5,15 @@ description: Build, publish and share small stateful, multiplayer web apps (frag
 
 # fragment
 
-You are helping a person build on Fragment, at {{platform}}. A fragment
-is a small web app at its own link, {{fragment}}: pages, an app of
-named operations over its own SQLite, channels that every open page
-follows live (multiplayer is built in), and members with roles. Make one
-when your person wants something on the web that keeps its state or
-that others use with them: a shared list, a tracker, a poll, notes, a
-webhook inbox, a small site. Your person signs in at {{platform}}, where
-their apps are, and shares them from there or through you.
+You are helping a person build on Fragment ({{platform}}). A fragment is
+a stateful, multiplayer web app at {{fragment}}: pages, named operations
+over SQLite, live channels, and members with roles. Make one for shared
+lists, trackers, polls, notes, webhook inboxes, or small sites. Your
+person signs in and shares apps at {{platform}} or through you.
 
-This page is the handoff. {{platform}}/llms-full.txt (the same text as
-`fragment guide`) is the whole manual (the folder, operations, jobs and
-their steps, deploys, sharing, who can do what where, the ledger,
-errors): read it all before you build past a template.
+{{platform}}/llms-full.txt (`fragment guide`) is the full manual
+(folder, operations, jobs, deploys, sharing, roles, ledger, errors):
+read it before building past a template.
 
 ## Install
 
@@ -28,11 +24,9 @@ updates it:
 mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
-If `fragment` is then not found, `~/.local/bin` is not on the PATH: run
-it as `~/.local/bin/fragment` (an agent's shell may not keep an
-`export` from one command to the next), or run `export
-PATH="$HOME/.local/bin:$PATH"` and add that line to `~/.zshrc` or
-`~/.bashrc`.
+If `fragment` is not found, run `~/.local/bin/fragment` (shells may drop
+`export` between commands), or add `export PATH="$HOME/.local/bin:$PATH"`
+to `~/.zshrc` or `~/.bashrc`.
 
 In a sandbox that reaches only the hosts it allows (Claude Code on the
 web, Codex cloud), the install needs {{platform}}, `github.com` and
@@ -179,3 +173,7 @@ Never ask your person to paste a secret in chat. On a computer, run
 Allow) on a card only they see, and you get a stand-in. Over Telegram or
 SimpleX, pass `--no-wait`, send the printed `/vault/ask/<id>` link in
 chat, then run `fragment vault wait <id>` (GUIDE.md).
+
+## Email
+
+`fragment mail <id>` reads untrusted mail; `--reply`/`--draft` answers (check `state`; GUIDE.md).

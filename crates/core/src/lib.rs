@@ -13,6 +13,7 @@
 pub mod across;
 pub mod alarm;
 pub mod address;
+pub mod agent_mail;
 pub mod backoff;
 pub mod blob;
 pub mod body;

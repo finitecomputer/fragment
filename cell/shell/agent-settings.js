@@ -129,7 +129,7 @@ export function editTenancy(current) {
   };
 }
 
-export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
+export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, agentsOwnChat, own, me }) {
   // ---- an agent's name and picture (docs/api.md, "An agent's name and
   // picture"): its face's title (`retitle`) and its avatar.png, a commit to
   // main, which shows it with no deploy. Every page and the platform show
@@ -654,6 +654,165 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       return item;
     });
   }
+  // Both surfaces show the same envelope and send exactly the text on
+  // screen. Neither the draft nor its recipients go into the chat frame.
+  function replyDetails(m) {
+    const details = el("div", "mail-reply");
+    details.append(el("div", null, `From ${m.address}`), el("div", null, `To ${m.sender}`));
+    if (m.cc.length) details.append(el("div", null, `Cc ${m.cc.join(", ")}`));
+    details.append(el("div", "mail-text", m.draft));
+    return details;
+  }
+  const sendLabel = (m) => m.cc.length ? "Send reply to all" : "Send reply";
+  const approve = (m) => ({ action: "send", text: m.draft });
+  async function mailReview(agent, chat) {
+    const url = `/api/f/${seg(agent)}/mailbox`;
+    const page = await api("GET", `${url}?reviewIn=${seg(chat)}`);
+    const m = page.message;
+    if (page.settings.chat !== chat || !page.settings.enabled || m?.state !== "draft" || !m.draft || m.address !== page.address) return null;
+    const post = `${url}/${seg(m.id)}`;
+    return {
+      id: `mail:${agent}:${m.id}`, kind: "mail_reply", agent,
+      title: `${titleOf(agent)} wants to send a reply`,
+      review: () => {
+        const details = replyDetails(m);
+        details.prepend(el("strong", null, m.subject));
+        return details;
+      },
+      actions: [
+        { label: sendLabel(m), post, body: approve(m), done: "Reply sent" },
+        { label: "Discard", post, body: { action: "discard" }, done: "Draft discarded" },
+      ],
+    };
+  }
+  function mailboxButton(a) {
+    const open = el("button", "quiet", "Email");
+    open.type = "button";
+    open.dataset.mailbox = a.fragment;
+    open.onclick = () => {
+      const url = `/api/f/${seg(a.fragment)}/mailbox`;
+      const dialog = el("dialog", "rename-agent agent-dialog agent-mail");
+      const title = el("h2", null, `Email for ${titleOf(a.fragment)}`);
+      dialog.setAttribute("aria-label", title.textContent);
+      const body = el("div", "mail-body");
+      const status = el("p", "muted");
+      status.setAttribute("role", "status");
+      const footer = el("div", "rename-actions");
+      const done = el("button", "quiet", "Done");
+      done.onclick = () => dialog.close();
+      dialog.onclose = () => dialog.remove();
+      footer.append(done);
+      dialog.append(title, body, status, footer);
+      document.body.append(dialog);
+      dialog.showModal();
+      const button = (label, action, run, primary = false) => {
+        const b = el("button", primary ? "mail-primary" : "quiet", label);
+        b.type = "button";
+        b.dataset.mail = action;
+        b.onclick = () => busy(run);
+        return b;
+      };
+      async function busy(run) {
+        status.textContent = "Working…";
+        body.inert = true;
+        try {
+          await run();
+          status.textContent = "";
+        } catch (e) {
+          status.textContent = e.message;
+        } finally {
+          body.inert = false;
+        }
+      }
+      const loadPage = async (cursor) => draw(await api("GET", cursor ? `${url}?before=${cursor}` : url));
+      function draw(page) {
+        const { address, settings, message: m, before } = page;
+        body.replaceChildren();
+        if (address) {
+          const line = el("div", "mail-line");
+          line.append(el("strong", null, address), el("span", "muted", settings.enabled ? "On" : "Off"));
+          body.append(line);
+        } else {
+          body.append(el("p", null, "Email is unavailable for this agent on this deployment."));
+        }
+        if (address || settings.enabled) {
+          const setup = el("details");
+          setup.open = !settings.enabled;
+          setup.append(el("summary", null, settings.enabled ? "Manage address and replies" : "Set up email"));
+          const label = el("label", null, "Also allow email from");
+          const input = el("input");
+          input.placeholder = "pat@example.org, @example.org";
+          input.value = settings.allowedSenders.join(", ");
+          label.append(input);
+          const modeLabel = el("label", null, "When can this agent send replies?");
+          const mode = el("select");
+          mode.dataset.mail = "reply-mode";
+          mode.append(modelOption("ask", "Ask me every time"), modelOption("trusted", "Auto-send to trusted recipients"), modelOption("anyone", "Auto-send to anyone"));
+          mode.value = settings.replyMode ?? "ask";
+          modeLabel.append(mode);
+          const trusted = el("label", null, "Trusted recipients");
+          const recipients = el("input");
+          recipients.dataset.mail = "trusted";
+          recipients.placeholder = "pat@example.org, @example.org";
+          recipients.value = (settings.trustedRecipients ?? []).join(", ");
+          trusted.append(recipients);
+          const hint = el("p", "muted");
+          mode.onchange = () => {
+            trusted.hidden = mode.value !== "trusted";
+            hint.textContent = {
+              ask: "Review each reply in your private chat before it goes out.",
+              trusted: "Every To and Cc address must match this list. Otherwise, you’ll review the reply in chat.",
+              anyone: "Your agent can reply to everyone on a thread without asking you, including people on Cc.",
+            }[mode.value];
+          };
+          mode.onchange();
+          const entries = (field) => field.value.split(/[,\s]+/).filter(Boolean);
+          const save = async (enabled) => draw(await api("PUT", url, {
+            enabled, version: settings.version ?? "",
+            chat: settings.chat ?? agentsOwnChat(a.fragment)?.name ?? null,
+            allowedSenders: enabled ? entries(input) : settings.allowedSenders,
+            replyMode: enabled ? mode.value : "ask",
+            trustedRecipients: enabled && mode.value === "trusted" ? entries(recipients) : settings.trustedRecipients ?? [],
+          }));
+          const controls = el("div", "mail-line");
+          if (address) controls.append(button(settings.enabled ? "Save changes" : "Turn on email", "enable", () => save(true), true));
+          if (settings.enabled) controls.append(button("Turn off email", "disable", () => save(false)));
+          setup.append(el("p", null, "You can forward mail or CC this address. Mail from you starts a turn in your private chat and can use credit. For other senders, you choose which messages the agent handles."), label, modeLabel, trusted, hint, controls);
+          if (settings.enabled) setup.append(el("p", "muted", "Turning off email discards pending replies and resets automatic sending. Sent mail stays here."));
+          body.append(setup);
+        }
+        const nav = el("div", "mail-line");
+        nav.append(button("Latest", "latest", () => loadPage()));
+        if (before) nav.append(button("Older", "older", () => loadPage(before)));
+        if (!m) {
+          if (settings.enabled) body.append(el("p", "muted", "No messages yet."), nav);
+          return;
+        }
+        const act = async (action) => {
+          const message = await api("POST", `${url}/${seg(m.id)}`, action);
+          draw({ ...page, message });
+        };
+        const message = el("section");
+        message.append(el("div", "muted", new Date(m.receivedAt).toLocaleString()), el("h3", null, m.subject), el("div", null, `From ${m.sender}`), el("div", "mail-text", m.text));
+        if (m.attachments.length) message.append(el("p", null, `Attachments omitted · ${m.attachments.join(", ")}`));
+        const captions = { received: "Waiting for a draft", draft: "Review reply", discarded: "Discarded", review: "Choose whether to share this email with your agent", uncertain: "Delivery unconfirmed · check with the recipient", sent: "Sent" };
+        const reply = el("section");
+        reply.dataset.state = m.state;
+        reply.append(el("strong", null, m.sentAt ? `Sent ${new Date(m.sentAt).toLocaleString()}` : captions[m.state]));
+        if (m.draft) reply.append(replyDetails(m));
+        const actions = el("div", "mail-line");
+        if (["received", "review", "draft"].includes(m.state)) actions.append(button("Discard", "discard", () => act({ action: "discard" })));
+        if (m.state === "review" && settings.enabled) actions.append(button("Ask agent", "ask", () => act({ action: "ask" }), true));
+        if (m.state === "draft" && settings.enabled && m.address === address) {
+          actions.append(button(sendLabel(m), "send", () => act(approve(m)), true));
+        }
+        reply.append(actions);
+        body.append(message, reply, nav);
+      }
+      busy(() => loadPage());
+    };
+    return open;
+  }
   function agentSettings(a, row, modeled) {
     const box = el("div", "agent-setting");
     box.dataset.agent = a.fragment;
@@ -708,7 +867,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       d.dialog.showModal();
     };
     const details = el("div", "agent-details");
-    details.append(summary, edit);
+    details.append(summary, mailboxButton(a), edit);
     box.append(row, details, diagnoseRow(a), home);
     // its agent gone (settings.js `agentsChanged`): its Edit closed if open,
     // and what it was waiting on dropped
@@ -977,5 +1136,5 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       return row;
     });
   }
-  return { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption, removeAgent, removable };
+  return { faceControls, renderAgentFaces, renderDiagnose, mailReview, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption, removeAgent, removable };
 }

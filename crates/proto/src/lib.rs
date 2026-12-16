@@ -2306,6 +2306,102 @@ pub struct GmailConfirmation {
     pub expires_at: i64,
 }
 
+/// Who may receive an agent's reply without a separate owner approval.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum AgentReplyMode {
+    #[default]
+    Ask,
+    Trusted,
+    Anyone,
+}
+
+/// The owner's opt-in. The owner's own email is always admitted when on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMailSettings {
+    /// The owner's private chat with this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub chat: Option<String>,
+    pub enabled: bool,
+    pub allowed_senders: Vec<String>,
+    /// Omitted by older clients. No grant means ask every time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub reply_mode: Option<AgentReplyMode>,
+    /// Outgoing only. Every address on a reply must match in trusted mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub trusted_recipients: Vec<String>,
+    /// Pass the version read (empty before the first write) to reject stale saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub version: Option<String>,
+}
+
+/// The owner's mailbox, newest first. Each page holds one full message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMailbox {
+    pub address: Option<String>,
+    pub settings: AgentMailSettings,
+    pub message: Option<AgentMail>,
+    pub before: Option<i64>,
+}
+
+/// One incoming message, the reply-all audience and its current reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMail {
+    pub id: String,
+    pub received_at: i64,
+    pub address: String,
+    pub sender: String,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub text: String,
+    pub attachments: Vec<String>,
+    pub state: AgentMailState,
+    pub draft: Option<String>,
+    pub sent_at: Option<i64>,
+}
+
+/// Delivery status of one agent email.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum AgentMailState {
+    Received,
+    Draft,
+    Discarded,
+    Review,
+    Uncertain,
+    Sent,
+}
+
+/// A send must name exactly the draft the owner saw. No caller sets
+/// recipients, sender or thread headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AgentMailAction {
+    /// Let the agent handle this external message in its private chat.
+    Ask,
+    /// Save a proposed reply without sending.
+    Draft { text: String },
+    /// The agent proposes a reply for delivery under the owner's policy.
+    Reply { text: String },
+    /// Approve exactly this proposed reply.
+    Send { text: String },
+    /// Close without replying.
+    Discard,
+}
+
 /// Inbound email chute observability counters and last delivery summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

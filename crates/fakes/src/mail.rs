@@ -17,6 +17,8 @@ use crate::http::{Handler, Request, Response, Server};
 pub struct Sent {
     pub to: String,
     pub from: Value,
+    pub cc: Value,
+    pub headers: Value,
     pub subject: String,
     pub text: String,
 }
@@ -54,7 +56,7 @@ impl Mailer {
             }
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let field = |k: &str| body[k].as_str().unwrap_or("").to_string();
-            let sent = Sent { to: field("to"), from: body["from"].clone(), subject: field("subject"), text: field("text") };
+            let sent = Sent { to: field("to"), from: body["from"].clone(), cc: body["cc"].clone(), headers: body["headers"].clone(), subject: field("subject"), text: field("text") };
             // the binding's own checks, as far as the platform's mail reaches them
             let from_email = sent.from.as_str().or_else(|| sent.from["email"].as_str()).unwrap_or("");
             if sent.to.is_empty() || from_email.is_empty() || sent.subject.is_empty() || sent.text.is_empty() {
@@ -100,7 +102,7 @@ mod tests {
         let from = json!({ "email": "mail@fragment.localhost", "name": "Fragment" });
         let whole = json!({ "to": "bob@example.com", "from": from, "subject": "s", "text": "t" });
         assert_eq!(send(whole.clone()), 200);
-        assert_eq!(mailer.sent_to("bob@example.com"), vec![Sent { to: "bob@example.com".into(), from, subject: "s".into(), text: "t".into() }]);
+        assert_eq!(mailer.sent_to("bob@example.com"), vec![Sent { to: "bob@example.com".into(), from, cc: Value::Null, headers: Value::Null, subject: "s".into(), text: "t".into() }]);
         let bare = json!({ "to": "bob@example.com", "from": "mail@fragment.localhost", "subject": "s", "text": "t" });
         assert_eq!(send(bare.clone()), 200);
         assert_eq!(mailer.sent()[1].from, bare["from"]);

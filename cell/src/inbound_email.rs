@@ -89,6 +89,7 @@ impl FragmentCell {
     pub(crate) async fn receive_inbound_email(&self, req: InboundEmailCall) -> CellResult<InboundEmailReply> {
         match self.kind()? {
             FragmentKind::Brain => self.receive_brain_email(req).await,
+            FragmentKind::Agent => self.receive_agent_mail(req).await,
             _ => Ok(InboundEmailReply::rejected("recipient does not accept email")),
         }
     }

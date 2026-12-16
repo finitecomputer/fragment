@@ -1134,6 +1134,22 @@ label.settings-line { cursor: pointer; }
 .agent-summary-item[data-from-settings] dd { -webkit-line-clamp: 3; line-clamp: 3; height: 3lh; }
 .agent-summary dd.muted { color: var(--text-tertiary); }
 .agent-dialog { width: min(440px, calc(100vw - 32px)); }
+.agent-mail { width: min(560px, calc(100vw - 32px)); overflow-wrap: anywhere; }
+.agent-mail .mail-body, .agent-mail section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.agent-mail section { border-top: 1px solid var(--border-strong); padding-top: 16px; }
+.agent-mail summary { cursor: pointer; color: var(--text-secondary); }
+.agent-mail h3, .agent-mail p:empty { margin: 0; }
+.agent-mail .mail-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mail-reply { display: grid; gap: 6px; overflow-wrap: anywhere; }
+.ask-card .mail-reply { max-height: 32dvh; overflow-y: auto; overscroll-behavior: contain; }
+.ask-card .mail-reply strong { color: var(--text-primary); }
+.mail-reply .mail-text, .agent-mail .mail-text { white-space: pre-wrap; unicode-bidi: plaintext; background: var(--bg-window); padding: 12px; border-radius: 10px; }
+.agent-mail .mail-primary { background: var(--text-primary); color: var(--bg-window); font: var(--type-control); min-height: 36px; padding: 0 15px; border-radius: 999px; }
+.agent-mail input, .agent-mail select { width: 100%; margin: 6px 0; }
+.agent-mail label[hidden] { display: none; }
+.agent-mail details > label { margin-top: 14px; }
+.agent-mail details .muted { font: var(--type-caption); }
+@media (max-width: 480px) { .agent-mail { padding: 18px; } }
 /* a dialog's fields: one column, each its label above it */
 .agent-dialog .agent-fields { grid-template-columns: 1fr; gap: 16px; margin-top: 20px; }
 .agent-dialog .quiet { font: var(--type-control); min-height: 36px; padding: 0 15px; background: var(--bg-active); }

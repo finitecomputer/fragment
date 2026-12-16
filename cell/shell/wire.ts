@@ -17,6 +17,68 @@ export type AddSchedule = {
   when?: ScheduleWhen | null;
 };
 
+/** One incoming message, the reply-all audience and its current reply. */
+export type AgentMail = {
+  address: string;
+  attachments: string[];
+  cc: string[];
+  draft: string | null;
+  id: string;
+  receivedAt: number;
+  sender: string;
+  sentAt: number | null;
+  state: AgentMailState;
+  subject: string;
+  text: string;
+};
+
+/**
+ * A send must name exactly the draft the owner saw. No caller sets
+ * recipients, sender or thread headers.
+ */
+export type AgentMailAction = {
+  action: "ask";
+} | {
+  action: "draft";
+  text: string;
+} | {
+  action: "reply";
+  text: string;
+} | {
+  action: "send";
+  text: string;
+} | {
+  action: "discard";
+};
+
+/** The owner's opt-in. The owner's own email is always admitted when on. */
+export type AgentMailSettings = {
+  allowedSenders: string[];
+  /** The owner's private chat with this agent. */
+  chat?: string | null;
+  enabled: boolean;
+  /** Omitted by older clients. No grant means ask every time. */
+  replyMode?: AgentReplyMode | null;
+  /** Outgoing only. Every address on a reply must match in trusted mode. */
+  trustedRecipients?: string[];
+  /** Pass the version read (empty before the first write) to reject stale saves. */
+  version?: string | null;
+};
+
+/** Delivery status of one agent email. */
+export type AgentMailState = "received" | "draft" | "discarded" | "review" | "uncertain" | "sent";
+
+/** The owner's mailbox, newest first. Each page holds one full message. */
+export type AgentMailbox = {
+  address: string | null;
+  before: number | null;
+  message: AgentMail | null;
+  settings: AgentMailSettings;
+};
+
+/** Who may receive an agent's reply without a separate owner approval. */
+export type AgentReplyMode = "ask" | "trusted" | "anyone";
+
 /**
  * `POST /api/vault/asks/{id}`: the person's answer — what they pasted for a
  * new secret, `allow: true` to share or widen a secret they already keep,
@@ -1971,6 +2033,32 @@ export interface Routes {
   "DELETE /api/f/{name}/grants/{target}/{op}": {
     body: undefined;
     answer: CallGrantRemoved;
+  };
+  /** `fragments.agentMailbox`: Read the agent mailbox in person, newest message first. */
+  "GET /api/f/{name}/mailbox": {
+    query: {
+      /** Cursor for older mail. */
+      before?: number;
+      /** Only pending drafts for this private chat. */
+      reviewIn?: string;
+    };
+    body: undefined;
+    answer: AgentMailbox;
+  };
+  /** `fragments.agentMailSettings`: Manage the agent address, inbound senders and automatic replies in person. */
+  "PUT /api/f/{name}/mailbox": {
+    body: AgentMailSettings;
+    answer: AgentMailbox;
+  };
+  /** `fragments.agentMail`: Read a message as the owner or its own agent. */
+  "GET /api/f/{name}/mailbox/{id}": {
+    body: undefined;
+    answer: AgentMail;
+  };
+  /** `fragments.agentMailAction`: Save a draft or submit an agent reply under the owner’s policy. Only the owner can approve or discard a draft. */
+  "POST /api/f/{name}/mailbox/{id}": {
+    body: AgentMailAction;
+    answer: AgentMail;
   };
   /** `members.list`: A fragment's members, the first added first. */
   "GET /api/f/{name}/members": {

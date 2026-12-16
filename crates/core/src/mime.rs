@@ -115,14 +115,12 @@ pub fn parse_email(raw: &[u8]) -> Result<ParsedEmail, &'static str> {
         .flat_map(split_address_list)
         .map(|s| clean_single_line(&decode_rfc2047(&s)))
         .filter(|s| !s.is_empty())
-        .take(32)
         .collect();
     let cc = header_all(&headers, "cc")
         .into_iter()
         .flat_map(split_address_list)
         .map(|s| clean_single_line(&decode_rfc2047(&s)))
         .filter(|s| !s.is_empty())
-        .take(32)
         .collect();
     let date_raw = header_first(&headers, "date").map(clean_single_line).filter(|s| !s.is_empty());
     let occurred_at = date_raw.as_deref().and_then(parse_rfc2822_date);

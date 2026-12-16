@@ -12,6 +12,42 @@ says what each route means, who may call it and its limits;
 
 A signer's list of the fragments they hold a role on, and their own view of each.
 
+#### `fragments.agentMail`
+
+`GET /api/f/{name}/mailbox/{id}`: Read a message as the owner or its own agent.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`AgentMail`](#agentmail)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.agentMailAction`
+
+`POST /api/f/{name}/mailbox/{id}`: Save a draft or submit an agent reply under the owner’s policy. Only the owner can approve or discard a draft.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AgentMailAction`](#agentmailaction)
+- Answer: [`AgentMail`](#agentmail)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.agentMailSettings`
+
+`PUT /api/f/{name}/mailbox`: Manage the agent address, inbound senders and automatic replies in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`AgentMailSettings`](#agentmailsettings)
+- Answer: [`AgentMailbox`](#agentmailbox)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.agentMailbox`
+
+`GET /api/f/{name}/mailbox`: Read the agent mailbox in person, newest message first.
+
+- Credentials: NIP-98, the shell's session
+- Query `before` (`integer`, optional): Cursor for older mail.
+- Query `reviewIn` (`string`, optional): Only pending drafts for this private chat.
+- Answer: [`AgentMailbox`](#agentmailbox)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
 #### `fragments.archive`
 
 `PUT /api/fragments/{name}/archived`: Archive or unarchive a fragment in the signer's own list.
@@ -610,6 +646,86 @@ in, closed. `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/ap
 | `cron` | `string` | required |  |
 | `record` | `any` | required |  |
 | `when` | [`ScheduleWhen`](#schedulewhen) or `null` | optional | Optional pre-fire query guard evaluated as the schedule's asker. |
+
+### `AgentMail`
+
+out. One incoming message, the reply-all audience and its current reply.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `address` | `string` | required |  |
+| `attachments` | `array` of `string` | required |  |
+| `cc` | `array` of `string` | required |  |
+| `draft` | `string` or `null` | required |  |
+| `id` | `string` | required |  |
+| `receivedAt` | `integer` | required |  |
+| `sender` | `string` | required |  |
+| `sentAt` | `integer` or `null` | required |  |
+| `state` | [`AgentMailState`](#agentmailstate) | required |  |
+| `subject` | `string` | required |  |
+| `text` | `string` | required |  |
+
+### `AgentMailAction`
+
+in. A send must name exactly the draft the owner saw. No caller sets recipients, sender or thread headers.
+
+`action: "ask"`. Let the agent handle this external message in its private chat.
+
+`action: "draft"`. Save a proposed reply without sending.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `text` | `string` | required |  |
+
+`action: "reply"`. The agent proposes a reply for delivery under the owner's policy.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `text` | `string` | required |  |
+
+`action: "send"`. Approve exactly this proposed reply.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `text` | `string` | required |  |
+
+`action: "discard"`. Close without replying.
+
+### `AgentMailSettings`
+
+both. The owner's opt-in. The owner's own email is always admitted when on.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `allowedSenders` | `array` of `string` | required |  |
+| `chat` | `string` or `null` | optional | The owner's private chat with this agent. |
+| `enabled` | `boolean` | required |  |
+| `replyMode` | [`AgentReplyMode`](#agentreplymode) or `null` | optional | Omitted by older clients. No grant means ask every time. |
+| `trustedRecipients` | `array` of `string` | optional | Outgoing only. Every address on a reply must match in trusted mode. |
+| `version` | `string` or `null` | optional | Pass the version read (empty before the first write) to reject stale saves. |
+
+### `AgentMailState`
+
+out. Delivery status of one agent email.
+
+Values: `received`, `draft`, `discarded`, `review`, `uncertain`, `sent`.
+
+### `AgentMailbox`
+
+out. The owner's mailbox, newest first. Each page holds one full message.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `address` | `string` or `null` | required |  |
+| `before` | `integer` or `null` | required |  |
+| `message` | [`AgentMail`](#agentmail) or `null` | required |  |
+| `settings` | [`AgentMailSettings`](#agentmailsettings) | required |  |
+
+### `AgentReplyMode`
+
+both. Who may receive an agent's reply without a separate owner approval.
+
+Values: `ask`, `trusted`, `anyone`.
 
 ### `AnswerAsk`
 

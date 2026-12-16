@@ -269,6 +269,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const actions = el("div", "notice-actions");
     copy.append(el("strong", null, n.title));
     if (n.text) copy.append(el("p", null, n.text));
+    if (n.review) copy.append(n.review());
     if (n.until) {
       const line = el("p", null, untilSaid(n.until, now()));
       counting.push({ u: n.until, line });
@@ -638,6 +639,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       head.append(line);
     }
     card.append(head);
+    if (n.review) card.append(n.review());
     if (n.field) card.append(maskedField(n));
     if (n.detail) card.append(el("p", "ask-detail", n.detail));
     if (failed.has(n.id)) card.append(el("p", "ask-failed", failed.get(n.id).said));
