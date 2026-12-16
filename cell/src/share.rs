@@ -300,7 +300,8 @@ fn sheet_framable(status: u16, title: &str, body: &str) -> CellResult<Response> 
     let html = platform_html(title, body).replacen(" class=\"platform-page\"", " class=\"platform-page share\"", 1).replacen("<main>", "<main class=\"share\">", 1);
     let mut resp = page(status, html, true)?;
     let h = resp.headers_mut();
-    h.set("content-security-policy", &policy(true, "'self'"))?;
+    // and its owner's suggestions read the shell's API (share-people.js)
+    h.set("content-security-policy", &format!("{}; connect-src 'self'", policy(true, "'self'")))?;
     h.set("x-frame-options", "SAMEORIGIN")?;
     Ok(resp)
 }
@@ -807,6 +808,8 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // the people: the owner's invite form, then everyone in and invited
     out += "<section><h2>People with access</h2>";
     if sheet.owner() && !alone {
+        // who is on it already, by email, whom share-people.js never offers
+        let here: Vec<&str> = sheet.members.iter().filter_map(|m| sheet.profiles.get(&m.principal)?.email.as_deref()).chain(sheet.invites.iter().map(|i| i.email.as_str())).collect();
         let radio = |value: &str, name: &str, checked: bool| {
             format!(
                 "<label class=\"menu-radio\"><input type=\"radio\" name=\"role\" value=\"{value}\"{}><span>{name}</span>{}</label>",
@@ -818,15 +821,19 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             sheet,
             "invite",
             &format!(
-                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\">\
+                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\" data-me=\"{}\" data-here=\"{}\">\
                  <details class=\"menu\" data-invite-role><summary><span data-label>Viewer</span>{}</summary><div class=\"menu-panel\" role=\"group\" aria-label=\"their role\">{}{}</div></details></div>\
                  <button data-arm disabled>Invite</button>",
+                esc(&sheet.me),
+                esc(&here.join(" ")),
                 svg("i", CHEVRON),
                 radio("viewer", "Viewer", true),
                 radio("editor", "Editor", false)
             ),
             "add",
         );
+        // the people they share with, offered as they type (share-people.js)
+        out += &format!("<script type=\"module\" src=\"{}\"></script>", crate::shell::versioned("share-people.js"));
         if sheet.reach {
             out += &format!("<p class=\"hint keys\">{KEYS_LINE}</p>");
         }

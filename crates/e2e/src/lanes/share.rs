@@ -90,6 +90,15 @@ fn unopened(r: &Reply) -> bool {
     r.header("cross-origin-opener-policy") == "same-origin"
 }
 
+/// Where the suggestions lie against their field (share-people.js): their
+/// width less the field's, the gap between their edges, whether they open
+/// upward, all in view, and the sheet's height kept as it was before they
+/// opened (the list closed, measured again).
+const HUNG: &str = "(() => { const list = document.getElementById('people-suggest'), box = document.querySelector('main.share form.add .field'); \
+    const l = list.getBoundingClientRect(), f = box.getBoundingClientRect(), up = list.classList.contains('up'), open = document.body.offsetHeight; \
+    list.hidden = true; const shut = document.body.offsetHeight; list.hidden = false; \
+    return { width: Math.round(l.width - f.width), joined: Math.round((up ? f.top - l.bottom : l.top - f.bottom) + 1), up, inside: !list.hidden && l.height > 0 && l.top >= 0 && l.bottom <= innerHeight, kept: open === shut }; })()";
+
 fn headers(r: &Reply) -> String {
     format!(
         "{} csp {:?} xfo {:?} coop {:?}",
@@ -966,6 +975,76 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         chrome.screenshot(&shown, &s.scratch.join(shot))?;
     }
     s.ok("the sheet fits a popup's width and a phone's, with no sideways scroll", fits.iter().all(|(_, fit)| *fit), format!("{fits:?}"));
+    // ---- the people the owner shares with appear as they type (FIN-1269):
+    // someone invited to another of theirs, by a part of their email, picked
+    // with the keyboard and not sent; no one already on this sheet, and not
+    // the owner, is offered, though one of them is on that other too
+    let access = || api.signed(&owner, "GET", "/api/access", None).map(|r| r.body);
+    let its = access()?["fragments"].as_array().into_iter().flatten().find(|f| f["name"] == chat.as_str()).cloned().unwrap_or_default();
+    let here: Vec<String> = its["members"].as_array().into_iter().flatten().chain(its["invites"].as_array().into_iter().flatten()).filter_map(|p| p["email"].as_str().map(str::to_string)).collect();
+    anyhow::ensure!(!here.is_empty(), "someone is on {chat}'s sheet: {its}");
+    let near = email_of(&Keys::generate());
+    for email in [&near, &here[0]] {
+        let r = api.signed(&owner, "POST", &format!("/api/f/{plain}/invites"), Some(&json!({ "email": email, "role": "viewer" })))?;
+        anyhow::ensure!(r.status == 200, "{email} invited to {plain}: {r}");
+    }
+    let known = s.eventually(wait, || access().is_ok_and(|a| a.to_string().contains(&near)));
+    chrome.viewport(&shown, 480, 900, false)?;
+    chrome.reload(&shown)?;
+    let field = "main.share form.add input[type=email]";
+    let ready = chrome.until(&shown, &format!("document.querySelector({field:?})?.getAttribute('role') === 'combobox'"), wait);
+    let offered = "(() => { const l = document.getElementById('people-suggest'); return l && !l.hidden ? [...l.querySelectorAll('[role=option]')].map((o) => o.innerText).join(' | ') : '' })()";
+    let ask = |chrome: &mut Browser, typed: &str| -> Result<String> {
+        chrome.eval(&shown, &format!("(() => {{ const f = document.querySelector({field:?}); f.value = ''; f.focus(); return true }})()"))?;
+        chrome.type_text(&shown, typed)?;
+        chrome.until(&shown, &format!("{offered} !== ''"), Duration::from_secs(5));
+        Ok(chrome.eval(&shown, offered)?.as_str().unwrap_or_default().to_string())
+    };
+    // its own part of the address: them alone
+    let one = ask(&mut chrome, &near[2..10])?;
+    let roomy = chrome.eval(&shown, HUNG)?;
+    chrome.press(&shown, "ArrowDown", false)?;
+    let marked = chrome.eval(&shown, "document.querySelector('#people-suggest [aria-selected=true]')?.innerText ?? ''")?;
+    chrome.press(&shown, "Enter", false)?;
+    let picked = chrome.until(&shown, &format!("document.querySelector({field:?}).value === {near:?} && document.getElementById('people-suggest').hidden"), wait);
+    let unsent = invites_for(&near)?.is_empty() && chrome.eval(&shown, "!document.querySelector('.flash')")? == json!(true);
+    let value = chrome.eval(&shown, &format!("document.querySelector({field:?}).value"))?;
+    s.ok(
+        "as the owner types part of an email, someone invited to another of theirs is offered, with where; the arrow and Enter put them in the field, and nothing is sent",
+        known && ready && one.contains(&near) && !one.contains(" | ") && marked.as_str().is_some_and(|m| m.contains(&near)) && picked && unsent,
+        format!("offered {one:?}, marked {marked}, field {value}"),
+    );
+    // every address in the e2e has this part: some are offered, five at
+    // most, and never those on this sheet nor the owner; and the one of
+    // them on the other too is not offered by their own part
+    let theirs = ask(&mut chrome, here[0].split('@').next().unwrap_or_default())?;
+    // (in a window only as tall as the sheet, as the shell's frame is)
+    let sheet_tall = chrome.eval(&shown, "(() => { const m = document.querySelector('main').getBoundingClientRect(), b = getComputedStyle(document.body); return Math.ceil(m.height + parseFloat(b.paddingTop) + parseFloat(b.paddingBottom)); })()")?;
+    chrome.viewport(&shown, 480, sheet_tall.as_u64().unwrap_or(900).try_into().unwrap_or(900), false)?;
+    let many = ask(&mut chrome, "@e2e.test")?;
+    let tight = chrome.eval(&shown, HUNG)?;
+    chrome.press(&shown, "Escape", false)?;
+    let shut = chrome.eval(&shown, "document.getElementById('people-suggest').hidden")? == json!(true);
+    s.ok(
+        "no one already on the sheet, nor its owner, is offered, five at most, even one on another of theirs; Escape closes the list",
+        !many.is_empty() && many.split(" | ").count() <= 5 && !here.iter().any(|e| many.contains(e.as_str()) || theirs.contains(e.as_str())) && !many.contains(&owner_name) && shut,
+        format!("offered {many:?}, then {theirs:?}; here {here:?}"),
+    );
+    // the list hangs from the field (its email and role), its width, its
+    // edge on the field's, and lies over the sheet: the sheet keeps its
+    // height (so a frame sized to it keeps its own), and all of the list is
+    // in view, below the field or, in the window as tall as the sheet,
+    // wherever it fits
+    let hung = |h: &Value| h["width"] == json!(0) && h["joined"] == json!(0) && h["inside"] == json!(true) && h["kept"] == json!(true);
+    s.ok(
+        "the list hangs from the field, its width and joined to it, over the sheet, which keeps its height, all of it in view, even in a window only as tall as the sheet",
+        hung(&roomy) && roomy["up"] == json!(false) && hung(&tight),
+        format!("roomy {roomy}; as tall as the sheet ({sheet_tall}) {tight}"),
+    );
+    chrome.viewport(&shown, 480, 900, false)?;
+    // (the member's invites are counted below: theirs to the other is withdrawn)
+    let r = api.signed(&owner, "DELETE", &format!("/api/f/{plain}/invites/{}", here[0]), None)?;
+    anyhow::ensure!(r.status == 200, "{} uninvited from {plain}: {r}", here[0]);
     // the lend card, on the sheet of a chat the owner's agent is in, in a
     // window of its own and at a phone's width, light and dark: no
     // sideways scroll, and its switches armed
