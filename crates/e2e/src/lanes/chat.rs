@@ -1062,6 +1062,9 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     // show Stop for the turn before, whose end it has not heard yet, and a
     // click then stops nothing
     let slow = "slow, then stopped";
+    // watched from before it is said, so nothing more comes between Stop
+    // showing and its press: the stub's slow turn ends in about a second
+    chrome.eval(&page, WATCH_FOCUS)?;
     say(&mut chrome, slow)?;
     let sent_at = |r: &Value| (r["body"]["text"] == slow).then(|| r["seq"].as_i64()).flatten();
     let mut seq = None;
@@ -1072,7 +1075,6 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     let turn = turn_of(&agent_name, &chat_name, "chat", seq.unwrap_or(0));
     let stoppable = chrome.until(&page, &format!("(() => {{ const b = document.getElementById('stop'); return !b.hidden && !b.disabled && b.dataset.turn === {}; }})()", js(&turn)), TURN);
     s.ok("while the owner's turn runs, the send circle is Stop", stoppable && document_hidden(&mut chrome, &page, "send")?, &turn);
-    chrome.eval(&page, WATCH_FOCUS)?;
     chrome.click(&page, "#stop")?;
     let notice = shows(&mut chrome, &page, &format!("document.querySelector('.msg.notice.stopped[data-turn={}]') && document.getElementById('stop').hidden", js(&turn)));
     let kept = chrome.eval(&page, FOCUS_LEFT)?;
