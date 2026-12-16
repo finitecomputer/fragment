@@ -15,7 +15,7 @@ import "./tooltips.js";
 import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
 import { icon } from "./icons.js";
-import { appArt, openIconSheet } from "./app-icon.js";
+import { appArt, openIconSheet, readIconsWith } from "./app-icon.js";
 import { addApp, onPhone } from "./phone.js";
 import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
 import { createHistoryPage } from "./history-page.js";
@@ -51,6 +51,7 @@ import { createAsks } from "./asks.js";
 import { screenActive } from "./screen-active.js";
 import { ApiError, UPDATING, servedFrom } from "./place.ts";
 import { createDirectory } from "./directory.ts";
+import { createHomePlace } from "./home-place.ts";
 
 const $ = (id) => document.getElementById(id);
 const CURRENT = "shell.chat.v1";
@@ -103,10 +104,18 @@ const asks = createAsks();
 const state = { me: null, guest: false, get fragments() { return places.all(); }, limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- where the person's things are (directory.ts): each call goes to
-// its place, today the one that served this page, called with the
-// person's platform session (place.ts) ----
-const places = createDirectory(servedFrom({ heard: (r) => heard(r) }));
+// its place: the one that served this page, called with the person's
+// session there (place.ts), and, at a private home, its platform too
+// (home-place.ts), each call signed by the home's key ----
+// A fragment's origin here, as the cell names it on this page (its
+// `fragment-origin` meta, `{name}` where the name goes: the origin its
+// status's canonical URL names).
+const ORIGIN = document.querySelector('meta[name="fragment-origin"]').content;
+const places = createDirectory(servedFrom({ heard: (r) => heard(r), fragments: ORIGIN }));
 const api = places.api;
+readIconsWith((path) => places.read(path));
+// the home's platform, where this is a private home: its things beside the home's
+const homePlace = createHomePlace({ here: places.here, changed: (s) => placeChanged(s) });
 
 const byName = (name) => places.find(name);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
@@ -160,18 +169,17 @@ const docked = () => shown(apps()).filter((f) => f.dock !== false);
 // sent, since the router matches segments as they are, not decoded.
 const seg = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
 const framed = (name, path = "/") => places.frame(name, path);
-// A fragment's origin, as the cell names it on this page (its
-// `fragment-origin` meta, `{name}` where the name goes: the origin its
-// status's canonical URL names), with no request; `originOf` as a
-// promise, as its callers ask it.
-const ORIGIN = document.querySelector('meta[name="fragment-origin"]').content;
-const originAt = (name) => ORIGIN.replace("{name}", name);
+// A fragment's origin, at its place (`places.originAt`), with no request;
+// `originOf` as a promise, as its callers ask it.
+const originAt = (name) => places.originAt(name);
 const originOf = (name) => Promise.resolve(originAt(name));
 // An agent's face: its colour, by its identity (agent-color.js, the one
 // its own page and its chats' pages choose by), and its picture (its agent
 // fragment's icon, as the person's list last said: an address on this
 // platform), shown instead of its tinted image when it has one.
-const agentFace = (fragment, id) => ({ color: colorOf(id), picture: byName(fragment)?.picture ?? null });
+// A picture is an address here, which an `img` loads with this page's
+// session: an agent at another place (`places.of`) shows its tinted image.
+const agentFace = (fragment, id) => ({ color: colorOf(id), picture: (places.of(fragment) === places.here && byName(fragment)?.picture) || null });
 const faceOf = (id) => agentFace(state.agents.get(id)?.fragment, id);
 // The identity of the agent a fragment is (`maple--k3x9`), or of a direct
 // chat's (`maple-chat--p2m4`, labeled for it), while its row names no agents.
@@ -358,7 +366,8 @@ function forgetWarmFrame(name) {
   if (next.length !== prev.length) store.set(WARM_FRAMES_KEY, { who, names: next });
 }
 function canDirectChat(name, path) {
-  if (!name || path.includes("setup=")) return false;
+  // a page at another place is signed in by its mint alone (`/auth/frame?at=`)
+  if (!name || path.includes("setup=") || places.of(name) !== places.here) return false;
   const row = byName(name);
   // Require explicit members-only visibility (owner's row carries `sharing`)
   // so a shared chat flipped to public never silently opens as anonymous.
@@ -2178,7 +2187,10 @@ async function newChat(identity, { quiet = false, launching = null, onMade = nul
       const framePath = open ? "/" : "/?sent=1";
       for (let draw = 1; ; draw++) {
         try {
-          await api("POST", "/api/fragments", { name, template: "chat", title: UNTITLED, agent: identity });
+          // at its agent's place, whose list will hold it
+          const at = agent.place ?? places.here;
+          await at.api("POST", "/api/fragments", { name, template: "chat", title: UNTITLED, agent: identity });
+          places.expect(name, at);
           break;
         } catch (e) {
           if (e.status !== 409 || draw >= NAME_DRAWS) throw e;
@@ -2576,6 +2588,7 @@ addEventListener("popstate", () => {
 // page one shelf of the same module ----
 const shelfHelpers = {
   api,
+  read: (path, headers) => places.read(path, headers),
   sharedWord,
   asks,
   el,
@@ -2741,6 +2754,66 @@ function openPrivateHome() {
   leaveSidebar();
 }
 $("private-link").onclick = () => openPrivateHome();
+
+// ---- at a private home, its platform (home-place.ts): the person's
+// things there beside the home's own, in one sidebar, dock and Apps.
+// Its list and computer are read with the home's (`load`), its live list
+// is a socket of its own (`watchThere`), and each of its things is acted
+// on there (directory.ts). The row says when it needs a tap: a key never
+// paired or revoked there (Connect), an account there that is not the
+// home's owner's, or no answer (Retry); connected, it shows nothing ----
+// the platform's list and computer, read for `load`: either may fail alone
+async function readThere(there) {
+  const [list, computers] = await Promise.all([
+    there.api("GET", "/api/fragments").catch(() => null),
+    there.api("GET", "/api/computers").catch(() => null),
+  ]);
+  return { list, computers };
+}
+const hostOf = (origin) => {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+};
+function placeChanged(s) {
+  const there = s.kind === "connected" || s.kind === "unanswered" ? s.place : null;
+  // its things go with it: a key revoked, another account
+  for (const p of places.places()) if (p !== places.here && p !== there) places.drop(p);
+  if (!there) state.elsewhere = null;
+  renderPlaceRow(s);
+  if (!state.me) return;
+  state.agents = agentsNow();
+  renderChats();
+  renderApps();
+  rosterChanged();
+  if (there) watchThere();
+  else watchingThere.socket?.close?.();
+}
+function renderPlaceRow(s) {
+  const row = $("place-link");
+  const label = row.querySelector(".label");
+  const host = s.kind === "none" ? "" : hostOf(s.platform);
+  const said = {
+    none: null,
+    connected: null,
+    pairing: `Connecting ${host}…`,
+    unpaired: `Connect ${host}`,
+    mismatch: `${host}: another account`,
+    unanswered: `${host} isn't answering`,
+  }[s.kind];
+  row.hidden = !said;
+  if (said) label.textContent = said;
+  row.disabled = s.kind === "pairing";
+  row.title = s.kind === "mismatch" ? `${host} is signed in as ${s.email}, not this home's owner (${s.owner}): nothing of it is shown here.` : s.kind === "unpaired" && s.revoked ? `${host} disconnected this home. Connect it again to see your things there here.` : "";
+}
+$("place-link").onclick = async () => {
+  const s = homePlace.status();
+  if (s.kind === "unanswered") return load().catch(() => {});
+  if (s.kind === "mismatch") return notice(`${hostOf(s.platform)} is another account`, [`It is signed in as ${s.email}. This home is ${s.owner}'s, so nothing of that account is shown here.`, `Disconnect this home in that account's Settings, then sign in there as ${s.owner} and connect again.`]);
+  if (s.kind === "unpaired") await homePlace.connect().catch((e) => notice("This didn't connect", e.message));
+};
 
 // ---- the Skills page (skills-page.js): what their agents know, and the
 // optional skills they switch on, in the work area as Schedules is;
@@ -2920,9 +2993,10 @@ async function shellRead(path) {
 // taken off the platform another way is listed until the page is read
 // again. Until each is answered, their agents are unread (`platformUnread`).
 const platform = { agents: new Map(), answered: new Set(), reading: new Set() };
+// this page's own: an agent at another place is that place's to host
 const unhosted = () => {
   const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
-  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name));
+  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name) && places.of(f.name) === places.here);
 };
 const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
 async function readPlatformAgents() {
@@ -2950,12 +3024,19 @@ function platformHosted(fragment, identity) {
   platform.answered.add(fragment);
   platform.agents.set(identity, { fragment, identity, label: labelOf(fragment), owner: state.me?.id });
 }
-const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents]);
+// and, at a private home, its platform's computer's (`state.elsewhere`),
+// each with its place, where a chat with it is made (`newChat`)
+const elsewhereAgents = () => {
+  const there = homePlace.place();
+  return there ? (state.elsewhere?.agents ?? []).map((a) => [a.identity, { ...a, place: there }]) : [];
+};
+const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents, ...elsewhereAgents()]);
 async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead(NOTICES)]);
+  const there = homePlace.place();
+  const [listRead, computerRead, told, thereRead] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead(NOTICES), there ? readThere(there) : null]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
@@ -2986,6 +3067,12 @@ async function load(changed = false) {
   const list = listRead.value, computers = computerRead.value;
   const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
   if (list) places.listed(places.here, list.fragments ?? []);
+  // the platform's, at a private home: what it listed last stays while it doesn't answer
+  if (thereRead && homePlace.place() === there) {
+    homePlace.answered(!!thereRead.list);
+    if (thereRead.list) places.listed(there, thereRead.list.fragments ?? []);
+    if (thereRead.computers) state.elsewhere = thereRead.computers.computers?.[0] ?? null;
+  }
   if (list) relend();
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
@@ -3058,10 +3145,35 @@ function listChanged() {
   watching.settle = setTimeout(() => load(true).catch(() => {}), LIST_SETTLE_MS);
 }
 function watchList() {
+  watchOn(watching, () => places.here);
+}
+// At a private home, its platform's live list too (its own socket, opened
+// by a ticket its key asks for: place.ts `signedAt`), while it is shown.
+const watchingThere = { on: false, socket: null, wait: 1000, timer: null, settle: null };
+function watchThere() {
+  watchOn(watchingThere, () => homePlace.place());
+}
+function watchOn(watching, placeOf) {
   watching.on = true;
   clearTimeout(watching.timer);
   if (watching.socket) return;
-  const ws = places.here.watch();
+  const place = placeOf();
+  if (!place) {
+    watching.on = false;
+    return;
+  }
+  // held while its ticket is asked for, so a second ask opens no second socket
+  watching.socket = { readyState: WebSocket.CONNECTING, close() {} };
+  place.watch().then((ws) => {
+    if (placeOf() !== place) return ws.close();
+    socketOn(watching, ws, placeOf);
+  }, () => {
+    watching.socket = null;
+    watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
+    watching.wait = Math.min(watching.wait * 2, 30_000);
+  });
+}
+function socketOn(watching, ws, placeOf) {
   watching.socket = ws;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
@@ -3082,13 +3194,19 @@ function watchList() {
     watching.socket = null;
     // what the agent is doing goes until the socket is back to hear it
     renderChats();
-    watching.timer = setTimeout(watchList, watching.wait * (0.5 + Math.random()));
+    // a place no longer shown (its key revoked, another account) opens none
+    if (!placeOf()) {
+      watching.on = false;
+      return;
+    }
+    watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   };
 }
 // back on the page, a socket waiting to open again opens now
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && watching.on && !watching.socket) watchList();
+  if (!document.hidden && watchingThere.on && !watchingThere.socket) watchThere();
 });
 
 const refresh = createSessionRefresh({
@@ -3147,6 +3265,9 @@ async function start(open) {
   state.me = me;
   syncWarmFrames(me.id);
   renderPrivateHome();
+  // at a private home, its platform: on its way to pair, this tab goes
+  // there and comes back; any failure leaves the home's own things alone
+  if (!(await homePlace.find().catch(() => true))) return;
   const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts

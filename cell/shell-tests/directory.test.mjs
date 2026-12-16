@@ -103,3 +103,30 @@ test("a place's list read again replaces what it listed", () => {
   places.listed(here, [row("maple-chat--p2m4")]);
   assert.deepEqual(places.all().map((f) => f.name), ["maple-chat--p2m4", "fern--q4r5"]);
 });
+
+test("a place goes with its rows; one made a moment ago is its place's until listed", async () => {
+  const here = { ...place("here"), originAt: (n) => `https://${n}.home.test` };
+  const other = { ...place("other"), originAt: (n) => `https://${n}.chat.test` };
+  const places = createDirectory(here);
+  places.listed(other, [row("notes--h7j8", "app")]);
+  assert.equal(places.originAt("notes--h7j8"), "https://notes--h7j8.chat.test");
+  assert.equal(places.originAt("maple-chat--p2m4"), "https://maple-chat--p2m4.home.test");
+  // made at the other place: its calls go there before any read lists it
+  places.expect("new-chat--a2b3", other);
+  assert.equal((await places.api("GET", "/api/f/new-chat--a2b3/status")).at, "other");
+  // listed now: the list says where it is
+  places.listed(here, [row("new-chat--a2b3")]);
+  assert.equal(places.of("new-chat--a2b3"), here);
+  // a place not listed is expected nowhere; `here` is never dropped
+  const third = place("third");
+  places.expect("lost--c4d5", third);
+  assert.equal(places.of("lost--c4d5"), here);
+  places.drop(here);
+  assert.deepEqual(places.places(), [here, other]);
+  // the other place gone: its rows and what was made there go with it
+  places.expect("made--e6f7", other);
+  places.drop(other);
+  assert.deepEqual(places.places(), [here]);
+  assert.equal(places.find("notes--h7j8"), undefined);
+  assert.equal(places.of("made--e6f7"), here);
+});

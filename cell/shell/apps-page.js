@@ -246,7 +246,6 @@ const EMPTY = { mine: "None of your own yet.", any: "Nothing shared with you out
 // brain's card asked 65 times in a session, each a 404).
 export const shoots = (f) => dockable(f) && !(owns(f) && f.sharing?.visibility === "members");
 const seg = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
-const SHELL = { "x-fragment-shell": "1" };
 // how long a preview is waited for here, asked every second
 const SHOT_WAIT_MS = 180_000;
 // a card being generated is read at most this often per row and visit
@@ -269,9 +268,10 @@ const FLASH_MS = 1_200;
 // changes nothing), `shown()` whether the page is open, `rows()` the apps
 // it may show a card for, `draw()` draws the page again. Its own function
 // so its tests (cell/shell-tests/apps-cards.test.mjs) drive it as the page
-// does; `fetch`, `urls` and `timers` are the page's own, looked up as each
-// is used.
-export function createCards({ rows, visit, shown, draw, fetch = (url, options) => globalThis.fetch(url, options), urls = URL, timers = globalThis }) {
+// does; `fetch(path, {headers})` reads an app's card at its place (the
+// shell's `read`, directory.ts), and `urls` and `timers` are the page's
+// own, looked up as each is used.
+export function createCards({ rows, visit, shown, draw, fetch, urls = URL, timers = globalThis }) {
   const cards = new Map();
   const reads = new Map();
   const attempts = new Map();
@@ -290,8 +290,8 @@ export function createCards({ rows, visit, shown, draw, fetch = (url, options) =
     reads.set(name, request);
     const current = () => mine === visit() && reads.get(name) === request;
     const known = cards.get(name);
-    const headers = { ...SHELL, ...(known ? { "if-none-match": known.etag } : {}) };
-    const r = await fetch(`/api/f/${seg(name)}/card`, { headers, credentials: "same-origin" });
+    // asked of the place the app is at (`fetch`: the shell's `read`, directory.ts)
+    const r = await fetch(`/api/f/${seg(name)}/card`, { headers: known ? { "if-none-match": known.etag } : {} });
     if (!current()) return "stale";
     if (r.status === 304) return "same";
     if (r.status === 404) return "none";
@@ -371,6 +371,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     visit: () => asks.now(ask),
     shown: () => shown,
     draw: () => render(),
+    fetch: (path, { headers }) => h.read(path, headers),
   });
   const shots = new Map();
   const addresses = new Map();

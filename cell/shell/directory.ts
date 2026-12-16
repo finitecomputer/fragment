@@ -6,10 +6,10 @@
 // this page, `here`. So the shell's modules call `api` as they always did,
 // and which place answers is decided here alone. Each place's list is its
 // own, as it last answered; the person's list (`all`) is theirs together,
-// worked out at each read, never a copy kept in step. Today the shell
-// knows one place, the one that served it; FIN-1266 adds the person's
-// others (finite.chat beside a private home), and names an item by its
-// place and its name there. Until then an item's name is its key.
+// worked out at each read, never a copy kept in step. At a private home,
+// its platform is a place too (FIN-1266: place.ts `signedAt`), its list
+// beside the home's. An item is found by its name, at the first place
+// that lists it, `here` first: a name both places list is `here`'s.
 import type { ListedFragment } from "./wire.ts";
 import type { Body, Place } from "./place.ts";
 
@@ -20,6 +20,12 @@ export interface Directory {
   places(): Place[];
   /** What `place` listed, as it answered last: it replaces what it listed before. */
   listed(place: Place, rows: ListedFragment[]): void;
+  /** `place` and its rows gone from the person's list (`here` is never). */
+  drop(place: Place): void;
+  /** `name`, made at `place` a moment ago: its calls go there before a read lists it. */
+  expect(name: string, place: Place): void;
+  /** A fragment's origin, at its place. */
+  originAt(name: string): string;
   /** Every place's rows, `here`'s first: the person's list. */
   all(): ListedFragment[];
   /** An item by its name, at the place that lists it. */
@@ -54,6 +60,8 @@ const listOf = (rows: ListedFragment[]): List => ({ rows, byName: new Map(rows.m
 
 export function createDirectory(here: Place): Directory {
   const lists = new Map<Place, List>([[here, listOf([])]]);
+  // made at a place, until a read lists it (or the place goes)
+  const expected = new Map<string, Place>();
   const find = (name: string) => {
     for (const [place, list] of lists) {
       const f = list.byName.get(name);
@@ -61,7 +69,7 @@ export function createDirectory(here: Place): Directory {
     }
     return undefined;
   };
-  const of = (name: string) => find(name)?.place ?? here;
+  const of = (name: string) => find(name)?.place ?? expected.get(name) ?? here;
   const placeFor = (path: string) => {
     const item = ITEM.exec(path)?.[1];
     if (item === undefined) return here;
@@ -77,7 +85,17 @@ export function createDirectory(here: Place): Directory {
     places: () => [...lists.keys()],
     listed(place, rows) {
       lists.set(place, listOf(rows));
+      for (const f of rows) expected.delete(f.name);
     },
+    drop(place) {
+      if (place === here) return;
+      lists.delete(place);
+      for (const [name, at] of expected) if (at === place) expected.delete(name);
+    },
+    expect(name, place) {
+      if (lists.has(place) && !find(name)) expected.set(name, place);
+    },
+    originAt: (name) => of(name).originAt(name),
     // one place's rows are its list itself, as `listed` was given them
     all: () => (lists.size === 1 ? (lists.get(here)?.rows ?? []) : [...lists.values()].flatMap((l) => l.rows)),
     find: (name) => find(name)?.f,

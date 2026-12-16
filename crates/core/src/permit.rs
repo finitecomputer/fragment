@@ -911,6 +911,17 @@ pub fn operator<'a>(listed: &[String], identity: Option<&str>, proven: impl Into
     identity.is_some_and(|id| listed.iter().any(|l| crate::npub::identity_of(l) == id)) || proven.into_iter().any(|k| listed.iter().any(|l| l == k))
 }
 
+/// Whether a person is the owner of the private home this cell is
+/// (`places::HomeOf`; FIN-1266): the one its config names by their email
+/// (`owner`), as their account here says it (`email`), letters' case
+/// aside. The home's key for its other place acts as its owner there, so
+/// it is theirs alone: no one else the home lets in reads it, mints a
+/// frame with it, or pairs it. A cell that is no home (`owner` none)
+/// has no owner. The one home-owner test.
+pub fn home_owner(owner: Option<&str>, email: Option<&str>) -> bool {
+    matches!((owner, email), (Some(o), Some(e)) if !o.is_empty() && o.eq_ignore_ascii_case(e))
+}
+
 /// Whether a person's place in an org (`of`, `admin`: their row there) is
 /// an admin's of `org`, when one is named: who offers its seats and
 /// admins' places, sees it, and pays for it (docs/billing.md). The one
@@ -1884,6 +1895,20 @@ mod tests {
         assert!(!operator(&listed, Some("npub1ben"), [k2.as_str()]), "someone else, with a key it doesn't list");
         assert!(!operator(&listed, None, []), "nothing proven");
         assert!(!operator(&[], Some(&ana), [k1.as_str()]), "a deployment that lists none");
+    }
+
+    /// Goal: one home-owner test (FIN-1266): the person the home's config
+    /// names, and no one else it lets in. Method: their email in another
+    /// case, someone else's, none, and a cell that is no home.
+    #[test]
+    fn a_homes_owner_is_the_person_its_config_names() {
+        assert!(home_owner(Some("ana@example.com"), Some("ana@example.com")));
+        assert!(home_owner(Some("Ana@Example.com"), Some("ana@example.COM")), "an email's letters' case aside");
+        assert!(!home_owner(Some("ana@example.com"), Some("ben@example.com")), "someone else the home lets in");
+        assert!(!home_owner(Some("ana@example.com"), Some("ana@example.com.evil")), "a near miss");
+        assert!(!home_owner(Some("ana@example.com"), None), "no email");
+        assert!(!home_owner(None, Some("ana@example.com")), "a cell that is no home");
+        assert!(!home_owner(Some(""), Some("")), "an empty owner names no one");
     }
 
     /// Goal: one billing-admin test (FIN-615). Method: an admin's row, of

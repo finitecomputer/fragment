@@ -143,7 +143,21 @@ fn frame_src(cfg: &Config, url: &Url) -> String {
     // agent"): the shell frames a person's own; their names are random, so
     // the list names no one
     let homes: String = cfg.private_homes.iter().map(|h| format!(" {}", h.origin())).collect();
-    format!("'self' {platform} {scheme}://*.{}{port}{homes}", cfg.host_suffix)
+    // and, at a private home, its platform's fragments' pages, which its
+    // shell shows beside its own (`places::frame`)
+    let other = cfg.home_of.as_ref().map(|h| format!(" {}", h.fragments_source())).unwrap_or_default();
+    format!("'self' {platform} {scheme}://*.{}{port}{homes}{other}", cfg.host_suffix)
+}
+
+/// What the shell's page may call and show pictures from beside its own
+/// origin: at a private home, its platform, whose API its shell calls
+/// signed by the home's key, whose live list it opens, and whose
+/// agents' pictures it shows (`places::key`); elsewhere nothing.
+fn other_place(cfg: &Config) -> (String, String) {
+    match &cfg.home_of {
+        Some(h) => (format!(" {} {}", h.platform, h.socket_origin()), format!(" {}", h.platform)),
+        None => (String::new(), String::new()),
+    }
 }
 
 /// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`,
@@ -162,13 +176,14 @@ pub async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResu
     let origin = cfg.origin(url, fragment_templates::ORIGIN_NAME);
     let filled = fragment_templates::shell_page(text, &crate::levers::answered_release(cfg, req), cfg.deployed_at, &origin);
     let shown = cfg.shown();
+    let (calls, pictures) = other_place(cfg);
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
     h.set(
         "content-security-policy",
         &format!(
-            "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src {}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors {}",
+            "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:{pictures}; connect-src 'self'{calls}; frame-src {}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors {}",
             frame_src(cfg, url),
             shown.shell(),
         ),
