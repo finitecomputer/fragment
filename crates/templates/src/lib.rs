@@ -71,7 +71,7 @@ pub fn agent_doc(text: &str, platform: &str, fragment: &str) -> String {
 /// that names none of them lists them in this order), each copied into
 /// the fragment's repo (cell/src/publish.rs). `notes` stays with the CLI
 /// (`fragment new --template notes`).
-pub static CATALOG: [&Template; 8] = [&BLANK, &TODO, &INBOX, &CALORIES, &DOC, &CALENDAR, &GOOGLE_CALENDAR, &OUTLOOK_CALENDAR];
+pub static CATALOG: [&Template; 9] = [&BLANK, &TODO, &INBOX, &CALORIES, &DOC, &CALENDAR, &GOOGLE_CALENDAR, &OUTLOOK_CALENDAR, &CALDAV_CALENDAR];
 
 /// A file of cell/shell/ by its path there: a published one, or a page
 /// (`index.html`, `admin.html`, `about.html`, `privacy.html`, `terms.html`).
@@ -491,7 +491,7 @@ pub(crate) mod tests {
         }
         assert!(SHELL.iter().chain([&SKILL_MD, &GUIDE_MD]).all(|f| hashes.contains(f.sha256)));
         assert!(NOTES.files.iter().all(|f| !hashes.contains(f.sha256)), "notes is the CLI's alone");
-        assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc", "calendar", "google-calendar", "outlook-calendar"]);
+        assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc", "calendar", "google-calendar", "outlook-calendar", "caldav-calendar"]);
         // the platform's tools make only from the catalog (`fragment-create`)
         let made = fragment_core::tools::agent::TEMPLATES.map(|(t, _)| t);
         assert!(made.iter().all(|t| CATALOG.iter().any(|c| c.name == *t)), "{made:?}");

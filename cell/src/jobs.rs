@@ -1255,13 +1255,15 @@ impl FragmentCell {
         if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.public_message()))? {
             return Err(permanent(why));
         }
-        let method = match f.method.to_ascii_uppercase().as_str() {
-            "GET" => Method::Get,
-            "POST" => Method::Post,
-            "PUT" => Method::Put,
-            "PATCH" => Method::Patch,
-            "DELETE" => Method::Delete,
-            "HEAD" => Method::Head,
+        let (method, raw_method) = match f.method.to_ascii_uppercase().as_str() {
+            "GET" => (Method::Get, "GET"),
+            "POST" => (Method::Post, "POST"),
+            "PUT" => (Method::Put, "PUT"),
+            "PATCH" => (Method::Patch, "PATCH"),
+            "DELETE" => (Method::Delete, "DELETE"),
+            "HEAD" => (Method::Head, "HEAD"),
+            "PROPFIND" => (Method::Get, "PROPFIND"),
+            "REPORT" => (Method::Report, "REPORT"),
             other => return Err(permanent(format!("method {other} is not supported"))),
         };
         if f.headers.len() > FETCH_HEADERS_MAX {
@@ -1413,7 +1415,7 @@ impl FragmentCell {
             };
             fragment_core::secrets::redact(text, &filled)
         };
-        if !matches!(method, Method::Get | Method::Head) && !f.headers.keys().any(|k| k.eq_ignore_ascii_case(IDEMPOTENCY_HEADER)) {
+        if !matches!(raw_method, "GET" | "HEAD" | "PROPFIND" | "REPORT") && !f.headers.keys().any(|k| k.eq_ignore_ascii_case(IDEMPOTENCY_HEADER)) {
             let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.public_message()))?);
             headers.set(IDEMPOTENCY_HEADER, &key).map_err(|e| permanent(e.to_string()))?;
         }
@@ -1486,7 +1488,17 @@ impl FragmentCell {
             let (_, app) = self.app_hand().map_err(|e| StepFail::Retry(e.public_message()))?;
             permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(why.message()))?;
         }
-        let req = Request::new_with_init(&to, &init).map_err(|e| permanent(redact(e.to_string())))?;
+        let req = if raw_method == "PROPFIND" {
+            // worker::Method 0.8.5 has Report but no Propfind; set the
+            // WebDAV method directly on web_sys::RequestInit (RFC 4918/4791).
+            let web_init: worker::web_sys::RequestInit = (&init).into();
+            web_init.set_method(raw_method);
+            let raw = worker::web_sys::Request::new_with_str_and_init(&to, &web_init)
+                .map_err(|e| permanent(redact(e.as_string().unwrap_or_else(|| "invalid URL or options for Request".to_string()))))?;
+            Request::from(raw)
+        } else {
+            Request::new_with_init(&to, &init).map_err(|e| permanent(redact(e.to_string())))?
+        };
         let host = url.host_str().unwrap_or("").to_string();
         let max = limits::FETCH_RESPONSE_MAX_BYTES;
         let deadline = Duration::from_millis(limits::FETCH_TIMEOUT_MS);
@@ -1497,7 +1509,9 @@ impl FragmentCell {
         };
         let answer = answer.map_err(|e| StepFail::Retry(redact(format!("{host}: {}", e.message))))?;
         let status = answer.status;
-        if status == 429 || status >= 500 {
+        // 501 Not Implemented is a permanent capability refusal (e.g. a CalDAV
+        // server refusing <c:expand>), not a transient outage to retry for 150s.
+        if status == 429 || (status >= 500 && status != 501) {
             return Err(StepFail::Retry(format!("{host} answered {status}")));
         }
         if answer.cut {
