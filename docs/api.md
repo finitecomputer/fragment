@@ -619,9 +619,11 @@ tickets.
   frame's session there with the key (embedder: the home) and sends the
   frame to its sign-in, so the platform's pages show in the home's.
   Anyone else is 403, no session 401, and a cell that is no home 404.
-  The home's page may call, picture and frame its platform (its CSP);
-  the shell lists both places' things in one sidebar, and pairs a key
-  never paired once a tab, by itself; one revoked waits for a tap.
+  The home's page names its platform (`<meta
+  name="fragment-home-platform">`, empty at any other cell, whose shell
+  asks for no key) and may call, picture and frame it (its CSP); the
+  shell lists both places' things in one sidebar, and pairs a key never
+  paired once a tab, by itself; one revoked waits for a tap.
 
 ## Operators: wiping a person
 
