@@ -343,7 +343,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -599,9 +599,11 @@ tickets.
 - **Frames.** `POST /api/f/{name}/session` with `embedder: <its origin>`,
   signed by the place's key, mints a frame redemption for a frame of the
   place's page (Frame sessions): its answers show there and in the
-  fragment's own frames alone (`frame-ancestors 'self' <origin>`). An
-  embedder the deployment does not list, or a key that is no place's or
-  another place's, is 403.
+  fragment's own frames alone (`frame-ancestors 'self' <origin>`), and
+  its page's `__live` hello names the place as its `platform`, the page it
+  speaks to, and the deployment's as its `inbox`, where outside senders
+  reach it. An embedder the deployment does not list, or a key that is no
+  place's or another place's, is 403.
 - **At the home.** A private home's cell names its platform
   (`FRAGMENT_HOME_OF`: `{platform, fragments, email}`, `fragments` its
   fragments' origin with `{name}` where the name goes, `email` its
@@ -2621,9 +2623,10 @@ between two changes to the fragment, one at a time per id (429
 - `blob(file, {name?, type?})` → `{sha256, size, type, name}`, uploaded as
   an editor.
 - `me({email?})` → the hello's `{id, principal, role, platform, limits,
-  inbox?}` (`inbox`: where outside senders reach apps' inboxes, on a
-  deployment whose isn't the platform's origin: a self-hosted box's public
-  inbox, `FRAGMENT_INBOX_URL`; a status's `urls.inbox` says the same);
+  inbox?}` (`inbox`: where outside senders reach apps' inboxes, when that
+  isn't `platform`: a self-hosted box's public inbox, `FRAGMENT_INBOX_URL`,
+  which a status's `urls.inbox` says too, or the platform's origin when
+  `platform` names a private home (Places));
   with `email: true`, and `email` for a signed-in member: `__people`'s
   answer for their own id (decision 48), asked once a principal and
   waited on at most 5 s (else none); an anonymous visitor, a link holder
@@ -2730,6 +2733,38 @@ the platform's agent's, read-only): `GET /api/fragments`, a fragment's
 `--write`, `POST ops/{op}` (a mutation or a job) and `POST
 /api/fragments` (from `todo`, `inbox`, `calories` or `doc`) too.
 
+### Connecting an MCP client (`/mcp`)
+
+A client that cannot run the CLI (claude.ai, ChatGPT, any remote MCP
+client) connects to `<platform>/mcp`, which serves what `fragment mcp`
+with no fragment serves (`fragment_core::tools::agent`), and signs in
+with OAuth 2.1 (cell/src/oauth.rs, cell/src/mcp.rs; the rules are
+`fragment_core::oauth`'s). A connection is a key on its person's
+identity, like a CLI's: the platform makes it at their yes, keeps its
+secret sealed in the Registry (`client_keys`), and labels it with the
+client's name and the host it sends them back to. Each tool call is the
+API request the CLI would make, signed with that key and answered by the
+same routes in the same request, so every check applies and what it does
+is that key's. It reads unless its person let it change things
+(`fragment-call`, `fragment-create`).
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | anyone | → RFC 9728's `{resource: "<platform>/mcp", authorization_servers: ["<platform>"], …}` |
+| `GET /.well-known/oauth-authorization-server` | anyone | → RFC 8414's metadata: codes, `S256` alone, public clients (`none`), `iss` in answers (RFC 9207) |
+| `POST /oauth/register` | anyone | RFC 7591's `{client_name?, redirect_uris, …}` → 201 `{client_id, client_name, redirect_uris, …}`: https redirects, or http to this computer (any port at answer time, RFC 8252); a name of at most 64 characters (none: "An MCP client"). Counted with a CLI's begins by address (429); one no one says yes to goes after a day |
+| `GET /oauth/authorize?response_type=code&client_id&redirect_uri&code_challenge&code_challenge_method=S256[&state][&resource]` | a browser, signed in (else sent to sign in, and back) | → the consent page: the client's name, the host it goes back to, and "Let it change them too", unticked. A client or redirect URI it can't trust is a page; anything else wrong goes back to the client (RFC 6749, 4.1.2.1) |
+| `POST /oauth/authorize?<the same>` | that page (Origin, session, form token) | `answer=yes\|no[&write=1]` → 303 to the redirect URI with `code` (ten minutes, spent once) or `error=access_denied`, `state` and `iss` |
+| `POST /oauth/token` | a client | `grant_type=authorization_code&code&code_verifier&redirect_uri&client_id[&resource]`, or `grant_type=refresh_token&refresh_token&client_id` → `{access_token, token_type: "Bearer", expires_in: 3600, refresh_token}`, `no-store`. A code makes its connection's key, mailed to its person. A refresh token lives 30 days and is replaced at each use: sent again, `invalid_grant` (the connection stays). A revoked key's are `invalid_grant` |
+| `POST /mcp` | a bearer token | a JSON-RPC message → its JSON answer (a notification, 202); `initialize`, `ping`, `tools/list`, `tools/call`. Stateless: no session and no stream (`GET` 405). No token, or one expired or revoked: 401 with `WWW-Authenticate: Bearer resource_metadata="<platform>/.well-known/oauth-protected-resource/mcp"` (`error="invalid_token"` for a token that came). The token reaches nothing else |
+
+These answer any origin (CORS `*`): a browser's client (MCP Inspector)
+registers and trades its code from its own page, and the token is the
+only credential `/mcp` reads. Settings lists each connection (a key with
+a `label`, and `writes` while it lives: `GET /api/identities/me`'s
+`keys`) to revoke (`DELETE /api/identities/me/keys/{npub}`), which ends
+its tokens at once; so does `fragment keys revoke`, and a wipe.
+
 ## Connections (decisions 22 and 37)
 
 Every provider of the deployment's catalog (`FRAGMENT_PROVIDERS`,
@@ -2807,7 +2842,8 @@ cell/shell/frame-messages.js links to it): every kind, who sends it to
 whom, its fields and what it does. The shell takes a message only from a
 frame it made, at that frame's own origin, and answers that frame alone;
 a page's messages ask, never grant. Framed pages take messages only from
-their parent at the platform's origin (the `__live` hello's `platform`).
+their parent at the origin the `__live` hello names (`platform`): the
+platform's, or a private home's for a frame session made for it (Places).
 
 ### A new release
 

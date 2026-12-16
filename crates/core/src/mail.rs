@@ -190,6 +190,10 @@ pub enum KeyHow<'a> {
     /// Added by a key the person already held (`POST /api/identities/{id}/
     /// keys`: `fragment keys rotate`, or any key add), named by its npub.
     ByKey(&'a str),
+    /// An MCP client's connection (`crate::oauth`), added by the person's
+    /// yes at the platform's consent page: what its key is called, and
+    /// whether they let it change things.
+    Connection { label: &'a str, write: bool },
     /// A place of theirs's own (docs/api.md, Places), paired as they opened
     /// it signed in here: the place's origin.
     Place(&'a str),
@@ -208,6 +212,10 @@ pub fn key_added(to: &str, npub: &str, platform: &str, how: KeyHow<'_>, now_ms: 
             "a fragment CLI's, added when its code was typed at {platform}/cli, signed in as you. The code was {}.\n\n{}",
             asked.line(now_ms),
             crate::cli_code::NEVER_SENT
+        ),
+        KeyHow::Connection { label, write } => format!(
+            "the connection of {label}, added when you said yes to it at {platform}, signed in as you. It can {} your fragments. Settings lists it with your keys, to revoke there: {platform}/settings",
+            if write { "read and change" } else { "read" }
         ),
         KeyHow::ByKey(by) => {
             assert!(by.starts_with("npub1") && by.len() > 8, "a key is named by its npub");
@@ -394,8 +402,9 @@ mod tests {
         let asked = crate::cli_code::Asked::of(t, Some("Lagos"), Some("NG"), Some("fragment-cli/0.14.1 (linux; x86_64)"));
         let by_code = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Code(&asked), t + 3 * 60_000);
         let by_key = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::ByKey(by), t);
+        let connected = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Connection { label: "Claude (claude.ai)", write: false }, t);
         let by_place = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Place("https://home.example.com"), t);
-        for m in [&by_code, &by_key, &by_place] {
+        for m in [&by_code, &by_key, &connected, &by_place] {
             assert_eq!(refusal(m), None);
             assert_eq!(m.to, "bea@example.com");
             assert!(m.subject.contains(&format!("ending in {}", &npub[npub.len() - 8..])));
@@ -405,6 +414,8 @@ mod tests {
         // for, and never to type one someone sent; a key add names the key
         assert!(by_code.text.contains("asked 3 minutes ago from Lagos, NG, by fragment-cli/0.14.1") && by_code.text.contains(crate::cli_code::NEVER_SENT) && by_code.text.contains("https://finite.chat/cli"));
         assert!(by_key.text.contains("added by your key ending in zold4key") && !by_key.text.contains("code"));
+        // a connection says which, that it reads alone, and where to revoke it
+        assert!(connected.text.contains("Claude (claude.ai)") && connected.text.contains("It can read your fragments") && connected.text.contains("https://finite.chat/settings"));
         // a place's names the place, and where its Disconnect is
         assert!(by_place.text.contains("your private home's at https://home.example.com") && by_place.text.contains("Disconnect") && !by_place.text.contains("code"));
     }

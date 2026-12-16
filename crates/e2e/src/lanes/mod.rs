@@ -58,6 +58,7 @@ mod keys;
 mod levers;
 mod ledger;
 mod limits;
+mod mcp_connect;
 mod members;
 mod members_only;
 mod migrations;
@@ -117,6 +118,7 @@ const LANES: &[Lane] = &[
     public_inbox::public_inbox,
     identities::identities,
     signin::signin,
+    mcp_connect::mcp_connect,
     door::door,
     passkeys::passkeys,
     embed::embed,
@@ -277,7 +279,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox", "platform-agents", "box-prices", "members-only",
+        "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
     ],
 ];
 
