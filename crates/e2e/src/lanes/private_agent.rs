@@ -634,6 +634,28 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
         swapped.status == 200 && view["places"] == json!([{ "origin": door, "key": npub(&newest) }]) && revoked && mint(&renewed)?.status == 401,
         json!([swapped.status, view["places"]]),
     );
+    // at the live bound, a key the pairing would add is refused on the
+    // pairing's page, saying why, and nothing is sent to the place
+    // (registry object.rs `key_room`); their keys revoked after, so later
+    // sections find room
+    let path = "/api/identities/me/keys";
+    let live = |view: &Value| view["keys"].as_array().into_iter().flatten().filter(|k| k["revokedAt"].is_null()).count() as u64;
+    let mut filled = vec![];
+    for _ in live(&me()?)..fragment_proto::limits::KEYS_PER_IDENTITY_MAX {
+        let k = Keys::generate();
+        api.signed(operator, "POST", path, Some(&json!({ "proof": api.proof(&k, "POST", path, operator) })))?;
+        filled.push(k);
+    }
+    let full = pair_page(pair_url(door, &npub(&Keys::generate()), state), Some(format!("fragment_session={session}")))?;
+    let mut cleared = 0;
+    for k in &filled {
+        cleared += usize::from(api.signed(operator, "DELETE", &format!("{path}/{}", npub(k)), None)?.status == 200);
+    }
+    s.ok(
+        "at the live bound, pairing a new key is refused on its page (400), saying why and how to make room, and nothing is sent to the place",
+        full.status == 400 && full.text.contains(&format!("holds {} keys", fragment_proto::limits::KEYS_PER_IDENTITY_MAX)) && full.header("location").is_empty() && cleared == filled.len(),
+        format!("{} / {} filled, {cleared} revoked after", full.status, filled.len()),
+    );
     Ok(())
 }
 

@@ -109,7 +109,11 @@ impl RegistryCell {
             return Err(CellError::new(ErrorCode::Forbidden, "only a person pairs a place of theirs"));
         }
         let who = live.identity.id.as_str();
-        self.pairable(who, &b.key, &b.origin)?;
+        // a key its ticket would add fits them (`key_room`, as `insert_key`
+        // asks it): said on this page, and not only to the place
+        if !self.pairable(who, &b.key, &b.origin)? {
+            self.key_room(who)?;
+        }
         let (ticket, expires_at) = self.mint_ticket(Ticket::Pair, who, &b.origin, &b.key).await?;
         Ok(PairBegun { ticket, expires_at })
     }

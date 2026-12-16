@@ -152,14 +152,10 @@ impl RegistryCell {
         if !oauth::redirect_matches(&client.redirect_uris, &b.redirect_uri) {
             return Err(CellError::invalid("redirect_uri is not one its client registered"));
         }
-        // the key its token makes will fit them (`insert_key`): said here,
-        // where they see it, and not only to the client
-        if self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", vec![who.id.as_str().into()])? >= limits::KEYS_PER_IDENTITY_MAX {
-            return Err(CellError::invalid(format!(
-                "Your account holds the most keys it may ({}, revoked ones included), so nothing more can connect to it.",
-                limits::KEYS_PER_IDENTITY_MAX
-            )));
-        }
+        // the key its token makes will fit them (`key_room`, as
+        // `insert_key` asks it): said here, where they see it, and not only
+        // to the client
+        self.key_room(&who.id)?;
         let code = fresh_token();
         self.exec(
             "INSERT INTO oauth_codes (hash, client, identity, redirect_uri, challenge, write, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",

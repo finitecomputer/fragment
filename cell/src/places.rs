@@ -66,7 +66,8 @@ pub(crate) async fn pair_page(req: &Request, env: &Env, cfg: &Config, url: &Url)
     }
     let begun = match ask_registry(env, &PairBegin { token, origin: origin.clone(), key }).await {
         Ok(begun) => begun,
-        Err(e) if e.code == ErrorCode::Conflict || e.code == ErrorCode::Forbidden => return refused(e.code.status(), &auth::esc(&e.message)),
+        // a key someone holds, or revoked (409); no room for another key of theirs (400)
+        Err(e) if e.code == ErrorCode::Conflict || e.code == ErrorCode::Forbidden || e.code == ErrorCode::InvalidRequest => return refused(e.code.status(), &auth::esc(&e.message)),
         Err(e) => return Err(e),
     };
     let mut resp = auth::redirect(&places::paired_url(&origin, &begun.ticket, &state), &[])?;

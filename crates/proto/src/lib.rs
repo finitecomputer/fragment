@@ -348,9 +348,20 @@ pub mod limits {
     /// Unspent single-use redemptions (a fragment origin's way in) one
     /// platform session holds: past this, the oldest go first.
     pub const REDEMPTIONS_PER_SESSION_MAX: u64 = 16;
-    /// Keys one identity has held (active and revoked), and agents one
-    /// person owns.
+    /// Live keys one identity holds at once (a person's machines, phones,
+    /// homes and connected apps): past this, adding one is refused until
+    /// one is revoked. Revoked keys don't count (Paul, 2026-12-16).
     pub const KEYS_PER_IDENTITY_MAX: u64 = 64;
+    /// Keys one identity keeps in all, live and revoked, and so the most
+    /// its view lists. A revoked key is kept so that it never comes back.
+    /// To add one past this, the registry lets go of the identity's oldest
+    /// revoked MCP connection, whose secret went with its revoke, so no one
+    /// can present it again; with none, the add is refused. Revoking a
+    /// device, a CLI or a home a week, a person reaches it in about four
+    /// years.
+    pub const KEYS_KEPT_PER_IDENTITY_MAX: u64 = 256;
+    const _: () = assert!(KEYS_PER_IDENTITY_MAX < KEYS_KEPT_PER_IDENTITY_MAX, "every live key is kept, with room for revoked ones");
+    /// Agents one person owns.
     pub const AGENTS_PER_OWNER_MAX: u64 = 100;
     /// A file an app reads (a larger one is served from the site).
     pub const FILE_READ_MAX_BYTES: usize = 1024 * 1024;
