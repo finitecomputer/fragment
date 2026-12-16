@@ -29,6 +29,7 @@ on:
       - "**/Cargo.toml"
       - "**/package-lock.json"
       - "**/pnpm-lock.yaml"
+      - "**/pnpm-workspace.yaml"
       - "**/package.json"
       - "**/deny.toml"
       - "xtask/src/audit.rs"
