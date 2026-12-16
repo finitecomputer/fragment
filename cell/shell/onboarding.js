@@ -4,8 +4,19 @@ import { PHASE } from "./computer.js";
 export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged, platformHosted = () => {} }) {
   const { $, el, notice } = ui;
   const { person, isGuest, setGuest, told } = account;
-  const { allFragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg } = fragments;
-  const { computerView, computerFailed, agents, computerOf, computerIs } = computer;
+  const { allFragments, chats: listedChats, own, labelOf, titleOf, primaryAgent: mainOf, agentsOwnChat: ownChatOf, freeLabel, slug, seg, atHere = () => true } = fragments;
+  const { computerView, computerFailed, agents: allAgents, computerOf, computerIs } = computer;
+  // At a private home, the first run is the home's own (FIN-1266): a chat,
+  // an agent or a main agent of its platform's, listed beside the home's,
+  // is none of the home's (`atHere`: the page's own place's names), so a
+  // home with only the platform's things still makes its first agent there.
+  const chats = () => listedChats().filter((f) => atHere(f.name));
+  const agents = () => new Map([...allAgents()].filter(([, a]) => atHere(a.fragment)));
+  const primaryAgent = () => {
+    const main = mainOf(atHere);
+    return main && atHere(main.fragment) ? main : null;
+  };
+  const agentsOwnChat = (agent) => ownChatOf(agent, atHere);
   const { start, openChat, atHome, hasFrame, page, welcomePath: WELCOME } = navigation;
   // A new agent's name, when its maker names none (Paul, 2026-10-03): the
   // beige boxes of an alternate 1990s, never a real one's.

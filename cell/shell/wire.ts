@@ -1204,12 +1204,47 @@ export type Place = {
 };
 
 /**
+ * `GET /api/places/key`'s answer, at a private home, to its owner's
+ * session alone (docs/api.md, "Places"): the platform the home is theirs
+ * at (`platform`, its origin), where its fragments are (`fragments`, an
+ * origin with `{name}`), whose the home is (`email`, as that platform's
+ * account names them), and the key the home keeps for them there, sealed
+ * (`key`, its npub), and whether that platform took it (`paired`).
+ */
+export type PlaceKey = {
+  email: string;
+  fragments: string;
+  key: string;
+  paired: boolean;
+  platform: string;
+};
+
+/**
  * `POST /api/places/pair`'s answer: whose the key is now, as which
  * place's.
  */
 export type PlacePaired = {
   identity: string;
   origin: string;
+};
+
+/**
+ * `POST /api/places/sign`'s body: one call of the shell's to the home's
+ * platform, to sign with the home's key: its method, its URL in full (on
+ * that platform), and its body's SHA-256 (64 hex), when it sends one.
+ */
+export type PlaceSign = {
+  method: string;
+  payload?: string | null;
+  url: string;
+};
+
+/**
+ * `POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98
+ * signature by the home's key, good for a minute.
+ */
+export type PlaceSigned = {
+  authorization: string;
 };
 
 /**
@@ -2044,10 +2079,30 @@ export interface Routes {
     body: MarkNoticesRead;
     answer: Done;
   };
+  /** `places.keyForget`: At a private home, to its owner alone: forgets its key for its platform, as one the platform revoked, and answers the next, not yet paired. */
+  "DELETE /api/places/key": {
+    body: undefined;
+    answer: PlaceKey;
+  };
+  /** `places.key`: At a private home, to its owner alone: the platform it is theirs at, and the key it keeps for them there (made the first time), sealed. */
+  "GET /api/places/key": {
+    body: undefined;
+    answer: PlaceKey;
+  };
+  /** `places.keyPair`: At a private home, to its owner alone: the home redeems the ticket its platform sent its page, signed by its key, and keeps that the key is paired. */
+  "POST /api/places/key": {
+    body: PairPlace;
+    answer: PlaceKey;
+  };
   /** `places.pair`: A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key. */
   "POST /api/places/pair": {
     body: PairPlace;
     answer: PlacePaired;
+  };
+  /** `places.sign`: At a private home, to its owner alone: one call of their shell's to the home's platform, signed by the home's paired key, which never leaves it. */
+  "POST /api/places/sign": {
+    body: PlaceSign;
+    answer: PlaceSigned;
   };
   /** `search.find`: Search the signer's own list: titles and names, then messages. */
   "GET /api/search": {

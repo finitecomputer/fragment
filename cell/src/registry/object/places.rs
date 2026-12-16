@@ -20,6 +20,20 @@ struct TicketRow {
     key: Option<String>,
 }
 
+/// A private home's key for its other place, as kept.
+#[derive(Deserialize)]
+struct HomeKeyRow {
+    pubkey: String,
+    sealed: String,
+    paired_at: Option<i64>,
+}
+
+/// What a home's key for `place` is sealed for: that place alone, so a
+/// sealed key moved to another place's row does not open.
+fn place_scope(place: &str) -> String {
+    format!("place:{place}")
+}
+
 /// A key's row, as a place's pairing reads it.
 #[derive(Deserialize)]
 struct PlaceKeyRow {
@@ -41,6 +55,11 @@ impl RegistryCell {
                 Err(e) => Err(e),
             },
             WatchRedeem::PATH => reply::<WatchRedeem>(body(bytes).and_then(|b| self.watch_redeem(b))),
+            PlaceKeyOf::PATH => match body(bytes) {
+                Ok(b) => reply::<PlaceKeyOf>(self.place_key(b).await),
+                Err(e) => Err(e),
+            },
+            PlaceKeyPaired::PATH => reply::<PlaceKeyPaired>(body(bytes).and_then(|b| self.place_key_paired(b))),
             _ => return None,
         })
     }
@@ -164,5 +183,50 @@ impl RegistryCell {
             _ => return Err(refused()),
         }
         Ok(WatchRedeemed { identity: ticket.identity })
+    }
+
+    /// At a private home: its key for `place`, the one held (opened, and
+    /// sealed again under the current host secret where it was under an
+    /// earlier one), or one made and kept. Two asks that each find none
+    /// keep the first one made, and both answer it.
+    async fn place_key(&self, b: PlaceKeyOf) -> CellResult<HeldKey> {
+        if !fragment_core::frames::is_origin(&b.place) {
+            return Err(CellError::invalid("a place is named by its origin"));
+        }
+        if let Some(gone) = &b.forget {
+            check_key(gone)?;
+            self.exec("DELETE FROM place_keys WHERE place = ? AND pubkey = ?", vec![b.place.as_str().into(), gone.as_str().into()])?;
+        }
+        let scope = place_scope(&b.place);
+        let held = || self.row::<HomeKeyRow>("SELECT pubkey, sealed, paired_at FROM place_keys WHERE place = ?", vec![b.place.as_str().into()]);
+        let row = match held()? {
+            Some(row) => row,
+            None => {
+                let (pubkey, sealed) = crate::keys::nostr_keypair(&self.env, &scope).await?;
+                self.exec(
+                    "INSERT INTO place_keys (place, pubkey, sealed, made_at) VALUES (?, ?, ?, ?) ON CONFLICT (place) DO NOTHING",
+                    vec![b.place.as_str().into(), pubkey.into(), sealed.into(), SqlStorageValue::Integer(js::now_ms())],
+                )?;
+                held()?.ok_or_else(|| CellError::host("a place's key made is kept"))?
+            }
+        };
+        let opened = crate::keys::open(&self.env, &scope, &row.sealed).await?;
+        if let Some(resealed) = opened.resealed {
+            self.exec("UPDATE place_keys SET sealed = ? WHERE place = ? AND pubkey = ?", vec![resealed.into(), b.place.as_str().into(), row.pubkey.as_str().into()])?;
+        }
+        let secret = String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a place's sealed key is not text"))?;
+        Ok(HeldKey { pubkey: row.pubkey, secret, paired: row.paired_at.is_some() })
+    }
+
+    /// At a private home: its key for `place` taken there, while it is
+    /// the one held (a key forgotten since stays forgotten).
+    fn place_key_paired(&self, b: PlaceKeyPaired) -> CellResult<KeptPaired> {
+        check_key(&b.pubkey)?;
+        self.exec(
+            "UPDATE place_keys SET paired_at = COALESCE(paired_at, ?) WHERE place = ? AND pubkey = ?",
+            vec![SqlStorageValue::Integer(js::now_ms()), b.place.as_str().into(), b.pubkey.as_str().into()],
+        )?;
+        let kept = self.row::<HomeKeyRow>("SELECT pubkey, sealed, paired_at FROM place_keys WHERE place = ? AND pubkey = ?", vec![b.place.as_str().into(), b.pubkey.as_str().into()])?;
+        Ok(KeptPaired { kept: kept.is_some_and(|r| r.paired_at.is_some()) })
     }
 }

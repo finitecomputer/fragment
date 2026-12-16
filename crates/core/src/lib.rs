@@ -66,6 +66,7 @@ pub mod multipart;
 pub mod names;
 pub mod notice;
 pub mod npub;
+pub mod oauth;
 pub mod own_signin;
 pub mod connection_accounts;
 pub mod connection_signin;

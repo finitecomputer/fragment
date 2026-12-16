@@ -109,3 +109,54 @@ impl Call for WatchRedeem {
     const PATH: &'static str = "/places/watch/redeem";
     type Answer = WatchRedeemed;
 }
+
+/// At a private home (`fragment_core::places::HomeOf`): the key it keeps
+/// for its owner at their other place, `place` (that place's origin):
+/// the one held, opened, or one made now and kept. `forget` names a key
+/// (64 hex) that place revoked: when it is the one held, it goes first,
+/// and the next is made; a name of any other leaves the held one as it
+/// is (another tab made the next already).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PlaceKeyOf {
+    pub place: String,
+    pub forget: Option<String>,
+}
+
+/// The key held: its public key (64 hex), its secret (64 hex), and
+/// whether its place took it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HeldKey {
+    pub pubkey: String,
+    pub secret: String,
+    pub paired: bool,
+}
+
+impl Call for PlaceKeyOf {
+    const PATH: &'static str = "/places/key";
+    type Answer = HeldKey;
+    fn checked(answer: HeldKey) -> CellResult<HeldKey> {
+        match fragment_nip98::Keys::from_secret_hex(&answer.secret) {
+            Some(k) if k.pubkey_hex() == answer.pubkey => Ok(answer),
+            _ => Err(CellError::host("the registry held a place's key that is not its own")),
+        }
+    }
+}
+
+/// The key `pubkey` taken by its place at `place`: kept as paired, while
+/// it is the one held.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PlaceKeyPaired {
+    pub place: String,
+    pub pubkey: String,
+}
+
+/// Whether it was the one held, and so is kept as paired now.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct KeptPaired {
+    pub kept: bool,
+}
+
+impl Call for PlaceKeyPaired {
+    const PATH: &'static str = "/places/key/paired";
+    type Answer = KeptPaired;
+}

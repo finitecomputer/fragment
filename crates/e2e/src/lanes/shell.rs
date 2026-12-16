@@ -991,7 +991,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
     let at = deployed.as_deref().and_then(fragment_core::release::deployed);
     // and its fragments' origin, `{name}` where a name goes: each one's own
     let origin = page.text.split_once(r#"<meta name="fragment-origin" content=""#).and_then(|(_, rest)| rest.split_once('"')).map(|(v, _)| v.to_string()).unwrap_or_default();
-    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin);
+    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin, None);
     s.ok(
         "the shell's page is the release's, its metas naming the release that answered and when it was deployed, under the platform's policy",
         page.status == 200

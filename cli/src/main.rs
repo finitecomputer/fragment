@@ -1804,10 +1804,13 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        // a place's key names its place (docs/api.md, Places)
-        match &k.place {
-            Some(place) => println!("  {}  {state}  {place}", k.npub),
-            None => println!("  {}  {state}", k.npub),
+        // a place's key names its place (docs/api.md, Places); a connection's
+        // (an MCP client's), what it is and whether it changes things
+        match (&k.place, &k.label, k.writes) {
+            (Some(place), _, _) => println!("  {}  {state}  {place}", k.npub),
+            (None, Some(label), Some(true)) => println!("  {}  {state}  {label}, reads and changes", k.npub),
+            (None, Some(label), _) => println!("  {}  {state}  {label}, reads", k.npub),
+            (None, None, _) => println!("  {}  {state}", k.npub),
         }
     }
     for a in &v.agents {

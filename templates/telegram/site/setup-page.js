@@ -103,6 +103,12 @@ export async function platformJson(path, init) {
   return body;
 }
 
+// Where outside senders reach this chat (its webhook's origin): the
+// hello's `inbox` where it names one (a self-hosted box's public inbox, or
+// the platform's own when a private home frames this page), else its
+// `platform`.
+export const sendersReach = (me) => new URL(me.inbox ?? me.platform).origin;
+
 export const randomHex = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
 // Who opened it (`me`), the shell's light or dark taken from its frame's

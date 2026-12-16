@@ -9,7 +9,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ApiError, UPDATING, servedFrom } from "../shell/place.ts";
+import { ApiError, UPDATING, servedFrom, signedAt } from "../shell/place.ts";
 
 // fetch, answering `answer` (status and body) and keeping what was asked
 function serving(answer) {
@@ -23,7 +23,7 @@ function serving(answer) {
     const { status = 200, body = "{}", statusText = "" } = typeof answer === "function" ? answer(path, init) : answer;
     return new Response(body, { status, statusText });
   };
-  const place = servedFrom({ heard: (r) => heard.push(r.status) });
+  const place = servedFrom({ heard: (r) => heard.push(r.status), fragments: "https://{name}.example.test" });
   return { place, asked, heard, during: () => during, done: () => { globalThis.fetch = was; } };
 }
 
@@ -100,5 +100,72 @@ test("a refusal throws its status, its code as sent, its message and its reason"
   } finally {
     console.info = info;
     s.done();
+  }
+});
+
+// A private home's platform (`signedAt`): each call signed at the home,
+// sent across origins with no cookie, its refusal of the key heard.
+test("a place across origins: each call signed at the home, no cookie, a revoked key heard", async () => {
+  const signed = [];
+  const asked = [];
+  const refused = [];
+  const was = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    asked.push({ url, ...init });
+    if (url.endsWith("/revoked")) return new Response(JSON.stringify({ error: "unauthenticated", message: "no key" }), { status: 401 });
+    return new Response(JSON.stringify({ ok: url }), { status: 200 });
+  };
+  try {
+    const place = signedAt({
+      origin: "https://chat.example.test",
+      fragments: "https://{name}.chat.example.test",
+      sign: async (method, url, payload) => {
+        signed.push({ method, url, payload });
+        return { authorization: `Nostr signed:${method}` };
+      },
+      refused: (status) => refused.push(status),
+    });
+    assert.equal(place.origin, "https://chat.example.test");
+    assert.equal(place.originAt("notes--abcd"), "https://notes--abcd.chat.example.test");
+    assert.deepEqual(await place.api("GET", "/api/fragments"), { ok: "https://chat.example.test/api/fragments" });
+    assert.deepEqual(signed[0], { method: "GET", url: "https://chat.example.test/api/fragments", payload: undefined });
+    const get = asked[0];
+    assert.equal(get.credentials, "omit");
+    assert.equal(get.mode, "cors");
+    assert.equal(get.headers.authorization, "Nostr signed:GET");
+    assert.equal(get.headers["x-fragment-shell"], undefined, "no header the platform's CORS refuses");
+    // a body's hash is what is signed, its bytes what is sent
+    await place.api("POST", "/api/fragments", { name: "x" });
+    const body = new TextEncoder().encode(JSON.stringify({ name: "x" }));
+    const sha = [...new Uint8Array(await crypto.subtle.digest("SHA-256", body))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    assert.equal(signed[1].payload, sha);
+    assert.deepEqual(new Uint8Array(asked[1].body), body);
+    assert.equal(asked[1].headers["content-type"], "application/json");
+    // the key refused there: heard, and the refusal thrown as it came
+    await assert.rejects(place.api("GET", "/api/revoked"), (e) => e instanceof ApiError && e.status === 401);
+    assert.deepEqual(refused, [401]);
+    // its frames are minted by the home, at the home's own origin
+    assert.equal(place.frame("notes--abcd", "/a b"), "/auth/frame?name=notes--abcd&return=%2Fa%20b&at=https%3A%2F%2Fchat.example.test");
+  } finally {
+    globalThis.fetch = was;
+  }
+});
+
+test("a place across origins opens its live list by a ticket its key asks for", async () => {
+  const was = { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket };
+  const opened = [];
+  globalThis.fetch = async (url) => new Response(JSON.stringify({ ticket: "t".repeat(64), expiresAt: 1 }), { status: 200, headers: { "x-url": url } });
+  globalThis.WebSocket = class {
+    constructor(url) {
+      opened.push(url);
+    }
+  };
+  try {
+    const place = signedAt({ origin: "http://127.0.0.1:9", fragments: "http://{name}.f.localhost:9", sign: async () => ({ authorization: "Nostr x" }), refused: () => {} });
+    await place.watch();
+    assert.deepEqual(opened, [`ws://127.0.0.1:9/api/fragments/watch?ticket=${"t".repeat(64)}`]);
+  } finally {
+    globalThis.fetch = was.fetch;
+    globalThis.WebSocket = was.WebSocket;
   }
 });

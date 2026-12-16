@@ -1969,6 +1969,14 @@ pub struct KeyView {
     /// CLI's, an app's or an agent's names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// What its holder is called, where the platform knows: an MCP
+    /// client's connection, by the client's name and the host it sends
+    /// its person back to (docs/api.md, "Connecting an MCP client").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A live connection's: whether its person let it change things.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
 }
 
 /// An identity as it, or its owner, sees it.
@@ -2044,6 +2052,46 @@ pub struct PairPlace {
 pub struct PlacePaired {
     pub identity: String,
     pub origin: String,
+}
+
+/// `GET /api/places/key`'s answer, at a private home, to its owner's
+/// session alone (docs/api.md, "Places"): the platform the home is theirs
+/// at (`platform`, its origin), where its fragments are (`fragments`, an
+/// origin with `{name}`), whose the home is (`email`, as that platform's
+/// account names them), and the key the home keeps for them there, sealed
+/// (`key`, its npub), and whether that platform took it (`paired`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceKey {
+    pub platform: String,
+    pub fragments: String,
+    pub email: String,
+    pub key: String,
+    pub paired: bool,
+}
+
+/// `POST /api/places/sign`'s body: one call of the shell's to the home's
+/// platform, to sign with the home's key: its method, its URL in full (on
+/// that platform), and its body's SHA-256 (64 hex), when it sends one.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaceSign {
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub payload: Option<String>,
+}
+
+/// `POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98
+/// signature by the home's key, good for a minute.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceSigned {
+    pub authorization: String,
 }
 
 /// `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that

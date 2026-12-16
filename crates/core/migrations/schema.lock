@@ -51,6 +51,8 @@ step Registry 21 vault_binds 5e5547e1d44a894a
 step Registry 22 announcements 5e484e1ce87b70e5
 step Registry 23 signin_allowlist be7c7a1b4ccd4b4e
 step Registry 24 places 97d3116d9975e227
+step Registry 25 mcp_clients b249c1226183f91f
+step Registry 26 place_keys 8907564441f30cea
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -177,6 +179,10 @@ Registry index cli_codes_created: CREATE INDEX cli_codes_created ON cli_codes (c
 Registry index cli_codes_key: CREATE INDEX cli_codes_key ON cli_codes (key)
 Registry table cli_misses: CREATE TABLE cli_misses ( identity TEXT PRIMARY KEY, misses INTEGER NOT NULL, since INTEGER NOT NULL)
 Registry index cli_misses_since: CREATE INDEX cli_misses_since ON cli_misses (since)
+Registry table client_keys: CREATE TABLE client_keys ( key TEXT PRIMARY KEY, client TEXT NOT NULL, write INTEGER NOT NULL, sealed TEXT NOT NULL)
+Registry table client_tokens: CREATE TABLE client_tokens ( hash TEXT PRIMARY KEY, key TEXT NOT NULL, refresh INTEGER NOT NULL, expires_at INTEGER NOT NULL)
+Registry index client_tokens_expires: CREATE INDEX client_tokens_expires ON client_tokens (expires_at)
+Registry index client_tokens_key: CREATE INDEX client_tokens_key ON client_tokens (key)
 Registry table connection_account_defaults: CREATE TABLE connection_account_defaults ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
 Registry table connection_account_fences: CREATE TABLE connection_account_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, identifier TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, identifier))
 Registry table connection_account_nicknames: CREATE TABLE connection_account_nicknames ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, nickname TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
@@ -198,10 +204,14 @@ Registry index invite_claims_due: CREATE INDEX invite_claims_due ON invite_claim
 Registry table invite_mails: CREATE TABLE invite_mails ( sharer TEXT NOT NULL, day INTEGER NOT NULL, mailed INTEGER NOT NULL, PRIMARY KEY (sharer, day))
 Registry table invites_waiting: CREATE TABLE invites_waiting ( email TEXT NOT NULL, fragment TEXT NOT NULL, expires_at INTEGER NOT NULL, role TEXT, title TEXT, sharer TEXT, PRIMARY KEY (email, fragment))
 Registry index invites_waiting_expiry: CREATE INDEX invites_waiting_expiry ON invites_waiting (expires_at)
-Registry table keys: CREATE TABLE keys ( key TEXT PRIMARY KEY, identity TEXT NOT NULL, added_at INTEGER NOT NULL, added_by TEXT NOT NULL, revoked_at INTEGER, place TEXT)
+Registry table keys: CREATE TABLE keys ( key TEXT PRIMARY KEY, identity TEXT NOT NULL, added_at INTEGER NOT NULL, added_by TEXT NOT NULL, revoked_at INTEGER, place TEXT, label TEXT)
 Registry index keys_identity: CREATE INDEX keys_identity ON keys (identity)
 Registry table logins: CREATE TABLE logins ( state TEXT PRIMARY KEY, return_to TEXT NOT NULL, link_to TEXT, created_at INTEGER NOT NULL)
 Registry index logins_created: CREATE INDEX logins_created ON logins (created_at)
+Registry table oauth_clients: CREATE TABLE oauth_clients ( id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER)
+Registry index oauth_clients_unused: CREATE INDEX oauth_clients_unused ON oauth_clients (created_at) WHERE used_at IS NULL
+Registry table oauth_codes: CREATE TABLE oauth_codes ( hash TEXT PRIMARY KEY, client TEXT NOT NULL, identity TEXT NOT NULL, redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL, write INTEGER NOT NULL, created_at INTEGER NOT NULL)
+Registry index oauth_codes_created: CREATE INDEX oauth_codes_created ON oauth_codes (created_at)
 Registry table offer_answers: CREATE TABLE offer_answers ( offer TEXT PRIMARY KEY, person TEXT NOT NULL, at INTEGER NOT NULL)
 Registry index offer_answers_person: CREATE INDEX offer_answers_person ON offer_answers (person)
 Registry table offer_mails: CREATE TABLE offer_mails ( org TEXT NOT NULL, day INTEGER NOT NULL, mailed INTEGER NOT NULL, PRIMARY KEY (org, day))
@@ -222,6 +232,7 @@ Registry table orgs: CREATE TABLE orgs ( id TEXT PRIMARY KEY, name TEXT NOT NULL
 Registry index orgs_synced: CREATE INDEX orgs_synced ON orgs (synced_at) WHERE subscription IS NOT NULL
 Registry table person_keys: CREATE TABLE person_keys ( identity TEXT PRIMARY KEY, sealed TEXT NOT NULL)
 Registry table pictures: CREATE TABLE pictures ( identity TEXT PRIMARY KEY, sha TEXT NOT NULL, mime TEXT NOT NULL, set_at INTEGER NOT NULL)
+Registry table place_keys: CREATE TABLE place_keys ( place TEXT PRIMARY KEY, pubkey TEXT NOT NULL, sealed TEXT NOT NULL, made_at INTEGER NOT NULL, paired_at INTEGER )
 Registry table place_tickets: CREATE TABLE place_tickets ( hash TEXT PRIMARY KEY, kind TEXT NOT NULL, identity TEXT NOT NULL, origin TEXT NOT NULL, key TEXT, expires_at INTEGER NOT NULL )
 Registry index place_tickets_expires: CREATE INDEX place_tickets_expires ON place_tickets (expires_at)
 Registry index place_tickets_identity: CREATE INDEX place_tickets_identity ON place_tickets (identity, kind)
