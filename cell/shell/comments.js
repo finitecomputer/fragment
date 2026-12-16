@@ -115,14 +115,15 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   }
 
   // Send to (agent): the comment, said in the agent's own chat as its
-  // person's message: what it is on, then its words. The agent's guides say
+  // person's message: what it is on, the app by its name (two may share a
+  // title) and the thread by its id, then its words. The agent's guides say
   // such a message is a comment to act on (`fragment comment list`). Once
   // per comment, however often it is tried (its id).
   async function tell(w, agent, comment, words) {
     const root = comment.replyTo ? w.comments.find((c) => c.id === comment.replyTo) : comment;
     const on = root?.target ? elementWords(root.target) : "the page";
     const head = comment.replyTo ? `Reply to the comment on ${on}` : `Comment on ${on}`;
-    const text = `**${head}** in ${titleOf(w.name)}\n${words}`;
+    const text = `**${head}** in ${titleOf(w.name)} (\`${w.name}\`, thread ${comment.replyTo ?? comment.id})\n${words}`;
     try {
       await api("POST", `/api/f/${seg(agent.chat)}/channels/chat`, { id: `comment-${w.name}-${comment.id}`, body: { text } });
     } catch (e) {
@@ -254,19 +255,27 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
         form.requestSubmit();
       }
     };
+    // one post at a time (Enter again while it is on its way posts nothing
+    // more); its answer closes only the box it was typed in, never one
+    // opened since
+    let posting = false;
     form.onsubmit = async (e) => {
       e.preventDefault();
+      if (posting) return;
       const words = text.value.trim();
       if (!words) return text.focus();
+      const box = form.closest(".comment-box");
+      posting = true;
       post.disabled = true;
       const body = replyTo ? { text: words, replyTo } : { text: words, target: w.pick };
       const made = await act(w, "POST", `/api/f/${seg(w.name)}/comments`, body, "The comment was not saved");
+      posting = false;
       if (!made) {
         post.disabled = false;
         return;
       }
       if (agent && send?.checked && Number.isInteger(made.id)) tell(w, agent, made, words);
-      onDone(true);
+      if (w.box === box) onDone(true);
     };
     requestAnimationFrame(() => text.focus());
     return form;
@@ -314,15 +323,17 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     }
     if (mayResolve(w.name)) {
       button(c.resolvedAt ? "Reopen" : "Resolve", async () => {
-        if (await act(w, "PUT", `/api/f/${seg(w.name)}/comments/${c.id}`, { resolved: !c.resolvedAt }, "The comment was not changed")) closeBox(w);
+        const box = w.box;
+        if (await act(w, "PUT", `/api/f/${seg(w.name)}/comments/${c.id}`, { resolved: !c.resolvedAt }, "The comment was not changed") && w.box === box) closeBox(w);
       });
     }
     if (c.author === personId() || mayResolve(w.name)) {
       // one press: gone, in a puff of smoke (the box here, its pin in the page)
       button("Delete", async () => {
+        const box = w.box;
         w.puff = c.id;
-        if (await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted")) vanish(w);
-        else w.puff = null;
+        if (!(await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted"))) w.puff = null;
+        else if (w.box === box) vanish(w);
       }, "text away");
     }
     if (actions.children.length) parts.push(actions);

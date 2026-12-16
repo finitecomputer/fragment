@@ -305,7 +305,8 @@ pub mod limits {
     pub const RECORD_SCHEDULES_MAX: usize = 32;
     /// A fragment's comments (docs/api.md, Comments), first comments and
     /// replies together: its list is answered whole, so at most this many,
-    /// each held to the bounds below, keep that answer well under a MiB.
+    /// each held to the bounds below (some 3,400 characters with its
+    /// target), keep that answer bounded.
     pub const COMMENTS_MAX: usize = 500;
     /// A comment's words, in characters.
     pub const COMMENT_TEXT_MAX_CHARS: usize = 2000;

@@ -414,15 +414,20 @@ function start(platform) {
   }
   addEventListener("pointermove", (e) => (pins.length || peeked !== null) && peek(e), { passive: true, capture: true });
 
+  // A thread asked for (the shell's menu): beside its element on this page;
+  // one on another page, or whose element this page has not now, opens at
+  // the window's top left, never beside another page's element its selector
+  // happens to name here.
   function show(id) {
     const p = pins.find((p) => p.id === id);
+    if (!p) return;
     let el = null;
     try {
-      el = p ? document.querySelector(p.selector) : null;
+      el = p.path === (location.pathname || "/") ? document.querySelector(p.selector) : null;
     } catch {
       el = null;
     }
-    if (!el) return;
+    if (!el) return tell({ fragment: "comment-open", id, x: 16, y: 16 });
     if (el !== document.documentElement) el.scrollIntoView({ block: "center", behavior: "instant" });
     drawPins();
     const r = boxOf(el);

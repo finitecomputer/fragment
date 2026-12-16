@@ -1818,7 +1818,7 @@ other kinds take none (400).
   names the element in words; the rest is for agents. `live` is the live
   deploy its page showed, so a later deploy says the page changed.
 - **The picker.** Each HTML page of an app (its live's and a blessed
-  template's), every reader's, carries one tag before its body ends
+  template's), every reader's, carries one tag after all of its own
   (`site::inject_comments`): `__comments.js` from its own origin
   (cell/comments.mjs), asleep until the shell wakes it over the frame
   messages (`comments`, `comment-pick`, …: frame-messages.js). Its page's

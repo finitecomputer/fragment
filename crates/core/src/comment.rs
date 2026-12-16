@@ -133,10 +133,12 @@ fn check_target(t: &CommentTarget) -> Result<(), Refusal> {
     if t.at_x.is_some_and(|x| x > AT_MAX) || t.at_y.is_some_and(|y| y > AT_MAX) {
         return Err(Refusal::BadTarget("where it was clicked is thousandths of the element, 0 to 1000"));
     }
-    // an area: its size within its element, both or neither, ending inside it
+    // an area: its size within its element, both or neither, ending inside
+    // it (summed wider than u16: a size near its top would wrap)
+    let inside = |at: Option<u16>, size: u16| u32::from(at.unwrap_or(0)) + u32::from(size) <= u32::from(AT_MAX);
     match (t.at_w, t.at_h) {
         (None, None) => {}
-        (Some(w), Some(h)) if w > 0 && h > 0 && t.at_x.unwrap_or(0) + w <= AT_MAX && t.at_y.unwrap_or(0) + h <= AT_MAX => {}
+        (Some(w), Some(h)) if w > 0 && h > 0 && inside(t.at_x, w) && inside(t.at_y, h) => {}
         _ => return Err(Refusal::BadTarget("an area is its width and height in thousandths of its element, inside it")),
     }
     Ok(())
@@ -228,6 +230,9 @@ mod tests {
         assert!(bad(|t| (t.at_w, t.at_h) = (Some(500), None)));
         assert!(bad(|t| (t.at_w, t.at_h) = (Some(0), Some(10))));
         assert!(bad(|t| (t.at_w, t.at_h) = (Some(800), Some(10))));
+        // sizes past every element's, whose sum with the point passes u16's
+        assert!(bad(|t| (t.at_x, t.at_w, t.at_h) = (Some(1), Some(u16::MAX), Some(10))));
+        assert!(bad(|t| (t.at_y, t.at_w, t.at_h) = (Some(1), Some(10), Some(u16::MAX))));
         // a target from before the click's point was kept has none
         let mut old = target();
         (old.at_x, old.at_y) = (None, None);
