@@ -534,15 +534,19 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
     // Paul's overnight job (FIN-1277): a routine its owner set up, fired
     // later with no one's ask open, uses their account as their own ask
     // does (`permit::may_use`: all they granted it), never asking a card
-    let replies_here = || agent_replies(&records(api, w.owner, chat, "chat"), w.identity);
-    let (before, seen) = (replies_here().len(), s.upstream.seen().len());
+    let seen = s.upstream.seen().len();
     let drive = format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
     let made = api.signed(w.owner, "POST", &schedules, Some(&json!({ "cron": "0 0 1 1 *", "channel": "tasks", "record": routine(&drive, chat) })))?;
     anyhow::ensure!(made.status == 200, "the overnight routine made: {made}");
     turns.set(turns.get() + 1);
     cron_now(api, w.agent)?;
-    let replied = s.eventually(wake + Duration::from_secs(30), || replies_here().len() > before);
-    let said = replies_here().last().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    // its own turn's reply, by the routine record it fired: never [20]'s, late
+    let fired_seq = || fired(api, w.owner, w.agent).into_iter().filter(|r| r["body"]["text"] == drive.as_str()).find_map(|r| r["seq"].as_i64());
+    s.eventually(wake, || fired_seq().is_some());
+    let turn = fired_seq().map(|seq| turn_of(w.agent, w.agent, "tasks", seq)).unwrap_or_default();
+    let reply = || agent_replies(&records(api, w.owner, chat, "chat"), w.identity).into_iter().find(|r| r["body"]["turn"] == turn.as_str());
+    let replied = s.eventually(wake + Duration::from_secs(30), || reply().is_some());
+    let said = reply().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
     let removed = api.signed(w.owner, "DELETE", &format!("{schedules}/{}", made.body["schedule"]["id"]), None)?;
     s.ok(ASKER_CHECKS[21], replied && said.starts_with("fetched 200") && s.upstream.seen().len() > seen && removed.status == 200, json!({ "said": said, "removed": removed.status }));
 
