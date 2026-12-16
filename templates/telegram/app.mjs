@@ -15,7 +15,11 @@
 //   (`job.door`'s `relayed`, `to` that agent), which the platform takes
 //   only while its owner has bound this chat as that agent's `telegram`
 //   door. A message they forward, or send through an inline bot, is not
-//   their words: it goes marked so (`marked`), its text quoted.
+//   their words: it goes marked so (`marked`), its text quoted. A photo
+//   or a file they send (`fileOf`) is kept as one of this chat's blobs
+//   first, as a file attached in the chat is, and goes as the message's
+//   attachment, its caption its words; one too big, or of a kind it does
+//   not carry, is answered so there.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
 //   account, while the door is open. Their next message answers a
@@ -28,8 +32,9 @@
 // and the operations here that are an editor's are theirs alone, the
 // platform's rule for a connector (docs/api.md, "An agent's doors").
 //
-// Telegram carries it all as plain text to and from its servers: it is not
-// end-to-end encrypted. Direct messages only, text only, for now.
+// Telegram carries it all in the clear to and from its servers: it is not
+// end-to-end encrypted. Direct messages only; text, photos and files in,
+// text out, for now.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
 
@@ -51,6 +56,13 @@ const TYPING_EVERY_MS = 4000;
 // look, the action, a sleep) within a job's JOB_STEPS_MAX of 256. A turn
 // that ends with no answer here (an error, a card, silence) stops it.
 const TYPING_ROUNDS_MAX = 60;
+// The most of a file the Bot API hands a bot (`getFile`): Telegram's own
+// bound, below what a person may attach in the chat
+// (docs/chat-records.md, "Attachments").
+const FILE_MAX = 20 * 1024 * 1024;
+// A file's name and type, as the chat keeps them.
+const FILE_NAME_MAX = 200;
+const FILE_TYPE_MAX = 128;
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const nameOf = (from) => [from?.first_name, from?.last_name].filter((s) => typeof s === "string" && s).join(" ").slice(0, 64) || (from?.username ? `@${from.username}` : "someone");
@@ -151,6 +163,65 @@ async function telegram(job, api, method, { query = "", body } = {}) {
     answer = resp.json();
   } catch {}
   return { ok: resp.ok && answer.ok === true, result: answer.result, description: typeof answer.description === "string" ? answer.description : `Telegram answered ${resp.status}` };
+}
+
+// The file a message carries, as Telegram describes it, or null: a photo
+// (the largest of its sizes, which Telegram lists smallest first, that a
+// bot may fetch; all of them JPEGs), or a document, video or audio file
+// (an animation comes as a document too). A voice or video message, a
+// sticker and the rest are no file here.
+function fileOf(m) {
+  const text = (s, max) => (typeof s === "string" && s.trim() ? [...s.trim()].slice(0, max).join("") : null);
+  const valid = (f) => typeof f?.file_id === "string" && f.file_id.length > 0 && f.file_id.length <= 256;
+  if (Array.isArray(m.photo)) {
+    const sizes = m.photo.filter(valid);
+    const best = sizes.filter((p) => !(p.file_size > FILE_MAX)).at(-1) ?? sizes.at(-1);
+    if (best) return { id: best.file_id, size: Number.isInteger(best.file_size) ? best.file_size : null, name: "photo.jpg", type: "image/jpeg" };
+  }
+  for (const [kind, name, type] of [["document", "file", "application/octet-stream"], ["video", "video.mp4", "video/mp4"], ["audio", "audio.mp3", "audio/mpeg"]]) {
+    const f = m[kind];
+    if (!valid(f)) continue;
+    return { id: f.file_id, size: Number.isInteger(f.file_size) ? f.file_size : null, name: text(f.file_name, FILE_NAME_MAX) ?? name, type: text(f.mime_type, FILE_TYPE_MAX)?.toLowerCase() ?? type };
+  }
+  return null;
+}
+
+// A size in Telegram's own unit (its bound is "20 MB").
+const mb = (bytes) => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+
+// What its owner is told of a file that did not reach their agent, and
+// what to do instead.
+const TOO_BIG = (size) => `That file is ${size === null ? "too big" : `${mb(size)}`}: your agent takes files up to ${mb(FILE_MAX)} from Telegram. Send a smaller one, or attach it in your agent's chat in Finite.`;
+const NOT_TAKEN = "That file didn't reach your agent. Try sending it again, or attach it in your agent's chat in Finite.";
+const NO_VOICE = "Voice and video messages don't reach your agent from Telegram yet. Type it instead, or send the recording as a file.";
+const NOT_CARRIED = "That kind of message doesn't reach your agent from Telegram. Text, photos and files do.";
+
+// Telegram's own path for a file (`getFile`'s `file_path`): a few
+// segments of plain characters, nothing that climbs out.
+const PATH_OK = /^(?!.*\.\.)[A-Za-z0-9_.\-]+(?:\/[A-Za-z0-9_.\-]+){0,3}$/;
+
+/// Its owner's file, kept as one of this chat's blobs, as a file attached
+/// in the chat is (`job.fetch`'s `keep`: the platform hashes and stores
+/// it, at most what a person may attach): `{attachment}`, or `{why}` it
+/// was not (`big`: Telegram's bound; `lost`: anything else, said so).
+async function keep(job, api, f) {
+  let got, r;
+  try {
+    got = await telegram(job, api, "getFile", { body: { file_id: f.id } });
+  } catch {
+    return { why: "lost" };
+  }
+  if (!got.ok) return { why: /too big/i.test(got.description) ? "big" : "lost" };
+  const path = got.result?.file_path;
+  if (typeof path !== "string" || !PATH_OK.test(path)) return { why: "lost" };
+  try {
+    r = await job.fetch(`${api}/file/bot{{TELEGRAM_BOT_TOKEN}}/${path}`, { keep: true, type: f.type });
+  } catch {
+    // past what a person may attach here, or Telegram never answered whole
+    return { why: "lost" };
+  }
+  if (!r.ok || typeof r.blob?.sha256 !== "string") return { why: "lost" };
+  return { attachment: { sha256: r.blob.sha256, size: r.blob.size, type: f.type, name: f.name } };
 }
 
 async function send(job, api, chat, text) {
@@ -333,10 +404,11 @@ export class App extends DurableObject {
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
     const { api, paired } = await job.call("route", {});
-    const text = typeof m.text === "string" ? m.text.trim() : "";
+    // its words: its text, or a photo's or a file's caption
+    const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
     // its owner's own `/start` alone: a forwarded one is someone else's
     const theirs = forwarded(m) === null && !m.via_bot;
-    const start = theirs ? /^\/start(?:@\w+)?\s+([0-9a-f]{32})$/.exec(text) : null;
+    const start = theirs && typeof m.text === "string" ? /^\/start(?:@\w+)?\s+([0-9a-f]{32})$/.exec(text) : null;
     if (start) {
       const { proposed, conflict } = await job.call("propose", { nonce: start[1], user: m.from.id, chat: m.chat.id, name: nameOf(m.from) });
       if (proposed) await send(job, api, m.chat.id, "Almost there: confirm it's you on the page where you started.");
@@ -345,9 +417,16 @@ export class App extends DurableObject {
     }
     // anyone but the account its owner confirmed is no one here
     if (!paired || paired.user !== m.from.id || paired.chat !== m.chat.id) return { ignored: "not its owner's" };
-    if (!text) {
-      await send(job, api, m.chat.id, "Only text reaches your agent from Telegram for now.");
-      return { ignored: "not text" };
+    // a voice or video message is not carried, its caption with it, so
+    // nothing of it is half heard
+    if (m.voice != null || m.video_note != null) {
+      await send(job, api, m.chat.id, NO_VOICE);
+      return { ignored: "a voice message" };
+    }
+    const file = fileOf(m);
+    if (!text && !file) {
+      await send(job, api, m.chat.id, NOT_CARRIED);
+      return { ignored: "not text or a file" };
     }
     // its binding, as the platform tells it: no guess at which agent
     if (!job.door) {
@@ -359,11 +438,23 @@ export class App extends DurableObject {
     // within a record's text (the bridge's MESSAGE_TEXT_MAX_BYTES, 32 KiB)
     const said = [...text].slice(0, TEXT_MAX).join("");
     const relayed = marked(m, said) ?? said;
+    // its file, kept here before it is published: one too big for
+    // Telegram to hand over is asked for not at all; one that does not
+    // come is said so, and nothing of its message goes
+    let attachment = null;
+    if (file) {
+      const kept = file.size !== null && file.size > FILE_MAX ? { why: "big" } : await keep(job, api, file);
+      if (!kept.attachment) {
+        await tell(job, api, m.chat.id, kept.why === "big" ? TOO_BIG(file.size) : NOT_TAKEN);
+        return { ignored: kept.why === "big" ? "too big" : "file not taken" };
+      }
+      attachment = kept.attachment;
+    }
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
-    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed }, "message");
+    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
     const typing = await job.call("typing", { chat: m.chat.id, id });
-    return { relayed: true, typing: typing.run };
+    return { relayed: true, file: attachment !== null, typing: typing.run };
   }
 
   // "typing…" in the paired chat while the agent owes message `id` its
