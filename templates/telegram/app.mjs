@@ -60,9 +60,11 @@ const TYPING_ROUNDS_MAX = 60;
 // bound, below what a person may attach in the chat
 // (docs/chat-records.md, "Attachments").
 const FILE_MAX = 20 * 1024 * 1024;
-// A file's name and type, as the chat keeps them.
-const FILE_NAME_MAX = 200;
-const FILE_TYPE_MAX = 128;
+// A file's name and type, in UTF-8 bytes: the most an agent's bridge
+// takes of an attachment's (images/bridge records.rs `attachment`), past
+// which it drops the whole message.
+const FILE_NAME_MAX_BYTES = 200;
+const FILE_TYPE_MAX_BYTES = 100;
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const nameOf = (from) => [from?.first_name, from?.last_name].filter((s) => typeof s === "string" && s).join(" ").slice(0, 64) || (from?.username ? `@${from.username}` : "someone");
@@ -171,7 +173,6 @@ async function telegram(job, api, method, { query = "", body } = {}) {
 // (an animation comes as a document too). A voice or video message, a
 // sticker and the rest are no file here.
 function fileOf(m) {
-  const text = (s, max) => (typeof s === "string" && s.trim() ? [...s.trim()].slice(0, max).join("") : null);
   const valid = (f) => typeof f?.file_id === "string" && f.file_id.length > 0 && f.file_id.length <= 256;
   if (Array.isArray(m.photo)) {
     const sizes = m.photo.filter(valid);
@@ -181,9 +182,26 @@ function fileOf(m) {
   for (const [kind, name, type] of [["document", "file", "application/octet-stream"], ["video", "video.mp4", "video/mp4"], ["audio", "audio.mp3", "audio/mpeg"]]) {
     const f = m[kind];
     if (!valid(f)) continue;
-    return { id: f.file_id, size: Number.isInteger(f.file_size) ? f.file_size : null, name: text(f.file_name, FILE_NAME_MAX) ?? name, type: text(f.mime_type, FILE_TYPE_MAX)?.toLowerCase() ?? type };
+    // a name cut to its bound, never mid-character; a type past its bound
+    // is no type Telegram should send, so the kind's own stands
+    const said = typeof f.mime_type === "string" ? f.mime_type.trim().toLowerCase() : "";
+    return { id: f.file_id, size: Number.isInteger(f.file_size) ? f.file_size : null, name: within(typeof f.file_name === "string" ? f.file_name.trim() : "", FILE_NAME_MAX_BYTES) || name, type: said && utf8.encode(said).length <= FILE_TYPE_MAX_BYTES ? said : type };
   }
   return null;
+}
+
+const utf8 = new TextEncoder();
+// `s` cut to at most `max` UTF-8 bytes, whole characters only
+function within(s, max) {
+  let out = "";
+  let bytes = 0;
+  // bounded: one pass over `s`, stopping at `max`
+  for (const ch of s) {
+    bytes += utf8.encode(ch).length;
+    if (bytes > max) break;
+    out += ch;
+  }
+  return out;
 }
 
 // A size in Telegram's own unit (its bound is "20 MB").

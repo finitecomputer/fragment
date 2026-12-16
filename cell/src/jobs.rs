@@ -1374,10 +1374,10 @@ impl FragmentCell {
         let deadline = Duration::from_millis(limits::FETCH_TIMEOUT_MS);
         let kept_type = f.kept_type.as_deref().and_then(fragment_core::blob::served_type);
         if kept_from_vendor {
-            return self.keep_sent(req, deadline, &host, kept_type, &redact).await;
+            return self.keep_sent(req, deadline, &host, (life, kept_type), &redact).await;
         }
         let answer = match &door {
-            Some(name) if f.keep => return self.keep_file(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, &host, kept_type, &redact).await,
+            Some(name) if f.keep => return self.keep_file(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, &host, (life, kept_type), &redact).await,
             Some(name) => crate::cs::answer_all(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, max).await,
             None => crate::cs::fetch_all(req, deadline, max).await,
         };
@@ -1400,8 +1400,12 @@ impl FragmentCell {
     /// named it, else as the door said, when that is passive media;
     /// answered `{status, headers, blob: {sha256, size, type}}`. Any other
     /// answer, as a fetch's.
-    async fn keep_file(&self, send: impl std::future::Future<Output = CellResult<Response>>, deadline: Duration, host: &str, kept_type: Option<&str>, redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
+    async fn keep_file(&self, send: impl std::future::Future<Output = CellResult<Response>>, deadline: Duration, host: &str, (life, kept_type): (i64, Option<&str>), redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
         let retry = |e: CellError| StepFail::Retry(redact(format!("{host}: {}", e.message)));
+        // its run's life still the fragment's after each await, before it
+        // names a key under its npub or records a row (FIN-678: a name
+        // deleted and made again keeps nothing of the life before)
+        let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
         let kept = async {
             let mut resp = send.await.map_err(retry)?;
             let status = resp.status_code();
@@ -1416,6 +1420,7 @@ impl FragmentCell {
             let sha = headers.get(fragment_core::door::FILE_SHA_HEADER).and_then(Value::as_str).filter(|s| fragment_core::blob::valid_sha(s)).ok_or_else(|| permanent(format!("{host} named no file ({})", fragment_core::door::FILE_SHA_HEADER)))?.to_string();
             let size = headers.get("content-length").and_then(Value::as_str).and_then(|l| l.parse::<u64>().ok()).filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).ok_or_else(|| permanent(format!("{host} answered a file of no length it said, or past {} bytes", limits::BLOB_MAX_BYTES)))?;
             let mime = kept_type.or_else(|| headers.get("content-type").and_then(Value::as_str).and_then(fragment_core::blob::served_type));
+            same_life("while its file was asked for")?;
             let key = self.blob_key(&sha).map_err(retry)?;
             // stored already only where a verified write recorded it (its
             // row): bytes at the key with none are hashed again here
@@ -1432,6 +1437,7 @@ impl FragmentCell {
                     return Err(StepFail::Retry(format!("{host}'s file came damaged on its way: it hashes to {digest}, not {sha}")));
                 }
             }
+            same_life("while its file was stored")?;
             self.record_blob(&sha, size, mime).map_err(retry)?;
             Ok(json!({ "status": status, "headers": headers, "body": "", "blob": { "sha256": sha, "size": size, "type": mime } }))
         };
@@ -1456,8 +1462,10 @@ impl FragmentCell {
     /// memory. Typed as its job named it, else as the vendor said, when
     /// that is passive media. Answered as `keep_file` answers; a file past
     /// the limit fails the step for good, saying so.
-    async fn keep_sent(&self, req: Request, deadline: Duration, host: &str, kept_type: Option<&str>, redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
+    async fn keep_sent(&self, req: Request, deadline: Duration, host: &str, (life, kept_type): (i64, Option<&str>), redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
         let retry = |e: CellError| StepFail::Retry(redact(format!("{host}: {}", e.message)));
+        // as `keep_file`: its run's life still the fragment's after each await
+        let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
         let unsent = |e: crate::cs::FetchFailed| StepFail::Retry(redact(format!("{host}: {}", e.0)));
         let max = self.cfg.uploads.upload_max_bytes;
         let past = || permanent(format!("{host} answered a file past the {max} bytes a person's file may be here"));
@@ -1482,6 +1490,7 @@ impl FragmentCell {
                 return Err(permanent(format!("{host} answered an empty file")));
             }
             let mime = kept_type.or_else(|| headers.get("content-type").and_then(Value::as_str).and_then(fragment_core::blob::served_type));
+            same_life("while its file was read")?;
             let key = self.blob_key(&sha).map_err(retry)?;
             // stored already only where a verified write recorded it (its
             // row): bytes at the key with none are stored again here
@@ -1498,6 +1507,7 @@ impl FragmentCell {
                     return Err(StepFail::Retry(format!("{host} answered other bytes the second time: they hash to {digest}, not {sha}")));
                 }
             }
+            same_life("while its file was stored")?;
             self.record_blob(&sha, size, mime).map_err(retry)?;
             Ok(json!({ "status": status, "headers": headers, "body": "", "blob": { "sha256": sha, "size": size, "type": mime } }))
         };

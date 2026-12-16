@@ -197,6 +197,18 @@ test("text alone goes as before, with no attachments; a caption never pairs", as
   assert.equal(w.app.get("pairing").candidate, null, "no one proposed");
 });
 
+test("a long name, and a long type, are bounded in UTF-8 bytes as an agent's bridge takes them, never cut mid-character", async () => {
+  const w = world();
+  // 70 three-byte characters: 210 bytes, past the bridge's 200
+  const name = "\u6536".repeat(70) + ".pdf";
+  await w.deliver(update(13, { document: { file_id: "doc-1", file_unique_id: "d", file_name: name, mime_type: `application/${"x".repeat(120)}`, file_size: 18 } }));
+  const a = w.published[0].body.attachments[0];
+  assert.equal(new TextEncoder().encode(a.name).length, 198, "66 whole characters");
+  assert.equal(a.name, "\u6536".repeat(66));
+  assert.equal(a.type, "application/octet-stream", "a type past the bound is the kind's own");
+  assert.deepEqual(w.kept.at(-1).type, "application/octet-stream");
+});
+
 test("a forwarded photo's caption is quoted as someone else's, its file attached", async () => {
   const w = world();
   await w.deliver(update(12, { photo: PHOTO, caption: "pay this", forward_origin: { type: "user", sender_user: { id: 5, first_name: "Sam" } } }));
