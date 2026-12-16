@@ -207,7 +207,7 @@ people) is an app with a cron trigger and a job instead.
 | **their agent, on its computer** | `fragment call`, at its own grants, or for its owner at their role (at most an editor's) | `fragment channel`, `fragment post`; its chats are records | its turns, on its tier, paid by its owner | `POST $FRAGMENT_MODEL/v1/decide` from its computer (Clef, its media inline), paid by its owner; and through its owner's apps' jobs | for its owner, on what its owner owns, when asked (never a delete or a cap) | `fragment write`, `fragment deploy` (an editor's); what it makes is its owner's |
 | **an app's own jobs** | its own operations (`job.call`); a triggered run acts as the fragment, an editor | `job.publish` to its own channels, and a text step's draft to them as it streams; a trigger hands it the record | `job.ai.text` (with tools, run by the job), `job.ai.image`, paid by the fragment's owner | `job.ai.decide` (Clef, about text, JSON and the fragment's blobs), paid by the fragment's owner | no | no: `job.files.write` writes to `main`, live at the next deploy |
 | **a coding agent, with the CLI** | `fragment call`, as the person whose key it holds | `fragment channel --follow`, `fragment post` | its own; the platform's through the jobs it calls | through the jobs it calls | `fragment members`, `invite`, `visibility`, `rotate` (the owner's) | `fragment deploy`, `rollback` (an editor's) |
-| **an MCP client, through `fragment mcp`** | the described operations, as tools: queries, and with `--write` mutations and jobs | only through operations | its own; the platform's through a described job | through a described job | no | no |
+| **an MCP client, through `fragment mcp`** | the described operations, as tools: queries, and with `--write` mutations and jobs; naming no fragment, every fragment's, and with `--write` a fragment made from a template | only through operations | its own; the platform's through a described job | through a described job | no | no |
 
 Every row acts as someone: a person, their agent, or the fragment
 itself, each held to that one's role on the fragment (People, below).
@@ -907,6 +907,26 @@ codex mcp add my-thing -- fragment mcp my-thing              # Codex (or in ~/.c
   full path: an app does not read your shell's PATH). So your person's
   apps are tools in whatever they chat with: `fragment list` shows them.
 
+`fragment mcp`, naming no fragment, serves every fragment you reach
+through the platform's tools, the ones the platform's own agent has
+(`fragment_core::tools::agent`):
+
+```
+claude mcp add fragment -- fragment mcp             # read only
+claude mcp add fragment -- fragment mcp --write     # and change things
+```
+
+- `fragment-list` lists them; `fragment-describe` says what one is and
+  the operations you may call there; `fragment-query` calls a query;
+  `fragment-read` reads its files; `fragment-search` and
+  `fragment-quote` as above.
+- With `--write`, two tools more: `fragment-call` calls an operation
+  that changes a fragment (a mutation or a job; give the same `id` to
+  call it again safely), and `fragment-create` makes one from a template
+  (`todo`, `inbox`, `calories`, `doc`). Without it they are no tools.
+- Each answer is words for a model; a refusal is the tool's error, in
+  words (`<code>: <message>`).
+
 ## People
 
 ```
@@ -1441,7 +1461,7 @@ fragment rm <name> [--yes]               # for everyone in it; a terminal asks f
 fragment archive|unarchive <name>        # your own lists only
 fragment guide|skill
 fragment ask <agent> <text> [--chat C] [--wait [S] | --return-to CHAT] [--id ID]
-fragment mcp <name> [--write]            # its described operations as an MCP server's tools, over stdio
+fragment mcp [<name>] [--write]          # its described operations as an MCP server's tools, over stdio; no name: every fragment you reach
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]

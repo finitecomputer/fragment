@@ -1818,6 +1818,46 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let gone = [sid, oid].map(|id| api.signed(&owner, "DELETE", &format!("{path}/{id}"), None).map(|r| r.status).unwrap_or(0));
     s.ok("back in, the maker's fires for them again, beside the owner's; its owner removes both", back && gone == [200, 200] && list().is_empty(), json!({ "removed": gone }));
 
+    // FIN-1277: its asker's role is `permit::decide`'s, as if they asked
+    // now: a person's agent, an editor here on its own, then beside its
+    // person (in after it), asks for one as itself; held below the
+    // channel's post role, it fires no more for it, saying why; let go, it
+    // fires again
+    let dana = api.person()?;
+    let (helper, helper_id) = api.own_agent(&dana)?;
+    let r = api.share(&name, &helper_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "the agent an editor here: {r}");
+    let r = api.share(&name, dana.pubkey_hex(), "editor")?;
+    anyhow::ensure!(r.status == 200, "its person an editor beside it: {r}");
+    let hold = |held: Value| api.signed(&dana, "PUT", &format!("/api/identities/{helper_id}/held"), Some(&json!({ "held": held })));
+    let its = json!({ "source": "schedule", "payload": "the agent's" });
+    let made = add(&helper, "0 0 1 1 *", "pings", its.clone())?;
+    let aid = made.body["schedule"]["id"].as_i64().unwrap_or(0);
+    let before = pinged().len();
+    cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "an agent's schedule, asked as itself beside its person, fires written for it",
+        made.status == 200 && fired && rec["asker"] == helper_id.as_str() && rec["schedule"] == json!(aid),
+        json!({ "added": made.body, "record": rec }),
+    );
+    let held = hold(json!("viewer"))?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    std::thread::sleep(Duration::from_secs(3));
+    let unfired = events(api, &owner, &name).into_iter().rev().find(|e| e["kind"] == "schedule.unfired" && e["data"]["schedule"] == aid).unwrap_or_default();
+    s.ok(
+        "held at viewer by its person, below the channel's post role, it fires no more for it, saying why, as its own request would be refused",
+        held.status == 200 && lever.body["records"] == 1 && pinged().len() == before && unfired.to_string().contains("needs the editor role"),
+        json!({ "held": held.body, "lever": lever.body, "pinged": pinged().len() - before, "event": unfired }),
+    );
+    let freed = hold(Value::Null)?;
+    cron_now(api, &name)?;
+    let again = s.eventually(long, || pinged().len() == before + 1);
+    let gone = api.signed(&owner, "DELETE", &format!("{path}/{aid}"), None)?;
+    s.ok("let go, it fires again; its owner removes it", freed.status == 200 && again && gone.status == 200 && list().is_empty(), json!({ "freed": freed.body, "removed": gone.status }));
+
     // at most 32 a fragment; the same one again at the bound is still that one
     let filled: Vec<i64> = (1..=limits::RECORD_SCHEDULES_MAX).filter_map(|n| add(&editor, "0 0 1 1 *", "pings", json!({ "n": n })).ok().and_then(|r| r.body["schedule"]["id"].as_i64())).collect();
     let (over, still) = (add(&editor, "0 0 1 1 *", "pings", json!({ "n": 0 }))?, add(&editor, "0 0 1 1 *", "pings", json!({ "n": 1 }))?);

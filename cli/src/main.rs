@@ -415,13 +415,17 @@ enum Cmd {
         #[arg(long)]
         before: Option<String>,
     },
-    /// Serve a fragment's described operations as tools to an MCP client
-    /// (Claude Code, Codex) over stdio: its queries, and with --write its
-    /// mutations and jobs too. `claude mcp add <name> -- fragment mcp <fragment>`
+    /// Serve tools to an MCP client (Claude Code, Codex) over stdio: a
+    /// fragment's described operations, its queries and with --write its
+    /// mutations and jobs too; or, naming none, every fragment you reach
+    /// (list, describe, query, read, search, and with --write call an
+    /// operation that changes one, or make one from a template).
+    /// `claude mcp add fragment -- fragment mcp`
     Mcp {
-        name: String,
-        /// Serve its operations that change state too (mutations and jobs);
-        /// without it, its queries alone
+        /// The fragment whose operations are the tools; none: every fragment you reach
+        name: Option<String>,
+        /// Serve what changes state too: a fragment's mutations and jobs,
+        /// or making a fragment; without it, reads alone
         #[arg(long)]
         write: bool,
     },
@@ -1711,7 +1715,11 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        println!("  {}  {state}", k.npub);
+        // a place's key names its place (docs/api.md, Places)
+        match &k.place {
+            Some(place) => println!("  {}  {state}  {place}", k.npub),
+            None => println!("  {}  {state}", k.npub),
+        }
     }
     for a in &v.agents {
         println!("  agent {a}");
@@ -3667,7 +3675,7 @@ fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Mcp { name, write } => {
             // stdout carries the protocol's messages and nothing else
-            mcp::serve(&c, &name, write, std::io::stdin().lock(), std::io::stdout().lock())?;
+            mcp::serve(&c, name.as_deref(), write, std::io::stdin().lock(), std::io::stdout().lock())?;
         }
         Cmd::Post { name, channel, body, id } => {
             let body: Value = serde_json::from_str(&body).map_err(|e| usage(format!("--body must be JSON: {e}")))?;
