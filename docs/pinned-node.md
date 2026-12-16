@@ -34,7 +34,9 @@ on the machine shares (pnpm's default: `~/Library/pnpm/store` on macOS,
 `~/.local/share/pnpm/store` on Linux; `PNPM_CONFIG_STORE_DIR` names
 another, as CI does). Each checkout's node_modules links into it, so a
 new worktree's install fetches and copies nothing the machine already
-holds (FIN-924). A package's install script runs only when
+holds (FIN-924). The registry's metadata pnpm checks the lockfile
+against before it installs is in its per-user cache (`~/.cache/pnpm`,
+`~/Library/Caches/pnpm`), shared the same way. A package's install script runs only when
 `pnpm-workspace.yaml`'s `allowBuilds` names it; a new one fails the
 install until it is named there or refused. An override of a version a
 package asks for is `pnpm-workspace.yaml`'s `overrides` too: pnpm
