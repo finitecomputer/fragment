@@ -384,10 +384,10 @@ fn the_files_are_what_proto_makes_written_again_unchanged_and_read_back_whole() 
     let generated = generate().unwrap();
     // replay: the same proto makes the same text
     let again = generate().unwrap();
-    assert!(generated.openapi == again.openapi && generated.lock == again.lock && generated.reference == again.reference);
+    assert!(generated.openapi == again.openapi && generated.lock == again.lock && generated.reference == again.reference && generated.typescript == again.typescript);
     let root = scratch("files");
     let wrote = write_files(&root, &generated).unwrap();
-    assert_eq!(wrote.len(), 4, "{wrote:?}");
+    assert_eq!(wrote.len(), 5, "{wrote:?}");
     assert!(write_files(&root, &generated).unwrap().is_empty(), "a second write writes nothing");
     // restart: what was written reads back as what proto makes, master's or not
     let base = Base { lock: generated.lock.clone(), retired: RETIRED_HEADER.to_string(), at: "master".into() };

@@ -1,12 +1,14 @@
 {
   "private": true,
-  "description": "The JavaScript the platform needs from npm: wrangler (dev, deploy), the Sandbox SDK's helpers the cell's shim bundles, and esbuild, which bundles the shell's and the blessed chat's pages (crates/templates/build.rs). Exact pins; npm ci. `overrides` holds miniflare's ws at a fixed release until miniflare's own pin has the fix (docs/technical-debt-ledger.md).",
+  "description": "The JavaScript the platform needs from npm: wrangler (dev, deploy), the Sandbox SDK's helpers the cell's shim bundles, esbuild, which bundles the shell's and the blessed chat's pages (crates/templates/build.rs), and TypeScript, whose tsc `cargo xtask check` runs on the shell's *.ts (cell/shell/tsconfig.json). Exact pins; npm ci. `overrides` holds miniflare's ws at a fixed release until miniflare's own pin has the fix (docs/technical-debt-ledger.md).",
   "devDependencies": {
     "esbuild": "0.28.1",
+    "miniflare": "5.20260930.0-alpha",
+    "typescript": "7.0.2",
     "wrangler": "4.145.0"
   },
   "dependencies": {
-    "@cloudflare/sandbox": "1.0.0"
+    "@cloudflare/sandbox": "1.0.3"
   },
   "overrides": {
     "ws": "8.23.0"

@@ -237,6 +237,30 @@ pub fn fingerprint(o: &ConnectionOAuth) -> String {
     serde_json::to_string(&ConnectionOAuth { install: None, ..o.clone() }).expect("OAuth config serializes")
 }
 
+/// A provider sees this same URI at authorization and exchange. When a
+/// preview uses a shared callback the provider gets a routing ticket as
+/// state. The browser cookie and the pending row keep the original state.
+pub struct Callback {
+    pub uri: String,
+    pub shared: bool,
+}
+
+impl Callback {
+    pub fn new(platform: &str, provider: &str, shared: Option<&str>) -> Self {
+        match shared {
+            Some(uri) => Self { uri: uri.to_string(), shared: true },
+            None => Self { uri: format!("{platform}/api/connections/{provider}/callback"), shared: false },
+        }
+    }
+
+    /// Keep existing direct attempts readable. A switch to or from a
+    /// shared URI while the browser is away invalidates the attempt.
+    pub fn fingerprint(&self, o: &ConnectionOAuth) -> String {
+        let row = fingerprint(o);
+        if self.shared { format!("{}\n{row}", self.uri) } else { row }
+    }
+}
+
 pub fn exchange_form(o: &ConnectionOAuth, callback: &str, code: &str, verifier: &str, secret: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new()).append_pair("grant_type", "authorization_code")
         .append_pair("client_id", &o.client_id).append_pair("client_secret", secret).append_pair("redirect_uri", callback)
@@ -1120,6 +1144,32 @@ mod tests {
         asks = o.clone();
         asks.access.write.as_mut().unwrap().scopes.push("mail.delete".into());
         assert_ne!(fingerprint(&asks), before);
+    }
+
+    #[test]
+    fn a_shared_callback_changes_the_attempt_but_not_the_code_verifier() {
+        let o = config();
+        let host = "https://sc-012345abcdef.dev.example";
+        let direct = Callback::new(host, "mail", None);
+        assert!(!direct.shared);
+        assert_eq!(direct.uri, format!("{host}/api/connections/mail/callback"));
+        assert_eq!(direct.fingerprint(&o), fingerprint(&o));
+        let uri = "https://shared.dev.example/api/connections/mail/callback";
+        let shared = Callback::new(host, "mail", Some(uri));
+        assert!(shared.shared);
+        assert_ne!(shared.fingerprint(&o), direct.fingerprint(&o));
+        assert_ne!(shared.fingerprint(&o), Callback::new(host, "mail", Some("https://elsewhere.example")).fingerprint(&o));
+        let auth = authorize_url(&o, o.access.read.as_ref().unwrap(), &shared.uri, "challenge", "ticket");
+        let parsed = url::Url::parse(&auth).unwrap();
+        let query: std::collections::BTreeMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(query["state"], "ticket");
+        assert_eq!(query["redirect_uri"], uri);
+        assert_eq!(query["code_challenge"], "challenge");
+        let form = exchange_form(&o, &shared.uri, "code", "verifier", "secret");
+        let sent: std::collections::BTreeMap<_, _> = url::form_urlencoded::parse(form.as_bytes()).into_owned().collect();
+        assert_eq!(sent["redirect_uri"], query["redirect_uri"]);
+        assert_eq!(sent["code_verifier"], "verifier");
+        assert!(!sent.contains_key("state"));
     }
 
     #[test]

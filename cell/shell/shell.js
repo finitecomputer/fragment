@@ -33,6 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
+import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
@@ -48,6 +49,8 @@ import { standIns } from "./frame-standin.js";
 import * as making from "./making.js";
 import { createAsks } from "./asks.js";
 import { screenActive } from "./screen-active.js";
+import { ApiError, UPDATING, servedFrom } from "./place.ts";
+import { createDirectory } from "./directory.ts";
 
 const $ = (id) => document.getElementById(id);
 const CURRENT = "shell.chat.v1";
@@ -86,9 +89,10 @@ if (APP_PROMPTS.length < 2 * PROMPT_HAND || APP_PROMPTS.length % PROMPT_HAND) th
 const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), deck: shuffled(APP_PROMPTS.map((_, i) => i).slice(PROMPT_HAND)) };
 
 // me: the signed-in person; guest: whether they are a guest (`GET /api/seat`), who
-// makes nothing (decision 49); fragments: their list (name, role, kind,
-// title, agents, preview, sharing, archived: a chat's agents the lead
-// first, and its newest message); computer: theirs, with its agents;
+// makes nothing (decision 49); their list (name, role, kind, title,
+// agents, preview, sharing, archived: a chat's agents the lead first, and
+// its newest message) is each place's, in the directory (`places`, below):
+// `fragments` reads them together, never a copy; computer: theirs, with its agents;
 // agents: by identity; computerFailed: whether the last read of their computer
 // failed (what an earlier one said stays: a failure is not "none");
 // notices: what they are told, in the server's words (`GET /api/notices`):
@@ -96,50 +100,15 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, get fragments() { return places.all(); }, limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
-// ---- the API, as this page calls it: the person's platform session ----
-class ApiError extends Error {
-  constructor(status, code, message, reason) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    // why, where the platform names it (billing's refusals: docs/api.md)
-    this.reason = reason ?? null;
-  }
-}
-// What the page says while a deploy goes out (503 `deploying`: docs/MODEL.md,
-// "Calls between releases"), as the platform's updating page does: the
-// refusal's releases are an operator's, for the console alone
-const UPDATING = "Updating — back in a moment";
-// this page's writes still going: a reload for a new release waits for them
-let writing = 0;
-// `body`: JSON, or bytes as they are (a File or Blob, an ArrayBuffer or a
-// typed array: an upload), sent as `type`, else as a Blob's own type;
-// `signal`: what may abort it (a read with a deadline)
-async function api(method, path, body, type, signal) {
-  const headers = { "x-fragment-shell": "1" };
-  const bytes = body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
-  const kind = bytes ? type || body.type : body !== undefined && "application/json";
-  if (kind) headers["content-type"] = kind;
-  const writes = method !== "GET";
-  if (writes) writing++;
-  try {
-    const r = await fetch(path, { method, headers, body: body === undefined || bytes ? body : JSON.stringify(body), credentials: "same-origin", signal });
-    heard(r);
-    const out = await r.json().catch(() => ({}));
-    if (r.status === 503 && out.error === "deploying") {
-      console.info(`${method} ${path}:`, out.message);
-      throw new ApiError(r.status, out.error, UPDATING);
-    }
-    if (!r.ok) throw new ApiError(r.status, out.error, out.message || r.statusText, out.reason);
-    return out;
-  } finally {
-    if (writes) writing--;
-  }
-}
+// ---- where the person's things are (directory.ts): each call goes to
+// its place, today the one that served this page, called with the
+// person's platform session (place.ts) ----
+const places = createDirectory(servedFrom({ heard: (r) => heard(r) }));
+const api = places.api;
 
-const byName = (name) => state.fragments.find((f) => f.name === name);
+const byName = (name) => places.find(name);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
 const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
 const own = (f) => f.role === "owner";
@@ -190,7 +159,7 @@ const docked = () => shown(apps()).filter((f) => f.dock !== false);
 // A path segment: the API's ids keep their ":" (`computer:…`) as
 // sent, since the router matches segments as they are, not decoded.
 const seg = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
-const framed = (name, path = "/") => `/auth/frame?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`;
+const framed = (name, path = "/") => places.frame(name, path);
 // A fragment's origin, as the cell names it on this page (its
 // `fragment-origin` meta, `{name}` where the name goes: the origin its
 // status's canonical URL names), with no request; `originOf` as a
@@ -347,26 +316,75 @@ const micDeclined = new WeakSet();
 // mint's on this page's; the page lands at the fragment's own, which the
 // browser would refuse (its clipboard, in silence; its microphone, without
 // asking), so it names that origin for both (known here, no request).
-function allowOf(name, lends = true) {
+function allowOf(name, lends = true, preparingChat = false) {
   const at = originAt(name);
-  return lends && byName(name)?.microphone === true ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
+  const mic = byName(name)?.microphone === true || (preparingChat && state.fragments.some((f) => f.chatRelease && f.microphone === true));
+  return lends && mic ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
 }
+// Chat origins that already hold a partitioned frame cookie in this browser
+// (scoped per signed-in person, bounded to 64 names, holding no credentials).
+// Opening one goes straight to its origin and falls back once to `/auth/frame`
+// if the cookie expired or was cleared.
+const WARM_FRAMES_MAX = 64;
+const directFrames = new WeakSet();
+// One browser-global record (`{ who, names }`): each fragment origin has a
+// single cookie jar per browser, so switching accounts invalidates the prior
+// account's warm-frame hints immediately.
+const WARM_FRAMES_KEY = "shell.framed.v1";
+function clearWarmFrames() {
+  try { localStorage.removeItem(WARM_FRAMES_KEY); } catch {}
+}
+function syncWarmFrames(who) {
+  const saved = store.get(WARM_FRAMES_KEY, null);
+  if (!who || !saved || saved.who !== who) clearWarmFrames();
+}
+function readWarmFrames() {
+  const who = state.me?.id;
+  if (!who) return [];
+  const saved = store.get(WARM_FRAMES_KEY, null);
+  return saved?.who === who && Array.isArray(saved.names) ? saved.names : [];
+}
+function markWarmFrame(name) {
+  const who = state.me?.id;
+  if (!who || !name) return;
+  const next = [name, ...readWarmFrames().filter((n) => n !== name)].slice(0, WARM_FRAMES_MAX);
+  store.set(WARM_FRAMES_KEY, { who, names: next });
+}
+function forgetWarmFrame(name) {
+  const who = state.me?.id;
+  if (!who || !name) return;
+  const prev = readWarmFrames();
+  const next = prev.filter((n) => n !== name);
+  if (next.length !== prev.length) store.set(WARM_FRAMES_KEY, { who, names: next });
+}
+function canDirectChat(name, path) {
+  if (!name || path.includes("setup=")) return false;
+  const row = byName(name);
+  // Require explicit members-only visibility (owner's row carries `sharing`)
+  // so a shared chat flipped to public never silently opens as anonymous.
+  if (!row?.chatRelease || row.sharing?.visibility !== "members") return false;
+  return readWarmFrames().includes(name);
+}
+
 // A frame of `src` (the mint's, for fragment `name`; a port's ticket). A
 // fragment's page (`lends`: its chat's, its window's) has `allowOf`'s
 // policy, read again at each navigation `go` makes (a policy holds from a
 // navigation on); any other frame (a files view's, a setup's, a port's) is
-// lent no microphone, and asks for none.
-function frameOf(src, title, name = null, { lends = false } = {}) {
+// lent no microphone, and asks for none. `initialSrc`, when given, is used
+// only for the first navigation while `dataset.src` stays the canonical
+// `/auth/frame` URL for focus reloads and permission upgrades.
+function frameOf(src, title, name = null, { lends = false, initialSrc = null, direct = false, preparingChat = false } = {}) {
   // the changelog's stranger's view of this fragment goes first: one origin,
   // its page could reach into this frame (`openPublicFragment`)
   if (name && document.querySelector(`#stack .pane[data-key="public:changelog"] iframe`)?.dataset.changelog === name) viewer.close("public:changelog");
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
-  frame.allow = name ? allowOf(name, lends) : "clipboard-write";
+  frame.allow = name ? allowOf(name, lends, preparingChat) : "clipboard-write";
   frame.dataset.src = src;
   if (name) frame.dataset.fragment = name;
   if (name && lends) frame.dataset.lends = "";
-  frame.src = src;
+  if (direct) directFrames.add(frame);
+  frame.src = initialSrc || src;
   frame.addEventListener("load", () => theme(frame));
   return frame;
 }
@@ -376,6 +394,7 @@ const standins = standIns(el);
 // `replace`: in place of the page it shows, adding nothing to the tab's
 // history (a cross-origin frame's `location.replace` is one it may call).
 function go(frame, src, replace = false) {
+  directFrames.delete(frame);
   if (frame.dataset.lends !== undefined) frame.allow = allowOf(frame.dataset.fragment);
   micDeclined.delete(frame);
   if (replace && frame.contentWindow) frame.contentWindow.location.replace(new URL(src, location.href).href);
@@ -392,7 +411,8 @@ function go(frame, src, replace = false) {
 const BLOCKED = {
   consent: (t) => [`Open ${t} to continue`, "It isn't yours, and no one shared it with you: it learns who you are only once you say so, in a tab of its own.", "Open it in a tab", "_blank"],
   cookies: (t) => [`${t} can't sign in here`, "This browser keeps a window's own sign-in from it. Open it in a tab instead.", "Open it in a tab", "_blank"],
-  "signed-out": (t) => [`Sign in to see ${t}`, "You're signed out.", "Sign in", "_top"],
+  // in this page's own place (`_self`): the top only while nothing frames it
+  "signed-out": (t) => [`Sign in to see ${t}`, "You're signed out.", "Sign in", "_self"],
 };
 const blockedNote = (frame) => (frame.previousElementSibling?.classList.contains("frame-note") ? frame.previousElementSibling : null);
 // A fragment's frame is sent signed in, through the mint (`framed`): its
@@ -406,16 +426,24 @@ addEventListener("message", async (event) => {
   const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
   if (!frame || frame.dataset.fragment !== d.name) return;
   const refused = d.why === "refused" && minted(frame) && event.origin === (await originOf(d.name).catch(() => null));
+  // A warm direct frame whose cookie expired or was cleared falls back once
+  // through the platform mint before treating cookies as blocked.
+  if (refused && directFrames.has(frame)) {
+    directFrames.delete(frame);
+    forgetWarmFrame(d.name);
+    go(frame, frame.dataset.src, true);
+    return;
+  }
   const why = refused ? "cookies" : d.why;
   if (!Object.hasOwn(BLOCKED, why)) return;
-  const [title, text, go, target] = BLOCKED[why](titleOf(d.name));
+  const [title, text, action, target] = BLOCKED[why](titleOf(d.name));
   // in a tab, the page the frame was sent to (a connector's setup page), else its front
   const page = (minted(frame) && new URL(frame.dataset.src, location.href).searchParams.get("return")) || "/";
   const href = why === "signed-out" ? `/auth/login?return=${encodeURIComponent(location.pathname)}` : `/auth/fragment?name=${encodeURIComponent(d.name)}&return=${encodeURIComponent(page)}`;
   frame.dataset.blocked = why;
   // no chat's page is in it: it holds nothing, and is busy with nothing
   refresh.resetFrame(frame);
-  const allow = el("a", "allow", go);
+  const allow = el("a", "allow", action);
   Object.assign(allow, { href, target, rel: "noopener" });
   const notice = el("div", "notice");
   notice.append(el("strong", null, title), el("span", null, text), allow);
@@ -570,6 +598,7 @@ addEventListener("message", async (event) => {
     return;
   }
   if (d.fragment === KIND.agentsAsk) {
+    if (d.principal && state.me?.id && d.principal !== state.me.id) return;
     rosterTo.set(event.source, origin);
     event.source.postMessage(rosterFor(name), origin);
     // a prompt pressed before its chat's page was there (`composeApp`)
@@ -923,6 +952,12 @@ const sheet = $("sheet");
 const someoneElses = (name) => !!byName(name) && !own(byName(name));
 const shareItem = (name) => (someoneElses(name) ? { icon: "people", text: "People…", onClick: () => share(name) } : { icon: "invite", text: "Invite…", onClick: () => share(name) });
 function share(name) {
+  // in another site's page, the sheet is the home's own tab's: it grants
+  // access, and refuses any frame of another site (embedded.js)
+  if (EMBEDDED) {
+    window.open(`/share/${encodeURIComponent(name)}`, "_blank", "noopener");
+    return;
+  }
   const frame = el("iframe");
   named(frame, name, (t) => (someoneElses(name) ? `Who has access to ${t}` : `Share ${t}`), "aria-label");
   frame.allow = "clipboard-write";
@@ -1177,6 +1212,12 @@ function openChat(name, push = true, path = null) {
   hideNotice();
   const made = !state.frames.has(name);
   chatFrame(name, path ?? undefined);
+  const arriving = state.frames.get(name);
+  if (preparing.delete(arriving)) {
+    arriving.setAttribute("aria-label", titleOf(name));
+    // A microphone already granted applies from navigation, never later.
+    if (arriving.allow !== allowOf(name)) go(arriving, arriving.dataset.src);
+  }
   // a frame shown before goes to the page asked in place of the one it
   // showed, so Back goes to the view before (History), not to that page
   if (path && !made) go(state.frames.get(name), framed(name, path), true);
@@ -1209,20 +1250,30 @@ function pickChat(name) {
 function dropFrame(name) {
   const frame = state.frames.get(name);
   if (!frame) return;
+  blockedNote(frame)?.remove();
+  preparing.delete(frame);
+  directFrames.delete(frame);
   standins.drop(frame);
   state.frames.delete(name);
   docks.delete(name);
 }
-// A chat's frame, made once and kept.
-function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
+// A successful create can start the normal sign-in while the shell reads
+// the list. Only openChat, with the real row, can show the frame.
+const preparing = new WeakSet();
+function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/", prepare = false) {
   if (state.frames.has(name)) return;
-  // a chat the launcher just made may come before its row (`newChat`):
-  // only a row that says it is no chat (an app at `/?chat=`, a Session
-  // Archive) withholds the microphone
-  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
+  const direct = !prepare && canDirectChat(name, path);
+  const initialSrc = direct ? `${originAt(name)}${path}` : null;
+  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true, initialSrc, direct, preparingChat: prepare });
+  if (prepare) {
+    frame.hidden = true;
+    preparing.add(frame);
+  }
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
+  standins.sync(frame);
+  return frame;
 }
 
 // ---- apps: every other fragment, each a window in the viewer ----
@@ -1239,10 +1290,7 @@ const cards = new Map();
 // "new", "same", or "none" (no card yet)
 async function loadCard(name) {
   const known = cards.get(name);
-  const headers = { "x-fragment-shell": "1" };
-  if (known) headers["if-none-match"] = known.etag;
-  const r = await fetch(`/api/f/${seg(name)}/card`, { headers, credentials: "same-origin" });
-  heard(r);
+  const r = await places.read(`/api/f/${seg(name)}/card`, known ? { "if-none-match": known.etag } : {});
   if (r.status === 304) return "same";
   if (r.status === 404 && !known) return "none";
   if (!r.ok) return "same";
@@ -2102,9 +2150,11 @@ function restoreView({ page, current }) {
 // A name drawn that someone holds already is drawn again, as the platform
 // draws a label's (cell/src/lib.rs NAME_DRAWS)
 const NAME_DRAWS = 3;
-// `open: false` makes it (or finds the blank one) without opening it: the
-// launcher opens it itself, as it posts its first message.
-async function newChat(identity, { quiet = false, open = true } = {}) {
+// The launcher opens the chat itself as it posts the first message.
+// It knows whether the person has picked another view in the meantime, and
+// can start posting as soon as creation succeeds (`onMade`).
+async function newChat(identity, { quiet = false, launching = null, onMade = null } = {}) {
+  const open = !launching;
   const agent = state.agents.get(identity);
   // one at a time: a second press while one is made starts nothing
   const start = agent ? asks.hold("start") : null;
@@ -2125,6 +2175,7 @@ async function newChat(identity, { quiet = false, open = true } = {}) {
       if (open) showMaking(identity, name, start);
       // made with its agent in it, in one step: its row names its agent
       // from the start, and its computer is told it joined (`joined`)
+      const framePath = open ? "/" : "/?sent=1";
       for (let draw = 1; ; draw++) {
         try {
           await api("POST", "/api/fragments", { name, template: "chat", title: UNTITLED, agent: identity });
@@ -2135,18 +2186,30 @@ async function newChat(identity, { quiet = false, open = true } = {}) {
           if (ours()) stepMaking({ type: "renamed", by: start, name });
         }
       }
-      // made: a list read that fails says so itself (`load`: the band's
-      // Try again), and its room waits for the next (`load`: `listed`)
-      if (open) await load().catch(() => {});
-      else await load();
-    }
-    if (!open) return name;
-    // a blank chat taken again, or this one's room given up since: it
-    // opens as any chat does (an earlier room ends there: `left`)
-    if (!ours()) {
+      onMade?.(name);
+      // Open as soon as both the create and the list have answered, in
+      // either order. The frame needs its row's permissions, but it need
+      // not wait for the rest of a refresh (or a second read of that row).
+      const listed = !!byName(name);
+      if (open && stepMaking({ type: "answered", by: start, outcome: "made", listed })) leaveSidebar();
+      if (!listed) {
+        const wanted = open ? () => ours() && making.holdsView(state.making) : launching;
+        const frame = wanted() && chatFrame(name, framePath, true);
+        try {
+          await load();
+        } catch (e) {
+          // A blank room waits for Try again. The launcher keeps its words.
+          if (!open) throw e;
+        } finally {
+          // Another list read may already have opened this chat. It owns
+          // its drafts and files from then on, even if now out of sight.
+          if (preparing.has(frame) && (!byName(name) || !wanted())) dropFrame(name);
+        }
+      }
+    } else if (open) {
       openChat(name);
       leaveSidebar();
-    } else if (stepMaking({ type: "answered", by: start, outcome: "made", listed: !!byName(name) })) leaveSidebar();
+    }
     return name;
   } catch (e) {
     // refused: nothing of it is left shown, and the view it was started
@@ -2356,6 +2419,7 @@ const launcher = createLauncher({
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
+  preparing: (name) => preparing.has(state.frames.get(name)),
   setupChat: () => onboarding.setupChat(),
   dropFrame,
   // the agent an imported conversation was with, as its archive's index names it
@@ -2413,6 +2477,14 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, p
 // the docked card follows its chat's frame as the layout moves (a gutter
 // dragged, the desktop shown or hidden): the chat says only its own pixels
 if (typeof ResizeObserver === "function") new ResizeObserver(() => placeDock()).observe($("frames"));
+// What the person is told, as the shell draws it: a Vault ask with its
+// field and its Allow (`field=1`), except in another site's page (the home
+// embedded: docs/api.md, Embedded), which could lay controls of its own over
+// a grant and steer the press. There each ask is a card that grants nothing
+// in the frame: Open, its page in this home's own tab, and Decline (vault.rs
+// `linked`); and any other answer that grants is a link to that tab
+// (embedded.js `framedNotice`).
+const NOTICES = EMBEDDED ? "/api/notices" : "/api/notices?field=1";
 function applyNotices(told, ticket) {
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
@@ -2421,7 +2493,7 @@ function applyNotices(told, ticket) {
   reads.noticesShown = ticket;
   reads.noticesFailed = !noticesRead.value;
   if (noticesRead.value) {
-    state.notices = noticesRead.value.notices ?? [];
+    state.notices = (noticesRead.value.notices ?? []).map((n) => framedNotice(n, location.origin));
     state.changelog = noticesRead.value.changelog ?? null;
   }
   return true;
@@ -2429,7 +2501,7 @@ function applyNotices(told, ticket) {
 async function refreshNotices() {
   if (!state.me) return;
   const ticket = ++reads.noticesAsked;
-  const told = await shellRead("/api/notices?field=1");
+  const told = await shellRead(NOTICES);
   // Background refreshes (poll, focus, wake, inbox-open) keep the last known
   // notices on transient errors or 503 deploys rather than raising the top
   // error band or discarding an older load() that succeeds afterwards.
@@ -2624,12 +2696,58 @@ function leaveSchedules() {
 }
 $("schedules-link").onclick = () => openSchedules();
 
+// ---- the person's private home (docs/api.md, "A private agent"): its own
+// page in a window of the viewer, framed straight from its origin (where
+// its TLS ends), its passkeys lent to it. This page can neither read nor
+// change it, and the home runs nothing that grants access inside a frame.
+// The row shows when their own view names one (`privateHome`), read again
+// at each new view of them: a window of a home not theirs (another tab
+// switched accounts) goes, its frame at once ----
+const privateKey = (origin) => `private:${origin}`;
+function renderPrivateHome() {
+  const origin = state.me?.privateHome?.origin;
+  $("private-link").hidden = !origin;
+  for (const pane of document.querySelectorAll('#stack .pane[data-key^="private:"]')) {
+    if (origin && pane.dataset.key === privateKey(origin)) continue;
+    pane.querySelector("iframe")?.remove();
+    viewer.close(pane.dataset.key);
+  }
+}
+function openPrivateHome() {
+  const origin = state.me?.privateHome?.origin;
+  if (!origin) return;
+  const key = privateKey(origin);
+  const title = "Private agent";
+  const src = `${origin}/`;
+  const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
+  if (shown) {
+    show({ key, title });
+    leaveSidebar();
+    return;
+  }
+  const frame = frameOf(src, title);
+  frame.allow = `publickey-credentials-get ${origin}; clipboard-write ${origin}`;
+  show({
+    key,
+    title,
+    icon: paneIcon("lock"),
+    body: frame,
+    persist: false,
+    actions: [
+      { icon: "reload", title: "Reload", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; f.src = src; } },
+      { icon: "external", title: "Open in a new tab", onClick: () => window.open(src, "_blank", "noopener,noreferrer") },
+    ],
+  });
+  leaveSidebar();
+}
+$("private-link").onclick = () => openPrivateHome();
+
 // ---- the Skills page (skills-page.js): what their agents know, and the
 // optional skills they switch on, in the work area as Schedules is;
 // reached from Settings' Skills ----
 // a file's text, as `api` reads JSON: a SKILL.md
 async function fileText(name, path) {
-  const r = await fetch(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" });
+  const r = await places.read(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`);
   if (!r.ok) throw new ApiError(r.status, null, r.statusText);
   return r.text();
 }
@@ -2723,7 +2841,7 @@ function leaveMove() {
 
 const settings = createSettings({
   api, $, asks,
-  account: { person: () => state.me, setPerson: (p) => { state.me = p; }, isGuest: () => state.guest, setGuest,
+  account: { person: () => state.me, setPerson: (p) => { state.me = p; renderPrivateHome(); }, isGuest: () => state.guest, setGuest,
     setSeat: (seat) => { state.seat = seat; }, support: () => state.support, seatIs,
     switchForm: (...args) => switchForm(...args), noSeatSaid: () => noSeatSaid() },
   navigation: { at, path: SETTINGS, isOpen: () => state.page === "Settings",
@@ -2809,7 +2927,7 @@ const unhosted = () => {
 const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
 async function readPlatformAgents() {
   if (!state.me?.platformAgents) return;
-  const listed = (name) => state.fragments.some((f) => f.name === name);
+  const listed = (name) => places.find(name) !== undefined;
   for (const [id, a] of platform.agents) {
     if (!listed(a.fragment)) platform.agents.delete(id);
   }
@@ -2837,7 +2955,7 @@ async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead(NOTICES)]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
@@ -2867,7 +2985,7 @@ async function load(changed = false) {
   }
   const list = listRead.value, computers = computerRead.value;
   const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
-  if (list) state.fragments = list.fragments ?? [];
+  if (list) places.listed(places.here, list.fragments ?? []);
   if (list) relend();
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
@@ -2943,7 +3061,7 @@ function watchList() {
   watching.on = true;
   clearTimeout(watching.timer);
   if (watching.socket) return;
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/fragments/watch`);
+  const ws = places.here.watch();
   watching.socket = ws;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
@@ -2974,10 +3092,10 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const refresh = createSessionRefresh({
-  held: () => !menu.hidden || writing > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
+  held: () => !menu.hidden || places.writing() > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
   getFrames: () => state.frames.values(), personId: () => state.me?.id,
   viewerKeys: () => viewer.keys, validFragment: (name) => FRAGMENT_NAME.test(name), openApp, originOf,
-  endAlerts: () => { alertsEnded = true; }, dropAlerts,
+  endAlerts: () => { alertsEnded = true; }, dropAlerts, onSignOut: clearWarmFrames,
 });
 const { heard, navigated, reopenWindows, release, DEPLOYED } = refresh;
 const frameOfWindow = (win) => [...state.frames.values()].find((f) => f.contentWindow === win);
@@ -3001,6 +3119,14 @@ addEventListener("message", (event) => {
   const frame = frameOfWindow(event.source);
   if (!frame) return;
   if (d.fragment === KIND.agentsAsk) {
+    if (directFrames.has(frame) && d.principal && state.me?.id && d.principal !== state.me.id) {
+      directFrames.delete(frame);
+      if (frame.dataset.fragment) forgetWarmFrame(frame.dataset.fragment);
+      go(frame, frame.dataset.src, true);
+      return;
+    }
+    directFrames.delete(frame);
+    if (frame.dataset.fragment) markWarmFrame(frame.dataset.fragment);
     refresh.greet(frame);
   } else if (d.busy === true) {
     refresh.busy(frame, true);
@@ -3015,10 +3141,12 @@ async function start(open) {
   try {
     me = await api("GET", "/api/identities/me");
   } catch (e) {
-    if (e.status === 401) return signIn();
+    if (e.status === 401) { clearWarmFrames(); return signIn(); }
     throw e;
   }
   state.me = me;
+  syncWarmFrames(me.id);
+  renderPrivateHome();
   const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts

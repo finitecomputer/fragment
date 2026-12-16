@@ -319,7 +319,7 @@ pub(crate) async fn ended(env: &Env, person: &str, name: &str, life: &str) -> Ce
 
 /// `person`'s Vault binds each grant it keeps from before lives were kept
 /// to the life holding its name now (`VaultCell::bind_all`): what the
-/// registry asks of every person's Vault once (registry/vaults.rs). How
+/// registry asks of every person's Vault once (registry/object/vaults.rs). How
 /// many secrets it bound.
 pub(crate) async fn bind_all(env: &Env, person: &str) -> CellResult<u64> {
     crate::routed::ask_object(env, "VAULT", person, "vault/bind", &()).await

@@ -9,7 +9,7 @@ its home; everything that uses it reads it from there.
 
 | Secret | Home | Set and rotated by |
 |---|---|---|
-| The deployment's own: the host secret, the code.storage org key, WorkOS's client id and API key, Stripe's restricted key and webhook secret, a read-only Workers Observability key (the operators' glance reads the account's Workers Logs with it: an account API token with Workers Observability Read and nothing else), each model slot's key on an OpenAI-compatible API, each operator key, each connection's OAuth client secret | the account's Cloudflare Secrets Store, bound to the platform Worker by name (below) | Paul, or the coordinating session, with `cargo xtask secret`; deleting one is Paul's alone |
+| The deployment's own: the host secret, the code.storage org key, WorkOS's client id and API key, Stripe's restricted key and webhook secret, a read-only Workers Observability key (the operators' glance reads the account's Workers Logs with it: an account API token with Workers Observability Read and nothing else), the private homes' key (a nostr key, 64 hex, the admin signs its asks for a private agent with: its npub is the one each home's door trusts; docs/api.md, "A private agent"), each model slot's key on an OpenAI-compatible API, each operator key, each connection's OAuth client secret | the account's Cloudflare Secrets Store, bound to the platform Worker by name (below) | Paul, or the coordinating session, with `cargo xtask secret`; deleting one is Paul's alone |
 | A fragment's secret (an app's API key, a webhook signing key) | the fragment's Durable Object, sealed | its editors (docs/api.md), who may set and list secrets but never read one; a connector's, its owner alone (`cell/src/doors.rs`), and removed when it installs other code (a fork: Paul, 2026-10-31) |
 | A SimpleX connector's inbox secret, as its door delivers with it | the connector's door (cell/door.mjs), in its Durable Object's own storage, unsealed, as a webhook's sender holds one: given by the connector's `connect`, filled at the egress, never told back | its owner, setting the connector's `SIMPLEX_DOOR_SECRET` and connecting again |
 | A person's own key for an `own` provider | their Vault, sealed (below; M16: a computer from before hands its own over once) | the person; one with a sign-in is exchanged by the platform and sealed at once, never pasted; revoking it is the person's, at the provider |
@@ -139,12 +139,15 @@ their Vault and never move, and an app's own stay with the app).
   (one secret binds an app's key: 409 for a second), toward one of its
   hosts, and the app checks its fetch against those hosts as against its
   own secret's; its answer and failures name the value as `{{KEY}}`, as
-  for its own. A Nostr key is no app's (it signs, and never leaves). An
-  app shared by link or public is lent nothing while its link opens it
-  (a key is reach: FIN-352). Whoever edits the app's code can make it
-  use the key toward its hosts (the binding is its owner's grant to that
-  app), so the CLI says so where it binds one. An app's inbox-verification
-  keys stay its own.
+  for its own. A Nostr key is no app's (it signs, and never leaves).
+  Whether a lend goes is `permit::may_use`'s (FIN-1277), the same for
+  each thing an app is lent: it holds it for everyone its owner shares it
+  with, through its own operations, whoever's run it is; it is lent
+  nothing while its link or public opens it (a key is reach: FIN-352), nor
+  once it was a connector that runs other code. Whoever edits the app's
+  code can make it use the key toward its hosts (the binding is its
+  owner's grant to that app), so the CLI says so where it binds one. An
+  app's inbox-verification keys stay its own.
 - **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
   what is bound to a fragment or agent is bound to its life, its npub).
   Its person names agents and apps by their fragments' names; as a secret

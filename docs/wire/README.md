@@ -102,9 +102,18 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 `GET /api/fragments/watch`: A socket that says when the signer's list, or what they are told, changes.
 
-- Credentials: NIP-98, the shell's session
+- Credentials: NIP-98, the shell's session, none
+- Query `ticket` (`string`, optional): A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).
 - A WebSocket; receives: [`ListWatchFrame`](#listwatchframe)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.watchTicket`
+
+`POST /api/fragments/watch/ticket`: A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.
+
+- Credentials: NIP-98
+- Answer: [`WatchTicket`](#watchticket)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 ### notices
 
@@ -496,6 +505,19 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Answer: [`SecretRemoved`](#secretremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
 
+### places
+
+A person's other places (their private home): its key paired with them, signed by that key.
+
+#### `places.pair`
+
+`POST /api/places/pair`: A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.
+
+- Credentials: NIP-98
+- Body: [`PairPlace`](#pairplace)
+- Answer: [`PlacePaired`](#placepaired)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
 ## Shapes
 
 Each says who writes it: the cell (out: a client reads it), a client
@@ -751,6 +773,7 @@ out. `GET /api/f/<name>/status` (viewer and up).
 | `inboxToken` | `string` or `null` | required | Editors and up see the inbox token. |
 | `kind` | [`FragmentKind`](#fragmentkind) | required | What it is, as its live `fragment.json` last said (an app until it has), and its title, its face's (`PUT /api/f/{name}/face`). |
 | `linkShut` | [`LinkShut`](#linkshut) or `null` | optional | Why its link and public stay shut, if they do (`LinkShut`): the reason its visibility refuses them with, which its share sheet shows. Left out while they may open it. |
+| `membersOnlyHere` | `boolean` | optional | This deployment shares nothing beyond its members (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its `visibility` is `members` whatever its owner set before, and link and public are refused (`Reason::MembersOnlyHere`), so a client offers neither. Add-only: left out when false. |
 | `name` | `string` | required |  |
 | `npub` | `string` | required |  |
 | `owner` | `string` | required |  |
@@ -1140,6 +1163,7 @@ out. What a person may do about a notice: `post` its `body` to a platform route 
 | `body` | `any` | optional | The JSON `post` sends (none: `{}`). |
 | `done` | `string` or `null` | optional | What a client may say a moment once the post is taken ("github saved to your Vault"), in the server's words. None: it says nothing of its own, or a word of its own ("Done"). |
 | `field` | `boolean` | optional | A post that sends its notice's field (`Notice::field`): what the person typed, as `value` beside `body`'s own fields. Empty, the client posts nothing and says so. |
+| `grants` | `boolean` | optional | It grants access: a post that shares something or lets a secret go to an agent, or the page where that is pressed. A client in another site's page, which could lay controls of its own over it and steer the press (the platform embedded: docs/api.md, "Embedded"), takes it only in the platform's own tab. |
 | `label` | `string` | required |  |
 | `open` | `string` or `null` | optional | An `https:` page or a `mailto:` address. |
 | `post` | `string` or `null` | optional | A platform path (`/api/computers/{id}/restart`). |
@@ -1262,6 +1286,14 @@ out. The errors a page reported as the platform loaded it for its preview card, 
 | `errors` | `array` of [`PageError`](#pageerror) | required | The first it reported, in order (at most `fragment_core::card::ERRORS_MAX`). |
 | `live` | `string` | required | The live commit the shot loaded. |
 
+### `PairPlace`
+
+in, closed. `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket this deployment sent the place's page, redeemed signed by the key it names.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ticket` | `string` | required |  |
+
 ### `Phase`
 
 both. Which phase a stage is of: one the person asked for (`p1`), or one we made at the cutoff for someone who never answered (`p2`).
@@ -1297,6 +1329,15 @@ both, closed. Where a secret goes on a request: one of a header in a format (`{"
 | `header` | `string` or `null` | optional |  |
 | `query` | `string` or `null` | optional |  |
 | `sign` | `string` or `null` | optional | `nip98`: a NIP-98 signature over the request (kind 27235, its URL, method and body), in `Authorization: Nostr …`. |
+
+### `PlacePaired`
+
+out. `POST /api/places/pair`'s answer: whose the key is now, as which place's.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `identity` | `string` | required |  |
+| `origin` | `string` | required |  |
 
 ### `PostRecord`
 
@@ -1376,9 +1417,9 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 ### `Reason`
 
-out, open. A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.
+out, open. A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.
 
-Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`.
+Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`, `members_only_here`.
 
 ### `Report`
 
@@ -1767,3 +1808,12 @@ out.
 out. Who can see a fragment: everyone, holders of its share link, or members.
 
 Values: `public`, `link`, `members`.
+
+### `WatchTicket`
+
+out. `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that opens the signer's live list (`GET /api/fragments/watch?ticket=`) from their place's page, which a browser's socket cannot sign.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `expiresAt` | `integer` | required |  |
+| `ticket` | `string` | required |  |

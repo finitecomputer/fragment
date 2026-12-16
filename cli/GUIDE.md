@@ -207,7 +207,7 @@ people) is an app with a cron trigger and a job instead.
 | **their agent, on its computer** | `fragment call`, at its own grants, or for its owner at their role (at most an editor's) | `fragment channel`, `fragment post`; its chats are records | its turns, on its tier, paid by its owner | `POST $FRAGMENT_MODEL/v1/decide` from its computer (Clef, its media inline), paid by its owner; and through its owner's apps' jobs | for its owner, on what its owner owns, when asked (never a delete or a cap) | `fragment write`, `fragment deploy` (an editor's); what it makes is its owner's |
 | **an app's own jobs** | its own operations (`job.call`); a triggered run acts as the fragment, an editor | `job.publish` to its own channels, and a text step's draft to them as it streams; a trigger hands it the record | `job.ai.text` (with tools, run by the job), `job.ai.image`, paid by the fragment's owner | `job.ai.decide` (Clef, about text, JSON and the fragment's blobs), paid by the fragment's owner | no | no: `job.files.write` writes to `main`, live at the next deploy |
 | **a coding agent, with the CLI** | `fragment call`, as the person whose key it holds | `fragment channel --follow`, `fragment post` | its own; the platform's through the jobs it calls | through the jobs it calls | `fragment members`, `invite`, `visibility`, `rotate` (the owner's) | `fragment deploy`, `rollback` (an editor's) |
-| **an MCP client, through `fragment mcp`** | the described operations, as tools: queries, and with `--write` mutations and jobs | only through operations | its own; the platform's through a described job | through a described job | no | no |
+| **an MCP client, through `fragment mcp`** | the described operations, as tools: queries, and with `--write` mutations and jobs; naming no fragment, every fragment's, and with `--write` a fragment made from a template | only through operations | its own; the platform's through a described job | through a described job | no | no |
 
 Every row acts as someone: a person, their agent, or the fragment
 itself, each held to that one's role on the fragment (People, below).
@@ -374,7 +374,26 @@ fragment sync my-thing --dir . --mode pull  # read-only copy (never deletes; --p
 fragment sync my-thing --dir . --mode push  # local → repo only
 fragment sync my-thing --dir . --live       # what is live, not main: repo → folder, deletions included
 fragment verify my-thing --dir .            # full-content audit
+fragment checkouts --dir ~/brains          # one offline check for changes since the last sync
+fragment verify my-brain --page garden/wiki/seed.md --from seed.md
 ```
+
+For an older workspace, run `fragment checkouts --dir D` once. It lists
+folders that differ from their last sync, including drafts and edits
+already published separately with `fragment write`. It never pushes.
+Review the files before deciding which changes belong on main. If a
+folder cannot be checked, the other results are kept and the command
+exits 1. JSON includes both `changed` and `skipped`.
+
+For an edited Brain page, `fragment verify <brain> --page <path>`
+compares the bytes in `--from FILE` (or the path under `--dir D`, by
+default the current folder) with main and checks the search revision.
+An editor gets `indexed` (exit 0) when both match, `different` (exit 3)
+when main differs, or `saved` (exit 6) when main matches but the index
+has no matching searchable version. Check `index_status` for pending
+or skipped work. Even an indexed page can be truncated. Search for the
+specific edit before saying it is searchable. A request failure leaves
+verification incomplete.
 
 - **One commit per pass**, against the branch head it read. If `main`
   moved underneath, sync rereads and retries (at most 3 times), then
@@ -530,8 +549,9 @@ export class App extends DurableObject {
   else in it, no link, and no one else ever wrote its code), and
   `job.invoke(fragment, op, input, {wait?})` (another fragment's operation,
   invoked as this app's owner under an explicit grant set with
-  `fragment grant add <app> <target> <op>`, including from cron runs, while
-  this app stays yours alone; `{wait: true}` waits for a target job's output). A step that
+  `fragment grant add <app> <target> <op>`, for every run of the app: cron
+  runs and the people you share it with; `{wait: true}` waits for a target
+  job's output). Neither works while the app is shared by link or public. A step that
   may pass later (429, 5xx, timeout) is retried with backoff; one that
   cannot throws a `StepError` you may catch. A job that throws is
   **held** until someone replays it.
@@ -887,6 +907,26 @@ codex mcp add my-thing -- fragment mcp my-thing              # Codex (or in ~/.c
   full path: an app does not read your shell's PATH). So your person's
   apps are tools in whatever they chat with: `fragment list` shows them.
 
+`fragment mcp`, naming no fragment, serves every fragment you reach
+through the platform's tools, the ones the platform's own agent has
+(`fragment_core::tools::agent`):
+
+```
+claude mcp add fragment -- fragment mcp             # read only
+claude mcp add fragment -- fragment mcp --write     # and change things
+```
+
+- `fragment-list` lists them; `fragment-describe` says what one is and
+  the operations you may call there; `fragment-query` calls a query;
+  `fragment-read` reads its files; `fragment-search` and
+  `fragment-quote` as above.
+- With `--write`, two tools more: `fragment-call` calls an operation
+  that changes a fragment (a mutation or a job; give the same `id` to
+  call it again safely), and `fragment-create` makes one from a template
+  (`todo`, `inbox`, `calories`, `doc`). Without it they are no tools.
+- Each answer is words for a model; a refusal is the tool's error, in
+  words (`<code>: <message>`).
+
 ## People
 
 ```
@@ -918,6 +958,11 @@ link is its owner's to give. The mails
 you can have sent are capped by the day. Only the owner manages members,
 invites, visibility, and tokens.
 `fragment.json` grants nothing.
+
+A private home shares nothing beyond its members (`fragment status`
+says `membersOnlyHere`): every fragment there is `members`, a new one
+too, whatever was set before, and `link` and `public` are refused (403
+`members_only_here`). Add people by name.
 
 ## Your ledger
 
@@ -1389,6 +1434,8 @@ fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
+fragment verify <brain> --page <path> [--from FILE | --dir D]
+fragment checkouts --dir D
 fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
 fragment grant add <name> <target> <op>  # grant an owned private app `job.invoke` access to `<target>/<op>` (owner in person); auto-enables default daily Gardener on first brain ingest chute
 fragment grant list <name>               fragment grant rm <name> <target> <op>
@@ -1411,7 +1458,7 @@ fragment rm <name> [--yes]               # for everyone in it; a terminal asks f
 fragment archive|unarchive <name>        # your own lists only
 fragment guide|skill
 fragment ask <agent> <text> [--chat C] [--wait [S] | --return-to CHAT] [--id ID]
-fragment mcp <name> [--write]            # its described operations as an MCP server's tools, over stdio
+fragment mcp [<name>] [--write]          # its described operations as an MCP server's tools, over stdio; no name: every fragment you reach
 fragment search "<query>" --in <name>[,<name>…] | --all  [--limit N] [--mode hybrid|lexical|semantic] [--field K=V]… [--after T] [--before T]
 fragment agent [<agent>] [--name N] [--picture FILE | --no-picture]
 fragment schedule add [<name>] --cron "<m h dom mon dow>" --channel C --record JSON [--when-op OP --when-field F] [--when-target TARGET] [--when-input JSON]
