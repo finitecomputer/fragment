@@ -2033,17 +2033,29 @@ const PICK_FILE: &str = "(() => { const p = document.getElementById('attachment-
     p.files = d.files; p.dispatchEvent(new Event('change')); return document.querySelectorAll('#attachments .attachment-chip').length; })()";
 
 /// What the shell hears chats' pages say of what they hold, in order, in
-/// `window.__told` (`[fragment, busy]`): each one's hello (`agents?`, its
-/// `busy` too) and each `busy`. Heard by a listener of the shell's page,
-/// so a later look at it sees what the shell made of it.
+/// `window.__told` (`[fragment, what, busy]`): each one's hello
+/// (`agents?`, its `busy` too) and each `busy`. Heard by a listener of the
+/// shell's page, so a later look at it sees what the shell made of it.
 const TOLD: &str = "(window.__told || (window.__told = [], addEventListener('message', (e) => { if (e.data?.fragment !== 'agents?' && e.data?.fragment !== 'busy') return; \
-    const f = [...document.querySelectorAll('#frames iframe')].find((x) => x.contentWindow === e.source); if (f) window.__told.push([f.dataset.fragment, e.data.busy === true]); })), true)";
+    const f = [...document.querySelectorAll('#frames iframe')].find((x) => x.contentWindow === e.source); if (f) window.__told.push([f.dataset.fragment, e.data.fragment, e.data.busy === true]); })), true)";
 
 /// Whether the last the shell heard from `chat`'s page (`TOLD`) is that
 /// it holds what no storage keeps.
 fn told_busy(chat: &str) -> String {
-    format!("(window.__told ?? []).filter((t) => t[0] === {}).at(-1)?.[1] === true", js(chat))
+    format!("(window.__told ?? []).filter((t) => t[0] === {}).at(-1)?.[2] === true", js(chat))
 }
+
+/// Whether the shell has heard `chat`'s page's hello (`TOLD`).
+fn told_hello(chat: &str) -> String {
+    format!("(window.__told ?? []).some((t) => t[0] === {} && t[1] === 'agents?')", js(chat))
+}
+
+/// Every chat's frame the shell adds from now held off screen, as a page
+/// not yet drawn is: its page runs, and is not yet shown (so has said no
+/// hello: templates/chat/site/chat.js) until `FRAMES_ON_SCREEN`.
+const FRAMES_OFF_SCREEN: &str = "(() => { for (const f of document.querySelectorAll('#frames iframe')) f.dataset.e2eEarlier = ''; \
+    const s = document.createElement('style'); s.id = 'e2e-off-screen'; s.textContent = '#frames iframe:not([data-e2e-earlier]) { translate: 0 -300vh !important; }'; document.head.append(s); return true; })()";
+const FRAMES_ON_SCREEN: &str = "(document.getElementById('e2e-off-screen')?.remove(), document.querySelectorAll('#frames iframe').forEach((f) => delete f.dataset.e2eEarlier), true)";
 
 /// The chat's composer's files taken out again.
 const REMOVE_FILE: &str = "(() => { for (const b of [...document.querySelectorAll('#attachments .attachment-remove')]) b.click(); return document.querySelectorAll('#attachments .attachment-chip').length === 0; })()";
@@ -8598,9 +8610,13 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     anyhow::ensure!(titled(b, &blank), "the blank chat titled from its message");
 
     // the launcher's own file, its upload held; a file chosen in the chat it
-    // opened meanwhile; then the upload refused, a deploy going out (#769)
+    // opened meanwhile, before its page is first on screen (its frame held
+    // off screen, as a page not yet drawn is: so before its hello, which
+    // says what it holds then); then the upload refused, a deploy going
+    // out (#769)
     let said = "Sort the attached atlases by the year each was printed";
     let before = new_chats();
+    b.eval(page, FRAMES_OFF_SCREEN)?;
     b.click(page, "#sidebar-new-chat")?;
     let open = b.until(page, opened, wait);
     let pasted = b.eval(page, PASTE_FILE)? == json!(1);
@@ -8612,9 +8628,11 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let fresh = !made.is_empty() && !before.contains(&made);
     let ready = fresh && s.eventually(wait, || b.eval_in_frame(page, &made, COMPOSER_READY).ok() == Some(Value::Bool(true)));
     let picked = ready && b.eval_in_frame(page, &made, PICK_FILE)? == json!(1);
-    // its page tells the shell it holds it, before its hello or after (the
-    // hello comes as the page is first shown, and says it too)
+    // its page tells the shell it holds it; then, on screen, its hello
     let told = picked && b.until(page, &told_busy(&made), wait);
+    let unseen = b.eval(page, &told_hello(&made))? == false;
+    b.eval(page, FRAMES_ON_SCREEN)?;
+    let hello = b.until(page, &told_hello(&made), wait);
     b.eval(page, "(window.__held.release?.('deploying'), true)")?;
     let reopened = b.until(page, &format!("{opened} && document.getElementById('search-status').textContent === {}", js(&format!("Your message wasn't sent. {UPDATING}"))), wait);
     let seen = b.eval(page, "({ words: document.getElementById('workspace-search').value, files: document.querySelectorAll('#search-files .search-file').length, said: document.getElementById('search-status').textContent })")?;
@@ -8623,9 +8641,9 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let still = b.eval(page, &shows(&made))?;
     b.eval(page, "(window.__held.restore(), true)")?;
     s.ok(
-        "a file chosen in the chat the launcher opened, while the launcher's own file uploads, stays in its composer when a deploy refuses that upload; the launcher opens again over it on its words and file, saying it wasn't sent: Updating, no release named",
-        open && pasted && held && fresh && picked && told && reopened && seen["words"] == said && seen["files"] == 1 && kept == json!(1) && still == true,
-        json!({ "made": made, "seen": seen, "chips": kept, "told": b.eval(page, &format!("(window.__told ?? []).filter((t) => t[0] === {})", js(&made)))? }),
+        "a file chosen in the chat the launcher opened, before its page is first on screen, while the launcher's own file uploads, stays in its composer when a deploy refuses that upload; the launcher opens again over it on its words and file, saying it wasn't sent: Updating, no release named",
+        open && pasted && held && fresh && picked && told && unseen && hello && reopened && seen["words"] == said && seen["files"] == 1 && kept == json!(1) && still == true,
+        json!({ "made": made, "seen": seen, "chips": kept, "unseen": unseen, "told": b.eval(page, &format!("(window.__told ?? []).filter((t) => t[0] === {})", js(&made)))? }),
     );
     b.eval(page, submit)?;
     let posted = s.eventually(wait, || says(&made, said).first().is_some_and(|r| r["body"]["attachments"][0]["name"] == "launch.txt"));

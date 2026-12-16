@@ -3700,13 +3700,15 @@ export function mount(root) {
   // The shell takes it as a new page's hello (session-refresh.js `greet`),
   // and it comes as the page is first shown, which can be after the page
   // holds something (a file chosen as the chat opened, before its first
-  // frame was drawn): it says that too, `busy`.
+  // frame was drawn): it says that too, `busy`, and tells it again after,
+  // as a shell of an older release forgets what a hello holds
+  // (docs/technical-debt-ledger.md, "A chat page tells a shell twice
+  // what it held at its hello").
   if (framed) shown.then(() => {
     busyTold = holding();
-    window.parent.postMessage(
-      { fragment: KIND.agentsAsk, ...(state.me?.principal ? { principal: state.me.principal } : {}), ...(busyTold ? { busy: true } : {}) },
-      state.me?.platform || "*",
-    );
+    const to = state.me?.platform || "*";
+    window.parent.postMessage({ fragment: KIND.agentsAsk, ...(state.me?.principal ? { principal: state.me.principal } : {}), ...(busyTold ? { busy: true } : {}) }, to);
+    if (busyTold) window.parent.postMessage({ fragment: KIND.busy, busy: true }, to);
   });
   addEventListener("keydown", event => {
     if (!framed || event.isComposing || event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== "KeyK") return;

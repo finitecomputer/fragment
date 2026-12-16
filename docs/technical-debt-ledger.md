@@ -1895,3 +1895,16 @@ we have not scheduled, and a move still under way carry no date.
   worker (`alerts-sw.js`, a classic script) and `vendor/`, and
   `checkJs` has nothing to check.
 - **Retire by:** 2027-06-30.
+
+## A chat page tells a shell twice what it held at its hello
+
+- **Shortcut:** a chat page whose hello (`agents?`) says it holds
+  something (`busy`) tells `busy` again right after it
+  (templates/chat/site/chat.js, the hello).
+- **Why:** a shell of an older release takes every hello as a page that
+  holds nothing, and would reload over a file chosen before the page's
+  first frame; a shell open across a deploy can frame a newer page.
+- **Risk:** none past one more message per hello that holds something.
+- **Delete when:** production has served a hello's `busy` for a week:
+  every shell open then has reloaded into a release that reads it.
+- **Retire by:** 2027-01-31.
