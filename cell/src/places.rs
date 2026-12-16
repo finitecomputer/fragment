@@ -23,17 +23,20 @@ use crate::{ask_registry, auth, authenticate, json_response::json_answer, names_
 const BODY_MAX_BYTES: usize = 256;
 
 /// The places a person's own view names (`me.places`): each private home
-/// the deployment lists for them, with the key it acts here with once
+/// the deployment lists for them, once by its origin (a door may be
+/// listed under two of their keys), with the key it acts here with once
 /// paired (its newest, while live). None listed, none.
 pub(crate) fn places_of(cfg: &Config, view: &IdentityView) -> Vec<PlaceView> {
-    crate::orgs::private_homes(cfg, view)
-        .into_iter()
-        .map(|home| {
-            let origin = home.origin();
-            let key = view.keys.iter().rev().find(|k| k.revoked_at.is_none() && k.place.as_deref() == Some(origin.as_str())).map(|k| k.npub.clone());
-            PlaceView { origin, key }
-        })
-        .collect()
+    let mut places: Vec<PlaceView> = vec![];
+    for home in crate::orgs::private_homes(cfg, view) {
+        let origin = home.origin();
+        if places.iter().any(|p| p.origin == origin) {
+            continue;
+        }
+        let key = view.keys.iter().rev().find(|k| k.revoked_at.is_none() && k.place.as_deref() == Some(origin.as_str())).map(|k| k.npub.clone());
+        places.push(PlaceView { origin, key });
+    }
+    places
 }
 
 /// `GET /places/pair?for=&key=&state=`: a place of the signed-in

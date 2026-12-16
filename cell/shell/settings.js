@@ -458,6 +458,8 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
         let refused = null;
         try {
           await api("DELETE", `/api/identities/me/keys/${encodeURIComponent(p.key)}`);
+          // its key is gone whatever the read below finds: the page's copy says so
+          setPerson({ ...person(), places: (person().places ?? []).map((x) => (x.origin === p.origin ? { origin: x.origin } : x)) });
         } catch (e) {
           refused = e;
         }
