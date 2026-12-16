@@ -636,8 +636,27 @@ impl RegistryCell {
     /// a device or a place, so it stays. `insert_key` asks this, and so do
     /// the pages whose add happens out of their person's sight (oauth.rs
     /// `oauth_grant`, places.rs `pair_begin`), so a refusal is said where
-    /// they see it.
+    /// they see it. The kept bound is asked first: when nothing kept can be
+    /// let go, revoking a live key makes no room (unless it is a
+    /// connection's), so the refusal never tells them to.
     pub(super) fn key_room(&self, who: &str) -> CellResult<Option<String>> {
+        let kept = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", vec![who.into()])?;
+        let gone = if kept < limits::KEYS_KEPT_PER_IDENTITY_MAX {
+            None
+        } else {
+            let row = self.row::<IdRow>(
+                "SELECT k.key AS id FROM keys k WHERE k.identity = ? AND k.revoked_at IS NOT NULL AND k.label IS NOT NULL \
+                 AND NOT EXISTS (SELECT 1 FROM client_keys c WHERE c.key = k.key) ORDER BY k.revoked_at, k.key LIMIT 1",
+                vec![who.into()],
+            )?;
+            let Some(row) = row else {
+                return Err(CellError::invalid(format!(
+                    "This account has kept {} keys, live and revoked, the most one may: a revoked key is kept so that it can never be used again. Revoking a connected app (in Settings) makes room for one more; revoking any other key doesn't.",
+                    limits::KEYS_KEPT_PER_IDENTITY_MAX
+                )));
+            };
+            Some(row.id)
+        };
         let live = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ? AND revoked_at IS NULL", vec![who.into()])?;
         if live >= limits::KEYS_PER_IDENTITY_MAX {
             return Err(CellError::invalid(format!(
@@ -645,22 +664,7 @@ impl RegistryCell {
                 limits::KEYS_PER_IDENTITY_MAX
             )));
         }
-        let kept = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", vec![who.into()])?;
-        if kept < limits::KEYS_KEPT_PER_IDENTITY_MAX {
-            return Ok(None);
-        }
-        let gone = self.row::<IdRow>(
-            "SELECT k.key AS id FROM keys k WHERE k.identity = ? AND k.revoked_at IS NOT NULL AND k.label IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM client_keys c WHERE c.key = k.key) ORDER BY k.revoked_at, k.key LIMIT 1",
-            vec![who.into()],
-        )?;
-        match gone {
-            Some(row) => Ok(Some(row.id)),
-            None => Err(CellError::invalid(format!(
-                "This account has kept {} keys, live and revoked, the most one may: a revoked key is kept so that it can never be used again, so no more can be added to it.",
-                limits::KEYS_KEPT_PER_IDENTITY_MAX
-            ))),
-        }
+        Ok(gone)
     }
 
     /// `key` joins `who`, added by `by`: false when it is theirs already.

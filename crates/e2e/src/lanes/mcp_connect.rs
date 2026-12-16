@@ -344,6 +344,14 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         r.status == 200 && !listed(&r.body, &connection) && listed(&r.body, &npub_of(&devices[0])) && held(&r.body).len() as u64 == KEPT,
         format!("{} {} kept", r.status, held(&r.body).len()),
     );
+    // at both bounds at once, revoking a device's key would make no room,
+    // so the refusal doesn't ask for it (Codex's review)
+    let r = add(&fragment_nip98::Keys::generate())?;
+    s.ok(
+        "at the live bound with every kept key one a device may hold, the refusal says why and never asks for a revoke that would make no room",
+        r.status == 400 && r.message().contains(&format!("kept {KEPT} keys")) && !r.message().contains("Revoke one") && r.message().contains("Revoking a connected app"),
+        &r,
+    );
     let r = revoke(&npub_of(&next))?;
     s.ok("(that key revoked)", r.status == 200, &r);
     let r = add(&fragment_nip98::Keys::generate())?;
