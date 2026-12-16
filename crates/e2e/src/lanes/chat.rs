@@ -877,9 +877,11 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     // sent with the Send button, the composer keeps the focus as with Enter
     // (FIN-1251): a button that took it, then disabled, left nothing focused
     // while the message posted, and words dictated then went nowhere. Its
-    // post held until they are in (as a slower network holds it), words put
-    // in the moment after the press (as a dictation app pastes them) land
-    // in the box, and stay once it is sent.
+    // post held (as a slower network holds it), the box has the focus a
+    // dictation app asks for, and words put in then (as the app pastes
+    // them) stay once it is sent. The focus is read before the words go
+    // in: DevTools' `insertText` put them in the box even while it had
+    // lost the focus, which a dictation app does not.
     let pressed = "sent with the button";
     let at_once = "and dictated at once";
     chrome.click(&page, "#text")?;
@@ -887,9 +889,9 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     chrome.eval(&page, WATCH_FOCUS)?;
     chrome.eval(&page, "(() => { const real = window.fetch; window.fetch = async (url, o) => { if (String(url).endsWith('__op/channels/chat')) { window.fetch = real; await new Promise((r) => { window.__letGo = r; }); } return real(url, o); }; return true; })()")?;
     chrome.click(&page, "#send")?;
-    chrome.type_text(&page, at_once)?;
     let held = shows(&mut chrome, &page, "typeof window.__letGo === 'function'");
-    let meanwhile = chrome.eval(&page, "[document.activeElement?.id ?? null, document.getElementById('text').value]")?;
+    let meanwhile = chrome.eval(&page, "document.activeElement?.id ?? null")?;
+    chrome.type_text(&page, at_once)?;
     chrome.eval(&page, "(window.__letGo?.(), true)")?;
     let went = shows(&mut chrome, &page, &format!("{} && {}", mine(pressed), replied(pressed)));
     // its post answered: Send takes the words left in the box again (the
@@ -900,8 +902,8 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     let landed = chrome.eval(&page, "document.getElementById('text').value")?;
     s.ok("sent with the Send button, the message goes and the composer never loses the focus", went && kept == json!([[], "text"]), &kept);
     s.ok(
-        "words put in the moment after Send is pressed, its post still out, land in the composer and stay",
-        held && meanwhile == json!(["text", at_once]) && settled && landed == at_once,
+        "while Send's post is out, the composer has the focus, and words put in then stay in it once it is sent",
+        held && meanwhile == "text" && settled && landed == at_once,
         json!({ "held": held, "meanwhile": meanwhile, "after": landed }),
     );
     chrome.eval(&page, "(() => { const t = document.getElementById('text'); t.value = ''; t.dispatchEvent(new Event('input')); return true; })()")?;
