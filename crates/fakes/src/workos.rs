@@ -564,6 +564,13 @@ impl WorkOs {
         json!({ "authorize": format!("{}/test-oauth/authorize", self.url), "exchange": format!("{}/test-oauth/token", self.url), "client_id": "mock-connection-client", "access": access, "revoke": format!("{}/test-oauth/revoke", self.url) })
     }
 
+    /// Linear-shaped connection OAuth matching `deploy/providers/linear.jsonc`:
+    /// separate `read` (`["read"]`) and `write` (`["write"]`) scopes.
+    pub fn linear_connection_oauth(&self) -> Value {
+        let access = json!({ "read": { "scopes": ["read"] }, "write": { "scopes": ["write"] } });
+        json!({ "authorize": format!("{}/test-oauth/authorize", self.url), "exchange": format!("{}/test-oauth/token", self.url), "client_id": "mock-connection-client", "access": access, "revoke": format!("{}/test-oauth/revoke", self.url) })
+    }
+
     /// The stand-in provider's connection as one whose app an admin
     /// installs in their account before anyone there connects (monday.com's,
     /// for an app in no marketplace): its install page beside it

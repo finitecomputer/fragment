@@ -167,6 +167,7 @@ jobs:
               - templates/calories/**
               - templates/doc/**
               - templates/inbox/**
+              - templates/linear-chute/**
               - templates/notes/**
               - templates/slides/**
               - templates/todo/**
