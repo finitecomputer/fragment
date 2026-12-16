@@ -44,6 +44,7 @@ mod search;
 mod search_across;
 mod search_bench;
 mod import_release;
+mod google_chute;
 mod governance;
 mod frames;
 mod icons;
@@ -179,6 +180,7 @@ const LANES: &[Lane] = &[
     notes::notes,
     brain::brain,
     brain::brain_release,
+    google_chute::google_chute,
     doc::doc,
     doc_for::doc_for,
     slides::slides,
@@ -273,7 +275,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "brain-release", "google-chute", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices", "members-only",
     ],
 ];
