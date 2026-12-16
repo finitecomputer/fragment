@@ -1,10 +1,9 @@
 // The viewer: apps and files stacked vertically in the right column, newest on
-// top. Each pane has a header (icon, title, status, actions, maximize,
-// close; drag it to reorder) and resizes against its neighbours
-// through split-grid row gutters. Order is only grid-row placement: a pane's
-// element never moves in the DOM once added, so app iframes keep their state
-// through reordering, resizing, collapsing the viewer, maximizing, and other
-// panes closing.
+// top. Each pane has a header (icon, title, status, actions, close; drag
+// it to reorder) and resizes against its neighbours through split-grid
+// row gutters. Order is only grid-row placement: a pane's element never
+// moves in the DOM once added, so app iframes keep their state through
+// reordering, resizing, collapsing the viewer, and other panes closing.
 import Split from "./vendor/split-grid.js";
 import { store, reducedMotion, springFrames, frameWriter } from "./layout.js";
 import { icon } from "./icons.js";
@@ -81,11 +80,10 @@ function windowGlow(pane) {
 export function createViewer({ stack, onChange = () => {}, still = () => false }) {
   const panes = []; // { key, el, gutter, size (fr), persist }
   let split = null;
-  let solo = null; // key of the maximized pane
   let equalize = false;
   const restored = new Map(store.get(KEY, []).map((p) => [p.key, p.size])); // sizes from last time, used once
   const dragStyle = frameWriter();
-  const bounds = () => new Map(panes.filter(p => !p.el.hidden && !p.closing).map(p => [p.key, p.el.getBoundingClientRect()]));
+  const bounds = () => new Map(panes.filter(p => !p.closing).map(p => [p.key, p.el.getBoundingClientRect()]));
   const cancelMotion = (p) => { p.motion?.cancel(); p.motion = null; };
   // A window's motion: none where windows hold still (`still`). On a
   // phone's sheet a window is placed by the grid alone: Safari 26 may never
@@ -102,7 +100,7 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
   }
   function settle(previous) {
     for (const p of panes) {
-      if (p.el.hidden || p.closing) continue;
+      if (p.closing) continue;
       const before = previous.get(p.key), after = p.el.getBoundingClientRect();
       if (!after.width || !after.height) continue;
       if (!before?.width || !before.height) {
@@ -138,17 +136,14 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
     const tracks = [];
     const gutters = [];
     panes.forEach((p, i) => {
-      const shown = !solo || p.key === solo;
-      p.gutter.hidden = i === 0 || !!solo;
+      p.gutter.hidden = i === 0;
       if (i > 0) {
-        tracks.push(solo ? "0px" : "8px");
+        tracks.push("8px");
         p.gutter.style.gridRow = String(tracks.length);
-        if (!solo) gutters.push({ track: tracks.length - 1, element: p.gutter });
+        gutters.push({ track: tracks.length - 1, element: p.gutter });
       }
-      tracks.push(solo ? (shown ? "1fr" : "0px") : `${p.size}fr`);
+      tracks.push(`${p.size}fr`);
       p.el.style.gridRow = String(tracks.length);
-      p.el.hidden = !shown;
-      p.el.classList.toggle("solo", p.key === solo);
     });
     stack.style.gridTemplateRows = tracks.join(" ");
     if (gutters.length) {
@@ -200,7 +195,7 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
     el.dataset.key = spec.key;
     const head = document.createElement("header");
     head.className = "pane-head";
-    head.title = "Drag to reorder · double-click to maximize";
+    head.title = "Drag to reorder";
     if (spec.icon) head.append(spec.icon);
     const title = document.createElement("span");
     title.className = "pane-title";
@@ -216,11 +211,13 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
     const grow = document.createElement("span");
     grow.className = "grow";
     head.append(grow);
-    for (const a of spec.actions || []) head.append(button(a.icon, a.title, a.onClick));
-    const max = button("max", "Maximize", () => maximize(spec.key));
-    max.classList.add("pane-max");
-    head.append(max, button("x", "Close", () => close(spec.key)));
-    head.ondblclick = (e) => { if (!e.target.closest("button")) maximize(spec.key); };
+    for (const a of spec.actions || []) {
+      const b = button(a.icon, a.title, a.onClick);
+      // an action that dresses its own button (comments.js: its hover menu)
+      a.setup?.(b);
+      head.append(b);
+    }
+    head.append(button("x", "Close", () => close(spec.key)));
     const body = document.createElement("div");
     body.className = "pane-body";
     body.append(spec.body);
@@ -235,9 +232,8 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
     const avg = panes.length ? panes.reduce((n, p) => n + p.size, 0) / panes.length : 1;
     const size = restored.get(spec.key) || avg;
     restored.delete(spec.key);
-    const pane = { key: spec.key, el, gutter, max, size, persist: spec.persist !== false, disposeGlow: windowGlow(el) };
+    const pane = { key: spec.key, el, gutter, size, persist: spec.persist !== false, disposeGlow: windowGlow(el) };
     head.addEventListener("pointerdown", (e) => reorder(pane, e));
-    setSolo(null);
     panes.unshift(pane);
     stack.append(gutter, el);
     relayout(previous);
@@ -248,7 +244,7 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
   // cancels. Iframes get no pointer events meanwhile (body.reordering).
   function reorder(pane, e) {
     const head = e.currentTarget;
-    if (e.button !== 0 || e.target.closest("button") || solo || panes.length < 2) return;
+    if (e.button !== 0 || e.target.closest("button") || panes.length < 2) return;
     const startY = e.clientY;
     let moving = false;
     let slot = 0;
@@ -319,29 +315,12 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
     p.disposeGlow();
     p.el.remove();
     p.gutter.remove();
-    if (solo === p.key) setSolo(null);
     relayout(previous);
-  }
-
-  function setSolo(key) {
-    solo = key;
-    for (const p of panes) {
-      const on = p.key === solo;
-      p.max.replaceChildren(icon(on ? "restore" : "max"));
-      p.max.title = on ? "Restore" : "Maximize";
-      p.max.setAttribute("aria-label", p.max.title);
-    }
-  }
-
-  function maximize(key) {
-    setSolo(solo === key ? null : key);
-    relayout();
   }
 
   function focus(key) {
     const p = panes.find((x) => x.key === key);
     if (!p) return;
-    if (solo && solo !== key) maximize(solo);
     p.el.scrollIntoView({ block: "nearest" });
     flash(p);
   }
