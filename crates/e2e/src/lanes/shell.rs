@@ -8624,8 +8624,11 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     b.eval(page, &hold("PUT", "/blobs/[0-9a-f]{64}$", Hold::Request))?;
     b.eval(page, submit)?;
     let held = b.until(page, "!!window.__held.release", wait);
+    // the chat made, once shown (the upload may be held before the shell
+    // has read its list again and opened it)
+    let made_shown = b.until(page, &format!("![...{}, ''].includes([...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? '')", json!(before)), wait);
     let made = open_chat(b, page);
-    let fresh = !made.is_empty() && !before.contains(&made);
+    let fresh = made_shown && !made.is_empty() && !before.contains(&made);
     let ready = fresh && s.eventually(wait, || b.eval_in_frame(page, &made, COMPOSER_READY).ok() == Some(Value::Bool(true)));
     let picked = ready && b.eval_in_frame(page, &made, PICK_FILE)? == json!(1);
     // its page tells the shell it holds it; then, on screen, its hello
