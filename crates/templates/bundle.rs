@@ -19,10 +19,10 @@
 // asks the network 23 times, not 70 (the bench in the pull request that
 // made this, 2026-11-04). It replaced a hand-kept preload list.
 //
-// esbuild is the one package.json pins, installed by the pinned npm
-// (docs/pinned-node.md): this build fetches the pinned Node and runs its
-// `npm ci` when node_modules is missing or stale, as xtask does
-// (fragment_devstack::node), so a fresh clone builds with no step first.
+// esbuild is the one package.json pins, installed by the pinned pnpm
+// (docs/pinned-node.md): this build fetches the pinned Node and pnpm and
+// installs node_modules when it is missing or stale, as xtask does
+// (fragment_devstack::pnpm), so a fresh clone builds with no step first.
 // Its native binary runs directly, its version checked against the pin.
 
 use std::collections::BTreeSet;
@@ -61,7 +61,7 @@ pub struct Made {
     pub inputs: BTreeSet<PathBuf>,
 }
 
-/// esbuild, as the pinned npm installed it from package.json's pin.
+/// esbuild, as the pinned pnpm installed it from package.json's pin.
 pub struct Esbuild {
     bin: PathBuf,
 }
@@ -72,16 +72,16 @@ pub struct Esbuild {
 const PAGE_BUNDLES_MAX_BYTES: usize = 512 * 1024;
 
 impl Esbuild {
-    /// The pinned Node (fetched on first use), node_modules (its `npm ci`
-    /// when missing or stale), and esbuild's native binary for the machine
-    /// this build runs on, its version package.json's.
+    /// The pinned Node (fetched on first use), node_modules (the pinned
+    /// pnpm's install when missing or stale), and esbuild's native binary
+    /// for the machine this build runs on, its version package.json's.
     pub fn installed(repo: &Path) -> Esbuild {
-        for f in ["package.json", "package-lock.json"] {
+        for f in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
             println!("cargo:rerun-if-changed={}", repo.join(f).display());
         }
         let tools = repo.join(fragment_devstack::TOOLS_DIR);
-        let node = fragment_devstack::node::locate(&tools).unwrap_or_else(|e| panic!("the pinned Node, whose npm installs esbuild: {e}"));
-        fragment_devstack::node::ensure_modules(&node, repo, &tools, &repo.join(fragment_devstack::CACHE_DIR))
+        let node = fragment_devstack::node::locate(&tools).unwrap_or_else(|e| panic!("the pinned Node, which runs esbuild's install: {e}"));
+        fragment_devstack::pnpm::ensure_modules(&node, repo, &tools, &repo.join(fragment_devstack::CACHE_DIR))
             .unwrap_or_else(|e| panic!("node_modules, which holds esbuild: {e}"));
         let platform = match (env::consts::OS, env::consts::ARCH) {
             ("linux", "x86_64") => "linux-x64",
@@ -90,7 +90,10 @@ impl Esbuild {
             ("macos", "x86_64") => "darwin-x64",
             (os, arch) => panic!("no esbuild for {os}/{arch}: the platform's pages are built with it"),
         };
-        let bin = repo.join("node_modules/@esbuild").join(platform).join("bin/esbuild");
+        // beside esbuild's package where pnpm keeps it (node_modules/.pnpm),
+        // not at the top: only package.json's own packages are there
+        let esbuild = fs::canonicalize(repo.join("node_modules/esbuild")).unwrap_or_else(|e| panic!("node_modules/esbuild: {e}"));
+        let bin = esbuild.parent().expect("a package is in a directory").join("@esbuild").join(platform).join("bin/esbuild");
         println!("cargo:rerun-if-changed={}", bin.display());
         let package = fs::read_to_string(repo.join("package.json")).expect("package.json");
         let pin = package.split("\"esbuild\": \"").nth(1).and_then(|r| r.split('"').next()).expect("package.json pins esbuild");

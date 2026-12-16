@@ -90,8 +90,8 @@ we have not scheduled, and a move still under way carry no date.
 
 ## The root lock's ws is newer than miniflare asks for
 
-- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
-  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Shortcut:** `pnpm-workspace.yaml`'s `overrides` holds `ws` at 8.23.0
+  under wrangler's miniflare, which pins it to exactly 8.21.0.
 - **Why:** 8.21.0 has a memory-exhaustion denial of service through
   automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
   and miniflare's newest release still pins 8.21.0, so no wrangler bump

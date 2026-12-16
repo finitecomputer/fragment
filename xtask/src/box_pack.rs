@@ -392,34 +392,57 @@ fn stage_cell(root: &Path, to: &Path) -> Result<PathBuf> {
     let computer = containers.iter_mut().find(|c| c["class_name"] == devstack::COMPUTER_CLASS).context("the cell's config has the computers' class")?;
     computer["images"] = serde_json::json!({});
     fs::write(&path, serde_json::to_string_pretty(&config)?)?;
-    for package in npm_closure(root)? {
-        copy_dir(&root.join("node_modules").join(&package), &cell.join("node_modules").join(&package))?;
+    for (package, dir) in npm_closure(root)? {
+        copy_dir(&dir, &cell.join("node_modules").join(&package))?;
     }
     Ok(cell)
 }
 
-/// The npm packages the cell's entry imports, and theirs: package.json's
-/// `dependencies` (its devDependencies build, and stay out), each read
-/// from node_modules (the pinned Node's `npm ci`), and each of theirs.
-fn npm_closure(root: &Path) -> Result<Vec<String>> {
+/// The npm packages the cell's entry imports, and theirs, each by its name
+/// and the directory it is installed in: package.json's `dependencies`
+/// (its devDependencies build, and stay out), and each of theirs, found as
+/// Node finds them (`resolve`). The release holds them flat, under their
+/// names, so one name in two places is refused.
+fn npm_closure(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let deps = |dir: &Path| -> Result<Vec<String>> {
         let path = dir.join("package.json");
-        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).with_context(|| format!("read {} (the pinned Node's npm ci installs it: cargo xtask check)", path.display()))?)?;
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?)?;
         Ok(v["dependencies"].as_object().map(|d| d.keys().cloned().collect()).unwrap_or_default())
     };
-    let mut found: Vec<String> = vec![];
-    let mut next = deps(root)?;
+    let root = fs::canonicalize(root).with_context(|| format!("resolve {}", root.display()))?;
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut next: Vec<(String, PathBuf)> = deps(&root)?.into_iter().map(|p| (p, root.clone())).collect();
     // bounded: each package is taken once, and node_modules is finite
-    while let Some(p) = next.pop() {
-        if found.contains(&p) {
-            continue;
-        }
+    while let Some((p, from)) = next.pop() {
         anyhow::ensure!(!p.contains("..") && !p.starts_with('/'), "an npm package's name: {p:?}");
-        next.extend(deps(&root.join("node_modules").join(&p))?);
-        found.push(p);
+        let dir = resolve(&root, &from, &p)?;
+        match found.get(&p) {
+            Some(had) if *had == dir => continue,
+            Some(had) => bail!("{p} is installed twice, at {} and {}, and a release holds one", had.display(), dir.display()),
+            None => {}
+        }
+        next.extend(deps(&dir)?.into_iter().map(|d| (d, dir.clone())));
+        found.insert(p, dir);
     }
-    found.sort();
     Ok(found)
+}
+
+/// Where `package` is installed for the package in `from`, as Node finds
+/// it: the nearest `node_modules/<package>` in `from` or above it, by its
+/// real path, within `root`. npm's flat node_modules has it at the top;
+/// pnpm's has a package's dependencies beside it, in node_modules/.pnpm,
+/// and only package.json's own at the top.
+fn resolve(root: &Path, from: &Path, package: &str) -> Result<PathBuf> {
+    // bounded: `from`'s ancestors, up to the root
+    for at in from.ancestors().take_while(|at| at.starts_with(root)) {
+        let candidate = at.join("node_modules").join(package);
+        if candidate.join("package.json").is_file() {
+            let dir = fs::canonicalize(&candidate).with_context(|| format!("resolve {}", candidate.display()))?;
+            anyhow::ensure!(dir.starts_with(root), "{} leads out of {}, to {}", candidate.display(), root.display(), dir.display());
+            return Ok(dir);
+        }
+    }
+    bail!("no {package} for {} in node_modules (the pinned pnpm installs it: cargo xtask check)", from.display())
 }
 
 /// A directory copied whole; a link in it is refused (a release holds
@@ -514,14 +537,104 @@ mod tests {
 
     /// Goal: the npm packages a release carries are the cell's
     /// dependencies and theirs, never its devDependencies (wrangler,
-    /// esbuild).
+    /// esbuild), each from where the repo's node_modules has it. Method:
+    /// the repo's own node_modules, as the pinned pnpm installed it; the
+    /// Sandbox SDK's own dependencies are below it, not at the top.
     #[test]
     fn the_cell_carries_its_dependencies_alone() {
         let root = devstack::repo_root();
-        assert!(root.join("node_modules/@cloudflare/sandbox").is_dir(), "no node_modules: the pinned Node's npm ci installs it (cargo xtask check)");
+        assert!(root.join("node_modules/@cloudflare/sandbox").is_dir(), "no node_modules: the pinned pnpm installs it (cargo xtask check)");
         let found = npm_closure(&root).unwrap();
-        assert!(found.contains(&"@cloudflare/sandbox".to_string()), "{found:?}");
-        assert!(!found.iter().any(|p| p == "wrangler" || p == "esbuild"), "{found:?}");
+        let sandbox = found.get("@cloudflare/sandbox").unwrap_or_else(|| panic!("{found:?}"));
+        let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(sandbox.join("package.json")).unwrap()).unwrap();
+        let theirs = manifest["dependencies"].as_object().expect("the Sandbox SDK has dependencies");
+        assert!(!theirs.is_empty() && theirs.keys().all(|d| found.contains_key(d)), "its dependencies {theirs:?} in {found:?}");
+        assert!(!found.contains_key("wrangler") && !found.contains_key("esbuild"), "{found:?}");
+        for (name, dir) in &found {
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+            assert_eq!(manifest["name"], serde_json::json!(name), "{}", dir.display());
+            // what stage_cell copies of it: files and directories alone,
+            // as copy_dir takes them (pnpm's links are beside a package)
+            let to = std::env::temp_dir().join(format!("xtask-box-pack-copy-{}", devstack::random_hex(6)));
+            copy_dir(dir, &to).unwrap_or_else(|e| panic!("{name} copies: {e:#}"));
+            fs::remove_dir_all(&to).unwrap();
+        }
+    }
+
+    /// A node_modules of `layout`'s shape under a fresh directory: the
+    /// root's package.json depends on `a`, `a` on `b`; `c` is a
+    /// devDependency. `pnpm`: each package's directory in .pnpm, `a` linked
+    /// at the top and `b` beside `a` alone. `npm`: every package at the top.
+    fn modules(layout: &str) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("xtask-box-pack-{layout}-{}", devstack::random_hex(6)));
+        let package = |dir: &Path, name: &str, deps: &[&str]| {
+            fs::create_dir_all(dir).unwrap();
+            let deps: serde_json::Map<String, serde_json::Value> = deps.iter().map(|d| (d.to_string(), "1.0.0".into())).collect();
+            fs::write(dir.join("package.json"), serde_json::json!({ "name": name, "dependencies": deps }).to_string()).unwrap();
+        };
+        package(&root, "repo", &["a"]);
+        fs::write(root.join("package.json"), r#"{"dependencies":{"a":"1.0.0"},"devDependencies":{"c":"1.0.0"}}"#).unwrap();
+        let top = root.join("node_modules");
+        match layout {
+            "pnpm" => {
+                let store = top.join(".pnpm");
+                package(&store.join("a@1.0.0/node_modules/a"), "a", &["b"]);
+                package(&store.join("b@1.0.0/node_modules/b"), "b", &[]);
+                package(&store.join("c@1.0.0/node_modules/c"), "c", &[]);
+                symlink("../../b@1.0.0/node_modules/b", store.join("a@1.0.0/node_modules/b")).unwrap();
+                symlink(".pnpm/a@1.0.0/node_modules/a", top.join("a")).unwrap();
+                symlink(".pnpm/c@1.0.0/node_modules/c", top.join("c")).unwrap();
+            }
+            _ => {
+                package(&top.join("a"), "a", &["b"]);
+                package(&top.join("b"), "b", &[]);
+                package(&top.join("c"), "c", &[]);
+            }
+        }
+        root
+    }
+
+    /// Valid: in pnpm's node_modules and in npm's, the closure is the
+    /// dependencies and theirs, each from its own directory; the
+    /// devDependency stays out. Invalid: a dependency nowhere installed,
+    /// one name installed in two places, a link out of the root.
+    #[test]
+    fn the_closure_finds_each_dependency_where_node_would() {
+        for layout in ["pnpm", "npm"] {
+            let root = modules(layout);
+            let real = fs::canonicalize(&root).unwrap();
+            let found = npm_closure(&root).unwrap();
+            let want = |a: &str, b: &str| BTreeMap::from([("a".to_string(), real.join(a)), ("b".to_string(), real.join(b))]);
+            match layout {
+                "pnpm" => assert_eq!(found, want("node_modules/.pnpm/a@1.0.0/node_modules/a", "node_modules/.pnpm/b@1.0.0/node_modules/b")),
+                _ => assert_eq!(found, want("node_modules/a", "node_modules/b")),
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        let root = modules("npm");
+        fs::remove_dir_all(root.join("node_modules/b")).unwrap();
+        assert!(format!("{:#}", npm_closure(&root).unwrap_err()).contains("no b for"));
+        fs::remove_dir_all(&root).unwrap();
+
+        let root = modules("npm");
+        let nested = root.join("node_modules/a/node_modules/b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("package.json"), r#"{"name":"b"}"#).unwrap();
+        fs::write(root.join("package.json"), r#"{"dependencies":{"a":"1.0.0","b":"1.0.0"}}"#).unwrap();
+        assert!(format!("{:#}", npm_closure(&root).unwrap_err()).contains("installed twice"));
+        fs::remove_dir_all(&root).unwrap();
+
+        let root = modules("npm");
+        let outside = std::env::temp_dir().join(format!("xtask-box-pack-outside-{}", devstack::random_hex(6)));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("package.json"), r#"{"name":"b"}"#).unwrap();
+        fs::remove_dir_all(root.join("node_modules/b")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("node_modules/b")).unwrap();
+        assert!(format!("{:#}", npm_closure(&root).unwrap_err()).contains("leads out of"));
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     /// A registry over plain HTTP on loopback serving `docs` (its path,

@@ -71,9 +71,10 @@
 //!                    crates/proto makes and its lock breaks nothing
 //!                    master's holds (xtask/src/wire/), then host tests and
 //!                    clippy, warnings denied
-//!   audit            every Cargo.lock and package-lock.json against the
-//!                    advisory databases: cargo-deny (RustSec) with each
-//!                    workspace's deny.toml, npm audit on the pinned Node,
+//!   audit            every Cargo.lock, package-lock.json and pnpm-lock.yaml
+//!                    against the advisory databases: cargo-deny (RustSec)
+//!                    with each workspace's deny.toml, npm audit on the
+//!                    pinned Node and pnpm audit on the pinned pnpm,
 //!                    each ignore with its reason (xtask/src/audit.rs,
 //!                    docs/security/dependency-scanning.md); CI's audit.yml
 //!                    runs it, never `check`
@@ -1019,13 +1020,14 @@ fn javascript_tests(root: &Path) -> Result<()> {
 
 /// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
 /// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
-/// and the node_modules its npm installs. esbuild only strips types as it
-/// bundles (crates/templates/bundle.rs): this is where they are held.
+/// and the node_modules the pinned pnpm installs. esbuild only strips
+/// types as it bundles (crates/templates/bundle.rs): this is where they
+/// are held.
 fn typescript_checks(root: &Path) -> Result<()> {
     let tools = root.join(devstack::TOOLS_DIR);
     let cache = root.join(devstack::CACHE_DIR);
     let node = devstack::node::locate(&tools)?;
-    devstack::node::ensure_modules(&node, root, &tools, &cache)?;
+    devstack::pnpm::ensure_modules(&node, root, &tools, &cache)?;
     let started = std::time::Instant::now();
     run(node.script(&root.join("node_modules/typescript/bin/tsc"), &cache)?.args(["--project", "cell/shell"]).current_dir(root))?;
     println!("TypeScript: cell/shell type-checks (tsc, {:.1?})", started.elapsed());
