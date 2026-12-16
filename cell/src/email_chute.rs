@@ -12,7 +12,7 @@ use fragment_core::inbound_email::{
 use fragment_core::npub;
 use fragment_core::permit::{Action, Standing};
 use fragment_proto::{
-    EmailChuteStats, EmailChuteView, ErrorCode, FragmentKind, GmailConfirmation, IdentityKind, RepoPath, Role, RotateEmailForwarding, UpdateEmailChute, Via,
+    EmailChuteStats, EmailChuteView, ErrorCode, FragmentKind, GmailConfirmation, RepoPath, Role, RotateEmailForwarding, UpdateEmailChute, Via,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -84,10 +84,7 @@ fn utc_date_from_ms(ms: i64) -> String {
 
 fn is_owner_in_person(caller: &Caller, owner: Option<&str>) -> bool {
     let Some(owner) = owner else { return false };
-    caller
-        .signed
-        .as_ref()
-        .is_some_and(|s| s.kind == IdentityKind::Person && s.acting_for.is_none() && npub::display(&s.id) == npub::display(owner))
+    caller.signed.as_ref().is_some_and(|s| s.owner_in_person(owner))
 }
 
 impl FragmentCell {
@@ -151,7 +148,7 @@ impl FragmentCell {
     fn require_brain_owner_in_person(&self, caller: &Caller) -> CellResult<String> {
         self.require(caller, false, Role::Owner)?;
         self.require_brain()?;
-        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+        let Some(me) = caller.signed.as_ref().filter(|s| s.in_person()) else {
             return Err(CellError::new(ErrorCode::Forbidden, "brain email chute settings are its owner's to change, in person"));
         };
         Ok(me.id.clone())

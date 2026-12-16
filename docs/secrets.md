@@ -139,12 +139,15 @@ their Vault and never move, and an app's own stay with the app).
   (one secret binds an app's key: 409 for a second), toward one of its
   hosts, and the app checks its fetch against those hosts as against its
   own secret's; its answer and failures name the value as `{{KEY}}`, as
-  for its own. A Nostr key is no app's (it signs, and never leaves). An
-  app shared by link or public is lent nothing while its link opens it
-  (a key is reach: FIN-352). Whoever edits the app's code can make it
-  use the key toward its hosts (the binding is its owner's grant to that
-  app), so the CLI says so where it binds one. An app's inbox-verification
-  keys stay its own.
+  for its own. A Nostr key is no app's (it signs, and never leaves).
+  Whether a lend goes is `permit::may_use`'s (FIN-1277), the same for
+  each thing an app is lent: it holds it for everyone its owner shares it
+  with, through its own operations, whoever's run it is; it is lent
+  nothing while its link or public opens it (a key is reach: FIN-352), nor
+  once it was a connector that runs other code. Whoever edits the app's
+  code can make it use the key toward its hosts (the binding is its
+  owner's grant to that app), so the CLI says so where it binds one. An
+  app's inbox-verification keys stay its own.
 - **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
   what is bound to a fragment or agent is bound to its life, its npub).
   Its person names agents and apps by their fragments' names; as a secret

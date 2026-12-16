@@ -182,6 +182,20 @@ pub fn ancestors(framed: Framed, shown: &Shown) -> String {
     }
 }
 
+/// The `frame-ancestors` of a frame session's answer, for the page its
+/// mint named (`embedder`): the platform's (`ancestors`), or one of its
+/// person's places (FIN-1266, `places`), whose own page shows this
+/// deployment's fragments in its frames. Every ancestor is named, so it
+/// shows in that place's page and this origin's own frames there alone:
+/// not the platform's, nor another place's.
+pub fn session_ancestors(embedder: &str, shown: &Shown) -> String {
+    if embedder == shown.platform {
+        return ancestors(Framed::Session, shown);
+    }
+    assert!(is_origin(embedder), "an embedder is named by its origin: {embedder:?}");
+    format!("'self' {embedder}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,6 +266,20 @@ mod tests {
             assert_eq!(ancestors(Framed::OwnPage, &shown), "'self'");
             assert_eq!(ancestors(Framed::Stranger, &shown), format!("'self' {platform}"));
         }
+    }
+
+    /// Goal: a frame session minted for a person's place shows in that
+    /// place's page alone, and one minted for the platform's as before.
+    /// Method: each embedder, with and without a platform embedder of its
+    /// own, and one that is no origin.
+    #[test]
+    fn a_places_frame_session_shows_in_that_place_alone() {
+        for shown in [Shown::new("https://finite.chat", None), Shown::new("https://finite.chat", Some("https://home.finite.house"))] {
+            assert_eq!(session_ancestors("https://finite.chat", &shown), ancestors(Framed::Session, &shown));
+            assert_eq!(session_ancestors("https://alice.homes.finite.house", &shown), "'self' https://alice.homes.finite.house");
+        }
+        let shown = Shown::new("https://finite.chat", None);
+        assert!(std::panic::catch_unwind(|| session_ancestors("https://a.example https://b.example", &shown)).is_err());
     }
 
     /// Goal: on a platform another site's page embeds, every policy that

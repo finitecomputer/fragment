@@ -15,7 +15,7 @@ import "./tooltips.js";
 import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
 import { icon } from "./icons.js";
-import { appArt, openIconSheet } from "./app-icon.js";
+import { appArt, openIconSheet, readIconsWith } from "./app-icon.js";
 import { addApp, onPhone } from "./phone.js";
 import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
 import { createHistoryPage } from "./history-page.js";
@@ -49,6 +49,9 @@ import { standIns } from "./frame-standin.js";
 import * as making from "./making.js";
 import { createAsks } from "./asks.js";
 import { screenActive } from "./screen-active.js";
+import { ApiError, UPDATING, servedFrom } from "./place.ts";
+import { createDirectory } from "./directory.ts";
+import { createHomePlace } from "./home-place.ts";
 
 const $ = (id) => document.getElementById(id);
 const CURRENT = "shell.chat.v1";
@@ -87,9 +90,10 @@ if (APP_PROMPTS.length < 2 * PROMPT_HAND || APP_PROMPTS.length % PROMPT_HAND) th
 const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), deck: shuffled(APP_PROMPTS.map((_, i) => i).slice(PROMPT_HAND)) };
 
 // me: the signed-in person; guest: whether they are a guest (`GET /api/seat`), who
-// makes nothing (decision 49); fragments: their list (name, role, kind,
-// title, agents, preview, sharing, archived: a chat's agents the lead
-// first, and its newest message); computer: theirs, with its agents;
+// makes nothing (decision 49); their list (name, role, kind, title,
+// agents, preview, sharing, archived: a chat's agents the lead first, and
+// its newest message) is each place's, in the directory (`places`, below):
+// `fragments` reads them together, never a copy; computer: theirs, with its agents;
 // agents: by identity; computerFailed: whether the last read of their computer
 // failed (what an earlier one said stays: a failure is not "none");
 // notices: what they are told, in the server's words (`GET /api/notices`):
@@ -97,50 +101,29 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, get fragments() { return places.all(); }, limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
-// ---- the API, as this page calls it: the person's platform session ----
-class ApiError extends Error {
-  constructor(status, code, message, reason) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    // why, where the platform names it (billing's refusals: docs/api.md)
-    this.reason = reason ?? null;
-  }
-}
-// What the page says while a deploy goes out (503 `deploying`: docs/MODEL.md,
-// "Calls between releases"), as the platform's updating page does: the
-// refusal's releases are an operator's, for the console alone
-const UPDATING = "Updating — back in a moment";
-// this page's writes still going: a reload for a new release waits for them
-let writing = 0;
-// `body`: JSON, or bytes as they are (a File or Blob, an ArrayBuffer or a
-// typed array: an upload), sent as `type`, else as a Blob's own type;
-// `signal`: what may abort it (a read with a deadline)
-async function api(method, path, body, type, signal) {
-  const headers = { "x-fragment-shell": "1" };
-  const bytes = body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
-  const kind = bytes ? type || body.type : body !== undefined && "application/json";
-  if (kind) headers["content-type"] = kind;
-  const writes = method !== "GET";
-  if (writes) writing++;
-  try {
-    const r = await fetch(path, { method, headers, body: body === undefined || bytes ? body : JSON.stringify(body), credentials: "same-origin", signal });
-    heard(r);
-    const out = await r.json().catch(() => ({}));
-    if (r.status === 503 && out.error === "deploying") {
-      console.info(`${method} ${path}:`, out.message);
-      throw new ApiError(r.status, out.error, UPDATING);
-    }
-    if (!r.ok) throw new ApiError(r.status, out.error, out.message || r.statusText, out.reason);
-    return out;
-  } finally {
-    if (writes) writing--;
-  }
-}
+// ---- where the person's things are (directory.ts): each call goes to
+// its place: the one that served this page, called with the person's
+// session there (place.ts), and, at a private home, its platform too
+// (home-place.ts), each call signed by the home's key ----
+// A fragment's origin here, as the cell names it on this page (its
+// `fragment-origin` meta, `{name}` where the name goes: the origin its
+// status's canonical URL names).
+const ORIGIN = document.querySelector('meta[name="fragment-origin"]').content;
+const places = createDirectory(servedFrom({ heard: (r) => heard(r), fragments: ORIGIN }));
+const api = places.api;
+readIconsWith((path) => places.read(path));
+// the home's platform, where this is a private home: its things beside the home's
+// a private home's platform (its `fragment-home-platform` meta), or "" at any other cell
+const HOME_PLATFORM = document.querySelector('meta[name="fragment-home-platform"]')?.content ?? "";
+const homePlace = createHomePlace({ platform: HOME_PLATFORM, here: places.here, changed: (s) => placeChanged(s) });
 
-const byName = (name) => state.fragments.find((f) => f.name === name);
+const byName = (name) => places.find(name);
+// this page's place's own rows: where the person's one of a kind (their
+// skills, their sessions' archive, a first run's agent) is looked for and
+// made, never another place's
+const hereFragments = () => places.rowsAt(places.here);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
 const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
 const own = (f) => f.role === "owner";
@@ -191,19 +174,25 @@ const docked = () => shown(apps()).filter((f) => f.dock !== false);
 // A path segment: the API's ids keep their ":" (`computer:…`) as
 // sent, since the router matches segments as they are, not decoded.
 const seg = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
-const framed = (name, path = "/") => `/auth/frame?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`;
-// A fragment's origin, as the cell names it on this page (its
-// `fragment-origin` meta, `{name}` where the name goes: the origin its
-// status's canonical URL names), with no request; `originOf` as a
-// promise, as its callers ask it.
-const ORIGIN = document.querySelector('meta[name="fragment-origin"]').content;
-const originAt = (name) => ORIGIN.replace("{name}", name);
+const framed = (name, path = "/") => places.frame(name, path);
+// A fragment's origin, at its place (`places.originAt`), with no request;
+// `originOf` as a promise, as its callers ask it.
+const originAt = (name) => places.originAt(name);
 const originOf = (name) => Promise.resolve(originAt(name));
+// A page of `name`'s place for a tab of its own (its own sign-in, its
+// share sheet): `path` here, or there at another place, where the person
+// is signed in on its own page.
+const atItsPlace = (name, path) => {
+  const at = places.of(name);
+  return at === places.here ? path : `${at.origin}${path}`;
+};
 // An agent's face: its colour, by its identity (agent-color.js, the one
 // its own page and its chats' pages choose by), and its picture (its agent
 // fragment's icon, as the person's list last said: an address on this
 // platform), shown instead of its tinted image when it has one.
-const agentFace = (fragment, id) => ({ color: colorOf(id), picture: byName(fragment)?.picture ?? null });
+// A picture is an address here, which an `img` loads with this page's
+// session: an agent at another place (`places.of`) shows its tinted image.
+const agentFace = (fragment, id) => ({ color: colorOf(id), picture: (places.of(fragment) === places.here && byName(fragment)?.picture) || null });
 const faceOf = (id) => agentFace(state.agents.get(id)?.fragment, id);
 // The identity of the agent a fragment is (`maple--k3x9`), or of a direct
 // chat's (`maple-chat--p2m4`, labeled for it), while its row names no agents.
@@ -348,26 +337,76 @@ const micDeclined = new WeakSet();
 // mint's on this page's; the page lands at the fragment's own, which the
 // browser would refuse (its clipboard, in silence; its microphone, without
 // asking), so it names that origin for both (known here, no request).
-function allowOf(name, lends = true) {
+function allowOf(name, lends = true, preparingChat = false) {
   const at = originAt(name);
-  return lends && byName(name)?.microphone === true ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
+  const mic = byName(name)?.microphone === true || (preparingChat && state.fragments.some((f) => f.chatRelease && f.microphone === true));
+  return lends && mic ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
 }
+// Chat origins that already hold a partitioned frame cookie in this browser
+// (scoped per signed-in person, bounded to 64 names, holding no credentials).
+// Opening one goes straight to its origin and falls back once to `/auth/frame`
+// if the cookie expired or was cleared.
+const WARM_FRAMES_MAX = 64;
+const directFrames = new WeakSet();
+// One browser-global record (`{ who, names }`): each fragment origin has a
+// single cookie jar per browser, so switching accounts invalidates the prior
+// account's warm-frame hints immediately.
+const WARM_FRAMES_KEY = "shell.framed.v1";
+function clearWarmFrames() {
+  try { localStorage.removeItem(WARM_FRAMES_KEY); } catch {}
+}
+function syncWarmFrames(who) {
+  const saved = store.get(WARM_FRAMES_KEY, null);
+  if (!who || !saved || saved.who !== who) clearWarmFrames();
+}
+function readWarmFrames() {
+  const who = state.me?.id;
+  if (!who) return [];
+  const saved = store.get(WARM_FRAMES_KEY, null);
+  return saved?.who === who && Array.isArray(saved.names) ? saved.names : [];
+}
+function markWarmFrame(name) {
+  const who = state.me?.id;
+  if (!who || !name) return;
+  const next = [name, ...readWarmFrames().filter((n) => n !== name)].slice(0, WARM_FRAMES_MAX);
+  store.set(WARM_FRAMES_KEY, { who, names: next });
+}
+function forgetWarmFrame(name) {
+  const who = state.me?.id;
+  if (!who || !name) return;
+  const prev = readWarmFrames();
+  const next = prev.filter((n) => n !== name);
+  if (next.length !== prev.length) store.set(WARM_FRAMES_KEY, { who, names: next });
+}
+function canDirectChat(name, path) {
+  // a page at another place is signed in by its mint alone (`/auth/frame?at=`)
+  if (!name || path.includes("setup=") || places.of(name) !== places.here) return false;
+  const row = byName(name);
+  // Require explicit members-only visibility (owner's row carries `sharing`)
+  // so a shared chat flipped to public never silently opens as anonymous.
+  if (!row?.chatRelease || row.sharing?.visibility !== "members") return false;
+  return readWarmFrames().includes(name);
+}
+
 // A frame of `src` (the mint's, for fragment `name`; a port's ticket). A
 // fragment's page (`lends`: its chat's, its window's) has `allowOf`'s
 // policy, read again at each navigation `go` makes (a policy holds from a
 // navigation on); any other frame (a files view's, a setup's, a port's) is
-// lent no microphone, and asks for none.
-function frameOf(src, title, name = null, { lends = false } = {}) {
+// lent no microphone, and asks for none. `initialSrc`, when given, is used
+// only for the first navigation while `dataset.src` stays the canonical
+// `/auth/frame` URL for focus reloads and permission upgrades.
+function frameOf(src, title, name = null, { lends = false, initialSrc = null, direct = false, preparingChat = false } = {}) {
   // the changelog's stranger's view of this fragment goes first: one origin,
   // its page could reach into this frame (`openPublicFragment`)
   if (name && document.querySelector(`#stack .pane[data-key="public:changelog"] iframe`)?.dataset.changelog === name) viewer.close("public:changelog");
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
-  frame.allow = name ? allowOf(name, lends) : "clipboard-write";
+  frame.allow = name ? allowOf(name, lends, preparingChat) : "clipboard-write";
   frame.dataset.src = src;
   if (name) frame.dataset.fragment = name;
   if (name && lends) frame.dataset.lends = "";
-  frame.src = src;
+  if (direct) directFrames.add(frame);
+  frame.src = initialSrc || src;
   frame.addEventListener("load", () => theme(frame));
   return frame;
 }
@@ -377,6 +416,7 @@ const standins = standIns(el);
 // `replace`: in place of the page it shows, adding nothing to the tab's
 // history (a cross-origin frame's `location.replace` is one it may call).
 function go(frame, src, replace = false) {
+  directFrames.delete(frame);
   if (frame.dataset.lends !== undefined) frame.allow = allowOf(frame.dataset.fragment);
   micDeclined.delete(frame);
   if (replace && frame.contentWindow) frame.contentWindow.location.replace(new URL(src, location.href).href);
@@ -408,16 +448,24 @@ addEventListener("message", async (event) => {
   const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
   if (!frame || frame.dataset.fragment !== d.name) return;
   const refused = d.why === "refused" && minted(frame) && event.origin === (await originOf(d.name).catch(() => null));
+  // A warm direct frame whose cookie expired or was cleared falls back once
+  // through the platform mint before treating cookies as blocked.
+  if (refused && directFrames.has(frame)) {
+    directFrames.delete(frame);
+    forgetWarmFrame(d.name);
+    go(frame, frame.dataset.src, true);
+    return;
+  }
   const why = refused ? "cookies" : d.why;
   if (!Object.hasOwn(BLOCKED, why)) return;
-  const [title, text, go, target] = BLOCKED[why](titleOf(d.name));
+  const [title, text, action, target] = BLOCKED[why](titleOf(d.name));
   // in a tab, the page the frame was sent to (a connector's setup page), else its front
   const page = (minted(frame) && new URL(frame.dataset.src, location.href).searchParams.get("return")) || "/";
-  const href = why === "signed-out" ? `/auth/login?return=${encodeURIComponent(location.pathname)}` : `/auth/fragment?name=${encodeURIComponent(d.name)}&return=${encodeURIComponent(page)}`;
+  const href = why === "signed-out" ? `/auth/login?return=${encodeURIComponent(location.pathname)}` : atItsPlace(d.name, `/auth/fragment?name=${encodeURIComponent(d.name)}&return=${encodeURIComponent(page)}`);
   frame.dataset.blocked = why;
   // no chat's page is in it: it holds nothing, and is busy with nothing
   refresh.resetFrame(frame);
-  const allow = el("a", "allow", go);
+  const allow = el("a", "allow", action);
   Object.assign(allow, { href, target, rel: "noopener" });
   const notice = el("div", "notice");
   notice.append(el("strong", null, title), el("span", null, text), allow);
@@ -572,6 +620,7 @@ addEventListener("message", async (event) => {
     return;
   }
   if (d.fragment === KIND.agentsAsk) {
+    if (d.principal && state.me?.id && d.principal !== state.me.id) return;
     rosterTo.set(event.source, origin);
     event.source.postMessage(rosterFor(name), origin);
     // a prompt pressed before its chat's page was there (`composeApp`)
@@ -926,9 +975,10 @@ const someoneElses = (name) => !!byName(name) && !own(byName(name));
 const shareItem = (name) => (someoneElses(name) ? { icon: "people", text: "People…", onClick: () => share(name) } : { icon: "invite", text: "Invite…", onClick: () => share(name) });
 function share(name) {
   // in another site's page, the sheet is the home's own tab's: it grants
-  // access, and refuses any frame of another site (embedded.js)
-  if (EMBEDDED) {
-    window.open(`/share/${encodeURIComponent(name)}`, "_blank", "noopener");
+  // access, and refuses any frame of another site (embedded.js); one at
+  // another place is that place's sheet, in a tab of its own there
+  if (EMBEDDED || places.of(name) !== places.here) {
+    window.open(atItsPlace(name, `/share/${encodeURIComponent(name)}`), "_blank", "noopener");
     return;
   }
   const frame = el("iframe");
@@ -1105,7 +1155,8 @@ const continuing = createContinue({
 });
 const sessionArchive = createSessionArchive({
   api, ui: { renderHeading: () => renderHeading() },
-  data: { allFragments: () => state.fragments, own, seg },
+  // the archive is this place's own, as its computer's sessions are
+  data: { allFragments: () => hereFragments(), own, seg },
   selection: { getFrame: (name) => state.frames.get(name) },
   navigation: { openChat, leaveSidebar }, continuing, store, changed: () => historyPage.render(),
 });
@@ -1134,7 +1185,8 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 // (images/hermes/boot/src/bots.rs, `bot_chat`) and `fragment ask` find. It
 // is titled on its own, as any chat ("Your first chat": FIRST_CHAT), and
 // never by its agent: the agent's name is its fragment's alone.
-const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
+// `at`: of the chats it names alone (a home's first run: its own)
+const agentsOwnChat = (agent, at = () => true) => chats().find((f) => own(f) && at(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
 const { faceControls, renderAgentFaces, renderDiagnose, mailReview, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
   api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
   computer: () => state.computer, computerIs: (v) => computerIs(v), homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
@@ -1188,6 +1240,12 @@ function openChat(name, push = true, path = null) {
   hideNotice();
   const made = !state.frames.has(name);
   chatFrame(name, path ?? undefined);
+  const arriving = state.frames.get(name);
+  if (preparing.delete(arriving)) {
+    arriving.setAttribute("aria-label", titleOf(name));
+    // A microphone already granted applies from navigation, never later.
+    if (arriving.allow !== allowOf(name)) go(arriving, arriving.dataset.src);
+  }
   // a frame shown before goes to the page asked in place of the one it
   // showed, so Back goes to the view before (History), not to that page
   if (path && !made) go(state.frames.get(name), framed(name, path), true);
@@ -1220,20 +1278,30 @@ function pickChat(name) {
 function dropFrame(name) {
   const frame = state.frames.get(name);
   if (!frame) return;
+  blockedNote(frame)?.remove();
+  preparing.delete(frame);
+  directFrames.delete(frame);
   standins.drop(frame);
   state.frames.delete(name);
   docks.delete(name);
 }
-// A chat's frame, made once and kept.
-function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
+// A successful create can start the normal sign-in while the shell reads
+// the list. Only openChat, with the real row, can show the frame.
+const preparing = new WeakSet();
+function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/", prepare = false) {
   if (state.frames.has(name)) return;
-  // a chat the launcher just made may come before its row (`newChat`):
-  // only a row that says it is no chat (an app at `/?chat=`, a Session
-  // Archive) withholds the microphone
-  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
+  const direct = !prepare && canDirectChat(name, path);
+  const initialSrc = direct ? `${originAt(name)}${path}` : null;
+  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true, initialSrc, direct, preparingChat: prepare });
+  if (prepare) {
+    frame.hidden = true;
+    preparing.add(frame);
+  }
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
+  standins.sync(frame);
+  return frame;
 }
 
 // ---- apps: every other fragment, each a window in the viewer ----
@@ -1250,10 +1318,7 @@ const cards = new Map();
 // "new", "same", or "none" (no card yet)
 async function loadCard(name) {
   const known = cards.get(name);
-  const headers = { "x-fragment-shell": "1" };
-  if (known) headers["if-none-match"] = known.etag;
-  const r = await fetch(`/api/f/${seg(name)}/card`, { headers, credentials: "same-origin" });
-  heard(r);
+  const r = await places.read(`/api/f/${seg(name)}/card`, known ? { "if-none-match": known.etag } : {});
   if (r.status === 304) return "same";
   if (r.status === 404 && !known) return "none";
   if (!r.ok) return "same";
@@ -1540,12 +1605,12 @@ function windowActions(name, frame, path, files) {
     ...(f && own(f) ? [{ icon: "share", title: "Share…", onClick: () => share(name) }] : []),
     ...(files ? [{ icon: "folder", title: "Files", onClick: files }] : []),
     { icon: "reload", title: "Reload", onClick: () => shown() && go(shown(), framed(name, path)) },
-    { icon: "external", title: "Open in a new tab", onClick: () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`, "_blank", "noopener") },
+    { icon: "external", title: "Open in a new tab", onClick: () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`), "_blank", "noopener") },
     {
       icon: "more", title: "More", onClick: (e) => openMenu(e.currentTarget, [
         { icon: "link", text: "Copy link", onClick: () => at.then((u) => navigator.clipboard.writeText(u)).catch((err) => notice("The link was not copied", err.message)) },
         // an app's, on a phone: never its files', which are the same app's
-        ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`, "_blank", "noopener")) }] : []),
+        ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(atItsPlace(name, `/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`), "_blank", "noopener")) }] : []),
         // someone else's: who else is in it, and leaving it
         ...(f && !own(f) ? [shareItem(name)] : []),
         ...(f && (own(f) || f.role === "editor") ? [{ icon: "image", text: "Icon…", onClick: () => openIconSheet(iconHelpers, name, titleOf(name), byName(name)) }] : []),
@@ -1612,9 +1677,12 @@ function deleteItems(name) {
 const deleteDialog = $("delete-chat-dialog");
 // the chat whose delete is on its way: until it answers, the dialog stays
 let deleting = null;
+// its place when Delete was asked (`places.held`): the delete goes there, or nowhere
+let deleteAt = null;
 function askDelete(name) {
   if (deleting) return;
   deleteDialog.dataset.fragment = name;
+  deleteAt = places.held(name);
   named($("delete-chat-title"), name, (t) => `Delete ${t}?`);
   $("delete-chat-error").hidden = true;
   $("delete-chat-go").textContent = "Delete";
@@ -1626,14 +1694,16 @@ deleteDialog.addEventListener("cancel", (e) => { if (deleting) e.preventDefault(
 $("delete-chat-form").onsubmit = async (e) => {
   e.preventDefault();
   const name = deleteDialog.dataset.fragment;
-  if (!name || deleting) return;
-  if (!deleteItems(name).length) return deleteDialog.close();
+  const at = deleteAt;
+  if (!name || !at || deleting) return;
+  // gone from there meanwhile (its name another place's now): nothing to delete
+  if (!at.holds() || !deleteItems(name).length) return deleteDialog.close();
   deleting = name;
   for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = true;
   $("delete-chat-go").textContent = "Deleting…";
   $("delete-chat-error").hidden = true;
   try {
-    await api("DELETE", `/api/f/${seg(name)}`);
+    await at.api("DELETE", `/api/f/${seg(name)}`);
   } catch (err) {
     $("delete-chat-error").textContent = err.message;
     $("delete-chat-error").hidden = false;
@@ -2113,9 +2183,11 @@ function restoreView({ page, current }) {
 // A name drawn that someone holds already is drawn again, as the platform
 // draws a label's (cell/src/lib.rs NAME_DRAWS)
 const NAME_DRAWS = 3;
-// `open: false` makes it (or finds the blank one) without opening it: the
-// launcher opens it itself, as it posts its first message.
-async function newChat(identity, { quiet = false, open = true } = {}) {
+// The launcher opens the chat itself as it posts the first message.
+// It knows whether the person has picked another view in the meantime, and
+// can start posting as soon as creation succeeds (`onMade`).
+async function newChat(identity, { quiet = false, launching = null, onMade = null } = {}) {
+  const open = !launching;
   const agent = state.agents.get(identity);
   // one at a time: a second press while one is made starts nothing
   const start = agent ? asks.hold("start") : null;
@@ -2136,9 +2208,13 @@ async function newChat(identity, { quiet = false, open = true } = {}) {
       if (open) showMaking(identity, name, start);
       // made with its agent in it, in one step: its row names its agent
       // from the start, and its computer is told it joined (`joined`)
+      const framePath = open ? "/" : "/?sent=1";
       for (let draw = 1; ; draw++) {
         try {
-          await api("POST", "/api/fragments", { name, template: "chat", title: UNTITLED, agent: identity });
+          // at its agent's place, whose list will hold it
+          const at = agent.place ?? places.here;
+          await at.api("POST", "/api/fragments", { name, template: "chat", title: UNTITLED, agent: identity });
+          places.expect(name, at);
           break;
         } catch (e) {
           if (e.status !== 409 || draw >= NAME_DRAWS) throw e;
@@ -2146,18 +2222,30 @@ async function newChat(identity, { quiet = false, open = true } = {}) {
           if (ours()) stepMaking({ type: "renamed", by: start, name });
         }
       }
-      // made: a list read that fails says so itself (`load`: the band's
-      // Try again), and its room waits for the next (`load`: `listed`)
-      if (open) await load().catch(() => {});
-      else await load();
-    }
-    if (!open) return name;
-    // a blank chat taken again, or this one's room given up since: it
-    // opens as any chat does (an earlier room ends there: `left`)
-    if (!ours()) {
+      onMade?.(name);
+      // Open as soon as both the create and the list have answered, in
+      // either order. The frame needs its row's permissions, but it need
+      // not wait for the rest of a refresh (or a second read of that row).
+      const listed = !!byName(name);
+      if (open && stepMaking({ type: "answered", by: start, outcome: "made", listed })) leaveSidebar();
+      if (!listed) {
+        const wanted = open ? () => ours() && making.holdsView(state.making) : launching;
+        const frame = wanted() && chatFrame(name, framePath, true);
+        try {
+          await load();
+        } catch (e) {
+          // A blank room waits for Try again. The launcher keeps its words.
+          if (!open) throw e;
+        } finally {
+          // Another list read may already have opened this chat. It owns
+          // its drafts and files from then on, even if now out of sight.
+          if (preparing.has(frame) && (!byName(name) || !wanted())) dropFrame(name);
+        }
+      }
+    } else if (open) {
       openChat(name);
       leaveSidebar();
-    } else if (stepMaking({ type: "answered", by: start, outcome: "made", listed: !!byName(name) })) leaveSidebar();
+    }
     return name;
   } catch (e) {
     // refused: nothing of it is left shown, and the view it was started
@@ -2367,6 +2455,7 @@ const launcher = createLauncher({
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
+  preparing: (name) => preparing.has(state.frames.get(name)),
   setupChat: () => onboarding.setupChat(),
   dropFrame,
   // the agent an imported conversation was with, as its archive's index names it
@@ -2543,6 +2632,8 @@ addEventListener("popstate", () => {
 // page one shelf of the same module ----
 const shelfHelpers = {
   api,
+  read: (path, headers) => places.read(path, headers),
+  held: (name) => places.held(name),
   sharedWord,
   asks,
   el,
@@ -2551,6 +2642,9 @@ const shelfHelpers = {
   titleOf,
   art: (name) => iconOf(name),
   share: (name) => share(name),
+  // a page of an app's place for a tab of its own, and whether it is another place's
+  atItsPlace,
+  elsewhere: (name) => places.of(name) !== places.here,
   iconSheet: (name) => openIconSheet(iconHelpers, name, titleOf(name), byName(name)),
   retitle,
   originOf,
@@ -2709,12 +2803,74 @@ function openPrivateHome() {
 }
 $("private-link").onclick = () => openPrivateHome();
 
+// ---- at a private home, its platform (home-place.ts): the person's
+// things there beside the home's own, in one sidebar, dock and Apps.
+// Its list and computer are read with the home's (`load`), its live list
+// is a socket of its own (`watchThere`), and each of its things is acted
+// on there (directory.ts). The row says when it needs a tap: a key never
+// paired or revoked there (Connect), an account there that is not the
+// home's owner's, or no answer (Retry); connected, it shows nothing ----
+// the platform's list and computer, read for `load`: either may fail alone
+async function readThere(there) {
+  const [list, computers] = await Promise.all([
+    there.api("GET", "/api/fragments").catch(() => null),
+    there.api("GET", "/api/computers").catch(() => null),
+  ]);
+  return { list, computers };
+}
+const hostOf = (origin) => {
+  try {
+    return new URL(origin).host;
+  } catch {
+    return origin;
+  }
+};
+function placeChanged(s) {
+  // what of it is shown (`homePlace.place`): nothing until its account is seen to be the owner's
+  const there = homePlace.place();
+  // its things go with it: a key revoked, another account
+  for (const p of places.places()) if (p !== places.here && p !== there) places.drop(p);
+  if (!there) state.elsewhere = null;
+  renderPlaceRow(s);
+  if (!state.me) return;
+  state.agents = agentsNow();
+  renderChats();
+  renderApps();
+  rosterChanged();
+  if (there) watchThere();
+  else watchingThere.socket?.close?.();
+}
+function renderPlaceRow(s) {
+  const row = $("place-link");
+  const label = row.querySelector(".label");
+  const host = s.kind === "none" ? "" : hostOf(s.platform);
+  const said = {
+    none: null,
+    connected: null,
+    pairing: `Connecting ${host}…`,
+    unpaired: `Connect ${host}`,
+    mismatch: `${host}: another account`,
+    unanswered: `${host} isn't answering`,
+  }[s.kind];
+  row.hidden = !said;
+  if (said) label.textContent = said;
+  row.disabled = s.kind === "pairing";
+  row.title = s.kind === "mismatch" ? `${host} is signed in as ${s.email}, not this home's owner (${s.owner}): nothing of it is shown here.` : s.kind === "unpaired" && s.revoked ? `${host} disconnected this home. Connect it again to see your things there here.` : "";
+}
+$("place-link").onclick = async () => {
+  const s = homePlace.status();
+  // asked again: its account first (never shown unchecked), then its things
+  if (s.kind === "unanswered") return homePlace.check().then(() => load()).catch(() => {});
+  if (s.kind === "mismatch") return notice(`${hostOf(s.platform)} is another account`, [`It is signed in as ${s.email}. This home is ${s.owner}'s, so nothing of that account is shown here.`, `Disconnect this home in that account's Settings, then sign in there as ${s.owner} and connect again.`]);
+  if (s.kind === "unpaired") await homePlace.connect().catch((e) => notice("This didn't connect", e.message));
+};
+
 // ---- the Skills page (skills-page.js): what their agents know, and the
 // optional skills they switch on, in the work area as Schedules is;
 // reached from Settings' Skills ----
 // a file's text, as `api` reads JSON: a SKILL.md
 async function fileText(name, path) {
-  const r = await fetch(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" });
+  const r = await places.read(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`);
   if (!r.ok) throw new ApiError(r.status, null, r.statusText);
   return r.text();
 }
@@ -2828,7 +2984,8 @@ const settings = createSettings({
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
-  allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
+  // their skills fragment is this place's own, as its computers pick it
+  allFragments: () => hereFragments(), own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
   theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
 });
 function openSettings(push = true, failed = null) { return settings.openSettings(push, failed); }
@@ -2854,7 +3011,8 @@ const { secretsSection, secretsChanged } = createSecrets({
 const onboarding = createOnboarding({
   api, ui: { $, el, notice },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
-  fragments: { allFragments: () => state.fragments, chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg },
+  // a first run makes its agent and chat here, and finds them here
+  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
   computer: { computerView: () => state.computer, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
@@ -2887,14 +3045,15 @@ async function shellRead(path) {
 // taken off the platform another way is listed until the page is read
 // again. Until each is answered, their agents are unread (`platformUnread`).
 const platform = { agents: new Map(), answered: new Set(), reading: new Set() };
+// this page's own: an agent at another place is that place's to host
 const unhosted = () => {
   const onComputer = new Set((state.computer?.agents ?? []).map((a) => a.fragment));
-  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name));
+  return state.fragments.filter((f) => f.kind === "agent" && own(f) && !onComputer.has(f.name) && places.of(f.name) === places.here);
 };
 const platformUnread = () => !!state.me?.platformAgents && unhosted().some((f) => !platform.answered.has(f.name));
 async function readPlatformAgents() {
   if (!state.me?.platformAgents) return;
-  const listed = (name) => state.fragments.some((f) => f.name === name);
+  const listed = (name) => places.find(name) !== undefined;
   for (const [id, a] of platform.agents) {
     if (!listed(a.fragment)) platform.agents.delete(id);
   }
@@ -2917,12 +3076,19 @@ function platformHosted(fragment, identity) {
   platform.answered.add(fragment);
   platform.agents.set(identity, { fragment, identity, label: labelOf(fragment), owner: state.me?.id });
 }
-const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents]);
+// and, at a private home, its platform's computer's (`state.elsewhere`),
+// each with its place, where a chat with it is made (`newChat`)
+const elsewhereAgents = () => {
+  const there = homePlace.place();
+  return there ? (state.elsewhere?.agents ?? []).map((a) => [a.identity, { ...a, place: there }]) : [];
+};
+const agentsNow = () => new Map([...(state.computer?.agents ?? []).map((a) => [a.identity, a]), ...platform.agents, ...elsewhereAgents()]);
 async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead(NOTICES)]);
+  const there = homePlace.place();
+  const [listRead, computerRead, told, thereRead] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead(NOTICES), there ? readThere(there) : null]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
@@ -2952,7 +3118,13 @@ async function load(changed = false) {
   }
   const list = listRead.value, computers = computerRead.value;
   const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
-  if (list) state.fragments = list.fragments ?? [];
+  if (list) places.listed(places.here, list.fragments ?? []);
+  // the platform's, at a private home: what it listed last stays while it doesn't answer
+  if (thereRead && homePlace.place() === there) {
+    homePlace.answered(!!thereRead.list);
+    if (thereRead.list) places.listed(there, thereRead.list.fragments ?? []);
+    if (thereRead.computers) state.elsewhere = thereRead.computers.computers?.[0] ?? null;
+  }
   if (list) relend();
   // each open window's word, as its row says now (a share made since)
   if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
@@ -3026,10 +3198,35 @@ function listChanged() {
   watching.settle = setTimeout(() => load(true).catch(() => {}), LIST_SETTLE_MS);
 }
 function watchList() {
+  watchOn(watching, () => places.here);
+}
+// At a private home, its platform's live list too (its own socket, opened
+// by a ticket its key asks for: place.ts `signedAt`), while it is shown.
+const watchingThere = { on: false, socket: null, wait: 1000, timer: null, settle: null };
+function watchThere() {
+  watchOn(watchingThere, () => homePlace.place());
+}
+function watchOn(watching, placeOf) {
   watching.on = true;
   clearTimeout(watching.timer);
   if (watching.socket) return;
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/fragments/watch`);
+  const place = placeOf();
+  if (!place) {
+    watching.on = false;
+    return;
+  }
+  // held while its ticket is asked for, so a second ask opens no second socket
+  watching.socket = { readyState: WebSocket.CONNECTING, close() {} };
+  place.watch().then((ws) => {
+    if (placeOf() !== place) return ws.close();
+    socketOn(watching, ws, placeOf);
+  }, () => {
+    watching.socket = null;
+    watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
+    watching.wait = Math.min(watching.wait * 2, 30_000);
+  });
+}
+function socketOn(watching, ws, placeOf) {
   watching.socket = ws;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
@@ -3050,20 +3247,26 @@ function watchList() {
     watching.socket = null;
     // what the agent is doing goes until the socket is back to hear it
     renderChats();
-    watching.timer = setTimeout(watchList, watching.wait * (0.5 + Math.random()));
+    // a place no longer shown (its key revoked, another account) opens none
+    if (!placeOf()) {
+      watching.on = false;
+      return;
+    }
+    watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   };
 }
 // back on the page, a socket waiting to open again opens now
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && watching.on && !watching.socket) watchList();
+  if (!document.hidden && watchingThere.on && !watchingThere.socket) watchThere();
 });
 
 const refresh = createSessionRefresh({
-  held: () => !menu.hidden || writing > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
+  held: () => !menu.hidden || places.writing() > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
   getFrames: () => state.frames.values(), personId: () => state.me?.id,
   viewerKeys: () => viewer.keys, validFragment: (name) => FRAGMENT_NAME.test(name), openApp, originOf,
-  endAlerts: () => { alertsEnded = true; }, dropAlerts,
+  endAlerts: () => { alertsEnded = true; }, dropAlerts, onSignOut: clearWarmFrames,
 });
 const { heard, navigated, reopenWindows, release, DEPLOYED } = refresh;
 const frameOfWindow = (win) => [...state.frames.values()].find((f) => f.contentWindow === win);
@@ -3087,6 +3290,14 @@ addEventListener("message", (event) => {
   const frame = frameOfWindow(event.source);
   if (!frame) return;
   if (d.fragment === KIND.agentsAsk) {
+    if (directFrames.has(frame) && d.principal && state.me?.id && d.principal !== state.me.id) {
+      directFrames.delete(frame);
+      if (frame.dataset.fragment) forgetWarmFrame(frame.dataset.fragment);
+      go(frame, frame.dataset.src, true);
+      return;
+    }
+    directFrames.delete(frame);
+    if (frame.dataset.fragment) markWarmFrame(frame.dataset.fragment);
     refresh.greet(frame);
   } else if (d.busy === true) {
     refresh.busy(frame, true);
@@ -3101,12 +3312,20 @@ async function start(open) {
   try {
     me = await api("GET", "/api/identities/me");
   } catch (e) {
-    if (e.status === 401) return signIn();
+    if (e.status === 401) { clearWarmFrames(); return signIn(); }
     throw e;
   }
   state.me = me;
+  syncWarmFrames(me.id);
   renderPrivateHome();
-  const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
+  // at a private home, its platform, found as their list is read (a cell
+  // that is no home names no platform and asks nothing, so its page waits
+  // on nothing of it): on its way to pair, this tab goes there and comes
+  // back; connected, its things are read before the page is drawn; any
+  // failure leaves the home's own alone
+  const [found, , mine] = await Promise.all([homePlace.find().catch(() => true), load(), api("GET", "/api/seat").catch(() => null)]);
+  if (!found) return;
+  if (homePlace.place()) await load();
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);

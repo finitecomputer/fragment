@@ -106,6 +106,13 @@ struct Deployment {
     /// (`--operator-key-file`), never here: the key is the runner's.
     #[serde(default)]
     operators: Vec<String>,
+    /// Optional sign-in email allowlist (`FRAGMENT_ALLOWED_EMAILS`): when
+    /// empty/absent (production), anyone with a verified email may sign in.
+    /// When non-empty (e.g. team-only branch previews), only verified emails
+    /// in this list — plus any guest emails an operator adds live in `/admin`
+    /// — may sign in.
+    #[serde(default)]
+    allowed_emails: Vec<String>,
     /// The finite.computer move (docs/migrations.md; `FRAGMENT_MIGRATIONS_MOVER`, `FRAGMENT_MIGRATIONS_CUTOFF_MS`).
     /// Without it, none of its routes answer.
     migrations: Option<Migrations>,
@@ -1886,6 +1893,11 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if !d.operators.is_empty() {
         v.insert("FRAGMENT_OPERATORS".into(), json!(d.operators.join(",")));
     }
+    if !d.allowed_emails.is_empty() {
+        let emails = fragment_core::registry::allowlist::normalize_list(&d.allowed_emails)
+            .map_err(|e| anyhow::anyhow!("allowed_emails: {e}"))?;
+        v.insert("FRAGMENT_ALLOWED_EMAILS".into(), json!(emails.join(",")));
+    }
     if let Some(m) = &d.migrations {
         anyhow::ensure!(fragment_core::npub::parse(&m.mover).is_some(), "migrations.mover is the mover's npub, not {:?}", m.mover);
         anyhow::ensure!(m.cutoff_ms.is_none_or(|c| c > 0), "migrations.cutoff_ms is ms since the epoch");
@@ -2389,6 +2401,7 @@ mod tests {
             private_homes: None,
             request_logs: false,
             operators: vec![],
+            allowed_emails: vec![],
             migrations: None,
             ai_gateway: None,
             models: None,
@@ -2994,6 +3007,22 @@ mod tests {
         // 78: 4,991 bytes
         config["operators"] = json!(vec![npub; 78]);
         assert!(load(&config_file("variable-within", &config)).is_ok());
+    }
+
+    #[test]
+    fn allowed_emails_normalizes_and_rejects_bad_addresses() {
+        let mut config = read_json(&devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let d = load(&config_file("allowlist-empty", &config)).unwrap();
+        assert!(!config_vars(&d).unwrap().contains_key("FRAGMENT_ALLOWED_EMAILS"));
+
+        config["allowed_emails"] = json!([" Bob@Example.COM ", "alice@example.com", "bob@example.com"]);
+        let d = load(&config_file("allowlist-ok", &config)).unwrap();
+        let vars = config_vars(&d).unwrap();
+        assert_eq!(vars.get("FRAGMENT_ALLOWED_EMAILS"), Some(&json!("alice@example.com,bob@example.com")));
+
+        config["allowed_emails"] = json!(["alice@example.com", "not-an-email"]);
+        let err = load(&config_file("allowlist-bad", &config)).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(err.contains("allowed_emails"), "{err}");
     }
 
     /// A provider's note: the example's (its google row's, commented out)

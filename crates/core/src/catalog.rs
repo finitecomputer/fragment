@@ -1280,7 +1280,7 @@ impl Catalog {
     pub fn model_providers(&self, set: &[String], narrowed: Option<&[String]>) -> Vec<String> {
         self.providers
             .iter()
-            .filter(|p| p.kind == Kind::Own && p.models.is_some() && set.contains(&p.name) && narrowed.is_none_or(|list| list.contains(&p.name)))
+            .filter(|p| p.kind == Kind::Own && p.models.is_some() && set.contains(&p.name) && crate::grants::allows(narrowed, &p.name))
             .map(|p| p.name.clone())
             .collect()
     }

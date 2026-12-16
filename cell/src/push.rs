@@ -62,7 +62,7 @@ impl FragmentCell {
         }
         // a who that names an identity is that identity's own browser: what
         // is pushed to a person (a chat's reply) reaches them alone
-        if npub::is_identity(who) && who != principal {
+        if npub::is_identity(who) && !fragment_core::permit::owner_is(who, principal) {
             return Err(CellError::new(ErrorCode::Forbidden, "a who that is an identity (an npub) is the subscriber's own: sign in as them to subscribe for them"));
         }
         let url = egress::check(endpoint, self.cfg.egress_local, &self.cfg.egress_allow).map_err(|e| CellError::invalid(format!("endpoint: {e}")))?;

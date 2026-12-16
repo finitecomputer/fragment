@@ -43,9 +43,9 @@ impl FragmentCell {
             && caller
                 .signed
                 .as_ref()
-                .is_some_and(|s| s.kind == IdentityKind::Agent && own.as_ref() == Some(&s.id) && s.other_asker().is_none());
+                .is_some_and(|s| s.kind == IdentityKind::Agent && own.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&s.id, o)) && s.other_asker().is_none());
         self.require(caller, false, if agent { Role::Editor } else { Role::Owner })?;
-        if !agent && !caller.signed.as_ref().is_some_and(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) {
+        if !agent && !caller.signed.as_ref().is_some_and(|s| s.in_person()) {
             return Err(CellError::new(ErrorCode::Forbidden, "only the owner in person can do that"));
         }
         if self.kind()? != FragmentKind::Agent {
@@ -217,7 +217,7 @@ impl FragmentCell {
         };
         let owner = self.must(MetaKey::Owner)?;
         let from_owner = match crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: sender.clone() }).await {
-            Ok(identity) => identity.id == owner,
+            Ok(identity) => fragment_core::permit::owner_is(&identity.id, &owner),
             Err(e) if e.code == ErrorCode::NotFound => false,
             Err(e) => return Err(e),
         };

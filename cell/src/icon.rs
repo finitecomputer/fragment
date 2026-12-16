@@ -21,7 +21,7 @@ use base64::Engine;
 use fragment_core::icon::{self, Flaw, Refusal};
 use fragment_core::ledger::Spend;
 use fragment_core::price::Usage;
-use fragment_core::{blob, decide, face, phone};
+use fragment_core::{blob, decide, face, permit, phone};
 use fragment_proto::{ErrorCode, FragmentKind, IdentityKind, Role};
 use fragment_templates::File;
 use serde_json::{json, Value};
@@ -50,7 +50,8 @@ fn refused(r: Refusal) -> CellError {
 /// docs/ledger.md, Caps).
 fn spends_as_owner(caller: &Caller, owner: &str) -> bool {
     let theirs = caller.signed.as_ref().is_none_or(|s| s.other_asker().is_none());
-    theirs && (caller.principal() == Some(owner) || (caller.kind() == Some(IdentityKind::Agent) && caller.owner() == Some(owner)))
+    let is_owner = |who: Option<&str>| who.is_some_and(|w| permit::owner_is(w, owner));
+    theirs && (is_owner(caller.principal()) || (caller.kind() == Some(IdentityKind::Agent) && is_owner(caller.owner())))
 }
 
 /// A making's or an upload's own name in its meter rows: when it started

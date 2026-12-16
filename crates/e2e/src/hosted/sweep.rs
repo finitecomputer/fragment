@@ -340,7 +340,17 @@ fn sweep_person(api: &Api, scope: &Scope, email: &str, now_ms: i64, swept: &mut 
         Ok((session, _)) => session,
         Err(e) => return swept.left.push(format!("signing {email} in: {e:#}")),
     };
-    let listed = match shell(api, &session, "GET", "/api/fragments") {
+    sweep_session(api, scope, email, &session, now_ms, false, swept);
+}
+
+/// Scenario recovery already verified this session against the journal.
+/// Only a freshly provisioned world identity is exclusively ours, even
+/// before its first fragment, or if listing fragments fails.
+pub(super) fn sweep_session(api: &Api, scope: &Scope, email: &str, session: &str, now_ms: i64, exclusive: bool, swept: &mut Swept) {
+    if exclusive {
+        sweep_computers(api, session, email, Computers::Sleep, swept);
+    }
+    let listed = match shell(api, session, "GET", "/api/fragments") {
         Ok(r) if r.status == 200 => r,
         Ok(r) => return swept.left.push(format!("listing {email}'s fragments: {r}")),
         Err(e) => return swept.left.push(format!("listing {email}'s fragments: {e:#}")),
@@ -351,7 +361,14 @@ fn sweep_person(api: &Api, scope: &Scope, email: &str, now_ms: i64, swept: &mut 
     for f in listed.body["fragments"].as_array().into_iter().flatten().filter(|f| f["role"] == "owner") {
         let name = f["name"].as_str().unwrap_or("");
         let label = fragment_proto::split_fragment_name(name).map_or(name, |(label, _)| label);
-        match choose(scope, label, || created_ms(api, &session, name), now_ms) {
+        // A fresh world identity is exclusive to this run, so owned fragments created
+        // by the shell or interactive dogfooding (e.g. skills--xxxx, new chats) belong
+        // to this run too; still never touch another run's e2e-<other>-* fragment.
+        let choice = match choose(scope, label, || created_ms(api, session, name), now_ms) {
+            Choice::Keep(Kept::NotE2e) if exclusive => Choice::Delete,
+            other => other,
+        };
+        match choice {
             Choice::Keep(Kept::NotE2e) => swept.not_e2e += 1,
             Choice::Keep(why) => {
                 spared += 1;
@@ -359,7 +376,7 @@ fn sweep_person(api: &Api, scope: &Scope, email: &str, now_ms: i64, swept: &mut 
             }
             Choice::Delete => {
                 chosen += 1;
-                match shell(api, &session, "DELETE", &format!("/api/f/{name}")) {
+                match shell(api, session, "DELETE", &format!("/api/f/{name}")) {
                     Ok(r) if r.status == 200 || r.status == 404 => swept.deleted += 1,
                     Ok(r) => swept.left.push(format!("deleting {name}: {r}")),
                     Err(e) => swept.left.push(format!("deleting {name}: {e:#}")),
@@ -367,23 +384,31 @@ fn sweep_person(api: &Api, scope: &Scope, email: &str, now_ms: i64, swept: &mut 
             }
         }
     }
-    let fate = computers(scope, chosen, spared);
+    if !exclusive {
+        sweep_computers(api, session, email, computers(scope, chosen, spared), swept);
+    }
+}
+
+fn sweep_computers(api: &Api, session: &str, email: &str, fate: Computers, swept: &mut Swept) {
     if fate == Computers::Untouched {
         return;
     }
-    let listed = match shell(api, &session, "GET", "/api/computers") {
+    let listed = match shell(api, session, "GET", "/api/computers") {
         Ok(r) if r.status == 200 => r,
         Ok(r) => return swept.left.push(format!("listing {email}'s computers: {r}")),
         Err(e) => return swept.left.push(format!("listing {email}'s computers: {e:#}")),
     };
-    for c in listed.body["computers"].as_array().into_iter().flatten().filter(|c| c["phase"] != "asleep") {
+    let Some(computers) = listed.body["computers"].as_array() else {
+        return swept.left.push("missing computers in sweep response".into());
+    };
+    for c in computers.iter().filter(|c| c["phase"] != "asleep") {
         if fate == Computers::LeftAwake {
             swept.awake += 1;
             continue;
         }
         let id = c["computer"].as_str().unwrap_or("");
-        match shell(api, &session, "POST", &format!("/api/computers/{id}/sleep")) {
-            Ok(r) if r.status == 200 => swept.slept += 1,
+        match shell(api, session, "POST", &format!("/api/computers/{id}/sleep")) {
+            Ok(r) if r.status == 200 && matches!(r.body["phase"].as_str(), Some("asleep" | "sleeping")) => swept.slept += 1,
             Ok(r) => swept.left.push(format!("putting {id} to sleep: {r}")),
             Err(e) => swept.left.push(format!("putting {id} to sleep: {e:#}")),
         }

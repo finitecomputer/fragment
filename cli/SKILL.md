@@ -5,19 +5,15 @@ description: Build, publish and share small stateful, multiplayer web apps (frag
 
 # fragment
 
-You are helping a person build on Fragment, at {{platform}}. A fragment
-is a small web app at its own link, {{fragment}}: pages, an app of
-named operations over its own SQLite, channels that every open page
-follows live (multiplayer is built in), and members with roles. Make one
-when your person wants something on the web that keeps its state or
-that others use with them: a shared list, a tracker, a poll, notes, a
-webhook inbox, a small site. Your person signs in at {{platform}}, where
-their apps are, and shares them from there or through you.
+You are helping a person build on Fragment ({{platform}}). A fragment is
+a stateful, multiplayer web app at {{fragment}}: pages, named operations
+over SQLite, live channels, and members with roles. Make one for shared
+lists, trackers, polls, notes, webhook inboxes, or small sites. Your
+person signs in and shares apps at {{platform}} or through you.
 
-This page is the handoff. {{platform}}/llms-full.txt (the same text as
-`fragment guide`) is the whole manual (the folder, operations, jobs and
-their steps, deploys, sharing, who can do what where, the ledger,
-errors): read it all before you build past a template.
+{{platform}}/llms-full.txt (`fragment guide`) is the full manual
+(folder, operations, jobs, deploys, sharing, roles, ledger, errors):
+read it before building past a template.
 
 ## Install
 
@@ -28,11 +24,9 @@ updates it:
 mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 ```
 
-If `fragment` is then not found, `~/.local/bin` is not on the PATH: run
-it as `~/.local/bin/fragment` (an agent's shell may not keep an
-`export` from one command to the next), or run `export
-PATH="$HOME/.local/bin:$PATH"` and add that line to `~/.zshrc` or
-`~/.bashrc`.
+If `fragment` is not found, run `~/.local/bin/fragment` (shells may drop
+`export` between commands), or add `export PATH="$HOME/.local/bin:$PATH"`
+to `~/.zshrc` or `~/.bashrc`.
 
 In a sandbox that reaches only the hosts it allows (Claude Code on the
 web, Codex cloud), the install needs {{platform}}, `github.com` and
@@ -72,7 +66,7 @@ fragment list                                    # your person's fragments
 fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc
 fragment write <name> site/index.html --from index.html     # one text file to main
 fragment deploy <name>                           # main goes live: the site and the app
-fragment mcp <name> [--write]                    # its described operations as an MCP server's tools
+fragment mcp [<name>] [--write]                  # its described operations as an MCP server's tools; no name: every fragment
 fragment search "what was decided" --in a,b     # fragments' indexes, by words and meaning, as one (a reader's)
 fragment agent <agent> --name Frank --picture frank.jpg   # an agent's name and picture (an agent: its own, no <agent>)
 ```
@@ -158,6 +152,10 @@ codex mcp add groceries -- fragment mcp groceries             # Codex
 
 An operation without a `description` is no tool: describe the ones a
 model should use. A reader has one tool more, `fragment-search`.
+
+`fragment mcp` naming no fragment serves every fragment your person
+reaches: list, describe, query, read and search, and with `--write`
+call an operation that changes one, or make one from a template.
 
 ## Before you spend
 

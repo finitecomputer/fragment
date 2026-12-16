@@ -124,7 +124,7 @@ impl FragmentCell {
             Whom::AgentsOwner => signed.owner.as_deref(),
         };
         let asks = asks.expect("decide asks whom the request names");
-        let owner = signed.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(asks));
+        let owner = signed.owner.as_deref().is_some_and(|o| permit::owner_is(asks, o));
         // where its turns are kept: the agent fragment it was made from
         let profiles = crate::ask_registry(&self.env, &crate::registry::calls::Profiles { ids: vec![signed.id.clone()], emails_of: vec![] }).await?;
         let Some(agent) = profiles.profiles.get(&signed.id).and_then(|p| p.fragment.clone()) else {
@@ -356,8 +356,8 @@ impl FragmentCell {
         let lent = Lent::of_what(&a.what).ok_or_else(|| CellError::invalid(format!("no lend is of {:?}", a.what)))?;
         let (agent, asker) = (npub::display(&a.agent), npub::display(&a.asker));
         let rows = self.rows("SELECT owner FROM members WHERE principal = ?", vec![agent.as_str().into()])?;
-        let owner = rows.first().and_then(|r| r["owner"].as_str()).map(npub::display);
-        if self.meta(MetaKey::Npub)?.as_deref() != Some(a.key.as_str()) || owner.as_deref() != Some(npub::display(&a.by).as_str()) {
+        let owner = rows.first().and_then(|r| r["owner"].as_str()).is_some_and(|o| permit::owner_is(&a.by, o));
+        if self.meta(MetaKey::Npub)?.as_deref() != Some(a.key.as_str()) || !owner {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend here is its owner's, while it is in here"));
         }
         self.writable().await?;

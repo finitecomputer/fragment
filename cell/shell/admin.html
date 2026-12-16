@@ -16,6 +16,7 @@
     <button data-tab="orgs">Orgs</button>
     <button data-tab="trials">Trials</button>
     <button data-tab="notifications">Notifications</button>
+    <button data-tab="access">Access</button>
     <button data-tab="health">Health</button>
     <button data-tab="log">Log</button>
   </nav>
@@ -116,6 +117,15 @@
       </div>
     </div>
     <table><thead><tr><th>Title</th><th>Audience</th><th>Where</th><th>Action</th><th>Published</th><th>Status</th><th></th></tr></thead><tbody id="notify-rows"></tbody></table>
+  </section>
+  <section id="access" hidden>
+    <p id="access-mode" class="quiet"></p>
+    <form id="access-add">
+      <input name="email" type="email" placeholder="guest@example.com" required>
+      <input name="note" placeholder="note (optional, e.g. demo)" maxlength="160">
+      <button>Allow email</button>
+    </form>
+    <table><thead><tr><th>Email</th><th>Source</th><th>Note</th><th>Added</th><th></th></tr></thead><tbody id="access-rows"></tbody></table>
   </section>
   <section id="health" hidden><dl id="health-facts"></dl><table><thead><tr><th>Queue</th><th>For</th><th>Tries</th><th>Due</th></tr></thead><tbody id="failing-rows"></tbody></table></section>
   <section id="log" hidden>
