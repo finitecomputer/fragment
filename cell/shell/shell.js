@@ -3265,10 +3265,13 @@ async function start(open) {
   state.me = me;
   syncWarmFrames(me.id);
   renderPrivateHome();
-  // at a private home, its platform: on its way to pair, this tab goes
-  // there and comes back; any failure leaves the home's own things alone
-  if (!(await homePlace.find().catch(() => true))) return;
-  const [, mine] = await Promise.all([load(), api("GET", "/api/seat").catch(() => null)]);
+  // at a private home, its platform, found as their list is read (a cell
+  // that is no home answers at once, so no page waits for it): on its way
+  // to pair, this tab goes there and comes back; connected, its things are
+  // read before the page is drawn; any failure leaves the home's own alone
+  const [found, , mine] = await Promise.all([homePlace.find().catch(() => true), load(), api("GET", "/api/seat").catch(() => null)]);
+  if (!found) return;
+  if (homePlace.place()) await load();
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
