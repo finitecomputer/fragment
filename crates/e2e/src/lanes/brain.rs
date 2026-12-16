@@ -17,6 +17,8 @@
 
 #[path = "brain_ingest.rs"]
 mod ingest;
+#[path = "linear_chute.rs"]
+mod linear_chute;
 #[path = "brain_parent.rs"]
 mod parent;
 
@@ -535,6 +537,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     };
     chrome.set_cookie(&format!("{}/", api.base), "fragment_session", &viewer_session)?;
     let tab = chrome.open(&api.site_url(&name, "__signin?return=/"))?;
+    chrome.viewport(&tab, 1280, 960, false)?;
     let wait = Duration::from_secs(20);
     // its page is the files view, on its graph: the brain's tree, its pages, titled by it
     let node = |p: &str| format!("!!document.querySelector('#graph .node[data-path=\"{p}\"]')");
@@ -732,6 +735,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     );
     parent::run(s, api, &keys)?;
     ingest::run(s, api, &keys, &home)?;
+    linear_chute::run(s, api)?;
     Ok(())
 }
 
