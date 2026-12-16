@@ -140,6 +140,8 @@ test("its link's app takes Slack's events where outside senders reach this chat:
   assert.equal(requestUrl(await opened()), INBOX, "hosted: the platform's, as before");
   assert.equal(requestUrl(await opened(NEW, { inbox: "https://inbox.tailnet.ts.net" })), "https://inbox.tailnet.ts.net/api/f/juniper-slack--m4p7/inbox");
   assert.equal(requestUrl(await opened(NEW, { inbox: null })), INBOX, "none named: the platform's");
+  // framed by a private home: its hello's platform names the home, its inbox the platform's
+  assert.equal(requestUrl(await opened(NEW, { platform: "https://home.example", inbox: "https://platform.example" })), INBOX, "in a home's frame: the platform's, never the home's");
 });
 
 test("each field says where in Slack its value is, in the order Slack shows them", async () => {
