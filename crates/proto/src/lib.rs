@@ -1955,6 +1955,14 @@ pub struct KeyView {
     /// CLI's, an app's or an agent's names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    /// What its holder is called, where the platform knows: an MCP
+    /// client's connection, by the client's name and the host it sends
+    /// its person back to (docs/api.md, "Connecting an MCP client").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A live connection's: whether its person let it change things.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
 }
 
 /// An identity as it, or its owner, sees it.
