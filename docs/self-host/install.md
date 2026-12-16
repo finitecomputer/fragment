@@ -248,7 +248,16 @@ no secrets, and `fragment-box check` reads it as `fragment`.
   MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
   and apps, and 2 GiB of it for the system. `fragment-box check` shows
   this split, and refuses a budget that leaves chats and pages less than
-  2 GiB.
+  2 GiB. Take the box's memory as Linux in the box counts it, which is
+  about 2% less than the VM was given in `box.yaml`, and print the
+  budget in the box:
+
+  ```sh
+  awk '/^MemTotal:/ {print int($2 / 1024) - 8192}' /proc/meminfo
+  ```
+
+  On a large VM, a budget worked out from `box.yaml`'s memory leaves
+  chats and pages too little, and `check` refuses it.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:

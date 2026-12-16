@@ -410,9 +410,25 @@ that session:
 
 - **Tailnet access:** invite Finite's admins to your tailnet, or share
   the two Macs with Finite's tailnet (Tailscale's device sharing). Sharing
-  reaches those two Macs and nothing else of yours.
-- **SSH:** turn on Remote Login for the `fragment` user, and add the
-  public key Finite sends to its `~/.ssh/authorized_keys`.
+  reaches those two Macs and nothing else of yours. If you share them:
+  - Finite's team arrives as `autogroup:shared`, which the admins' rule
+    in [Tailscale](#tailscale) doesn't cover. Add a rule for the time
+    Finite helps, and remove it after:
+
+    ```hujson
+    { "src": ["autogroup:shared"], "dst": ["studio-a", "studio-b"], "ip": ["tcp:22"] },
+    ```
+
+    Add `tcp:5900` to it if Finite will use Screen Sharing over the
+    tailnet.
+  - Finite reaches a shared Mac only by its full name, such as
+    `studio-a.<your tailnet>.ts.net`, not by its short name. Send Finite
+    both Macs' full names: the admin console's Machines page shows them.
+- **SSH:** turn on Remote Login, and add the public key Finite sends to
+  the `~/.ssh/authorized_keys` of the macOS user Finite signs in as. That
+  is `fragment`, unless you give Finite an admin user of its own. Then
+  Finite runs the box's commands as `fragment` with `sudo`, which asks
+  for that admin user's password: send it as you send the secrets below.
 - **Screen Sharing** on, for the macOS approvals that SSH can't do.
 - **A person at the Macs for the first hour.** Some macOS approvals
   ignore clicks made over Screen Sharing.
