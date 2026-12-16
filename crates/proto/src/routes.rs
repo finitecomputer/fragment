@@ -903,12 +903,17 @@ mod tests {
 
     /// Goal: each route's credentials are what its dispatch takes. Method:
     /// an `/api/…` route is a signer's alone (`signer`, `signer_for`), the
-    /// move's a signature alone (cell/src/migrations.rs), and a fragment's
-    /// page's (`/f/{name}/…`) a visitor's (`site_credential`).
+    /// move's a signature alone (cell/src/migrations.rs), a place's a
+    /// signature alone and the live list a place's ticket too
+    /// (cell/src/places.rs, lib.rs `watch_list`), and a fragment's page's
+    /// (`/f/{name}/…`) a visitor's (`site_credential`).
     #[test]
     fn credentials_are_the_dispatchs() {
         for r in ROUTES {
             match r.path {
+                "/api/fragments/watch" => assert_eq!(r.auth, WATCHER, "{}", r.operation),
+                "/api/fragments/watch/ticket" => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
+                p if p.starts_with("/api/places/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/migrations/offers") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
                 p if p.starts_with("/api/migrations/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
