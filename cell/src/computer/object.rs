@@ -4264,7 +4264,7 @@ impl ComputerCell {
     /// That `owner` owns it (an export's reads: anyone else finds none).
     fn owned_by(&self, owner: &str) -> CellResult<()> {
         match self.meta(MetaKey::Owner)? {
-            Some(o) if o == owner => Ok(()),
+            Some(o) if permit::owner_is(owner, &o) => Ok(()),
             _ => Err(CellError::new(ErrorCode::NotFound, "no such computer")),
         }
     }
@@ -5007,7 +5007,7 @@ impl ComputerCell {
     async fn make(&self, who: &str) -> CellResult<Response> {
         let id = fragment_core::computer::default_computer_of(who);
         match self.meta(MetaKey::Owner)? {
-            Some(owner) if owner != who => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
+            Some(owner) if !permit::owner_is(who, &owner) => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
             Some(_) => {}
             None => {
                 let image = self.cfg.computer_image.clone().ok_or_else(|| CellError::host("this deployment makes no computers (FRAGMENT_COMPUTER_IMAGE)"))?;
@@ -5258,15 +5258,16 @@ impl ComputerCell {
         // the agent's person's Vault for, this agent's now that its tag says so
         for (p, target_account) in b.placeholders.iter().zip(targets.iter()).filter(|(p, _)| self.cfg.providers.named(&p.provider, p.connection).is_some()) {
             let provider = self.cfg.providers.named(&p.provider, p.connection).expect("a catalog's, filtered so");
-            // someone else's ask uses the owner's paid tools when the place
-            // lends their credit, and their accounts and keys when it lends
-            // those; else it asks them, on a card (owner_ask.rs)
-            let needs = if provider.kind == Kind::Operator { Lent::Spend } else { Lent::Accounts };
-            if let Some(ask) = permit::lend_asks(grants.lend.unwrap_or(Lend::OWNER), needs) {
-                let unasked = format!("{agent}'s owner hasn't lent it {} for someone else's ask here", if needs == Lent::Spend { "their credit" } else { "their accounts and keys" });
-                return Err(crate::owner_ask::refused(&self.env, agent, None, (&owner, true), crate::owner_ask::lend_card(ask), &unasked).await);
-            }
-            if !grants.may_use(&provider.name) {
+            // what its owner granted it, and on someone else's ask what the
+            // place lends of it, else asked of them on a card (owner_ask.rs):
+            // `permit::may_use` (FIN-1277)
+            let takes = if provider.kind == Kind::Operator { Lent::Spend } else { Lent::Accounts };
+            let hand = permit::Hand::Agent(permit::Agent { lend: grants.lend, takes, narrowed: !grants.may_use(&provider.name) });
+            if let Err(why) = permit::may_use(hand, permit::What::Lent) {
+                if let permit::NotUsable::Unlent(lent) = why {
+                    let unasked = format!("{agent}: {}", why.message());
+                    return Err(crate::owner_ask::refused(&self.env, agent, None, (&owner, true), crate::owner_ask::lend_card(permit::Ask::Lend(lent)), &unasked).await);
+                }
                 let list = grants.connections.as_deref().unwrap_or_default();
                 return Err(CellError::new(
                     ErrorCode::Forbidden,
@@ -5326,7 +5327,10 @@ impl ComputerCell {
             }
             secrets.push(calls::Secret { provider: provider.name.clone(), tag: p.tag.clone(), connection: p.connection, secret });
         }
-        let accounts = grants.lend.is_none_or(|l| l.accounts);
+        // a Vault's secret names no catalog provider (the Vault holds whom
+        // it is granted to): what the ask's place lends of their accounts
+        let theirs = permit::Agent { lend: grants.lend, takes: Lent::Accounts, narrowed: false };
+        let accounts = permit::may_use(permit::Hand::Agent(theirs), permit::What::Lent).is_ok();
         Ok(calls::Found { agent: agent.to_string(), owner, identity, secrets, accounts, grants_ms, own_ms })
     }
 
@@ -5805,7 +5809,7 @@ impl ComputerCell {
             (None, Some(signer)) => Some(signer),
             (None, None) => None,
         };
-        if who.as_deref() != Some(owner.as_str()) {
+        if !who.as_deref().is_some_and(|w| permit::owner_is(w, &owner)) {
             return Err(CellError::new(ErrorCode::Unauthenticated, "sign in to this computer: its owner opens it from the platform"));
         }
         let port: u16 = req.headers().get(PORT_HEADER)?.and_then(|p| p.parse().ok()).filter(|p| (1..=PORT_MAX).contains(p)).ok_or_else(|| CellError::invalid("name a port"))?;

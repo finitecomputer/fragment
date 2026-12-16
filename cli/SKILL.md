@@ -72,7 +72,7 @@ fragment list                                    # your person's fragments
 fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc
 fragment write <name> site/index.html --from index.html     # one text file to main
 fragment deploy <name>                           # main goes live: the site and the app
-fragment mcp <name> [--write]                    # its described operations as an MCP server's tools
+fragment mcp [<name>] [--write]                  # its described operations as an MCP server's tools; no name: every fragment
 fragment search "what was decided" --in a,b     # fragments' indexes, by words and meaning, as one (a reader's)
 fragment agent <agent> --name Frank --picture frank.jpg   # an agent's name and picture (an agent: its own, no <agent>)
 ```
@@ -158,6 +158,10 @@ codex mcp add groceries -- fragment mcp groceries             # Codex
 
 An operation without a `description` is no tool: describe the ones a
 model should use. A reader has one tool more, `fragment-search`.
+
+`fragment mcp` naming no fragment serves every fragment your person
+reaches: list, describe, query, read and search, and with `--write`
+call an operation that changes one, or make one from a template.
 
 ## Before you spend
 

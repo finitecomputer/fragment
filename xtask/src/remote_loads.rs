@@ -84,7 +84,7 @@ pub fn kind(path: &str) -> Option<Kind> {
     match name.rsplit_once('.')?.1 {
         "html" | "htm" | "svg" => Some(Kind::Page),
         "css" => Some(Kind::Style),
-        "js" | "mjs" | "cjs" => Some(Kind::Script),
+        "js" | "mjs" | "cjs" | "ts" => Some(Kind::Script),
         "rs" if RENDERS_PAGES.iter().any(|p| path.starts_with(p)) => Some(Kind::Rust),
         _ => None,
     }

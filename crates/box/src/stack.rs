@@ -354,6 +354,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // the CLI release it was packed with: its `/cli/` install's
         cli_version: release.manifest.cli.clone(),
         operators: Some(operators.join(",")),
+        allowed_emails: None,
         migrations: None,
         signins_pending_max: None,
         cli_begins_per_ip_minute: None,
@@ -382,6 +383,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
         inbox_url: config.public_inbox.as_ref().map(|p| p.url.clone()),
         embedded_by: None,
+        home_of: None,
         // set once OpenBao runs (`run`)
         secrets: devstack::Secrets::Vars,
     };

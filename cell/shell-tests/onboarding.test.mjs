@@ -132,8 +132,10 @@ function platform({ first: seeded = true } = {}) {
 
 // A page of the shell over it: its own reads of the platform, and the
 // onboarding made as shell.js makes it; `at` the page open (Settings'
-// "settings"), or none (home), and the notices it drew.
-function page(world, { at = null } = {}) {
+// "settings"), or none (home), and the notices it drew. `atHere`: at a
+// private home, which names are the home's own (shell.js's `places`); the
+// rest are its platform's, shown beside them.
+function page(world, { at = null, atHere } = {}) {
   const state = { fragments: [], computer: null, agents: new Map(), frames: new Set() };
   const notices = [];
   const load = async () => {
@@ -150,16 +152,18 @@ function page(world, { at = null } = {}) {
     ui: { $: node, el: node, notice: (title) => notices.push(title) },
     account: { person: () => ({ email: "kim@e2e.test" }), isGuest: () => false, setGuest() {}, hasInvites: () => 0 },
     fragments: {
-      allFragments: () => state.fragments,
+      // shell.js's: the page's own place's rows
+      allFragments: () => state.fragments.filter((f) => !atHere || atHere(f.name)),
       chats,
       own,
       labelOf,
       titleOf,
-      primaryAgent: () => {
-        const first = [...state.agents.values()][0];
+      primaryAgent: (where = () => true) => {
+        const first = [...state.agents.values()].find((a) => where(a.fragment));
         return first ? { fragment: first.fragment, identity: first.identity } : null;
       },
-      agentsOwnChat: (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null,
+      agentsOwnChat: (agent, where = () => true) => chats().find((f) => own(f) && where(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null,
+      atHere,
       freeLabel: (base) => {
         const taken = new Set(state.fragments.map((f) => labelOf(f.name)));
         for (let i = 1; ; i++) {
@@ -213,6 +217,21 @@ function madeWhole(world, { said = true } = {}) {
 const adding = async (p) => p.onboarding.addAgent({ name: "Wren", role: "Researcher" });
 const create = (label) => (method, path, body) => method === "POST" && path === "/api/fragments" && body.label === label;
 const at = (re, method) => (m, path) => m === method && re.test(path);
+
+// FIN-1266: at a private home, the platform's agent, in a chat of its own
+// there, is shown beside the home's things; the home's first agent is
+// still owed, and made at the home.
+test("at a home, the platform's agent in its own chat there owes the home its first agent all the same", async () => {
+  const world = platform();
+  const theirs = new Set(world.rows().map((f) => f.name));
+  const p = page(world, { atHere: (name) => !theirs.has(name) });
+  await p.load();
+  assert.equal(await p.onboarding.owesFirstAgent(), true, "the home has no agent of its own");
+  // where they are the page's own, its first agent is made already
+  const home = page(world);
+  await home.load();
+  assert.equal(await home.onboarding.owesFirstAgent(), false, "the platform's own page: its agent is its first");
+});
 
 test("Add makes the agent whole, uncut", async () => {
   const world = platform();

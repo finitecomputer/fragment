@@ -101,6 +101,13 @@ pub const DEPLOYED_BLANK: &str = "{{deployed}}";
 #[cfg(feature = "platform")]
 pub const ORIGIN_BLANK: &str = "{{fragment-origin}}";
 
+/// Its fourth blank (`<meta name="fragment-home-platform">`): at a private
+/// home, its platform's origin (`fragment_core::places::HomeOf`), so the
+/// shell asks for the home's key only where there is one; empty at any
+/// other cell, whose page then waits on no such request (home-place.ts).
+#[cfg(feature = "platform")]
+pub const HOME_BLANK: &str = "{{home-platform}}";
+
 /// Where a fragment's name goes in the origin `ORIGIN_BLANK` is filled with.
 #[cfg(feature = "platform")]
 pub const ORIGIN_NAME: &str = "{name}";
@@ -115,19 +122,24 @@ fn origin_fits(origin: &str) -> bool {
 }
 
 /// The shell's page (`index.html`'s text) as `release` answers it, deployed
-/// at `deployed`, its fragments at `origin` (`ORIGIN_NAME` in it): each
-/// blank filled once. `release` is a release's id
-/// (`fragment_core::release::valid`), which an attribute holds as it is,
-/// as it does digits and an origin.
+/// at `deployed`, its fragments at `origin` (`ORIGIN_NAME` in it), a home
+/// of `home`'s (its platform's origin) or none: each blank filled once.
+/// `release` is a release's id (`fragment_core::release::valid`), which an
+/// attribute holds as it is, as it does digits and an origin.
 #[cfg(feature = "platform")]
-pub fn shell_page(text: &str, release: &str, deployed: Option<u64>, origin: &str) -> String {
+pub fn shell_page(text: &str, release: &str, deployed: Option<u64>, origin: &str, home: Option<&str>) -> String {
     assert!(
-        fragment_core::release::valid(release) && [RELEASE_BLANK, DEPLOYED_BLANK, ORIGIN_BLANK].iter().all(|b| text.matches(b).count() == 1),
+        fragment_core::release::valid(release)
+            && [RELEASE_BLANK, DEPLOYED_BLANK, ORIGIN_BLANK, HOME_BLANK].iter().all(|b| text.matches(b).count() == 1),
         "the shell's page has each of its blanks once, for a release's id"
     );
     assert!(origin_fits(origin), "a fragment's origin, its name's place once: {origin:?}");
+    assert!(home.is_none_or(fragment_core::frames::is_origin), "a home's platform is an origin: {home:?}");
     let deployed = deployed.map(|d| d.to_string()).unwrap_or_default();
-    text.replacen(RELEASE_BLANK, release, 1).replacen(DEPLOYED_BLANK, &deployed, 1).replacen(ORIGIN_BLANK, origin, 1)
+    text.replacen(RELEASE_BLANK, release, 1)
+        .replacen(DEPLOYED_BLANK, &deployed, 1)
+        .replacen(ORIGIN_BLANK, origin, 1)
+        .replacen(HOME_BLANK, home.unwrap_or_default(), 1)
 }
 
 /// The shell's files it publishes at `/__shell/<name>` (cell/src/shell.rs),
@@ -136,6 +148,7 @@ pub fn shell_page(text: &str, release: &str, deployed: Option<u64>, origin: &str
 #[cfg(feature = "platform")]
 const SHELL_PUBLISHED: &[(&str, &str)] = &[
     // the operators' admin page (`/admin`)
+    ("admin-allowlist.js", "text/javascript; charset=utf-8"),
     ("admin-glance.js", "text/javascript; charset=utf-8"),
     ("admin.css", "text/css; charset=utf-8"),
     ("admin.js", "text/javascript; charset=utf-8"),
@@ -182,6 +195,8 @@ const SHELL_PUBLISHED: &[(&str, &str)] = &[
     ("platform-landscape.jpg", "image/jpeg"),
     ("platform-pages.css", "text/css; charset=utf-8"),
     ("platform-pages.js", "text/javascript; charset=utf-8"),
+    // the share sheet's people as its owner types (share.rs `render`)
+    ("share-people.js", "text/javascript; charset=utf-8"),
     // the cell's server-rendered pages' base look (share.rs `sheet_html`),
     // on the platform's origin and, as /__sheet.css, on a fragment's
     ("sheet.css", "text/css; charset=utf-8"),
@@ -295,13 +310,19 @@ pub(crate) mod tests {
         PathBuf::from("../..")
     }
 
-    /// A built file's bytes: embedded, or, without `embed`, none to read
-    /// (the build's directory is its own): its index entry's own.
-    pub(crate) fn built_bytes(f: &File) -> Vec<u8> {
-        #[cfg(feature = "embed")]
-        return f.bytes.to_vec();
-        #[cfg(not(feature = "embed"))]
-        panic!("{}: a built file's bytes are embedded alone", f.path)
+    /// Read the build's output independently of the embedded bytes. Images
+    /// are named anew in the index but still point at their source files.
+    fn built_bytes(t: &Template, f: &File) -> Vec<u8> {
+        let name = f.path.strip_prefix("site/").unwrap();
+        let path = if name.ends_with(".png") {
+            let (stem, rest) = name.split_once('.').unwrap();
+            let (hash, ext) = rest.split_once('.').unwrap();
+            assert!(fragment_core::site::hashed(name) && f.sha256.starts_with(hash), "{name}: its content hash");
+            repo().join("templates").join(t.name).join("site").join(format!("{stem}.{ext}"))
+        } else {
+            PathBuf::from(env!("OUT_DIR")).join("web").join(t.name).join(name)
+        };
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
     /// A template's file's bytes, as the repo holds them.
@@ -328,7 +349,7 @@ pub(crate) mod tests {
         for t in ALL {
             let mut release = Sha256::new();
             for f in t.files {
-                let bytes = if built(t.name, f.path) { built_bytes(f) } else { bytes_of(t, f) };
+                let bytes = if built(t.name, f.path) { built_bytes(t, f) } else { bytes_of(t, f) };
                 check(&format!("templates/{}/{}", t.name, f.path), f, &bytes);
                 release.update(f.path.as_bytes());
                 release.update([0]);
@@ -440,26 +461,34 @@ pub(crate) mod tests {
         assert!(page.contains(&format!(r#"<meta name="fragment-release" content="{RELEASE_BLANK}">"#)), "its meta holds the blank");
         assert!(page.contains(&format!(r#"<meta name="fragment-release-deployed" content="{DEPLOYED_BLANK}">"#)), "and its time's");
         assert!(page.contains(&format!(r#"<meta name="fragment-origin" content="{ORIGIN_BLANK}">"#)), "and its fragments' origin's");
+        assert!(page.contains(&format!(r#"<meta name="fragment-home-platform" content="{HOME_BLANK}">"#)), "and a home's platform's");
         let origin = "https://{name}--preview.finite.build";
-        let filled = shell_page(&page, "bc8b87e7a1b2-dirty-1760918400", Some(1_792_615_843), origin);
+        let filled = shell_page(&page, "bc8b87e7a1b2-dirty-1760918400", Some(1_792_615_843), origin, None);
         assert!(filled.contains(r#"<meta name="fragment-release" content="bc8b87e7a1b2-dirty-1760918400">"#) && !filled.contains(RELEASE_BLANK));
         assert!(filled.contains(r#"<meta name="fragment-release-deployed" content="1792615843">"#) && !filled.contains(DEPLOYED_BLANK));
         assert!(filled.contains(r#"<meta name="fragment-origin" content="https://{name}--preview.finite.build">"#) && !filled.contains(ORIGIN_BLANK));
-        let blanks = RELEASE_BLANK.len() + DEPLOYED_BLANK.len() + ORIGIN_BLANK.len();
+        assert!(filled.contains(r#"<meta name="fragment-home-platform" content="">"#) && !filled.contains(HOME_BLANK), "no home: empty");
+        let blanks = RELEASE_BLANK.len() + DEPLOYED_BLANK.len() + ORIGIN_BLANK.len() + HOME_BLANK.len();
         assert_eq!(filled.len(), page.len() - blanks + "bc8b87e7a1b2-dirty-1760918400".len() + "1792615843".len() + origin.len(), "nothing else changes");
-        assert!(shell_page(&page, "dev", None, origin).contains(r#"<meta name="fragment-release-deployed" content="">"#), "no time: empty");
-        assert!(shell_page(&page, "dev", None, "http://{name}.localhost:8790").contains(r#"content="http://{name}.localhost:8790""#), "a dev node's, its port");
+        assert!(shell_page(&page, "dev", None, origin, None).contains(r#"<meta name="fragment-release-deployed" content="">"#), "no time: empty");
+        assert!(shell_page(&page, "dev", None, "http://{name}.localhost:8790", None).contains(r#"content="http://{name}.localhost:8790""#), "a dev node's, its port");
         for bad in [r#"x" onload="y"#, "a b", ""] {
-            assert!(std::panic::catch_unwind(|| shell_page(&page, bad, None, origin)).is_err(), "{bad:?}");
+            assert!(std::panic::catch_unwind(|| shell_page(&page, bad, None, origin, None)).is_err(), "{bad:?}");
         }
         for bad in ["https://preview.finite.build", r#"https://{name}" onload="y"#, "javascript:{name}", "https://{name}.{name}.x"] {
-            assert!(std::panic::catch_unwind(|| shell_page(&page, "dev", None, bad)).is_err(), "{bad:?}");
+            assert!(std::panic::catch_unwind(|| shell_page(&page, "dev", None, bad, None)).is_err(), "{bad:?}");
         }
-        assert!(std::panic::catch_unwind(|| shell_page("<html>", "dev", None, origin)).is_err(), "no blank");
-        assert!(std::panic::catch_unwind(|| shell_page(RELEASE_BLANK, "dev", None, origin)).is_err(), "no time's blank");
-        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{RELEASE_BLANK}{DEPLOYED_BLANK}{ORIGIN_BLANK}"), "dev", None, origin)).is_err(), "two");
-        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{DEPLOYED_BLANK}{DEPLOYED_BLANK}{ORIGIN_BLANK}"), "dev", None, origin)).is_err(), "two times");
-        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{DEPLOYED_BLANK}"), "dev", None, origin)).is_err(), "no origin's blank");
+        assert!(std::panic::catch_unwind(|| shell_page("<html>", "dev", None, origin, None)).is_err(), "no blank");
+        assert!(std::panic::catch_unwind(|| shell_page(RELEASE_BLANK, "dev", None, origin, None)).is_err(), "no time's blank");
+        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{RELEASE_BLANK}{DEPLOYED_BLANK}{ORIGIN_BLANK}{HOME_BLANK}"), "dev", None, origin, None)).is_err(), "two");
+        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{DEPLOYED_BLANK}{DEPLOYED_BLANK}{ORIGIN_BLANK}{HOME_BLANK}"), "dev", None, origin, None)).is_err(), "two times");
+        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{DEPLOYED_BLANK}{HOME_BLANK}"), "dev", None, origin, None)).is_err(), "no origin's blank");
+        assert!(std::panic::catch_unwind(|| shell_page(&format!("{RELEASE_BLANK}{DEPLOYED_BLANK}{ORIGIN_BLANK}"), "dev", None, origin, None)).is_err(), "no home's blank");
+        let home = shell_page(&page, "dev", None, origin, Some("https://finite.chat"));
+        assert!(home.contains(r#"<meta name="fragment-home-platform" content="https://finite.chat">"#), "a home's: its platform");
+        for bad in [r#"https://finite.chat" onload="y"#, "https://finite.chat/", "javascript:x", ""] {
+            assert!(std::panic::catch_unwind(|| shell_page(&page, "dev", None, origin, Some(bad))).is_err(), "{bad:?}");
+        }
     }
 
     fn walkdir(dir: &std::path::Path) -> usize {
@@ -483,6 +512,9 @@ pub(crate) mod tests {
         assert!(SHELL.iter().chain([&SKILL_MD, &GUIDE_MD]).all(|f| hashes.contains(f.sha256)));
         assert!(NOTES.files.iter().all(|f| !hashes.contains(f.sha256)), "notes is the CLI's alone");
         assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc"]);
+        // the platform's tools make only from the catalog (`fragment-create`)
+        let made = fragment_core::tools::agent::TEMPLATES.map(|(t, _)| t);
+        assert!(made.iter().all(|t| CATALOG.iter().any(|c| c.name == *t)), "{made:?}");
     }
 
     /// A doc's text with each run of whitespace one space, so a list it

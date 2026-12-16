@@ -90,8 +90,8 @@ we have not scheduled, and a move still under way carry no date.
 
 ## The root lock's ws is newer than miniflare asks for
 
-- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
-  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Shortcut:** `pnpm-workspace.yaml`'s `overrides` holds `ws` at 8.23.0
+  under wrangler's miniflare, which pins it to exactly 8.21.0.
 - **Why:** 8.21.0 has a memory-exhaustion denial of service through
   automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
   and miniflare's newest release still pins 8.21.0, so no wrangler bump
@@ -1876,3 +1876,22 @@ we have not scheduled, and a move still under way carry no date.
   fragment's platform runs, that reports back), and always on is gone
   with it. Then `fragment awake`, its route and the lifecycle's holds go
   together.
+
+## The shell is JavaScript beside its first TypeScript
+
+- **Shortcut:** cell/shell's modules are JavaScript, unchecked, beside
+  the TypeScript that `cargo xtask check` type-checks (place.ts, and the
+  wire's types, wire.ts). A new module is TypeScript; an old one
+  becomes TypeScript on its own, with a change to it big enough to
+  carry it (FIN-1266), not in one rewrite.
+- **Why:** the shell is about 50 modules and 880 KB written over a year;
+  a rewrite at once would hold every other shell change for weeks, and
+  leave finite.chat frozen while it lands. esbuild bundles both alike, so
+  each module can move on its own (crates/templates/bundle.rs).
+- **Risk:** a call from JavaScript into a typed module is not checked: a
+  wrong argument fails as it always did, at run time, in the e2e or for
+  a person.
+- **Delete when:** no `.js` module of cell/shell is left but the service
+  worker (`alerts-sw.js`, a classic script) and `vendor/`, and
+  `checkJs` has nothing to check.
+- **Retire by:** 2027-06-30.
