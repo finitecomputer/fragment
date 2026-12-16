@@ -3073,7 +3073,11 @@ fn run(cli: Cli) -> Result<()> {
             if !j {
                 println!("scaffolded '{tpl_name}' into {}", dir.display());
             }
-            let created = c.post_json("/api/fragments", &to_create(&name)).and_then(|r| c.call_as::<Created>(r));
+            let mut create_req = to_create(&name);
+            if Visibility::made_from(Some(tpl_name)) == Visibility::Members {
+                create_req.visibility = Some(Visibility::Members);
+            }
+            let created = c.post_json("/api/fragments", &create_req).and_then(|r| c.call_as::<Created>(r));
             let name = match created {
                 Ok(made) => made.name,
                 Err(e) => {

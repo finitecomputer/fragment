@@ -166,6 +166,7 @@ jobs:
               - templates/board/**
               - templates/calories/**
               - templates/doc/**
+              - templates/google-chute/**
               - templates/inbox/**
               - templates/notes/**
               - templates/slides/**
