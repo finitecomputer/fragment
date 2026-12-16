@@ -604,6 +604,28 @@ tickets.
   speaks to, and the deployment's as its `inbox`, where outside senders
   reach it. An embedder the deployment does not list, or a key that is no
   place's or another place's, is 403.
+- **At the home.** A private home's cell names its platform
+  (`FRAGMENT_HOME_OF`: `{platform, fragments, email}`, `fragments` its
+  fragments' origin with `{name}` where the name goes, `email` its
+  owner's). It keeps one key for its owner there, sealed in its registry;
+  the secret never leaves the cell. Its owner's shell session alone (the
+  email a session signed in with, any case; no key, no agent) reaches it:
+  `GET /api/places/key` → `PlaceKey {platform, fragments, email, key,
+  paired}`; `POST /api/places/key {ticket}` redeems a pairing's ticket
+  there; `DELETE /api/places/key?key=<npub>` forgets that key, as one the
+  platform revoked, and answers the next; `POST /api/places/sign {method,
+  url, payload?}` → `{authorization}`, the NIP-98 header of a call the
+  shell makes there itself (GET, POST, PUT or DELETE, under the platform's
+  `/api/`, `payload` the body's SHA-256 hex; anything else 400, a key not
+  paired 409). `GET /auth/frame?name=&return=&at=<platform>` mints the
+  frame's session there with the key (embedder: the home) and sends the
+  frame to its sign-in, so the platform's pages show in the home's.
+  Anyone else is 403, no session 401, and a cell that is no home 404.
+  The home's page names its platform (`<meta
+  name="fragment-home-platform">`, empty at any other cell, whose shell
+  asks for no key) and may call, picture and frame it (its CSP); the
+  shell lists both places' things in one sidebar, and pairs a key never
+  paired once a tab, by itself; one revoked waits for a tap.
 
 ## Operators: wiping a person
 

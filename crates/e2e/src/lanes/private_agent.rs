@@ -62,6 +62,9 @@ pub struct PrivateHome {
     /// The page's `frame-ancestors`: `'none'`, a shell's own, until the
     /// lane names the node's origin.
     pub framed_by: Arc<Mutex<String>>,
+    /// Another person's home, a real cell (`home_cell`), its port held
+    /// from the run's start so the node lists it from its first boot.
+    pub cell: super::home_places::HomeSeat,
     _front: Server,
     _door: Door,
 }
@@ -109,14 +112,21 @@ impl PrivateHome {
         // client: this run starts no such cell, so its callback goes unused
         let client = Client::with_secret(crate::DOOR_CLIENT, crate::DOOR_KEY, &[format!("{url}/auth/callback").as_str()])?;
         let door = Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?;
-        Ok(PrivateHome { url, state, inviter, wiped: Keys::generate(), framed_by, _front: front, _door: door })
+        let cell = super::home_places::HomeSeat::new()?;
+        Ok(PrivateHome { url, state, inviter, wiped: Keys::generate(), framed_by, cell, _front: front, _door: door })
     }
 
     /// The node's `FRAGMENT_PRIVATE_HOMES` and key: this home, `operator`'s,
-    /// and the home of the person `wiped_tickets` wipes.
+    /// the home of the person `wiped_tickets` wipes, and the home cell's,
+    /// its owner's.
     pub fn vars(&self, operator: &Keys) -> devstack::PrivateHomesVars {
         let npub = |k: &Keys| fragment_core::npub::encode(k.pubkey_hex());
-        let homes = json!([{ "npub": npub(operator), "door": self.url }, { "npub": npub(&self.wiped), "door": WIPED_DOOR }]).to_string();
+        let homes = json!([
+            { "npub": npub(operator), "door": self.url },
+            { "npub": npub(&self.wiped), "door": WIPED_DOOR },
+            { "npub": npub(&self.cell.owner), "door": self.cell.url },
+        ])
+        .to_string();
         devstack::PrivateHomesVars { homes, key: self.inviter.secret_hex() }
     }
 
@@ -149,7 +159,7 @@ fn to_door(client: &reqwest::blocking::Client, door_at: &str, r: &Request) -> Re
 /// `page` at `w`×`h`, once the page has had the resize: a viewport's
 /// change returns before the page sees it, and the shell lays its sidebars
 /// out again on one. Whether it came.
-fn resize(b: &mut crate::browser::Lease, page: &crate::browser::Page, w: u32, h: u32, mobile: bool) -> Result<bool> {
+pub(super) fn resize(b: &mut crate::browser::Lease, page: &crate::browser::Page, w: u32, h: u32, mobile: bool) -> Result<bool> {
     b.eval(page, "window.__resized = false, window.__hearsResize ||= (addEventListener('resize', () => { window.__resized = true }), true), true")?;
     b.viewport(page, w, h, mobile)?;
     Ok(b.until(page, &format!("window.__resized && innerWidth === {w}"), WAIT))
