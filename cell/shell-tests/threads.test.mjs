@@ -50,9 +50,12 @@ function world({ cut = Infinity, legacy = false } = {}) {
   // older release's pages, with no `more`, were never cut at their bytes).
   // `read` counts the pages asked for and the records they hold.
   const read = { pages: 0, records: 0 };
+  // `hooks.read(path)`: called as each page is asked for, before it is read
+  const hooks = {};
   const api = async (method, path) => {
     const m = path.match(/^\/api\/f\/([^/]+)\/channels\/([a-z]+)\?(before|after)=(\d+)&limit=(\d+)$/);
     assert.ok(method === "GET" && m, `${method} ${path}`);
+    hooks.read?.(path);
     const [cursor, limit] = [Number(m[4]), Math.min(Number(m[5]), CHANNEL_PAGE, cut)];
     const all = records.get(`${m[1]}/${m[2]}`) ?? [];
     const past = m[3] === "before" ? all.filter((r) => r.seq < cursor) : all.filter((r) => r.seq > cursor);
@@ -85,11 +88,15 @@ function world({ cut = Infinity, legacy = false } = {}) {
     navigation: { openChat() {}, leaveSidebar() {} },
     rendered: () => {},
   });
-  // The asking chat's lines, as their states.
-  const lines = async () => {
-    await threads.refresh();
+  // The asking chat's lines as drawn now (the chat list drawn again draws
+  // them), as their states; and once read again.
+  const drawn = () => {
     threads.render();
     return strip.hidden ? [] : strip.children.map((line) => line.dataset.state);
+  };
+  const lines = async () => {
+    await threads.refresh();
+    return drawn();
   };
   // The first agent asks the second in their pair chat; the second's turn
   // of it; the first's answer turn in the asking chat.
@@ -100,7 +107,7 @@ function world({ cut = Infinity, legacy = false } = {}) {
     work(ASKING, ANN, "turn.start", `answer-${turn}`, { cause: { fragment: ANN.fragment, channel: "tasks", seq: a.seq } });
     work(ASKING, ANN, "turn.end", `answer-${turn}`, { outcome: "idle" });
   };
-  return { publish, lines, ask, work, answer, post, read, records, rows };
+  return { publish, lines, drawn, hooks, ask, work, answer, post, read, records, rows };
 }
 
 test("the pair chat's label is the CLI's (cli/src/ask.rs pair_label)", () => {
@@ -152,6 +159,49 @@ test("an answer that came before its thread's end was read still takes its line 
     w.publish(PAIR);
     assert.deepEqual(await w.lines(), [], "the second's end read, its answer is found");
     assert.deepEqual(await w.lines(), [], "and stays found");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+// A page loading reads its pair chats, then looks for their answers; the
+// chat list drawn again between the two (its socket, a chat opened) drew
+// every thread already answered for a moment, and the chat under the lines
+// jumped (master's e2e, 2026-12-16: a phone's composer measured 148 px off,
+// four lines' height).
+test("as a page loads, a thread already answered is never drawn, not even while its answer is read", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    for (const turn of ["t1", "t2"]) {
+      const q = w.ask(`ask ${turn}`);
+      w.work(PAIR, BOB, "turn.start", turn, { cause: { channel: "chat", seq: q.seq } });
+      w.work(PAIR, BOB, "turn.end", turn, { outcome: turn === "t1" ? "idle" : "stopped" });
+      w.answer(turn);
+    }
+    w.publish(PAIR);
+    w.publish(ASKING);
+    const between = [];
+    w.hooks.read = (path) => { if (path.includes("/channels/tasks?")) between.push(w.drawn()); };
+    assert.deepEqual(await w.lines(), []);
+    assert.deepEqual(between, [[]], "drawn while their answers are read: nothing");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+// One not answered yet is drawn once its answer is looked for, and stays.
+test("as a page loads, a thread not answered yet is drawn once its answer is looked for", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    const q = w.ask("still out");
+    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q.seq } });
+    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+    w.publish(PAIR);
+    w.publish(ASKING);
+    assert.deepEqual(await w.lines(), ["done"]);
+    assert.deepEqual(w.drawn(), ["done"]);
   } finally {
     mock.timers.reset();
   }
