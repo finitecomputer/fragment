@@ -768,7 +768,7 @@ impl FragmentCell {
                     None => html.into_owned(),
                 };
                 if picker {
-                    page = site::inject_comments(&page, &format!("{canonical}__comments.js"), &self.cfg.platform());
+                    page = site::inject_comments(&page, site::COMMENTS_SRC, &self.cfg.platform());
                 }
                 return with_etag(Response::from_html(page)?.with_headers(headers(mime, cache)?));
             }
@@ -888,7 +888,7 @@ impl FragmentCell {
                 html.insert_str(at, &script);
             }
             if picker {
-                html = site::inject_comments(&html, &format!("{canonical}__comments.js"), &self.cfg.platform());
+                html = site::inject_comments(&html, site::COMMENTS_SRC, &self.cfg.platform());
             }
             return Ok(Response::from_html(html)?.with_headers(h));
         }

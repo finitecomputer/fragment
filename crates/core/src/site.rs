@@ -430,6 +430,11 @@ pub fn inject_og(html: &str, name: &str, meta: &Meta, image_url: &str) -> String
     }
 }
 
+/// Where a page finds the comment picker: its own origin's, whichever
+/// address it came by (a claimed one too), so a page is the same bytes at
+/// each.
+pub const COMMENTS_SRC: &str = "/__comments.js";
+
 /// The comment picker's tag (docs/api.md, Comments; cell/comments.mjs):
 /// a script from the fragment's own origin (`src`), asleep until the
 /// platform's shell, at `platform`, wakes it over the frame messages. Each

@@ -350,10 +350,11 @@ body.reordering iframe { pointer-events: none; }
 .pane-icon svg { width: var(--icon-size); height: var(--icon-size); }
 .pane-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .pane-sub { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 9; }
-/* an app pane's sharing, after its title (shell.js `openApp`); a narrow pane drops it, keeping its title */
+/* an app pane's sharing, after its title (shell.js `openApp`): whole, the title giving way
+   (it ellipsizes), and a narrow pane (a phone's) drops it, keeping its title */
 .pane { container: pane / inline-size; }
-.pane-sharing { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 4; font-size: 12px; color: var(--text-tertiary); white-space: nowrap; }
-@container pane (max-width: 340px) { .pane-sharing { display: none; } }
+.pane-sharing { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 12px; color: var(--text-tertiary); white-space: nowrap; }
+@container pane (max-width: 440px) { .pane-sharing { display: none; } }
 .pane-action { width: 32px; height: 32px; border-radius: 7px; }
 .pane-action svg { width: var(--icon-size); height: var(--icon-size); }
 .pane-body { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: auto; scrollbar-width: thin; }
