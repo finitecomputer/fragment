@@ -486,10 +486,161 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         b.close(page)?;
     }
 
+    // Two-app stale-consent isolation: adding or renewing one app while the entry
+    // awaits review is refused (409) so existing apps are never silently approved,
+    // while removing an app stays allowed and returns its kept `review` status.
+    let oa_rev = vault_entry(api, &ada, "oauth-cal")?.and_then(|e| e["revision"].as_str().map(str::to_string)).context("oa rev")?;
+    let _ = api.signed(&ada, "DELETE", "/api/vault/life-oauth", None)?;
+    let bind_two = api.signed(
+        &ada,
+        "PUT",
+        "/api/vault/oauth-cal",
+        Some(&json!({
+            "connection": { "provider": PROVIDER },
+            "apps": [{ "app": cal, "key": "API_KEY" }, { "app": life_app, "key": "API_KEY" }],
+            "held": oa_rev
+        })),
+    )?;
+    anyhow::ensure!(bind_two.status == 200, "bind two apps: {bind_two}");
+    // Recreate `life_app` (new life) and replace PROVIDER -> entry enters `review`.
+    let del_life2 = api.signed(&ada, "DELETE", &format!("/api/f/{life_app}"), None)?;
+    anyhow::ensure!(del_life2.status == 200, "del life2: {del_life2}");
+    let remade2 = s.create(api, &ada, &life_app)?;
+    ship(s, &remade2, JOBS_APP, JOBS_JSON);
+    make_members_only(api, &ada, &life_app)?;
+    let (url_rep2, cookie_rep2, _) = granting_at(api, &ada_session, PROVIDER, "review-two-apps", None, "read")?;
+    let switched2 = back(api, &url_rep2, Some(&ada_session), Some(&cookie_rep2))?;
+    anyhow::ensure!(switched2.status == 200, "switch2: {switched2}");
+    let stale_entry = vault_entry(api, &ada, "oauth-cal")?.context("stale oauth-cal")?;
+    let stale_rev = stale_entry["revision"].as_str().context("stale rev")?.to_string();
+    // 1) Adding a third app while awaiting review -> 409 Conflict, `cal` still refused.
+    let add_while_stale = api.signed(
+        &ada,
+        "PUT",
+        "/api/vault/oauth-cal",
+        Some(&json!({
+            "connection": { "provider": PROVIDER },
+            "apps": [
+                { "app": cal, "key": "API_KEY" },
+                { "app": life_app, "key": "API_KEY" },
+                { "app": cli_app, "key": "API_KEY" }
+            ],
+            "held": stale_rev
+        })),
+    )?;
+    // 2) Renewing `life_app` while awaiting review -> 409 Conflict, `cal` still refused.
+    let renew_while_stale = api.signed(
+        &ada,
+        "PUT",
+        "/api/vault/oauth-cal",
+        Some(&json!({
+            "connection": { "provider": PROVIDER },
+            "apps": [{ "app": cal, "key": "API_KEY" }, { "app": life_app, "key": "API_KEY" }],
+            "renew": [life_app],
+            "held": stale_rev
+        })),
+    )?;
+    let cal_still_blocked = spell(api, &ada, &cal, "cl-two-blocked", "https://oauth.test/v1/me")?;
+    // 3) Pure removal of `life_app` while awaiting review -> 200, returns `review` (not `active`), `cal` still refused.
+    let rm_one_stale = api.signed(
+        &ada,
+        "PUT",
+        "/api/vault/oauth-cal",
+        Some(&json!({
+            "connection": { "provider": PROVIDER },
+            "apps": [{ "app": cal, "key": "API_KEY" }],
+            "held": stale_rev
+        })),
+    )?;
+    let cal_after_rm_one = spell(api, &ada, &cal, "cl-two-after-rm", "https://oauth.test/v1/me")?;
+    // 4) Explicit re-approval of remaining `[cal]` -> 200 `active` and `cal` succeeds again.
+    let after_rm_rev = rm_one_stale.body["revision"].as_str().context("after rm rev")?.to_string();
+    let explicit_approve = api.signed(
+        &ada,
+        "PUT",
+        "/api/vault/oauth-cal",
+        Some(&json!({
+            "connection": { "provider": PROVIDER },
+            "apps": [{ "app": cal, "key": "API_KEY" }],
+            "held": after_rm_rev
+        })),
+    )?;
+    let cal_after_approve = spell(api, &ada, &cal, "cl-two-approved", "https://oauth.test/v1/me")?;
+    s.ok(
+        "adding or renewing an app while awaiting review is refused (409); pure removal succeeds returning kept review status without approving remaining apps",
+        stale_entry["connectionState"] == "review"
+            && add_while_stale.status == 409
+            && renew_while_stale.status == 409
+            && cal_still_blocked["status"] == "held"
+            && rm_one_stale.status == 200
+            && rm_one_stale.body["connectionState"] == "review"
+            && cal_after_rm_one["status"] == "held"
+            && explicit_approve.status == 200
+            && explicit_approve.body["connectionState"] == "active"
+            && cal_after_approve["status"] == "succeeded",
+        json!({
+            "add": [add_while_stale.status, add_while_stale.body],
+            "renew": [renew_while_stale.status, renew_while_stale.body],
+            "blocked": cal_still_blocked,
+            "rmOne": [rm_one_stale.status, rm_one_stale.body],
+            "afterRmOne": cal_after_rm_one,
+            "approve": [explicit_approve.status, explicit_approve.body],
+            "afterApprove": cal_after_approve
+        }),
+    );
+
+    // Lost import reply + Registry restart + expired IMPORT_HELD hold on BOTH
+    // single-account replacement AND unverified multi-account reauthorization:
+    // durable pre-import invalidation keeps old grants in `review` and blocked.
+    let (lost_single_url, lost_single_cookie, _) = granting_at(api, &ada_session, PROVIDER, "lost-reply-single", None, "read")?;
+    s.workos.defer_next_import();
+    let lost_single_cb = back(api, &lost_single_url, Some(&ada_session), Some(&lost_single_cookie))?;
+    let landed_single = s.workos.land_deferred_import();
+    // Restart node (drops all in-memory Registry state) and expire `connection_imports`.
+    s.stop()?;
+    let api = s.start(false)?;
+    let forget1 = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "forgetUncertainImports" })))?;
+    anyhow::ensure!(forget1.status == 200, "forget uncertain 1: {forget1}");
+    let after_lost_single = vault_entry(&api, &ada, "oauth-cal")?;
+    let run_lost_single = spell(&api, &ada, &cal, "cl-lost-single", "https://oauth.test/v1/me")?;
+    s.ok(
+        "single-account replacement whose import reply is lost stays in review and refuses fetches after restart and hold expiry",
+        lost_single_cb.status != 200
+            && landed_single
+            && after_lost_single.as_ref().is_some_and(|e| e["connectionState"] == "review")
+            && run_lost_single["status"] == "held",
+        json!({ "cb": lost_single_cb.status, "landed": landed_single, "vault": after_lost_single, "run": run_lost_single }),
+    );
+
+    // Unverified multi-account reauthorization (no ID token / missing sub) whose
+    // import reply is lost: pre-import invalidation survives hold expiry.
+    s.workos.omit_next_id_token();
+    let auth_unverified = shell_with(&api, &ada_session, "POST", &format!("/api/connections/{SEVERAL}/authorize"), Some(&json!({ "access": "write", "account": home_id })))?;
+    anyhow::ensure!(auth_unverified.status == 200, "authorize unverified {SEVERAL}: {auth_unverified}");
+    let unv_cookie = auth_unverified.cookies().into_iter().find(|c| c.starts_with("fragment_connection=")).context("unv cookie")?;
+    let mut unv_to = reqwest::Url::parse(auth_unverified.body["url"].as_str().context("unv authorize url")?)?;
+    unv_to.query_pairs_mut().append_pair("account", "home-unverified");
+    let unv_consent = api.external(unv_to.as_str())?;
+    anyhow::ensure!(unv_consent.status == 302, "unv consent: {unv_consent}");
+    s.workos.defer_next_import();
+    let unv_cb = back(&api, &unv_consent.header("location"), Some(&ada_session), Some(&unv_cookie))?;
+    let landed_unv = s.workos.land_deferred_import();
+    let forget2 = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "forgetUncertainImports" })))?;
+    anyhow::ensure!(forget2.status == 200, "forget uncertain 2: {forget2}");
+    let after_lost_unv = vault_entry(&api, &ada, "several-home")?;
+    let run_lost_unv = spell(&api, &ada, &home_app, "cl-lost-unv", &url_several)?;
+    s.ok(
+        "unverified multi-account reauthorization whose import reply is lost stays in review and refuses fetches after hold expiry",
+        unv_cb.status != 200
+            && landed_unv
+            && after_lost_unv.as_ref().is_some_and(|e| e["connectionState"] == "review")
+            && run_lost_unv["status"] == "held",
+        json!({ "cb": unv_cb.status, "landed": landed_unv, "vault": after_lost_unv, "run": run_lost_unv }),
+    );
+
     // Cleanup remaining Vault entries cleanly.
     let rm = api.signed(&ada, "DELETE", "/api/vault/oauth-cal", None)?;
-    let _ = api.signed(&ada, "DELETE", "/api/vault/life-oauth", None)?;
-    let after_rm = spell(api, &ada, &cal, "cl-after-rm", "https://oauth.test/v1/me")?;
+    let after_rm = spell(&api, &ada, &cal, "cl-after-rm", "https://oauth.test/v1/me")?;
     s.ok(
         "removing the Vault connection entry stops app access immediately",
         rm.status == 200 && rm.body["removed"] == true && after_rm["status"] == "held",

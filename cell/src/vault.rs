@@ -174,13 +174,26 @@ pub(crate) enum Lent {
 
 /// Internal body for `vault/put-conn/<name>`: a `PutSecret` carrying a
 /// `connection` together with the live `ConnectionConsent` resolved by the
-/// router (or why it could not be resolved, tolerated only for pure app removal).
+/// router (or why it could not be resolved, tolerated only for pure app removal)
+/// and the live derived state of any existing entry before the write.
 #[derive(Serialize, Deserialize)]
 struct PutConn {
     put: PutSecret,
     consent: Option<rules::ConnectionConsent>,
     #[serde(default)]
     consent_error: Option<(ErrorCode, String)>,
+    #[serde(default)]
+    existing_state: Option<fragment_proto::vault::ConnectionState>,
+    #[serde(default)]
+    existing_consent_at: Option<i64>,
+}
+
+/// Internal answer for `vault/put-conn/<name>`: the written `Secret` plus
+/// whether stored consent was freshly approved in this write.
+#[derive(Serialize, Deserialize)]
+struct PutConnAnswer {
+    secret: Secret,
+    consent_updated: bool,
 }
 
 /// Internal response for `vault/list-with-consents`: all stored secrets plus
@@ -441,23 +454,42 @@ pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method,
             let parsed: PutSecret = crate::json_body(body)?;
             if let Some(ref conn) = parsed.connection {
                 let cfg = Config::from_env(env);
+                // Read existing entry & consent first so ordinary binding edits
+                // (Add app / Grant again) cannot silently re-approve stale
+                // bindings and pure app removals return their kept status.
+                let mut listed: ListWithConsents = crate::routed::ask_object(env, "VAULT", person, "vault/list-with-consents", &()).await?;
+                let existing = listed.secrets.iter().find(|s| s.name == *name && s.connection.as_ref() == Some(conn)).cloned();
+                let (existing_state, existing_consent_at) = if let Some(ref ex) = existing {
+                    let old_consent = listed.consents.remove(*name);
+                    let at = old_consent.as_ref().map(|c| c.granted_at);
+                    let entry = vec![(ex.name.clone(), conn.clone(), old_consent)];
+                    let st = crate::connections::derive_connection_states(env, cfg, person, &entry)
+                        .await
+                        .get(*name)
+                        .copied()
+                        .unwrap_or(ConnectionState::Unavailable);
+                    (Some(st), at)
+                } else {
+                    (None, None)
+                };
                 let (consent, consent_error) = match crate::connections::resolve_consent_for_grant(env, cfg, person, conn).await {
                     Ok(c) => (Some(c), None),
                     Err(e) => (None, Some((e.code, e.message))),
                 };
-                let fresh = consent.is_some();
-                let saved_bytes = crate::routed::ask_bytes(
+                let saved_answer: PutConnAnswer = crate::routed::ask_object(
                     env,
                     "VAULT",
                     person,
                     &op_path("put-conn", name)?,
-                    &PutConn { put: parsed, consent, consent_error },
+                    &PutConn { put: parsed, consent, consent_error, existing_state, existing_consent_at },
                 )
                 .await?;
-                let mut saved: Secret = crate::json_body(&saved_bytes)?;
+                let mut saved = saved_answer.secret;
                 if saved.connection.is_some() {
-                    saved.connection_state = Some(if fresh {
+                    saved.connection_state = Some(if saved_answer.consent_updated {
                         ConnectionState::Active
+                    } else if let Some(st) = existing_state {
+                        st
                     } else {
                         let listed: ListWithConsents = crate::routed::ask_object(env, "VAULT", person, "vault/list-with-consents", &()).await?;
                         let entry = vec![(saved.name.clone(), saved.connection.clone().expect("checked"), listed.consents.get(&saved.name).cloned())];
@@ -890,19 +922,28 @@ impl VaultCell {
         self.still_held(name, body.put.held.as_deref())?;
         let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
         let checked = rules::check(name, &body.put, kept.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
-        let is_pure_removal = |h: Option<&Secret>| {
-            body.put.held.is_some()
-                && checked.renew.is_empty()
-                && h.is_some_and(|held| {
-                    held.connection == checked.connection
-                        && checked.apps.len() < held.apps.len()
-                        && checked.apps.iter().all(|a| held.apps.contains(a))
-                })
+        let consent_action = |h: Option<&Secret>, c: &rules::Checked| -> CellResult<rules::ConnectionConsentAction> {
+            let stored_consent = self.kept_consent(name)?;
+            let consent_matches = stored_consent.is_some() && stored_consent.as_ref().map(|x| x.granted_at) == body.existing_consent_at;
+            Ok(rules::connection_consent_action(h, c, body.put.held.is_some(), body.existing_state, consent_matches))
         };
-        if !is_pure_removal(kept.as_ref()) && body.consent.is_none() {
-            let (code, msg) = body.consent_error.unwrap_or_else(|| (ErrorCode::NotConnected, "connect this account in Settings → Connections before lending it".into()));
-            return Err(CellError::new(code, msg));
-        }
+        let require_approval_err = || {
+            CellError::new(
+                ErrorCode::Conflict,
+                "Approve the updated account access before adding or renewing apps on this entry",
+            )
+        };
+        let need_fresh_consent = |action: rules::ConnectionConsentAction| -> CellResult<()> {
+            match action {
+                rules::ConnectionConsentAction::RequireApprovalFirst => Err(require_approval_err()),
+                rules::ConnectionConsentAction::Approve if body.consent.is_none() => {
+                    let (code, msg) = body.consent_error.clone().unwrap_or_else(|| (ErrorCode::NotConnected, "connect this account in Settings → Connections before lending it".into()));
+                    Err(CellError::new(code, msg))
+                }
+                rules::ConnectionConsentAction::Approve | rules::ConnectionConsentAction::KeepUnchanged | rules::ConnectionConsentAction::KeepActive => Ok(()),
+            }
+        };
+        need_fresh_consent(consent_action(kept.as_ref(), &checked)?)?;
         let lives = self.lives_granted(kept.as_ref(), &checked, &body.put, None).await?;
         if self.wiped.get() {
             return Err(wiped());
@@ -910,19 +951,17 @@ impl VaultCell {
         self.still_held(name, body.put.held.as_deref())?;
         let kept_now: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
         let checked = rules::check(name, &body.put, kept_now.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
-        let pure_removal = is_pure_removal(kept_now.as_ref());
-        if !pure_removal && body.consent.is_none() {
-            let (code, msg) = body.consent_error.unwrap_or_else(|| (ErrorCode::NotConnected, "connect this account in Settings → Connections before lending it".into()));
-            return Err(CellError::new(code, msg));
-        }
+        let action = consent_action(kept_now.as_ref(), &checked)?;
+        need_fresh_consent(action)?;
         if kept_now.is_none() {
             self.room_for_one_more()?;
         }
         self.binds_alone(name, &checked.apps)?;
-        let set_at = if pure_removal {
-            kept_now.as_ref().map(|h| h.set_at).unwrap_or_else(js::now_ms)
-        } else {
+        let consent_updated = matches!(action, rules::ConnectionConsentAction::Approve);
+        let set_at = if consent_updated {
             js::now_ms()
+        } else {
+            kept_now.as_ref().map(|h| h.set_at).unwrap_or_else(js::now_ms)
         };
         let secret = Secret {
             name: name.to_string(),
@@ -941,10 +980,11 @@ impl VaultCell {
             "INSERT INTO secrets (name, sealed, secret) VALUES (?, '', ?) ON CONFLICT (name) DO UPDATE SET sealed = '', secret = excluded.secret",
             vec![name.into(), text.as_str().into()],
         )?;
-        if let (false, Some(consent)) = (pure_removal, &body.consent) {
+        if let (true, Some(consent)) = (consent_updated, &body.consent) {
             self.keep_consent(name, consent)?;
         }
-        answered("", &text)
+        let with_rev: Secret = crate::json_text(&answered("", &text)?).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+        serde_json::to_string(&PutConnAnswer { secret: with_rev, consent_updated }).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))
     }
 
     async fn place(&self, name: &str, put: &PutSecret, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {

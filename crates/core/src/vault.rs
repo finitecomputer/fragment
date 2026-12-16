@@ -181,6 +181,69 @@ pub fn check_connection_consent(
     ConnectionState::Active
 }
 
+/// What a `PUT /api/vault/{name}` on a connected-account entry does to its
+/// stored consent snapshot. Keeps ordinary binding edits (`Add app`, `Grant
+/// again` / `renew`, `Remove`) separate from explicit account-wide re-approval
+/// so editing or renewing one app can never silently approve another app that
+/// awaits review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionConsentAction {
+    /// Brand-new entry, connection-target switch, disjoint app replacement, or
+    /// explicit re-approval (same bindings, empty `renew`): requires fresh live
+    /// consent and stores it.
+    Approve,
+    /// Pure app removal (`held` named, empty `renew`, strict subset of existing
+    /// apps): leaves stored consent untouched and tolerates an inactive account.
+    KeepUnchanged,
+    /// Adding/editing apps or renewing an app's life while existing apps are
+    /// bound and already active (and consent matches): keeps existing consent
+    /// untouched so an ordinary binding edit never silently advances `granted_at`
+    /// or widens approved scopes.
+    KeepActive,
+    /// Refused: adding/editing/renewing apps while any kept existing binding
+    /// awaits review or is inactive.
+    RequireApprovalFirst,
+}
+
+/// Decides how a connected-account `PUT /api/vault/{name}` treats stored
+/// consent, given the existing Vault entry (`kept`), the checked request,
+/// whether `held` was named, the live `existing_state` derived before the write,
+/// and whether the stored consent snapshot still matches what `existing_state`
+/// evaluated.
+pub fn connection_consent_action(
+    kept: Option<&Secret>,
+    checked: &Checked,
+    held_named: bool,
+    existing_state: Option<ConnectionState>,
+    consent_matches: bool,
+) -> ConnectionConsentAction {
+    let Some(held) = kept else {
+        return ConnectionConsentAction::Approve;
+    };
+    if held.connection != checked.connection || held.apps.is_empty() {
+        return ConnectionConsentAction::Approve;
+    }
+    if held_named
+        && checked.renew.is_empty()
+        && checked.apps.len() < held.apps.len()
+        && checked.apps.iter().all(|a| held.apps.contains(a))
+    {
+        return ConnectionConsentAction::KeepUnchanged;
+    }
+    if checked.renew.is_empty() && checked.apps.len() == held.apps.len() && checked.apps.iter().all(|a| held.apps.contains(a)) {
+        return ConnectionConsentAction::Approve;
+    }
+    let retains_existing = checked.apps.iter().any(|a| held.apps.contains(a));
+    if !retains_existing {
+        return ConnectionConsentAction::Approve;
+    }
+    if existing_state == Some(ConnectionState::Active) && consent_matches {
+        ConnectionConsentAction::KeepActive
+    } else {
+        ConnectionConsentAction::RequireApprovalFirst
+    }
+}
+
 /// Why a secret is refused, typed; each says what to do instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
@@ -1936,5 +1999,91 @@ mod tests {
         let json = serde_json::to_string(&row).expect("serialize");
         let legacy: LegacyBound = serde_json::from_str(&json).expect("legacy reader tolerates additive connection field");
         assert!(legacy.hosts.is_empty() && legacy.agents.is_empty() && legacy.apps.len() == 1);
+    }
+
+    #[test]
+    fn connection_consent_action_separates_binding_edits_from_reapproval() {
+        let cat = conn_catalog();
+        let app_b = "second-app--b2c3";
+        let app_c = "third-app--d4e5";
+        let conn = ConnectionRef { provider: "google".into(), account: Some("data_installation_1".into()) };
+        let existing = Secret {
+            name: "google-work".into(),
+            hosts: vec![],
+            place: Place::default(),
+            agents: vec![],
+            apps: vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN")],
+            connection: Some(conn.clone()),
+            connection_state: None,
+            lives: Lives::default(),
+            set_at: 1000,
+            revision: Some("rev1".into()),
+        };
+        let chk = |apps: Vec<AppUse>, renew: Vec<&str>, held: Option<&str>| {
+            let put = PutSecret {
+                value: None,
+                hosts: vec![],
+                place: Place::default(),
+                agents: vec![],
+                apps,
+                connection: Some(conn.clone()),
+                held: held.map(str::to_string),
+                renew: renew.into_iter().map(str::to_string).collect(),
+            };
+            check("google-work", &put, Some(&existing), &cat, false).expect("valid put")
+        };
+
+        // Brand-new entry -> Approve
+        let create_put = PutSecret {
+            value: None,
+            hosts: vec![],
+            place: Place::default(),
+            agents: vec![],
+            apps: vec![app(APP, "GOOGLE_TOKEN")],
+            connection: Some(conn.clone()),
+            held: Some("none".into()),
+            renew: vec![],
+        };
+        let create_checked = check("google-work", &create_put, None, &cat, false).expect("create");
+        assert_eq!(connection_consent_action(None, &create_checked, true, None, false), ConnectionConsentAction::Approve);
+
+        // Adding app C while entry awaits review -> REFUSED (must approve existing apps first)
+        let add_c = chk(vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN"), app(app_c, "GOOGLE_TOKEN")], vec![], Some("rev1"));
+        assert_eq!(
+            connection_consent_action(Some(&existing), &add_c, true, Some(ConnectionState::Review), true),
+            ConnectionConsentAction::RequireApprovalFirst
+        );
+        // Renewing app B while entry awaits review -> REFUSED (must not silently re-approve app A)
+        let renew_b = chk(vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN")], vec![app_b], Some("rev1"));
+        assert_eq!(
+            connection_consent_action(Some(&existing), &renew_b, true, Some(ConnectionState::Review), true),
+            ConnectionConsentAction::RequireApprovalFirst
+        );
+        // Pure removal of app B while entry awaits review -> ALLOWED and keeps stale consent untouched
+        let remove_b = chk(vec![app(APP, "GOOGLE_TOKEN")], vec![], Some("rev1"));
+        assert_eq!(
+            connection_consent_action(Some(&existing), &remove_b, true, Some(ConnectionState::Review), true),
+            ConnectionConsentAction::KeepUnchanged
+        );
+        // Explicit re-approval (same bindings, empty renew) while in review -> Approve
+        let approve = chk(vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN")], vec![], Some("rev1"));
+        assert_eq!(
+            connection_consent_action(Some(&existing), &approve, true, Some(ConnectionState::Review), true),
+            ConnectionConsentAction::Approve
+        );
+        // Adding app C or renewing app B while Active and consent matches -> KeepActive (never silently advances consent)
+        assert_eq!(
+            connection_consent_action(Some(&existing), &add_c, true, Some(ConnectionState::Active), true),
+            ConnectionConsentAction::KeepActive
+        );
+        assert_eq!(
+            connection_consent_action(Some(&existing), &renew_b, true, Some(ConnectionState::Active), true),
+            ConnectionConsentAction::KeepActive
+        );
+        // Stale consent snapshot race (consent_matches = false) even if pre-read saw Active -> RequireApprovalFirst
+        assert_eq!(
+            connection_consent_action(Some(&existing), &add_c, true, Some(ConnectionState::Active), false),
+            ConnectionConsentAction::RequireApprovalFirst
+        );
     }
 }

@@ -117,6 +117,32 @@ pub const IDENTITY_IMPORTS_HELD: &str = "SELECT COUNT(*) AS n FROM connection_im
 /// calls to Pipes, each within the vendor's 30 s), then the while one
 /// whose outcome is unknown may still land (`UNCERTAIN_HOLD_MS`).
 pub const IMPORT_HELD_MS: i64 = crate::connection_accounts::DECIDE_WAIT_MS + crate::connection_accounts::UNCERTAIN_HOLD_MS;
+
+/// Which account key (if any) must record a monotonic replacement watermark
+/// BEFORE sending an import to custody so that even a lost reply or Registry
+/// restart after custody commits cannot leave an old app grant vending the
+/// replaced account once `IMPORT_HELD_MS` expires.
+///
+/// - Single-account providers (`import: None`): always `Some("")` (no verified
+///   continuity identifier).
+/// - Multi-account `Reauthorize(id)`: `None` only when both `previous_identifier`
+///   and `new_identifier` are present and identical; otherwise `Some(id)`.
+/// - Multi-account `Compatibility` / `Add`: `None` (adds a brand-new account).
+pub fn pre_import_invalidation<'a>(
+    import: Option<&'a crate::connection_accounts::Import>,
+    previous_identifier: Option<&str>,
+    new_identifier: Option<&str>,
+) -> Option<&'a str> {
+    use crate::connection_accounts::Import;
+    match import {
+        None => Some(""),
+        Some(Import::Reauthorize(id)) => {
+            let same_account = previous_identifier.is_some() && previous_identifier == new_identifier;
+            if same_account { None } else { Some(id.as_str()) }
+        }
+        Some(Import::Compatibility | Import::Add) => None,
+    }
+}
 const RESERVED: &[&str] = &["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "code", "code_verifier", "client_secret"];
 
 fn token(s: &str, max: usize) -> bool {
@@ -1572,5 +1598,24 @@ mod tests {
         assert!(with(&|o| f(o).grant_at = Some("authed user".into())).is_err(), "no field name");
         assert!(with(&|o| f(o).token_type = Some("User Token".into())).is_err(), "no token type");
         assert!(with(&|o| { f(o).scope_param = "scope".into(); f(o).grant_at = None; f(o).token_type = None; }).is_ok(), "`scope` itself, comma-joined, the answer itself (Linear's)");
+    }
+
+    #[test]
+    fn pre_import_invalidation_covers_single_and_unverified_reauth() {
+        use crate::connection_accounts::Import;
+        // Single-account import always invalidates pre-import (even if reply is lost)
+        assert_eq!(pre_import_invalidation(None, None, None), Some(""));
+        assert_eq!(pre_import_invalidation(None, Some("sub-a"), Some("sub-a")), Some(""));
+        // Verified same-account multi-account reauth preserves working grants
+        let reauth = Import::Reauthorize("data_installation_1".into());
+        assert_eq!(pre_import_invalidation(Some(&reauth), Some("sub-a"), Some("sub-a")), None);
+        // Unverified or changed multi-account reauth invalidates pre-import
+        assert_eq!(pre_import_invalidation(Some(&reauth), Some("sub-a"), None), Some("data_installation_1"));
+        assert_eq!(pre_import_invalidation(Some(&reauth), None, Some("sub-a")), Some("data_installation_1"));
+        assert_eq!(pre_import_invalidation(Some(&reauth), None, None), Some("data_installation_1"));
+        assert_eq!(pre_import_invalidation(Some(&reauth), Some("sub-a"), Some("sub-b")), Some("data_installation_1"));
+        // Adding a new multi-account never invalidates existing accounts
+        assert_eq!(pre_import_invalidation(Some(&Import::Add), None, None), None);
+        assert_eq!(pre_import_invalidation(Some(&Import::Compatibility), None, None), None);
     }
 }

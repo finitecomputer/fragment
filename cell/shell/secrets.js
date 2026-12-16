@@ -880,7 +880,9 @@ export function createSecrets({ api, el, section, named, computer, apps = () => 
         grantAgain.type = "button";
         grantAgain.dataset.action = "renew-app";
         grantAgain.dataset.app = binding.app;
+        grantAgain.disabled = !info.active;
         grantAgain.onclick = async () => {
+          if (!info.active) return;
           dismiss();
           const visit = asks.now("settings");
           grantAgain.disabled = true;
@@ -889,7 +891,7 @@ export function createSecrets({ api, el, section, named, computer, apps = () => 
             await written((now) => api("PUT", path, { connection: now.connection, apps: now.apps, renew: [binding.app], held: now.revision }));
             await reopenSettings();
           } catch (e) {
-            grantAgain.disabled = false;
+            grantAgain.disabled = !info.active;
             await failed(e, "Could not renew app access", visit);
           }
         };
@@ -922,14 +924,20 @@ export function createSecrets({ api, el, section, named, computer, apps = () => 
       appsBlock.append(row);
     }
 
-    // Add another app to this connected account (no app preselected)
+    // Add another app to this connected account (no app preselected).
+    // Disabled while the account awaits review or is inactive so adding/renewing
+    // one app can never silently approve other existing bindings.
     const boundNames = new Set((sec.apps ?? []).map((a) => a.app));
     const addableApps = ownApps.filter((f) => !boundNames.has(f.name));
+    if (info.needsReview) {
+      appsBlock.append(el("p", "muted provider-detail", "Approve account access above before adding or renewing apps."));
+    }
     if (addableApps.length) {
       const addForm = el("form", "secret-app-form");
       const appSelect = el("select");
       appSelect.dataset.field = "app";
       appSelect.setAttribute("aria-label", "Choose an app");
+      appSelect.disabled = !info.active;
       const blank = el("option", null, "Choose an app…");
       blank.value = "";
       appSelect.append(blank);
@@ -945,11 +953,12 @@ export function createSecrets({ api, el, section, named, computer, apps = () => 
       keyInput.dataset.field = "key";
       keyInput.placeholder = `${sec.connection.provider.replace(/[^a-z0-9]/gi, "_").toUpperCase()}_TOKEN`;
       keyInput.setAttribute("aria-label", "Placeholder key name");
+      keyInput.disabled = !info.active;
       const addBtn = el("button", "quiet", "Add app");
       addBtn.type = "submit";
       let busy = false;
       const syncDisabled = () => {
-        addBtn.disabled = busy || !appSelect.value || !keyInput.value.trim();
+        addBtn.disabled = !info.active || busy || !appSelect.value || !keyInput.value.trim();
       };
       appSelect.onchange = syncDisabled;
       keyInput.oninput = syncDisabled;
@@ -957,6 +966,7 @@ export function createSecrets({ api, el, section, named, computer, apps = () => 
       addForm.append(appSelect, keyInput, addBtn);
       addForm.onsubmit = async (e) => {
         e.preventDefault();
+        if (!info.active) return;
         dismiss();
         const app = appSelect.value;
         const key = keyInput.value.trim();

@@ -761,6 +761,7 @@ test("Vault connected account card supports lend dialog (no preselected app), re
   const apps = [
     { name: "cal--k3x9", title: "Calendar" },
     { name: "chute--k3x9", title: "Chute" },
+    { name: "extra--k3x9", title: "Extra" },
   ];
   const entry = {
     name: "google-cal",
@@ -784,36 +785,52 @@ test("Vault connected account card supports lend dialog (no preselected app), re
   assert.ok(walk(embSec).some((n) => n.dataset?.secret === "google-cal"));
   assert.deepEqual(walk(embSec).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "select"), []);
 
-  // Full settings: review approval, per-app renewal, app removal, and new lend dialog
+  // Full settings (in review): Grant again and Add app are disabled until approved,
+  // while Remove stays enabled and Approve again sends explicit account-wide re-approval.
   const { secretsSection, calls } = setup({ secrets: [entry] }, undefined, null, null, undefined, false, apps);
   const page = secretsSection({ secrets: [entry] }, linkedAccounts());
   const card = walk(page).find((n) => n.dataset?.secret === "google-cal");
   assert.ok(card, "connection card rendered");
   assert.ok(walk(card).some((n) => n.className === "provider-light warn"), "amber warning light when review needed");
   assert.ok(walk(card).some((n) => n.textContent.includes("Anyone you share an app with")), "sharing notice shown");
+  assert.ok(walk(card).some((n) => n.textContent.includes("Approve account access above before adding or renewing apps")), "review guard copy shown");
 
-  // Approve again
+  const renewDuringReview = walk(card).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
+  assert.ok(renewDuringReview, "Grant again shown for null-life app");
+  assert.equal(renewDuringReview.disabled, true, "Grant again disabled while awaiting review");
+  const addFormDuringReview = walk(card).find((n) => n.className === "secret-app-form");
+  const addSelectDuringReview = walk(addFormDuringReview).find((n) => n.dataset?.field === "app");
+  const addBtnDuringReview = walk(addFormDuringReview).find((n) => n.tag === "button" && n.type === "submit");
+  assert.equal(addSelectDuringReview.disabled, true, "Add app select disabled while awaiting review");
+  assert.equal(addBtnDuringReview.disabled, true, "Add app button disabled while awaiting review");
+
+  // Remove one app stays allowed during review without re-approving
+  const rmApp = walk(card).find((n) => n.dataset?.action === "remove-app" && n.dataset?.app === "chute--k3x9");
+  assert.equal(rmApp.disabled, false, "Remove stays enabled during review");
+  await rmApp.onclick();
+  assert.deepEqual(calls[0].body.apps, [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }]);
+
+  // Approve again explicitly re-approves existing bindings
   const approve = walk(card).find((n) => n.dataset?.action === "approve-connection");
   assert.ok(approve, "approve button shown for review state");
   await approve.onclick();
-  assert.equal(calls[0].method, "PUT");
-  assert.equal(calls[0].path, "/api/vault/google-cal");
-  assert.deepEqual(calls[0].body, {
+  assert.equal(calls[1].method, "PUT");
+  assert.equal(calls[1].path, "/api/vault/google-cal");
+  assert.deepEqual(calls[1].body, {
     connection: { provider: "google", account: "acct_1" },
     apps: entry.apps,
     held: "rev-conn-1",
   });
 
-  // Renew only the recreated app (chute--k3x9)
-  const renew = walk(card).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
-  assert.ok(renew, "Grant again shown for null-life app");
-  await renew.onclick();
-  assert.deepEqual(calls[1].body.renew, ["chute--k3x9"]);
-
-  // Remove one app without deleting whole entry
-  const rmApp = walk(card).find((n) => n.dataset?.action === "remove-app" && n.dataset?.app === "chute--k3x9");
-  await rmApp.onclick();
-  assert.deepEqual(calls[2].body.apps, [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }]);
+  // Once active, Grant again and Add app are enabled
+  const activeEntry = { ...entry, connectionState: "active", revision: "rev-conn-2" };
+  const activeSetup = setup({ secrets: [activeEntry] }, undefined, null, null, undefined, false, apps);
+  const activePage = activeSetup.secretsSection({ secrets: [activeEntry] }, linkedAccounts());
+  const activeCard = walk(activePage).find((n) => n.dataset?.secret === "google-cal");
+  const renewActive = walk(activeCard).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
+  assert.equal(renewActive.disabled, false, "Grant again enabled once active");
+  await renewActive.onclick();
+  assert.deepEqual(activeSetup.calls[0].body.renew, ["chute--k3x9"]);
 
   // Lend connected account dialog never preselects an app
   const dialog = walk(page).find((n) => n.dataset?.addConnection === "1");
@@ -827,9 +844,9 @@ test("Vault connected account card supports lend dialog (no preselected app), re
   assert.equal(submit.disabled, false);
   const form = walk(dialog).find((n) => n.tag === "form");
   await form.onsubmit({ preventDefault() {} });
-  assert.equal(calls[3].method, "PUT");
-  assert.equal(calls[3].path, "/api/vault/google-cal-2");
-  assert.deepEqual(calls[3].body, {
+  assert.equal(calls[2].method, "PUT");
+  assert.equal(calls[2].path, "/api/vault/google-cal-2");
+  assert.deepEqual(calls[2].body, {
     connection: { provider: "google", account: "acct_1" },
     apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }],
     held: "none",

@@ -211,6 +211,26 @@ impl RegistryCell {
         }
         let sent = self.row::<Sent>(connection_signin::IMPORT_SENT, vec![pending.issuer.as_str().into(), pending.subject.as_str().into(), (now + connection_signin::IMPORT_HELD_MS).into()])?
             .ok_or_else(|| CellError::host("an import's row went unwritten"))?.id;
+        // Persist a monotonic replacement watermark BEFORE sending any import
+        // that could replace an account without proving identity continuity
+        // (single-account providers, or unverified/changed-sub multi-account
+        // reauthorization). Even if custody commits and the reply is lost or
+        // Registry restarts before `IMPORT_HELD_MS` expires, prior app grants
+        // stay invalidated until explicitly re-approved.
+        let invalidation_target = connection_signin::pre_import_invalidation(
+            import.as_ref(),
+            previous_identifier.as_deref(),
+            identifier.as_deref(),
+        );
+        if let Some(target_account) = invalidation_target {
+            self.record_invalidation(&pending.issuer, &pending.subject, &b.provider, target_account)?;
+            if !target_account.is_empty() {
+                self.exec(
+                    connection_signin::TRIM_DISCONNECTS,
+                    vec![pending.issuer.as_str().into(), pending.subject.as_str().into(), b.provider.as_str().into()],
+                )?;
+            }
+        }
         if let Some(t) = &turn {
             t.uncertain.set(Some(now + accounts::UNCERTAIN_HOLD_MS));
         }
@@ -252,18 +272,11 @@ impl RegistryCell {
         if let (Some(_), Some(identifier)) = (&import, &identifier) {
             self.exec(connection_signin::UNFENCE_ACCOUNT, [row(), vec![identifier.as_str().into()]].concat())?;
         }
-        match &import {
-            None => {
-                self.record_invalidation(&pending.issuer, &pending.subject, &b.provider, "")?;
+        if let Some(target_account) = invalidation_target {
+            self.record_invalidation(&pending.issuer, &pending.subject, &b.provider, target_account)?;
+            if !target_account.is_empty() {
+                self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
             }
-            Some(Import::Reauthorize(id)) => {
-                let same_account = previous_identifier.is_some() && previous_identifier == identifier;
-                if !same_account {
-                    self.record_invalidation(&pending.issuer, &pending.subject, &b.provider, id)?;
-                    self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
-                }
-            }
-            Some(Import::Compatibility | Import::Add) => {}
         }
         Ok(Connected)
     }
