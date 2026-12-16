@@ -130,10 +130,11 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let org_ref = json!({ "kind": "org", "id": org, "name": org_name });
 
-    // ---- a person's own app, and the org they could move it into
-    let made = api.create_with(&admin, json!({ "label": s.name("orgapp"), "template": "calories" }))?;
+    // ---- a person's own app, and the org they could move it into (members
+    // only: an owner lends nothing to an app its link opens)
+    let made = api.create_with(&admin, json!({ "label": s.name("orgapp"), "template": "calories", "visibility": "members" }))?;
     let name = made.body["name"].as_str().context("the admin's app")?.to_string();
-    let other = api.create_with(&admin, json!({ "label": s.name("orgother"), "template": "calories" }))?;
+    let other = api.create_with(&admin, json!({ "label": s.name("orgother"), "template": "calories", "visibility": "members" }))?;
     let other_name = other.body["name"].as_str().context("the admin's other app")?.to_string();
     let before = owner(api, &admin, &name);
     s.ok(
@@ -312,7 +313,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     );
 
     // ---- a member's offer into their org waits for an admin's yes
-    let made = api.create_with(&member, json!({ "label": s.name("orgmember"), "template": "calories" }))?;
+    let made = api.create_with(&member, json!({ "label": s.name("orgmember"), "template": "calories", "visibility": "members" }))?;
     let mine = made.body["name"].as_str().context("the member's app")?.to_string();
     // two ask for access to it: someone, and an admin of the org it goes to
     let (outsider_id, _) = ask_of(&api.person()?, &mine)?;
