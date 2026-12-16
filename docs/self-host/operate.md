@@ -400,19 +400,37 @@ again. Step 3 below shows the release and commit the backup names.
    [6](install.md#step-6-fragment)): `/opt/fragment-box/current/bin/fragment-box
    version` names the release that is current.
 
-   On the box you upgraded, both are still there. Make the backup's
-   release current again with its own `activate`. If `versions` names
-   another sandcastle commit than `~/src/sandcastle` has checked out,
-   put back the engine's programs that [Upgrades](#upgrades) step 4
-   kept, and check that commit out again, so later backups name it.
-   `<commit>` is its first 9 characters. Step 5 restarts the engine on
-   them.
+   On the box you upgraded, all three are still there. Put back each one
+   `versions` names that differs from what the box runs:
 
-   ```sh
-   /opt/fragment-box/releases/<the release>/bin/fragment-box activate
-   install -m 0755 /opt/sandcastle/previous-<commit>/* /opt/sandcastle/bin/
-   sudo -u fragment git -C /home/fragment.guest/src/sandcastle checkout <commit>
-   ```
+   - **The release:** make it current again with its own `activate`:
+     `/opt/fragment-box/releases/<the release>/bin/fragment-box activate`.
+   - **The engine,** if `versions` names another sandcastle commit than
+     `~/src/sandcastle` has checked out: put back the programs and
+     libraries that [Upgrades](#upgrades) step 4 kept, and check that
+     commit out again, so later backups name it. `<commit>` is its first
+     9 characters. On each Mac you added, put back its own the same way,
+     in its VM. Step 5 restarts the engines on them.
+
+     ```sh
+     cp -a /opt/sandcastle/previous-<commit>/bin/. /opt/sandcastle/bin/
+     cp -a /opt/sandcastle/previous-<commit>/lib/. /opt/sandcastle/lib/
+     sudo -u fragment git -C /home/fragment.guest/src/sandcastle checkout <commit>
+     ```
+
+   - **macrofiche,** if `versions` names another binary than
+     `~/fragment-box/bin/macrofiche` points at. The backup leaves out
+     macrofiche's binaries and its git, so a restore doesn't put them
+     back. Point the link at that binary, and build its git again at its
+     commit, as `fragment`. Step 7 starts it:
+
+     ```sh
+     sudo -iu fragment
+     ln -sfn macrofiche-<its commit> ~/fragment-box/bin/macrofiche
+     . ~/.cargo/env && cd ~/src/macrofiche && git checkout <its commit>
+     cargo xtask engine --prefix "$HOME/fragment-box/macrofiche/git-2.55.0"
+     exit
+     ```
 4. **Move aside the data that's there**, so nothing of it mixes with
    the restored data:
 
@@ -637,9 +655,16 @@ write the release's agents' system image to
 
 1. Take a backup ([by hand](#backups)), and note its snapshot's ID
    (`restic snapshots`): when the new release changes how data is
-   stored, this snapshot is your way back. The tidy keeps only each
-   day's last snapshot, so take no other backup by hand until the next
-   day in the box's time zone: it would drop this one. Then, if
+   stored, this snapshot is your way back, for about a week. The tidy
+   keeps only the last snapshot of each day, on both copies, by the
+   box's own date (`date` in the box), whatever time zone the timer
+   names. So a later backup the same day drops this one, the nightly
+   one too. Before you take it, `systemctl list-timers
+   fragment-box-backup.timer` shows when the nightly runs next, in the
+   box's time. If that is still today, wait until it has run, or stop
+   the timer (`sudo systemctl stop fragment-box-backup.timer`) and start
+   it again tomorrow, not where steps 2 and 3 start it. Take no other
+   backup by hand until tomorrow. Then, if
    `/etc/systemd/system/fragment-box.service`
    still has an `ExecStop=` line, from an earlier install, apply
    [its fix](troubleshoot.md#each-stop-of-fragment-ends-failed-with-usage-fragment-box-run)
@@ -702,12 +727,13 @@ write the release's agents' system image to
 
    Then run its two `cargo build` lines. Rebuild libkrun or libkrunfw
    only if its notes say their versions changed. Then stop Fragment
-   (`sudo systemctl stop fragment-box`), keep the engine's programs for
-   the way back ([Restore](#restore) step 3), and run its `sudo install`
-   lines:
+   (`sudo systemctl stop fragment-box`), keep the engine's programs and
+   libraries for the way back ([Restore](#restore) step 3), and run its
+   `sudo install` lines:
 
    ```sh
-   [ -d /opt/sandcastle/previous-$OLD ] || sudo cp -a /opt/sandcastle/bin /opt/sandcastle/previous-$OLD
+   [ -d /opt/sandcastle/previous-$OLD ] || { sudo mkdir /opt/sandcastle/previous-$OLD \
+     && sudo cp -a /opt/sandcastle/bin /opt/sandcastle/lib /opt/sandcastle/previous-$OLD/; }
    ```
 
    Restarting the engine ends the agents' computers, each back from its
@@ -782,30 +808,41 @@ two releases in `/opt/fragment-box/releases/`, and delete older ones.
 
 ## Rolling back
 
-In the box:
+`rollback` makes the release before current again, and its agents'
+system image the engine's. It refuses when the two releases store data
+differently, because the newer one may already have changed your data.
+Then restore the backup taken before the upgrade instead
+([Restore](#restore)). Every release before the placer stores data
+differently from the releases with it, so a rollback never goes back
+past the placer.
+
+If only Fragment's release changed with the upgrade, in the box:
 
 ```sh
 sudo /opt/fragment-box/current/bin/fragment-box rollback
 sudo systemctl restart fragment-box
 ```
 
-`rollback` makes the release before current again, and its agents'
-system image the engine's. The older release then stops and starts as it
-did: if it predates keeping computers across restarts, a computer still
-running at the restart starts again from its last save. It refuses when the
-two releases store data differently, because the newer one may already
-have changed your data. Then restore the backup taken before the upgrade
-instead ([Restore](#restore)).
+If macrofiche or the engine changed too, stop Fragment first, and start
+it once, last:
 
-If macrofiche changed with the upgrade, stop it, point the `macrofiche`
-link back at the previous `macrofiche-<commit>` binary, build its git
-again at the previous macrofiche commit (Step 6's `cargo xtask engine`
-line), then start macrofiche.
+1. `sudo systemctl stop fragment-box`, then `sudo
+   /opt/fragment-box/current/bin/fragment-box rollback`.
+2. If macrofiche changed: `sudo systemctl stop macrofiche`, put back
+   the macrofiche from before the upgrade as [Restore](#restore) step 3
+   does, then `sudo systemctl start macrofiche`.
+3. If the engine changed: as root (`sudo -i`), put back the programs
+   and libraries [Upgrades](#upgrades) step 4 kept, as
+   [Restore](#restore) step 3 does, then `systemctl restart
+   sandcastle-engine sandcastle-placer`. On each Mac you added, the same
+   in its VM, then `sudo systemctl restart sandcastle-engine
+   sandcastle-node`. This ends the agents' computers, each back from its
+   last save.
+4. `sudo systemctl start fragment-box`.
 
-If the engine changed too, [Upgrades](#upgrades) step 4 kept its
-previous programs in `/opt/sandcastle/previous-<commit>`. To go back to
-them, stop Fragment, put them back as [Restore](#restore) step 3 does,
-and restart the engine before Fragment.
+The older release then stops and starts as it did: if it predates
+keeping computers across restarts, a computer still running at the
+restart starts again from its last save.
 
 ## Operator tasks
 
