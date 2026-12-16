@@ -18,7 +18,9 @@ between a runtime and the platform is the bridge (docs/bridge.md).
 - An agent's own computer (FIN-1223): the same, its id derived from its
   agent's key (`fragment_core::computer::default_computer_of`), made
   asleep by `POST /api/computers {agent}`, the agent fragment's name. Its
-  person owns it and pays for it as for their own. It runs that agent
+  person owns it and pays for it as for any computer: its awake time
+  too, on a $200 seat, which covers their own computer's alone (decision
+  25). It runs that agent
   alone (`AGENTS_ON_OWN_MAX`), for the agent's life: the agent goes to no
   other computer, and none comes to it (`fragment_core::computer::
   may_run`). It is never always-on, a $200 seat's included (`may_be_

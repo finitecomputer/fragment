@@ -54,9 +54,11 @@ pub fn may_run(computer: &str, owner: &str, agent: &str) -> Runs {
 }
 
 /// Whether `computer`, its owner `owner`'s, may be kept always on (a
-/// `seat_always_on` seat's: decision 25): only their own computer. An
-/// agent's own always sleeps when idle, so a person's many agents never
-/// keep many computers awake (Paul, 2026-11-24 and 2026-12-15).
+/// `seat_always_on` seat's: decision 25): only their own computer, the one
+/// whose awake time that seat covers (`ledger::covers`). An agent's own
+/// always sleeps when idle and is charged its awake time, so a person's
+/// many agents never keep many computers awake (Paul, 2026-11-24,
+/// 2026-12-15 and 2026-12-16).
 pub fn may_be_always_on(computer: &str, owner: &str) -> bool {
     computer == default_computer_of(owner)
 }

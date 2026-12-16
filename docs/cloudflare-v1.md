@@ -226,9 +226,12 @@ computers) returns once this product works.
     on a hot path.
 25. **Plans.** A guest is free, uses what is shared, has no agents and
     creates nothing. `seat` ($100) includes $50 of credit a month and a
-    computer that sleeps; `seat_always_on` ($200) includes $100, an
-    always-on computer and SimpleX. Only the $200 seat and the $25 pack
-    are sold; `seat` stays for comps and a deployment's `default_plan`.
+    computer that sleeps; `seat_always_on` ($200) includes $100, SimpleX
+    and one always-on computer, the person's own, whose awake time is not
+    metered. Every other computer of theirs meters its awake time to
+    them, an agent's own included (Paul, 2026-12-16: "$200 seat cover one
+    always on computer"). Only the $200 seat and the $25 pack are sold;
+    `seat` stays for comps and a deployment's `default_plan`.
 26. **A fragment's costs bill its owner**, under a monthly cap per
     fragment (`ledger::CAP_DEFAULT`); past it, AI steps and agent turns
     stop for everyone but the owner.

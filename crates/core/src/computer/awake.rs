@@ -44,7 +44,7 @@ mod tests {
     use fragment_proto::ledger::{Plan, SetPlan};
 
     use super::*;
-    use crate::computer::testing::T;
+    use crate::computer::testing::{owners, T};
     use crate::computer::METER_EVERY_MS;
     use crate::ledger::{Ledger, Memory};
     use crate::price::PriceBook;
@@ -80,7 +80,7 @@ mod tests {
         assert_eq!(too_long, vec![(last, last + days), (T + 3 * days, T + 3 * days + AWAKE_ROW_MAX_MS + 1)], "three days, and a millisecond past the bound: nothing, each once");
         // charged: the rows within it, and nothing for the rest
         let (mut l, mut s) = ledger();
-        let charged = l.meter(&mut s, &batch, T + 4 * days, &PriceBook::defaults()).expect("charged");
+        let charged = l.meter(&mut s, &owners(), &batch, T + 4 * days, &PriceBook::defaults()).expect("charged");
         assert_eq!((charged.rows_new, charged.refused.len()), (3, 0));
         // a batch the guard left nothing out of: named as it always was
         let (plain, none) = awake_batch("cmp", &intervals[..2]);
@@ -108,10 +108,37 @@ mod tests {
         let before = Meter { batch: first_last, rows: intervals.iter().map(|(from, to)| row(*from, *to)).collect() };
         let (mut l, mut s) = ledger();
         let book = PriceBook::defaults();
-        let sent = l.meter(&mut s, &before, at, &book).expect("the release before charged it");
+        let sent = l.meter(&mut s, &owners(), &before, at, &book).expect("the release before charged it");
         assert_eq!(sent.rows_new, 64);
         let (now, too_long) = awake_batch("cmp", &intervals);
-        let replayed = l.meter(&mut s, &now.expect("rows to charge"), at + 60_000, &book).expect("its replay is accepted");
+        let replayed = l.meter(&mut s, &owners(), &now.expect("rows to charge"), at + 60_000, &book).expect("its replay is accepted");
         assert_eq!((replayed.charged, replayed.rows_new, replayed.rows_before, too_long.len()), (0, 0, 63, 1), "charged once, by its references");
+    }
+
+    /// Goal (decision 25; Paul, 2026-12-16: "$200 seat cover one always on
+    /// computer"): a $200 seat's person is not charged their own computer's
+    /// awake time, and is charged their agent's own computer's, as any
+    /// computer's that sleeps; a $100 seat's person is charged both.
+    /// Method: the batches each computer sends for the same hour, on each
+    /// seat's ledger.
+    #[test]
+    fn a_200_seat_covers_its_own_computers_awake_time_alone() {
+        let (paul, juniper) = ("npub1paul", "npub1juniper");
+        let (own, agents) = (crate::computer::default_computer_of(paul), crate::computer::default_computer_of(juniper));
+        let book = PriceBook::defaults();
+        let hour = [(T, T + 3_600_000)];
+        let charged = |plan: Plan, computer: &str| {
+            let (mut l, mut s) = (Ledger::new(T), Memory::default());
+            l.set_plan(&mut s, &SetPlan { id: "plan".into(), plan }, T).unwrap();
+            let batch = awake_batch(computer, &hour).0.expect("an hour to charge");
+            let m = l.meter(&mut s, &crate::ledger::org::Payer::Person(paul.into()), &batch, T + 3_600_000, &book).expect("metered");
+            assert_eq!((m.rows_new, m.refused.len()), (1, 0), "{plan:?} {computer}: kept, priced");
+            m.charged
+        };
+        let price = charged(Plan::Seat, &own);
+        assert!(price > 0, "an hour awake costs something");
+        assert_eq!(charged(Plan::SeatAlwaysOn, &own), 0, "a $200 seat: their own computer's awake time is covered");
+        assert_eq!(charged(Plan::SeatAlwaysOn, &agents), price, "a $200 seat: their agent's own computer's is charged");
+        assert_eq!(charged(Plan::Seat, &agents), price, "a $100 seat: their agent's own computer's is charged too");
     }
 }

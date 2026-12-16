@@ -8,8 +8,9 @@
 //! Settings show it after their own, named by its agent. Invalid:
 //! a bad name, an unknown field, someone else's agent; another agent on
 //! it; its agent moved off it, or onto another; a $200 seat keeps it
-//! awake. Reverse: its agent deleted, it ends; its person wiped, it is
-//! wiped too (their dry run finds it).
+//! awake, or covers its awake time (their own computer's alone: decision
+//! 25). Reverse: its agent deleted, it ends, its awake time charged; its
+//! person wiped, it is wiped too (their dry run finds it).
 //!
 //! The stub image's scripted runtime stands in for the agent's own
 //! (Claude Code's on a preview): the platform's paths are the same.
@@ -191,12 +192,27 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     settings_show(s, api, &email, &id)?;
 
     // ---- a $200 seat keeps their own computer awake, never their agent's own
+    let refs = |entries: Vec<Value>| -> Vec<String> { entries.iter().filter_map(|e| e["ref"].as_str().map(str::to_string)).collect() };
+    let own_before = refs(super::ledger::entries(api, &person_id, &format!("awake:{own}:")));
     let seat = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
     let on = seat.status == 200 && s.eventually(Duration::from_secs(30), || view(api, &person, &own).1["alwaysOn"] == true);
     let (_, agents_own) = view(api, &person, &id);
     s.ok("a $200 seat keeps their own computer awake, and their agent's own stays one that sleeps", on && agents_own["alwaysOn"] == false, json!({ "seat": seat.status, "agents_own": agents_own["alwaysOn"] }));
     let sleeps = api.signed(&person, "PUT", "/api/seat", Some(&json!({ "sleeps": true })))?;
     anyhow::ensure!(sleeps.status == 200, "their seat let sleep again: {sleeps}");
+    // its sleep sends their own computer's awake time under the seat to
+    // their ledger: covered, each row priced and charged nothing
+    let (slept, _) = put_to_sleep(s, api, &person, &own);
+    let mut covered = vec![];
+    let sent = s.eventually(Duration::from_secs(30), || {
+        covered = super::ledger::entries(api, &person_id, &format!("awake:{own}:")).into_iter().filter(|e| e["ref"].as_str().is_some_and(|r| !own_before.iter().any(|b| b == r))).collect();
+        !covered.is_empty()
+    });
+    s.ok(
+        "their $200 seat covers their own computer's awake time: its rows under the seat reach their ledger priced, and charged nothing",
+        slept && sent && covered.iter().all(|e| e["entry"]["priced"]["charge"].as_i64().is_some_and(|p| p > 0) && e["entry"]["charge"] == 0),
+        json!({ "slept": slept, "entries": covered }),
+    );
 
     // ---- its agent deleted, it ends
     let rook = agent_of(s, api, &person, "rook")?;
@@ -219,8 +235,8 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let metered = super::ledger::entries(api, &person_id, &format!("awake:{rooks}:"));
     s.ok(
-        "deleted awake, its own computer's awake time to its end reaches its person's ledger (charged as their plan says: their $200 seat's, nothing)",
-        awake && !metered.is_empty() && metered.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms >= 2_000) && e["entry"]["charge"].is_i64()),
+        "deleted awake, its own computer's awake time to its end reaches its person's ledger, charged: their $200 seat covers their own computer alone",
+        awake && !metered.is_empty() && metered.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms >= 2_000) && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
         json!({ "awake": awake, "entries": metered }),
     );
 
