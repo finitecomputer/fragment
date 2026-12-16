@@ -1,15 +1,16 @@
 # The pinned Node
 
 The JavaScript the platform needs (wrangler, the Sandbox SDK it
-bundles, and esbuild, which bundles the shell's and the chat's pages;
-`package.json`) runs on one Node release, pinned in
+bundles, esbuild, which bundles the shell's and the chat's pages, and
+TypeScript, whose `tsc` type-checks the shell's `*.ts`; `package.json`) runs on one Node release, pinned in
 `crates/devstack/src/node_release.rs` with the SHA-256 of each
 platform's official tarball. `dev`, `e2e`, `deploy` and `teardown`
 fetch it into `target/tools/` on first use (refusing a tarball whose
 hash differs), run its own npm's `npm ci` when node_modules is missing
 or stale, and start every JavaScript process on it, first on PATH, with
 its caches under `target/cache/` (Browser Rendering's Chrome included).
-`check` fetches it too, and runs `node --check` on it (no `npm ci`).
+`check` fetches it too, runs `node --check` on it, and runs `npm ci`
+when node_modules is stale, for `tsc` (`typescript_checks`).
 The build of the platform's files (crates/templates, its `platform`
 feature: the cell, xtask, the e2e) does the same from its build script,
 as it bundles the shell's and the chat's pages with esbuild
