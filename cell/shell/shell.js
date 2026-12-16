@@ -49,6 +49,7 @@ import { standIns } from "./frame-standin.js";
 import * as making from "./making.js";
 import { createAsks } from "./asks.js";
 import { screenActive } from "./screen-active.js";
+import { ApiError, UPDATING, servedFrom } from "./place.ts";
 
 const $ = (id) => document.getElementById(id);
 const CURRENT = "shell.chat.v1";
@@ -105,46 +106,10 @@ function fragmentList(rows) {
 }
 const state = { me: null, guest: false, list: fragmentList([]), get fragments() { return this.list.rows; }, limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
-// ---- the API, as this page calls it: the person's platform session ----
-class ApiError extends Error {
-  constructor(status, code, message, reason) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    // why, where the platform names it (billing's refusals: docs/api.md)
-    this.reason = reason ?? null;
-  }
-}
-// What the page says while a deploy goes out (503 `deploying`: docs/MODEL.md,
-// "Calls between releases"), as the platform's updating page does: the
-// refusal's releases are an operator's, for the console alone
-const UPDATING = "Updating — back in a moment";
-// this page's writes still going: a reload for a new release waits for them
-let writing = 0;
-// `body`: JSON, or bytes as they are (a File or Blob, an ArrayBuffer or a
-// typed array: an upload), sent as `type`, else as a Blob's own type;
-// `signal`: what may abort it (a read with a deadline)
-async function api(method, path, body, type, signal) {
-  const headers = { "x-fragment-shell": "1" };
-  const bytes = body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body);
-  const kind = bytes ? type || body.type : body !== undefined && "application/json";
-  if (kind) headers["content-type"] = kind;
-  const writes = method !== "GET";
-  if (writes) writing++;
-  try {
-    const r = await fetch(path, { method, headers, body: body === undefined || bytes ? body : JSON.stringify(body), credentials: "same-origin", signal });
-    heard(r);
-    const out = await r.json().catch(() => ({}));
-    if (r.status === 503 && out.error === "deploying") {
-      console.info(`${method} ${path}:`, out.message);
-      throw new ApiError(r.status, out.error, UPDATING);
-    }
-    if (!r.ok) throw new ApiError(r.status, out.error, out.message || r.statusText, out.reason);
-    return out;
-  } finally {
-    if (writes) writing--;
-  }
-}
+// ---- the API, as this page calls it: the person's platform session, at
+// the place that served it (place.ts) ----
+const here = servedFrom({ heard: (r) => heard(r) });
+const api = here.api;
 
 const byName = (name) => state.list.byName.get(name);
 // a name is its label and a random suffix (decision 47): `todo--k3x9`
@@ -3133,7 +3098,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const refresh = createSessionRefresh({
-  held: () => !menu.hidden || writing > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
+  held: () => !menu.hidden || here.writing() > 0 || composing.size > 0 || launcher.holds() || asks.held("start"),
   getFrames: () => state.frames.values(), personId: () => state.me?.id,
   viewerKeys: () => viewer.keys, validFragment: (name) => FRAGMENT_NAME.test(name), openApp, originOf,
   endAlerts: () => { alertsEnded = true; }, dropAlerts, onSignOut: clearWarmFrames,
