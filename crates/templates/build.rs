@@ -163,7 +163,8 @@ fn main() {
             entries.push(entry(&rel, &bytes, statics.id(real), embed));
         }
         let release = hex::encode(&release.finalize()[..12]);
-        src.push_str(&format!("pub static {}: Template = Template {{\n    name: {name:?},\n    release: {release:?},\n    files: &[\n", name.to_uppercase()));
+        let ident = name.to_uppercase().replace('-', "_");
+        src.push_str(&format!("pub static {ident}: Template = Template {{\n    name: {name:?},\n    release: {release:?},\n    files: &[\n"));
         for e in entries {
             src.push_str(&format!("        {e},\n"));
         }
@@ -171,7 +172,8 @@ fn main() {
     }
     src.push_str("pub static ALL: &[&Template] = &[\n");
     for name in &names {
-        src.push_str(&format!("    &{},\n", name.to_uppercase()));
+        let ident = name.to_uppercase().replace('-', "_");
+        src.push_str(&format!("    &{ident},\n"));
     }
     src.push_str("];\n");
     if platform {
