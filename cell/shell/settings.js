@@ -250,9 +250,13 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       read("/api/connections"),
       read("/api/ledger/uses"),
       read("/api/vault"),
+      read("/api/identities/me"),
     ]), readConnectors()]);
     if (lost()) return;
-    const [ledger, mySeat, linked, uses, vault] = reads.map((r) => r.value ?? null);
+    const [ledger, mySeat, linked, uses, vault, me] = reads.map((r) => r.value ?? null);
+    // who they are now: a place paired or disconnected in another tab, a
+    // picture changed there (the page's own copy, its sidebar's, follows)
+    if (me) setPerson(me);
     // what failed on its way is read again by itself once these render
     const settle = () => readAgain(ticket, reads.filter((r) => r.error));
     if (mySeat) setGuest(mySeat.guest);
@@ -454,10 +458,10 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
         let refused = null;
         try {
           await api("DELETE", `/api/identities/me/keys/${encodeURIComponent(p.key)}`);
-          setPerson(await api("GET", "/api/identities/me"));
         } catch (e) {
           refused = e;
         }
+        // settings read who they are again as they open (`me`)
         await reopenSettings(refused ? [`${host} is still connected`, refused.message] : null);
       };
       return line("Private home", `${host} · Connected`, off);

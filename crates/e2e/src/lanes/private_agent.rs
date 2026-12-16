@@ -154,7 +154,7 @@ fn invited_at(state: &Path) -> Vec<String> {
 }
 
 pub fn private_agent(s: &mut Suite, api: &Api) -> Result<()> {
-    if !s.section("private-agent", &[Need::Node, Need::Deployment, Need::Chrome]) {
+    if !s.section("private-agent", &[Need::Node, Need::Deployment, Need::Chrome, Need::Fakes]) {
         return Ok(());
     }
     let Some(home) = s.private_home.as_ref() else {
@@ -435,6 +435,12 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
         by_other.status == 401 && paired.status == 200 && paired.body["origin"] == door && paired.body["identity"] == after["id"] && after["places"] == json!([{ "origin": door, "key": npub(&home) }]) && listed,
         json!([by_other.status, paired.body, after["places"]]),
     );
+    // every key added to a person is mailed to them: a place's says whose it is
+    let email = after["email"].as_str().unwrap_or_default().to_string();
+    let tail = npub(&home)[npub(&home).len() - 8..].to_string();
+    let mails = |s: &Suite, tail: &str| s.mail.sent_to(&email).into_iter().filter(|m| m.subject.contains(tail)).collect::<Vec<_>>();
+    let mailed = s.eventually(WAIT, || mails(s, &tail).iter().any(|m| m.text.contains(&format!("your private home's at {door}"))));
+    s.ok("the key added is mailed to its person, naming their home and where Disconnect is", mailed, json!(mails(s, &tail).iter().map(|m| m.text.clone()).collect::<Vec<_>>()));
     let spent = api.signed(&home, "POST", "/api/places/pair", Some(&json!({ "ticket": ticket })))?;
     let replayed = api.signed(&home, "POST", "/api/places/pair", Some(&json!({ "ticket": fresh })))?;
     s.ok("a ticket is spent once: the one another key spent, and the one redeemed, are refused after (401)", spent.status == 401 && replayed.status == 401, format!("{spent} / {replayed}"));
@@ -517,6 +523,8 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
     // Settings shows it, and Disconnect revokes its key (the reverse)
     let waiting = mint(&home)?.body["ticket"].as_str().unwrap_or_default().to_string();
     settings_place(s, api, session, door, &home)?;
+    let once = mails(s, &tail).len();
+    s.ok("paired again with the key it holds (the browser's pairing above), nothing is added, and nothing mailed again", once == 1, format!("{once} mails"));
     let gone = me()?;
     let (late, next, late_session) = (socket(&waiting, door), mint(&home)?, session_for(&home, door)?);
     let old_frame = as_browser(api, "GET", api.site_url(&page, ""), "iframe", "cross-site", &frame_cookie)?;

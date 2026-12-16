@@ -6,7 +6,7 @@
 //! the tickets and the keys, each once.
 
 use fragment_core::places;
-use fragment_proto::{PlacePaired, WatchTicket};
+use fragment_proto::WatchTicket;
 use serde::{Deserialize, Serialize};
 
 use super::calls::Call;
@@ -52,9 +52,21 @@ pub(crate) struct PairPlace {
     pub ticket: String,
 }
 
+/// Whose the key is now, as which place's (the route's `PlacePaired`), and
+/// whether it was added now (`added`: a place paired again with the key it
+/// holds adds nothing), with its person's email: every key added to a
+/// person is mailed to them (`auth::mail_key_added`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PlacePairing {
+    pub identity: String,
+    pub origin: String,
+    pub added: bool,
+    pub email: Option<String>,
+}
+
 impl Call for PairPlace {
     const PATH: &'static str = "/places/pair";
-    type Answer = PlacePaired;
+    type Answer = PlacePairing;
 }
 
 /// `POST /api/fragments/watch/ticket`: a place's key (`key`, whose

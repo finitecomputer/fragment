@@ -1649,7 +1649,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // a person's places: their key's pairing, and their live list's ticket (places.rs)
         (Method::Post, ["api", "fragments", "watch", "ticket"]) => places::watch_ticket(req, env, &url).await,
         (Method::Get, ["places", "pair"]) => places::pair_page(&req, env, cfg, &url).await,
-        (Method::Post, ["api", "places", "pair"]) => places::pair(req, env, &url).await,
+        (Method::Post, ["api", "places", "pair"]) => places::pair(req, env, ctx, &url).await,
         // who has access to each fragment the signer owns (share.rs)
         (Method::Get, ["api", "access"]) => {
             let who = signer(env, &req, &url, &[]).await?;

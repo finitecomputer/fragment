@@ -577,8 +577,9 @@ tickets.
   and redeems it with `POST /api/places/pair` `{ticket}`, signed (NIP-98)
   by the key the ticket names → `{identity, origin}`. A ticket spent,
   expired, or redeemed by another key is 401, and spent. The key is then
-  the person's, as that place's, and any key that place held before is
-  revoked: a place acts with one key. A phished link lands its ticket at
+  the person's, as that place's, mailed to them as every key added is,
+  and any key that place held before is revoked: a place acts with one
+  key. A phished link lands its ticket at
   the person's own place, where it is useless to whoever sent it.
 - **Unpairing.** Revoking the key (`DELETE /api/identities/me/keys/{npub}`,
   Settings' Disconnect) ends what it opened: its tickets, its frame

@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::registry::calls;
 use crate::registry::places::{PairBegin, PairPlace, WatchTicketMint};
+use fragment_proto::PlacePaired;
 use crate::{ask_registry, auth, authenticate, json_response::json_answer, names_for, read_body, FOR_HONORED};
 
 /// A pairing's body, and a live list's ticket's: a ticket, or nothing.
@@ -25,7 +26,7 @@ const BODY_MAX_BYTES: usize = 256;
 /// the deployment lists for them, with the key it acts here with once
 /// paired (its newest, while live). None listed, none.
 pub(crate) fn places_of(cfg: &Config, view: &IdentityView) -> Vec<PlaceView> {
-    crate::orgs::private_home(cfg, view)
+    crate::orgs::private_homes(cfg, view)
         .into_iter()
         .map(|home| {
             let origin = home.origin();
@@ -79,8 +80,9 @@ fn refused(status: u16, why: &str) -> CellResult<Response> {
 }
 
 /// `POST /api/places/pair` `{ticket}`: a place redeems its pairing's
-/// ticket, signed by the key it names (`PlacePaired`).
-pub(crate) async fn pair(mut req: Request, env: &Env, url: &Url) -> CellResult<Response> {
+/// ticket, signed by the key it names (`PlacePaired`). A key added is
+/// mailed to its person, as every key added to them is.
+pub(crate) async fn pair(mut req: Request, env: &Env, ctx: &Context, url: &Url) -> CellResult<Response> {
     if names_for(&req, url)? {
         return Err(CellError::invalid(FOR_HONORED));
     }
@@ -90,7 +92,11 @@ pub(crate) async fn pair(mut req: Request, env: &Env, url: &Url) -> CellResult<R
     if !places::ticket_ok(&asked.ticket) {
         return Err(CellError::invalid("a ticket is what this deployment sent the place: 64 lower-case hex"));
     }
-    json_answer(&ask_registry(env, &PairPlace { key, ticket: asked.ticket }).await?)
+    let paired = ask_registry(env, &PairPlace { key: key.clone(), ticket: asked.ticket }).await?;
+    if paired.added {
+        auth::mail_key_added(ctx, env, paired.email.as_deref(), &key, fragment_core::mail::KeyHow::Place(&paired.origin));
+    }
+    json_answer(&PlacePaired { identity: paired.identity, origin: paired.origin })
 }
 
 /// `POST /api/fragments/watch/ticket`: a place's key asks for a ticket

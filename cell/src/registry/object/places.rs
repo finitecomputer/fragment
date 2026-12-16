@@ -6,7 +6,7 @@
 
 use crate::registry::places::*;
 use fragment_core::places::{self, Ticket};
-use fragment_proto::{PlacePaired, WatchTicket};
+use fragment_proto::WatchTicket;
 use serde::Deserialize;
 
 use super::calls::Call;
@@ -117,7 +117,7 @@ impl RegistryCell {
     /// `POST /api/places/pair`: the ticket spent, its key its person's as
     /// that place's, and the key that place held before, if another,
     /// revoked (a place acts here with one key).
-    fn pair_place(&self, b: PairPlace) -> CellResult<PlacePaired> {
+    fn pair_place(&self, b: PairPlace) -> CellResult<PlacePairing> {
         check_key(&b.key)?;
         let refused = || unauthenticated("this pairing's ticket was used, has expired, or is another key's: open the place again to pair it");
         let ticket = self.spend_ticket(Ticket::Pair, &b.ticket)?.ok_or_else(refused)?;
@@ -125,7 +125,8 @@ impl RegistryCell {
             return Err(refused());
         }
         let (who, origin) = (ticket.identity.as_str(), ticket.origin.as_str());
-        if !self.pairable(who, &b.key, origin)? {
+        let added = !self.pairable(who, &b.key, origin)?;
+        if added {
             self.insert_key(who, &b.key, who)?;
             self.exec("UPDATE keys SET place = ? WHERE key = ?", vec![origin.into(), b.key.as_str().into()])?;
         }
@@ -134,7 +135,8 @@ impl RegistryCell {
             vec![SqlStorageValue::Integer(js::now_ms()), who.into(), origin.into(), b.key.as_str().into()],
         )?;
         assert_eq!(self.key_place(&b.key)?.as_deref(), Some(origin), "a paired key is its place's");
-        Ok(PlacePaired { identity: ticket.identity.clone(), origin: ticket.origin.clone() })
+        let email = self.email_of(who)?;
+        Ok(PlacePairing { identity: ticket.identity.clone(), origin: ticket.origin.clone(), added, email })
     }
 
     /// `POST /api/fragments/watch/ticket`: a place's key's ticket for its
