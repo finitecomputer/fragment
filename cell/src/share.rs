@@ -161,13 +161,21 @@ const SCRIPT: &str = r#"<script>(() => {
   // one menu open at a time, and a click elsewhere closes it
   const menus = [...document.querySelectorAll("details.menu")];
   const shut = (except) => { for (const m of menus) if (m !== except) m.open = false; };
-  for (const m of menus) m.addEventListener("toggle", () => {
-    if (!m.open) return;
-    shut(m);
-    // the frame is only as tall as the sheet: a menu with no room below opens upward
-    m.classList.remove("up");
-    m.classList.toggle("up", m.querySelector(".menu-panel").getBoundingClientRect().bottom > innerHeight);
-  });
+  for (const m of menus) {
+    m.addEventListener("toggle", () => { if (m.open) shut(m); });
+    // the frame is only as tall as the sheet: a menu with no room below
+    // opens upward, its side chosen as it opens, before it is drawn (so
+    // it never shows below first)
+    m.querySelector("summary").addEventListener("click", (e) => {
+      if (m.open) return;
+      e.preventDefault();
+      m.classList.remove("up");
+      m.open = true;
+      const box = m.getBoundingClientRect(), tall = m.querySelector(".menu-panel").getBoundingClientRect().height + 4;
+      const below = innerHeight - box.bottom;
+      m.classList.toggle("up", tall > below && box.top > below);
+    });
+  }
   document.addEventListener("click", (e) => { if (!e.target.closest("details.menu")) shut(); });
   // a switch sends its card at once
   for (const s of document.querySelectorAll("input[data-send]")) s.addEventListener("change", () => s.form.requestSubmit());
@@ -670,28 +678,39 @@ fn general(v: Visibility) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-/// The owner's menu for a member: their role (the one they hold ticked,
-/// the other a change) and Remove, which asks a second click. A
-/// `<details>`, never a `<select>`: an arrow key over a closed one sends
-/// nothing.
-fn role_menu(sheet: &Sheet, m: &Member, who: &str) -> String {
-    let item = |r: Role| match m.role == r {
-        true => format!("<button type=\"button\" role=\"menuitem\">{}{}</button>", role_name(r), svg("tick on", TICK)),
-        false => format!("<button role=\"menuitem\" name=\"role\" value=\"{}\" data-arm disabled>{}{}</button>", r.as_str(), role_name(r), svg("tick", TICK)),
+/// Someone on the owner's list as their menu names them: a member, by
+/// their id (`member`), or an invite waiting, by its email (`email`).
+enum Listed<'a> {
+    Member(&'a Member),
+    Invite(&'a Invite),
+}
+
+/// The owner's menu for someone on the list: their role (the one they
+/// hold ticked, the other a change) and what takes them off it, which asks
+/// a second click. A member's role changes in place (`role`); an invite's
+/// is the invite sent again at the other role (`invite`: inviting an email
+/// again renews it, mailed anew, so the mail they hold says what they
+/// would get), and Revoke takes it back (`uninvite`). Its summary's name
+/// says the role held, as its items do (`menuitemradio`), for a screen
+/// reader. A `<details>`, never a `<select>`: an arrow key over a closed
+/// one sends nothing.
+fn role_menu(sheet: &Sheet, listed: Listed, who: &str) -> String {
+    let (held, key, change, off) = match listed {
+        Listed::Member(m) => (m.role, hidden("member", &m.principal), "role", ("remove", "Remove", "Remove?", format!("Remove {}", esc(who)))),
+        Listed::Invite(i) => (i.role, hidden("email", &i.email), "invite", ("uninvite", "Revoke", "Revoke?", format!("Revoke the invite to {}", esc(who)))),
     };
-    let member = hidden("member", &m.principal);
-    let role = action_form(sheet, "role", &format!("{member}{}{}", item(Role::Viewer), item(Role::Editor)), "");
-    let remove = action_form(
-        sheet,
-        "remove",
-        &format!("{member}<button role=\"menuitem\" class=\"danger\" data-confirm=\"Remove?\" aria-label=\"Remove {w}\" data-arm disabled>Remove</button>", w = esc(who)),
-        "",
-    );
+    let item = |r: Role| match held == r {
+        true => format!("<button type=\"button\" role=\"menuitemradio\" aria-checked=\"true\">{}{}</button>", role_name(r), svg("tick on", TICK)),
+        false => format!("<button role=\"menuitemradio\" aria-checked=\"false\" name=\"role\" value=\"{}\" data-arm disabled>{}{}</button>", r.as_str(), role_name(r), svg("tick", TICK)),
+    };
+    let role = action_form(sheet, change, &format!("{key}{}{}", item(Role::Viewer), item(Role::Editor)), "");
+    let (action, words, sure, label) = off;
+    let off = action_form(sheet, action, &format!("{key}<button role=\"menuitem\" class=\"danger\" data-confirm=\"{sure}\" aria-label=\"{label}\" data-arm disabled>{words}</button>"), "");
     format!(
-        "<details class=\"menu\"><summary aria-label=\"{w}'s role\">{}{}</summary><div class=\"menu-panel\" role=\"menu\">{role}<hr>{remove}</div></details>",
-        role_name(m.role),
+        "<details class=\"menu\"><summary aria-label=\"{w}'s role: {r}\">{r}{}</summary><div class=\"menu-panel\" role=\"menu\">{role}<hr>{off}</div></details>",
         svg("i", CHEVRON),
         w = esc(who),
+        r = role_name(held),
     )
 }
 
@@ -843,7 +862,7 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
         out += "<li>";
         out += &person(m, sheet);
         if sheet.owner() && m.role != Role::Owner && sheet.chat_agent.as_deref() != Some(m.principal.as_str()) {
-            out += &role_menu(sheet, m, &name_of(&m.principal, sheet.profiles.get(&m.principal)));
+            out += &role_menu(sheet, Listed::Member(m), &name_of(&m.principal, sheet.profiles.get(&m.principal)));
         } else {
             out += &format!("<span class=\"role\">{}</span>", role_name(m.role));
         }
@@ -857,17 +876,13 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             1 => "a day left".to_string(),
             _ => "less than a day left".to_string(),
         };
+        // its role is a menu, as a member's (FIN-1269: no Revoke and
+        // invite again to change it)
         out += &format!(
-            "<li><span class=\"av\" aria-hidden=\"true\">{mail}</span><span class=\"who\">{e}<small>Invited as {r} · {until}</small></span>{revoke}</li>",
+            "<li><span class=\"av\" aria-hidden=\"true\">{mail}</span><span class=\"who\">{e}<small>Invited · {until}</small></span>{menu}</li>",
             mail = svg("i", MAIL),
             e = esc(&i.email),
-            r = role_phrase(i.role),
-            revoke = action_form(
-                sheet,
-                "uninvite",
-                &format!("{}<button class=\"text\" aria-label=\"Revoke the invite to {e}\" data-arm disabled>Revoke</button>", hidden("email", &i.email), e = esc(&i.email)),
-                ""
-            ),
+            menu = role_menu(sheet, Listed::Invite(i), &i.email),
         );
     }
     out += "</ul></section>";

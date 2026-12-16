@@ -85,6 +85,14 @@ fn framed_by_platform(r: &Reply) -> bool {
 /// fetches it), and a Done clicked meanwhile does nothing.
 const SHEET_SIZED: &str = "document.getElementById('sheet').open && !!document.querySelector('#sheet iframe')?.style.height";
 
+/// The last row's menu, opened in the framed sheet: where it is drawn when
+/// it first opens (a mutation's callback runs before any frame is drawn),
+/// then shut again.
+const LAST_MENU: &str = "new Promise((done) => { const m = [...document.querySelectorAll('main.share .people details.menu')].pop(); if (!m) return done(null); \
+    const seen = []; const watch = new MutationObserver(() => { const p = m.querySelector('.menu-panel').getBoundingClientRect(); seen.push({ open: m.open, up: m.classList.contains('up'), top: p.top, bottom: p.bottom, height: innerHeight }); }); \
+    watch.observe(m, { attributes: true, attributeFilter: ['open'] }); m.querySelector('summary').click(); \
+    requestAnimationFrame(() => { watch.disconnect(); m.open = false; done(seen[0] ?? null); }); })";
+
 /// Whether a page severs a window that opened it.
 fn unopened(r: &Reply) -> bool {
     r.header("cross-origin-opener-policy") == "same-origin"
@@ -328,7 +336,12 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         mailed.first().map(|m| format!("{} / {}", m.subject, m.text)).unwrap_or_default(),
     );
     let r = with_session(api, "GET", &sheet, &owner_session)?;
-    s.ok("it waits on the owner's sheet, by email, with its role", r.text.contains(&guest_name) && r.text.contains("Invited as an editor"), &r);
+    let waiting_row = r.text.split("<li>").find(|li| li.contains(&format!("value=\"{guest_name}\""))).unwrap_or_default();
+    s.ok(
+        "it waits on the owner's sheet, by email, its role its menu's (Editor held, and named so, Viewer a change, Revoke)",
+        waiting_row.contains("Invited · ") && waiting_row.contains(&format!("aria-label=\"{guest_name}'s role: Editor\"")) && waiting_row.contains("role=\"menuitemradio\" aria-checked=\"true\">Editor<svg") && waiting_row.contains("name=\"role\" value=\"viewer\"") && waiting_row.contains("value=\"uninvite\""),
+        waiting_row,
+    );
     let listed = |name: &str| -> Result<Value> {
         let r = api.signed(&owner, "GET", "/api/fragments", None)?;
         Ok(r.body["fragments"].as_array().into_iter().flatten().find(|f| f["name"] == name).cloned().unwrap_or_default())
@@ -872,7 +885,7 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     // ---- at a short window and a tall one: the dialog is as tall as the
     // sheet says, all of it in view when it fits and scrolling when it does
     // not, and its X, clicked where it is drawn, closes it
-    let (mut all, mut seen) = (true, vec![]);
+    let (mut all, mut seen, mut first) = (true, vec![], Value::Null);
     for (height, fits) in [(420, false), (1440, true)] {
         chrome.viewport(&home, 1280, height, false)?;
         // (two frames for the desktop to lay itself out at the new size)
@@ -902,6 +915,11 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
                     && (!fits || laid["dialog"].as_f64() == own)
             });
         chrome.screenshot(&home, &s.scratch.join(format!("share-dialog-{height}.png")))?;
+        // (in the frame as tall as the sheet, the last row's menu has no
+        // room below it)
+        if fits && fitted {
+            first = chrome.eval_in_frame(&home, "/share/", LAST_MENU).unwrap_or_default();
+        }
         // the X where it is drawn: the dialog scrolled to it (its top),
         // and the point the frame's place in the page plus the button's in
         // the frame, the button what is there
@@ -929,6 +947,14 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         "at a short window and a tall one the dialog is as tall as the sheet says, in view (scrolling only when the sheet does not fit), and its X, clicked where it is drawn, closes it",
         all,
         seen.join("; "),
+    );
+    s.ok(
+        "the last row's menu, with no room below it in the frame, is drawn upward from its first frame, all of it inside the frame (FIN-1269)",
+        first["open"] == json!(true)
+            && first["up"] == json!(true)
+            && first["top"].as_f64().is_some_and(|t| t >= 0.0)
+            && first["bottom"].as_f64().zip(first["height"].as_f64()).is_some_and(|(b, h)| b <= h),
+        &first,
     );
 
     // ---- the Apps page: who has access to each of the owner's (GET
@@ -1103,6 +1129,36 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("and the second removes them", gone, "");
     let r = api.signed(&owner, "POST", &format!("/api/f/{chat}/invites"), Some(&json!({ "email": member_name, "role": "viewer" })))?;
     anyhow::ensure!(r.status == 200 && !r.body["invited"].is_null(), "{member_name} invited again: {r}");
+    // ---- an invite's role changes in place, as a member's (FIN-1269):
+    // its row's menu sends it again at the other role, and what they are
+    // told of it (their invites, the mail) says that role
+    let invited = format!("details.menu:has(input[name=email][value={member_name:?}])");
+    // (a fresh sheet each time: the last change's answer was a POST's)
+    let to = |chrome: &mut crate::browser::Browser, role: &str| -> Result<bool> {
+        chrome.navigate(&shown, &format!("{platform}{sheet}"))?;
+        let ready = chrome.until(&shown, &format!("!!document.querySelector({invited:?}) && ![...document.querySelectorAll('[data-arm]')].some(b => b.disabled)"), wait);
+        if ready {
+            chrome.click(&shown, &format!("{invited} summary"))?;
+            chrome.click(&shown, &format!("{invited} button[value={role}]"))?;
+        }
+        Ok(ready)
+    };
+    let theirs_as = |role: &str| {
+        let r = api.signed(&member, "GET", "/api/invites", None)?;
+        Ok::<bool, anyhow::Error>(r.body["invites"].as_array().into_iter().flatten().any(|i| i["fragment"] == chat.as_str() && i["role"] == role))
+    };
+    let mails = s.mail.sent_to(&member_name).len();
+    let menu = to(&mut chrome, "editor")?;
+    let raised = s.eventually(wait, || invites_for(&member_name).is_ok_and(|i| i.len() == 1 && i[0]["role"] == "editor"));
+    let said = chrome.until(&shown, "document.querySelector('.flash')?.textContent.includes('again, as an editor')", wait);
+    s.ok(
+        "an invite waiting has its role as a menu on its row, as a member's: Editor in it sends the invite again as an editor, mailed anew, and they are told it as an editor's",
+        menu && raised && said && theirs_as("editor")? && s.mail.sent_to(&member_name).len() == mails + 1,
+        format!("{:?}", invites_for(&member_name)?),
+    );
+    let menu = to(&mut chrome, "viewer")?;
+    let lowered = s.eventually(wait, || invites_for(&member_name).is_ok_and(|i| i.len() == 1 && i[0]["role"] == "viewer"));
+    s.ok("and Viewer back again, as a viewer's", menu && lowered && theirs_as("viewer")?, format!("{:?}", invites_for(&member_name)?));
     chrome.close(shown)?;
 
     // ---- the member's shell: the invite is told them as a notice, with
