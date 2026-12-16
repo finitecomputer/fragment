@@ -2878,12 +2878,15 @@ export function mount(root) {
   // memo, a message on its way, one that failed (its Retry, and a retry
   // under way: newer words may be in the composer), a quote chosen, a
   // card's answer typed and not sent, or on its way. The shell that frames
-  // it is told as it changes (`{fragment: KIND.busy, busy}`), and reloads it
-  // for a new release only while it is not, and stops a reload under way
-  // if it becomes so. ----
-  function tellBusy() {
+  // it is told in its hello (`agents?`) and as it changes (`{fragment:
+  // KIND.busy, busy}`), and reloads it for a new release only while it is
+  // not, and stops a reload under way if it becomes so. ----
+  function holding() {
     const answerTyped = [...state.typed].some(([card, text]) => text.trim() && !state.answering.has(card));
-    const busy = attachments.length > 0 || !!recording || sending || state.sending.size > 0 || state.failed.size > 0 || !!state.replyTo || answersOnTheirWay > 0 || answerTyped;
+    return attachments.length > 0 || !!recording || sending || state.sending.size > 0 || state.failed.size > 0 || !!state.replyTo || answersOnTheirWay > 0 || answerTyped;
+  }
+  function tellBusy() {
+    const busy = holding();
     if (!framed || !state.me || busy === busyTold) return;
     busyTold = busy;
     window.parent.postMessage({ fragment: KIND.busy, busy }, state.me.platform);
@@ -3693,11 +3696,18 @@ export function mount(root) {
     else if (d && d.fragment === KIND.forgetDraft) forgetDraft(event);
     else fromShell(event);
   });
-  // asks once: a shell that is its owner's answers (and again on a change)
-  if (framed) shown.then(() => window.parent.postMessage(
-    { fragment: KIND.agentsAsk, ...(state.me?.principal ? { principal: state.me.principal } : {}) },
-    state.me?.platform || "*",
-  ));
+  // asks once: a shell that is its owner's answers (and again on a change).
+  // The shell takes it as a new page's hello (session-refresh.js `greet`),
+  // and it comes as the page is first shown, which can be after the page
+  // holds something (a file chosen as the chat opened, before its first
+  // frame was drawn): it says that too, `busy`.
+  if (framed) shown.then(() => {
+    busyTold = holding();
+    window.parent.postMessage(
+      { fragment: KIND.agentsAsk, ...(state.me?.principal ? { principal: state.me.principal } : {}), ...(busyTold ? { busy: true } : {}) },
+      state.me?.platform || "*",
+    );
+  });
   addEventListener("keydown", event => {
     if (!framed || event.isComposing || event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== "KeyK") return;
     event.preventDefault();

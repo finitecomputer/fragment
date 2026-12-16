@@ -2032,6 +2032,19 @@ const COMPOSER_READY: &str = "(() => { const t = document.getElementById('text')
 const PICK_FILE: &str = "(() => { const p = document.getElementById('attachment-picker'); const d = new DataTransfer(); d.items.add(new File(['kept through the deploy'], 'note.txt', { type: 'text/plain' })); \
     p.files = d.files; p.dispatchEvent(new Event('change')); return document.querySelectorAll('#attachments .attachment-chip').length; })()";
 
+/// What the shell hears chats' pages say of what they hold, in order, in
+/// `window.__told` (`[fragment, busy]`): each one's hello (`agents?`, its
+/// `busy` too) and each `busy`. Heard by a listener of the shell's page,
+/// so a later look at it sees what the shell made of it.
+const TOLD: &str = "(window.__told || (window.__told = [], addEventListener('message', (e) => { if (e.data?.fragment !== 'agents?' && e.data?.fragment !== 'busy') return; \
+    const f = [...document.querySelectorAll('#frames iframe')].find((x) => x.contentWindow === e.source); if (f) window.__told.push([f.dataset.fragment, e.data.busy === true]); })), true)";
+
+/// Whether the last the shell heard from `chat`'s page (`TOLD`) is that
+/// it holds what no storage keeps.
+fn told_busy(chat: &str) -> String {
+    format!("(window.__told ?? []).filter((t) => t[0] === {}).at(-1)?.[1] === true", js(chat))
+}
+
 /// The chat's composer's files taken out again.
 const REMOVE_FILE: &str = "(() => { for (const b of [...document.querySelectorAll('#attachments .attachment-remove')]) b.click(); return document.querySelectorAll('#attachments .attachment-chip').length === 0; })()";
 
@@ -8560,12 +8573,13 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let titled = |b: &mut Browser, chat: &str| b.until(page, &format!("(document.querySelector({})?.querySelector('.label')?.textContent ?? 'New chat') !== 'New chat'", js(&format!("#chats [data-key={}]", js(&format!("chat:{chat}"))))), wait);
 
     // a blank chat found again, a file chosen in it and not sent
+    b.eval(page, TOLD)?;
     let blank = own_named(api, me.session, &format!("{own_chat}-3"))?;
     open_row(b, page, &blank, wait)?;
     let ready = s.eventually(wait, || b.eval_in_frame(page, &blank, COMPOSER_READY).ok() == Some(Value::Bool(true)));
     let picked = b.eval_in_frame(page, &blank, PICK_FILE)? == json!(1);
-    // its page tells the shell it holds it (a message, heard in a moment)
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // its page tells the shell it holds it
+    let told = picked && b.until(page, &told_busy(&blank), wait);
     let said = "Which projection suits a classroom wall map best";
     b.click(page, "#sidebar-new-chat")?;
     let open = b.until(page, opened, wait);
@@ -8577,7 +8591,7 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let kept = chips(b, &blank);
     s.ok(
         "the launcher's message to a blank chat found again whose page holds a file chosen and not sent: posted there and the chat opened, its page as it was (the file still in its composer)",
-        ready && picked && open && posted && shown && arrived && kept == json!(1),
+        ready && picked && told && open && posted && shown && arrived && kept == json!(1),
         json!({ "chips": kept, "shows": open_chat(b, page) }),
     );
     anyhow::ensure!(b.eval_in_frame(page, &blank, REMOVE_FILE)? == true, "the blank chat's file taken out");
@@ -8598,7 +8612,9 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let fresh = !made.is_empty() && !before.contains(&made);
     let ready = fresh && s.eventually(wait, || b.eval_in_frame(page, &made, COMPOSER_READY).ok() == Some(Value::Bool(true)));
     let picked = ready && b.eval_in_frame(page, &made, PICK_FILE)? == json!(1);
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // its page tells the shell it holds it, before its hello or after (the
+    // hello comes as the page is first shown, and says it too)
+    let told = picked && b.until(page, &told_busy(&made), wait);
     b.eval(page, "(window.__held.release?.('deploying'), true)")?;
     let reopened = b.until(page, &format!("{opened} && document.getElementById('search-status').textContent === {}", js(&format!("Your message wasn't sent. {UPDATING}"))), wait);
     let seen = b.eval(page, "({ words: document.getElementById('workspace-search').value, files: document.querySelectorAll('#search-files .search-file').length, said: document.getElementById('search-status').textContent })")?;
@@ -8608,8 +8624,8 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     b.eval(page, "(window.__held.restore(), true)")?;
     s.ok(
         "a file chosen in the chat the launcher opened, while the launcher's own file uploads, stays in its composer when a deploy refuses that upload; the launcher opens again over it on its words and file, saying it wasn't sent: Updating, no release named",
-        open && pasted && held && fresh && picked && reopened && seen["words"] == said && seen["files"] == 1 && kept == json!(1) && still == true,
-        json!({ "made": made, "seen": seen, "chips": kept }),
+        open && pasted && held && fresh && picked && told && reopened && seen["words"] == said && seen["files"] == 1 && kept == json!(1) && still == true,
+        json!({ "made": made, "seen": seen, "chips": kept, "told": b.eval(page, &format!("(window.__told ?? []).filter((t) => t[0] === {})", js(&made)))? }),
     );
     b.eval(page, submit)?;
     let posted = s.eventually(wait, || says(&made, said).first().is_some_and(|r| r["body"]["attachments"][0]["name"] == "launch.txt"));
