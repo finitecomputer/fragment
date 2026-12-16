@@ -449,7 +449,7 @@ fn person(m: &Member, sheet: &Sheet) -> String {
     }
     if agent {
         under.push(match m.owner.as_deref() {
-            Some(o) if o == sheet.me => "Your agent".to_string(),
+            Some(o) if fragment_core::permit::owner_is(&sheet.me, o) => "Your agent".to_string(),
             Some(o) => format!("{}'s agent: they read what it reads", esc(&name_of(o, sheet.profiles.get(o)))),
             None => "An agent".to_string(),
         });
@@ -550,7 +550,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     // the list says a lend to its owner alone, of their own agents; one
     // matters in a chat, the one place an agent hears (no agent hears an
     // app's records)
-    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref() == Some(who.id.as_str())).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
+    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&who.id, o))).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
     let named = named_ids(&members).into_iter().chain(lends.iter().map(|(a, _)| a.clone())).collect();
     // an agent by its title and picture, as the shell shows it, read
     // beside the owner's invites (the sheet waits on both, not one by one)

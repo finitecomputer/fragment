@@ -267,8 +267,8 @@ impl FragmentCell {
         let [owner] = self.metas([MetaKey::Owner])?;
         let owner = owner.ok_or_else(|| crate::fragment::missing(MetaKey::Owner))?;
         let who = by.asker(&owner);
-        let acts_for_another = matches!(by, By::Caller(c) if c.signed.as_ref().is_some_and(|s| s.acting_for.as_deref().is_some_and(|f| f != owner)));
-        let by_owner = who.payer.as_deref() == Some(owner.as_str()) && !acts_for_another;
+        let acts_for_another = matches!(by, By::Caller(c) if c.signed.as_ref().is_some_and(|s| s.acting_for.as_deref().is_some_and(|f| !fragment_core::permit::owner_is(f, &owner))));
+        let by_owner = who.payer.as_deref().is_some_and(|p| fragment_core::permit::owner_is(p, &owner)) && !acts_for_another;
         let fragment = InFragment { name: &facts.name, owner: &owner, by_owner };
         let space = self.search_space();
         let slot = &self.cfg.models.embeddings;
@@ -494,7 +494,7 @@ impl FragmentCell {
         let owner = owner.ok_or_else(|| crate::fragment::missing(MetaKey::Owner))?;
         let who = by.asker(&owner);
         let Some(payer) = &who.payer else { return Ok(None) };
-        let fragment = InFragment { name, owner: &owner, by_owner: payer == &owner };
+        let fragment = InFragment { name, owner: &owner, by_owner: fragment_core::permit::owner_is(payer, &owner) };
         // after the slot's query prefix, as its chunks after its document prefix
         let question = self.cfg.models.embeddings.question(q);
         match embedded(&self.env, &[question], payer, who.agent.as_deref(), Some(&fragment), &self.state, Some(laps)).await? {

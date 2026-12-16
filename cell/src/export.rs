@@ -1247,7 +1247,7 @@ impl PrincipalCell {
         }
         let computer = fragment_core::computer::default_computer_of(&person);
         let computers = match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
-            Ok(v) if v.owner == person => vec![computer],
+            Ok(v) if fragment_core::permit::owner_is(&person, &v.owner) => vec![computer],
             Ok(_) => vec![],
             Err(e) if e.code == ErrorCode::NotFound => vec![],
             Err(e) => return Err(e.into()),
@@ -1663,7 +1663,7 @@ impl PrincipalCell {
         // agents (decision 64: in with them, unnamed); an agent member by its
         // name (its label) and its title, and its owner's email. A fragment
         // its person reads only through an agent of theirs names no one.
-        let owned = meta.owner.as_deref() == Some(person);
+        let owned = meta.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(person, o));
         let ids: Vec<String> = members.iter().flat_map(|m| [m["principal"].as_str(), m["owner"].as_str()]).flatten().map(str::to_string).collect();
         let named = if owned { crate::share::profiles(&self.env, ids).await } else { BTreeMap::new() };
         let email = |id: Option<&str>| id.and_then(|id| named.get(id)).and_then(|p| p.email.clone());

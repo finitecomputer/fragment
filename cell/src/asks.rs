@@ -586,5 +586,5 @@ impl FragmentCell {
 
 /// Whether `asker` is `m`'s owner: its asks narrow nothing.
 fn is_owner(m: &Member, asker: &str) -> bool {
-    m.owner.as_deref().is_some_and(|o| npub::display(o) == asker)
+    m.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(asker, o))
 }
