@@ -50,12 +50,13 @@ function world({ cut = Infinity, legacy = false } = {}) {
   // older release's pages, with no `more`, were never cut at their bytes).
   // `read` counts the pages asked for and the records they hold.
   const read = { pages: 0, records: 0 };
-  // `hooks.read(path)`: called as each page is asked for, before it is read
+  // `hooks.read(path)`: called as each page is asked for, before it is
+  // read; the page waits for what it returns, and fails if it throws
   const hooks = {};
   const api = async (method, path) => {
     const m = path.match(/^\/api\/f\/([^/]+)\/channels\/([a-z]+)\?(before|after)=(\d+)&limit=(\d+)$/);
     assert.ok(method === "GET" && m, `${method} ${path}`);
-    hooks.read?.(path);
+    await hooks.read?.(path);
     const [cursor, limit] = [Number(m[4]), Math.min(Number(m[5]), CHANNEL_PAGE, cut)];
     const all = records.get(`${m[1]}/${m[2]}`) ?? [];
     const past = m[3] === "before" ? all.filter((r) => r.seq < cursor) : all.filter((r) => r.seq > cursor);
@@ -202,6 +203,74 @@ test("as a page loads, a thread not answered yet is drawn once its answer is loo
     w.publish(ASKING);
     assert.deepEqual(await w.lines(), ["done"]);
     assert.deepEqual(w.drawn(), ["done"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+// Codex's review of the above: a refresh whose answers are still read
+// as a newer one draws keeps nothing over what the newer one read. Ann
+// asked twice; the first's answer came, the second runs; the older
+// refresh, which read only the first, finishes last.
+test("an older refresh finishing after a newer one keeps the newer's working thread", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    const q1 = w.ask("first");
+    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q1.seq } });
+    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+    w.answer("t1");
+    w.publish(PAIR);
+    w.publish(ASKING);
+    let release;
+    const held = new Promise((r) => { release = r; });
+    w.hooks.read = (path) => { if (path.startsWith(`/api/f/${ASKING}/channels/work?`) && release) return held; };
+    const older = w.lines();
+    await new Promise((r) => setImmediate(r));
+    const q2 = w.ask("second");
+    w.work(PAIR, BOB, "turn.start", "t2", { cause: { channel: "chat", seq: q2.seq } });
+    w.work(PAIR, BOB, "turn.step", "t2");
+    w.publish(PAIR);
+    const hold = release;
+    release = null;
+    assert.deepEqual(await w.lines(), ["working"]);
+    hold();
+    await older;
+    assert.deepEqual(w.drawn(), ["working"], "the older refresh, finished last, drew over it");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+// Codex's review of the above: one asking chat's answers failing to be
+// read draws nothing until every other's have been: a thread answered in
+// the chat open is not drawn because another chat's read failed first.
+test("one asking chat's failed read doesn't draw another's answered thread", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    const OTHER = "ann-other--abcd";
+    w.rows.set(OTHER, { name: OTHER, role: "owner", kind: "chat", agents: [ANN.identity] });
+    const q1 = w.ask("answered here");
+    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q1.seq } });
+    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+    w.answer("t1");
+    const q2 = w.post(PAIR, "chat", ANN.identity, { text: "asked elsewhere", to: [BOB.identity], return_to: OTHER });
+    w.work(PAIR, BOB, "turn.start", "t2", { cause: { channel: "chat", seq: q2.seq } });
+    w.work(PAIR, BOB, "turn.end", "t2", { outcome: "idle" });
+    w.publish(PAIR);
+    w.publish(ASKING);
+    w.publish(OTHER);
+    let release;
+    const held = new Promise((r) => { release = r; });
+    w.hooks.read = (path) => {
+      if (path.startsWith(`/api/f/${ASKING}/channels/work?`)) return held;
+      if (path.startsWith(`/api/f/${OTHER}/channels/work?`)) throw new Error("offline");
+    };
+    const lines = w.lines();
+    await new Promise((r) => setImmediate(r));
+    release();
+    assert.deepEqual(await lines, [], "drawn before its answer was read");
   } finally {
     mock.timers.reset();
   }

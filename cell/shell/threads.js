@@ -40,8 +40,11 @@ export function pairLabel(a, b) {
 export function createThreads({ $, el, patch, api, seg, avatar, data, navigation, rendered }) {
   const { byName, own, chats, titleOf, labelOf, agentFace, ownAgents, current, page } = data;
   const { openChat, leaveSidebar } = navigation;
-  // a pair chat's last read: its row's signature then, and its threads
+  // a pair chat's last read kept: its row's signature then, its threads,
+  // and its place among the reads begun (`begun`: a read kept never gives
+  // way to one begun before it, which answered late)
   const reads = new Map();
+  let begun = 0;
   // the asked turns whose answer has come; an asking chat's row's signature
   // when its answers were last looked for
   const answeredTurns = new Set();
@@ -157,12 +160,12 @@ export function createThreads({ $, el, patch, api, seg, avatar, data, navigation
     const due = pairs.filter((f) => reads.get(f.name)?.signature !== signature(f));
     const fresh = new Map();
     await Promise.all(due.map(async (f) => {
-      const sig = signature(f);
+      const read = { signature: signature(f), n: ++begun };
       const threads = await threadsOf(f.name).catch(() => null);
-      if (threads) fresh.set(f.name, { signature: sig, threads });
+      if (threads) fresh.set(f.name, { ...read, threads });
     }));
-    await answersCame([...new Map([...reads, ...fresh]).values()].flatMap((r) => r.threads)).catch(() => {});
-    for (const [name, read] of fresh) reads.set(name, read);
+    await answersCame([...new Map([...reads, ...fresh]).values()].flatMap((r) => r.threads));
+    for (const [name, read] of fresh) if (byName(name) && !(reads.get(name)?.n > read.n)) reads.set(name, read);
     if (mine === reading) rendered();
   }
   // Each ended thread's answer, looked for in the chat it was asked from
@@ -171,12 +174,13 @@ export function createThreads({ $, el, patch, api, seg, avatar, data, navigation
   // its answer on its asker's `tasks` (`an:<asked turn>`,
   // docs/chat-records.md), then the asker's turn of that record in the
   // asking chat, ended. `threads`: every pair chat's, as `refresh` is
-  // about to keep them.
+  // about to keep them. Each asking chat's look is waited for, whether or
+  // not another's failed (one that failed is looked at again next time).
   async function answersCame(threads) {
     const waiting = threads.filter((t) => t.end && !answeredTurns.has(t.turn));
     const checkOf = (name) => JSON.stringify([signature(byName(name)), waiting.filter((t) => t.returnTo === name).map((t) => t.turn).sort()]);
     const chatsOf = [...new Set(waiting.map((t) => t.returnTo))].filter((name) => byName(name) && answerChecks.get(name) !== checkOf(name));
-    await Promise.all(chatsOf.map(async (name) => {
+    await Promise.allSettled(chatsOf.map(async (name) => {
       const check = checkOf(name);
       const ours = waiting.filter((t) => t.returnTo === name);
       const work = await newest(name, "work", WORK_RECORDS);
