@@ -15,11 +15,13 @@
 //! disk when that is another; `PNPM_CONFIG_STORE_DIR` names another). Each
 //! package's files are there once, and every checkout's node_modules links
 //! them (a clone on APFS, a hard link elsewhere), so a worktree's install
-//! fetches and copies nothing the machine already holds (FIN-924). It runs
-//! again, into an emptied node_modules, whenever package.json,
-//! pnpm-lock.yaml, pnpm-workspace.yaml (pnpm's settings), the Node or pnpm
-//! differ from what its stamp (`node_modules/.fragment-pnpm-install`)
-//! records.
+//! fetches and copies nothing the machine already holds (FIN-924). pnpm's
+//! cache of the registry's metadata, which it checks the lockfile against,
+//! is per user too (its default, not the checkout's `XDG_CACHE_HOME`), so a
+//! new worktree fetches none of it again either. It runs again, into an
+//! emptied node_modules, whenever package.json, pnpm-lock.yaml,
+//! pnpm-workspace.yaml (pnpm's settings), the Node or pnpm differ from what
+//! its stamp (`node_modules/.fragment-pnpm-install`) records.
 
 use std::fmt;
 use std::fs;
@@ -302,6 +304,8 @@ fn install_modules(node: &Node, pnpm: &Pnpm, root: &Path, tools: &Path, cache: &
     let status = node
         .running(&pnpm.bin, cache)?
         .args(INSTALL_ARGS)
+        // pnpm's metadata cache at its per-user default, as its store is
+        .env_remove("XDG_CACHE_HOME")
         .current_dir(root)
         .stdin(Stdio::null())
         .status()
@@ -419,8 +423,9 @@ mod tests {
     }
 
     /// A checkout, a Node whose directory leads PATH, and a pnpm that
-    /// records each install (its arguments, and the PATH it ran with) and
-    /// does what `act` says: `ok`, `fail`, or `rewrite` (the lockfile).
+    /// records each install (its arguments, the PATH it ran with, and its
+    /// XDG_CACHE_HOME) and does what `act` says: `ok`, `fail`, or `rewrite`
+    /// (the lockfile).
     struct Bench {
         dir: PathBuf,
         root: PathBuf,
@@ -447,7 +452,7 @@ mod tests {
             executable(
                 &pnpm.bin,
                 &format!(
-                    "#!/bin/sh\necho \"$* | ${{PATH%%:*}}\" >> {log}\nmkdir -p node_modules/.pnpm\ncase $(cat {act}) in\n  fail) exit 3 ;;\n  rewrite) echo changed >> pnpm-lock.yaml ;;\nesac\n",
+                    "#!/bin/sh\necho \"$* | ${{PATH%%:*}} | ${{XDG_CACHE_HOME-per user}}\" >> {log}\nmkdir -p node_modules/.pnpm\ncase $(cat {act}) in\n  fail) exit 3 ;;\n  rewrite) echo changed >> pnpm-lock.yaml ;;\nesac\n",
                     log = log.display(),
                     act = act.display()
                 ),
@@ -469,8 +474,9 @@ mod tests {
     }
 
     /// Valid: a checkout with no node_modules is installed once, by the
-    /// pinned pnpm with the lockfile frozen and the pinned Node first on
-    /// its PATH; a replay finds the stamp and installs nothing. Restart: a
+    /// pinned pnpm with the lockfile frozen, the pinned Node first on its
+    /// PATH, and pnpm's caches its own per user, not the checkout's; a
+    /// replay finds the stamp and installs nothing. Restart: a
     /// node_modules npm made (its flat packages) is emptied and installed
     /// whole, and a changed input (pnpm's settings) installs again. Method:
     /// a pnpm that logs each run.
@@ -481,7 +487,7 @@ mod tests {
         fs::create_dir_all(&npm_left).unwrap();
         fs::write(b.root.join("node_modules/.fragment-npm-ci"), "node v24\n").unwrap();
         b.ensure().expect("it installs");
-        let ran = format!("{} | {}", INSTALL_ARGS.join(" "), b.node.bin.display());
+        let ran = format!("{} | {} | per user", INSTALL_ARGS.join(" "), b.node.bin.display());
         assert_eq!(b.installs(), std::slice::from_ref(&ran));
         assert!(!npm_left.exists(), "npm's packages are gone");
         assert_eq!(current_stamp(&b.root), Some(stamp(&b.root).unwrap()));

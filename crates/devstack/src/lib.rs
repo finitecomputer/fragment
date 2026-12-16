@@ -59,8 +59,9 @@ pub const TOOLS_DIR: &str = "target/tools";
 /// The caches every JavaScript process keeps, under the repo root:
 /// `XDG_CACHE_HOME` (miniflare's Chrome for Testing, in `.wrangler/chrome`),
 /// wrangler's own (`wrangler/`), npm's (`npm/`, for `npm audit`) and
-/// pnpm's metadata (`pnpm/`). Not pnpm's store, which every checkout of
-/// the machine shares (pnpm.rs).
+/// pnpm audit's (`pnpm/`). Not pnpm's store, nor the metadata its install
+/// checks the lockfile against: every checkout of the machine shares those
+/// (pnpm.rs).
 pub const CACHE_DIR: &str = "target/cache";
 
 /// What a branch deployment's name may be (`cargo xtask deploy --branch`,
