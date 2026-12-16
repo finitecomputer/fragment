@@ -210,8 +210,10 @@ impl RegistryCell {
     }
 
     /// Their and their agents' sessions (a site's and a frame's with the
-    /// platform's), the redemptions of those, and their keys: from now
-    /// nothing signed or signed in is them. Keys are deleted, not revoked: a wiped identity holds nothing,
+    /// platform's), the redemptions of those, their keys, and their places'
+    /// tickets (one spent later would add a key, or open a live list, for
+    /// an identity being wiped): from now nothing signed or signed in is
+    /// them. Keys are deleted, not revoked: a wiped identity holds nothing,
     /// and the key's holder may bring it to the new person they become.
     fn end_access(&self, identity: &str) -> CellResult<()> {
         self.exec(&format!("DELETE FROM redemptions WHERE session IN (SELECT hash FROM sessions WHERE {THEIRS})"), theirs(identity))?;
@@ -219,6 +221,7 @@ impl RegistryCell {
         self.exec(&format!("DELETE FROM sessions WHERE {THEIRS}"), theirs(identity))?;
         self.exec(&format!("DELETE FROM keys WHERE {THEIRS}"), theirs(identity))?;
         self.exec("DELETE FROM person_keys WHERE identity = ?", vec![identity.into()])?;
+        self.exec(&format!("DELETE FROM place_tickets WHERE {THEIRS}"), theirs(identity))?;
         Ok(())
     }
 
