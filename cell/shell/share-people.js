@@ -80,8 +80,15 @@ if (field) {
     if (n < 0) field.removeAttribute("aria-activedescendant");
     else {
       field.setAttribute("aria-activedescendant", list.children[n].id);
-      list.children[n].scrollIntoView({ block: "nearest" });
+      reveal();
     }
+  };
+  // the marked one in the list's own view: its scroll alone, never the page's
+  const reveal = () => {
+    const li = list.children[active];
+    if (!li) return;
+    if (li.offsetTop < list.scrollTop) list.scrollTop = li.offsetTop;
+    else if (li.offsetTop + li.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = li.offsetTop + li.offsetHeight - list.clientHeight;
   };
   // over the sheet, never in its flow: the frame is only as tall as the
   // sheet says, and a list that grew it would resize the shell's dialog.
@@ -100,7 +107,7 @@ if (field) {
     list.style.maxHeight = `${Math.floor(Math.max(up ? above : below, 0))}px`;
     box.dataset.open = up ? "up" : "down";
     // the one marked stays in view, as Enter would pick it
-    if (active >= 0) list.children[active]?.scrollIntoView({ block: "nearest" });
+    reveal();
   };
   addEventListener("resize", () => { if (!list.hidden) place(); });
   const pick = (p) => {
