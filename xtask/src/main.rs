@@ -472,6 +472,7 @@ fn dev(args: &[String]) -> Result<()> {
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
         inbox_url: None,
         embedded_by: None,
+        home_of: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         // the CLI release finite.chat names, for its `/cli/` install; none
