@@ -450,7 +450,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     return (person().places ?? []).map((p) => {
       const host = new URL(p.origin).host;
       if (!p.key) return line("Private home", `${host} · connects when you open it`);
-      const off = el("button", null, "Disconnect");
+      const off = el("button", "quiet", "Disconnect");
       off.type = "button";
       off.onclick = async () => {
         if (!confirm(`Disconnect ${host}? It stops seeing your apps here until you open it again.`)) return;
