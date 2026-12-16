@@ -1098,7 +1098,7 @@ pub(crate) async fn vend_for_app(
     conn: &fragment_proto::vault::ConnectionRef,
     consent: &fragment_core::vault::ConnectionConsent,
     host: &str,
-) -> CellResult<String> {
+) -> CellResult<(String, Vec<String>)> {
     use fragment_proto::vault::ConnectionState;
     let provider = cfg
         .providers
@@ -1162,6 +1162,7 @@ pub(crate) async fn vend_for_app(
     };
     // Verify scopes directly from the single vend answer when present; fall back
     // to a targeted account read only if custody omitted scopes on vend.
+    let mut granted_scopes = vended.scopes.clone();
     if let Some(scopes) = vended.scopes.as_deref() {
         if fragment_core::vault::check_connection_consent(consent, false, None, ProviderState::Connected, None, Some(scopes)) != ConnectionState::Active {
             return Err(scopes_err());
@@ -1178,6 +1179,7 @@ pub(crate) async fn vend_for_app(
             _ => None,
         };
         let Some(account) = account else { return Err(revoked_err()) };
+        granted_scopes = account.scopes.clone();
         match fragment_core::vault::check_connection_consent(
             consent,
             false,
@@ -1200,6 +1202,6 @@ pub(crate) async fn vend_for_app(
     if after.fenced || after.disconnected_at.is_some_and(|at| at >= consent.granted_at) {
         return Err(revoked_err());
     }
-    Ok(vended.token)
+    Ok((vended.token, granted_scopes.or_else(|| consent.scopes.clone()).unwrap_or_default()))
 }
 

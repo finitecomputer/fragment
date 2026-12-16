@@ -732,6 +732,7 @@ impl FragmentCell {
                     "agent": agent,
                     "role": run.role,
                     "run": run_id,
+                    "runKey": self.run_key(run_id)?,
                     "attempt": attempt,
                     "via": run.via.as_str(),
                     "fragment": self.name()?,
@@ -1314,6 +1315,7 @@ impl FragmentCell {
             }
         }
         let mut extra_hidden: Vec<(String, String)> = Vec::new();
+        let mut connection_scopes: Option<Vec<String>> = None;
         let url = if conn_refs.is_empty() {
             for (k, given) in &f.headers {
                 let mut value = given.clone();
@@ -1377,13 +1379,17 @@ impl FragmentCell {
             let mut vended: BTreeMap<String, String> = BTreeMap::new();
             for (key, (owner, conn, consent)) in &conn_refs {
                 same_life("while its connections were filled")?;
-                let token = crate::connections::vend_for_app(&self.env, self.cfg, owner, key, conn, consent, &host)
+                let (token, scopes) = crate::connections::vend_for_app(&self.env, self.cfg, owner, key, conn, consent, &host)
                     .await
                     .map_err(|e| match e.code {
                         ErrorCode::Forbidden | ErrorCode::InvalidRequest | ErrorCode::NotConnected => permanent(e.message),
                         _ => StepFail::Retry(e.public_message()),
                     })?;
                 vended.insert(key.clone(), token);
+                connection_scopes = Some(match connection_scopes {
+                    None => scopes,
+                    Some(prev) => prev.into_iter().filter(|s| scopes.contains(s)).collect(),
+                });
             }
             let (outgoing, hidden) = app_plan.apply(&self.cfg.providers, &vended);
             for (k, v) in outgoing.headers {
@@ -1498,7 +1504,12 @@ impl FragmentCell {
             return Err(permanent(format!("{host} answered more than {max} bytes; a fetch reads at most that")));
         }
         let out_headers: Map<String, Value> = answer.headers.entries().map(|(k, v)| (k.to_ascii_lowercase(), Value::String(redact(v)))).gathered();
-        Ok(json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) }))
+        let mut result = json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) });
+        // A provider's object ACL can be broader than this token's grant.
+        if let Some(scopes) = connection_scopes {
+            result["connectionScopes"] = json!(scopes);
+        }
+        Ok(result)
     }
 
     /// A door's answer to a fetch that keeps it (`keep`): a 2xx's body, the

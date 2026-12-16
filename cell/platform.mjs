@@ -251,6 +251,7 @@ class JobResponse {
     this.status = v.status;
     this.ok = v.status >= 200 && v.status < 300;
     this.headers = new Headers(v.headers || {});
+    if (v.connectionScopes) this.connectionScopes = v.connectionScopes;
     this.body = v.body ?? "";
     // a fetch that kept its door's file: the blob it is now, {sha256, size, type}
     this.blob = v.blob ?? null;
@@ -275,6 +276,7 @@ class Job {
     this.agent = meta.agent ?? null;
     this.role = meta.role;
     this.run = meta.run;
+    this.runKey = meta.runKey ?? null;
     this.attempt = meta.attempt;
     // how the run started (call, job, cron, channel, files), and where
     this.via = meta.via;
