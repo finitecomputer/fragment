@@ -521,7 +521,9 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
     );
     // its page's socket names the page it speaks to (the hello's
     // `platform`): the home's, signed in by the home's frame session; the
-    // platform's, signed in by the platform's own frame (`/auth/frame`)
+    // platform's, signed in by the platform's own frame (`/auth/frame`).
+    // Where outside senders reach its inbox stays the deployment's
+    // (`inbox`: its public inbox, else the platform's), never the home's.
     let by_platform = as_browser(api, "GET", format!("{}/auth/frame?name={page}&return=%2F", api.base), "iframe", "same-origin", &cookie)?.header("location");
     let by_platform = as_browser(api, "GET", by_platform, "iframe", "cross-site", "")?;
     let platform_cookie = by_platform.cookies().into_iter().find(|c| c.starts_with("fragment_frame=")).unwrap_or_default();
@@ -529,9 +531,14 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
         crate::api::Socket::on_host(api, &page, "__live", None, Some(frame), Some(&api.site_origin(&page))).and_then(|mut live| live.until("hello", 5)).unwrap_or_else(|e| json!({ "error": e.to_string() }))
     };
     let (in_home, in_platform) = (hello(&frame_cookie), hello(&platform_cookie));
+    let senders_reach = in_platform["inbox"].as_str().unwrap_or(&api.base).to_string();
     s.ok(
-        "its page's live socket, signed in by the home's frame session, names the home's page as the one it speaks to (the hello's platform); signed in by the platform's own frame, the platform's",
-        in_home["platform"] == door && in_home["role"] == "owner" && in_platform["platform"] == api.base.as_str() && in_platform["role"] == "owner",
+        "its page's live socket, signed in by the home's frame session, names the home's page as the one it speaks to (the hello's platform) and the deployment's as where outside senders reach it (inbox); signed in by the platform's own frame, the platform's",
+        in_home["platform"] == door
+            && in_home["inbox"] == senders_reach.as_str()
+            && in_home["role"] == "owner"
+            && in_platform["platform"] == api.base.as_str()
+            && in_platform["role"] == "owner",
         json!([in_home, in_platform]),
     );
 
