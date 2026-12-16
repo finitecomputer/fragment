@@ -1009,6 +1009,16 @@ impl Config {
         Mailing { from: self.mail_from.as_ref(), url: self.mail_url.as_deref(), test_hooks: self.test_hooks }
     }
 
+    /// The page a frame session shows in and speaks to, its `embedder`:
+    /// the platform's own, or a private home this deployment lists (its
+    /// key's mint names it: places.rs). None for any other: that session
+    /// is no one's here. The router's serve path decides a frame's page by
+    /// it, and a fragment's socket names it to its page (the hello's
+    /// `platform`, the platform's own for every other session).
+    pub fn frame_page(&self, embedder: Option<&str>) -> Option<String> {
+        embedder.filter(|e| *e == self.platform_url || fragment_core::places::listed(&self.private_homes, e).is_some()).map(str::to_string)
+    }
+
     /// Where the platform's own pages show: its origin and its embedder's
     /// page (`embedded_by`), the pages every framing policy names.
     pub fn shown(&self) -> fragment_core::frames::Shown {

@@ -599,9 +599,10 @@ tickets.
 - **Frames.** `POST /api/f/{name}/session` with `embedder: <its origin>`,
   signed by the place's key, mints a frame redemption for a frame of the
   place's page (Frame sessions): its answers show there and in the
-  fragment's own frames alone (`frame-ancestors 'self' <origin>`). An
-  embedder the deployment does not list, or a key that is no place's or
-  another place's, is 403.
+  fragment's own frames alone (`frame-ancestors 'self' <origin>`), and
+  its page's `__live` hello names the place as its `platform`, the page it
+  speaks to. An embedder the deployment does not list, or a key that is no
+  place's or another place's, is 403.
 
 ## Operators: wiping a person
 
@@ -2780,7 +2781,8 @@ cell/shell/frame-messages.js links to it): every kind, who sends it to
 whom, its fields and what it does. The shell takes a message only from a
 frame it made, at that frame's own origin, and answers that frame alone;
 a page's messages ask, never grant. Framed pages take messages only from
-their parent at the platform's origin (the `__live` hello's `platform`).
+their parent at the origin the `__live` hello names (`platform`): the
+platform's, or a private home's for a frame session made for it (Places).
 
 ### A new release
 

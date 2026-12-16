@@ -341,7 +341,11 @@ impl FragmentCell {
             self.live.borrow_mut().credentials.insert(st.id.clone(), cookie);
         }
         pair.server.serialize_attachment(&st)?;
-        send(&pair.server, &LiveOut::Hello { id: st.id, principal: st.principal, role, platform: self.cfg.platform(), presence, limits: Some(self.cfg.uploads), inbox: self.cfg.inbox() });
+        // the page its person's session speaks to: a frame session's own
+        // (the platform's, or a private home's), else the platform's
+        let embedder = caller.signed.as_ref().and_then(|s| s.embedder.as_deref());
+        let platform = self.cfg.frame_page(embedder).unwrap_or_else(|| self.cfg.platform());
+        send(&pair.server, &LiveOut::Hello { id: st.id, principal: st.principal, role, platform, presence, limits: Some(self.cfg.uploads), inbox: self.cfg.inbox() });
         Ok(Response::from_websocket(pair.client)?)
     }
 

@@ -115,10 +115,11 @@ impl From<Subscribe> for SubscribeFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveOut {
     /// First on every socket: who the page is to the fragment (the role is
-    /// fixed while the socket stays open), the platform's origin (the one
-    /// page that frames it with its person's session, whose messages a
-    /// framed page may take: docs/api.md, The shell), and everyone on the
-    /// page who shares presence; and what a message of the person's may
+    /// fixed while the socket stays open), the origin of the one page that
+    /// frames it with its person's session, whose messages a framed page
+    /// may take (`platform`: the platform's, or a private home's for a
+    /// frame session made for that home; docs/api.md, The shell), and
+    /// everyone on the page who shares presence; and what a message of the person's may
     /// carry (add-only: absent from an older platform). `inbox`: the origin
     /// outside senders reach apps' inboxes at, where it is not the
     /// platform's (a self-hosted box's public inbox; add-only, and absent

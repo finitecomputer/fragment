@@ -461,8 +461,9 @@ export function closed(handler) {
 }
 
 /// Who this page is to the fragment: { id, principal, role, platform,
-/// limits, inbox } (`platform` the platform's origin, the one page that
-/// frames it with its person's session; `limits` as `limits()` reads them;
+/// limits, inbox } (`platform` the origin of the one page that frames it
+/// with its person's session: the platform's, or a private home's for a
+/// frame session made for it; `limits` as `limits()` reads them;
 /// `inbox`, where it isn't the platform, the origin outside senders reach
 /// apps' inboxes at: a self-hosted box's public inbox), once the socket's
 /// hello comes. `me({ email: true })` adds `email` for a signed-in
