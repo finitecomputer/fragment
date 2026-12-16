@@ -755,6 +755,11 @@ const KEY_SESSION_MAX_BYTES: usize = 4096;
 /// first (`consentRequired`), until they ask again with `consent: true`, the
 /// yes the page's form gives. Only that fragment's cookie ever enters the
 /// web view: never the key, nor a platform session.
+///
+/// A person's place (FIN-1266, places.rs) names its own page's origin as
+/// `embedder`: its key's mint is then a frame redemption, for a frame of
+/// that page alone (the registry checks the key is that place's), whose
+/// answers show there and nowhere else (`frames::session_ancestors`).
 pub(crate) async fn key_session(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str) -> CellResult<Response> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -762,6 +767,7 @@ pub(crate) async fn key_session(mut req: Request, env: &Env, cfg: &Config, url: 
         #[serde(default)]
         consent: bool,
         return_to: Option<String>,
+        embedder: Option<String>,
     }
     if !fragment_proto::valid_fragment_name(name) {
         return Err(CellError::invalid("name a fragment: <label>--<suffix>"));
@@ -773,9 +779,13 @@ pub(crate) async fn key_session(mut req: Request, env: &Env, cfg: &Config, url: 
     if asked.return_to.as_deref().is_some_and(|raw| raw != back) {
         return Err(CellError::invalid("returnTo is a path on the fragment's own origin"));
     }
+    // a place's page, among those the deployment lists, or none (a native app's web view)
+    if asked.embedder.as_deref().is_some_and(|e| fragment_core::places::listed(&cfg.private_homes, e).is_none()) {
+        return Err(CellError::new(ErrorCode::Forbidden, "a key's frame session is for a place's page this deployment lists"));
+    }
     let canonical = cfg.canonical(url, name);
     let asking = if asked.consent { Asking::Given } else { Asking::Remembered };
-    crate::json_response::json_response(&match mint_for(env, url, Minter::Key(&key), name, &back, None, asking).await? {
+    crate::json_response::json_response(&match mint_for(env, url, Minter::Key(&key), name, &back, asked.embedder.as_deref(), asking).await? {
         Minting::Redeem(redeem) => serde_json::json!({ "consentRequired": false, "url": format!("{canonical}__signin?token={redeem}") }),
         Minting::Ask(_, email, _, _) => serde_json::json!({ "consentRequired": true, "canonical": canonical, "email": email }),
         Minting::SignedOut => return Err(CellError::new(ErrorCode::Unauthenticated, "this key is no one's, or was revoked: pair the app again")),

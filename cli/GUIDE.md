@@ -549,8 +549,9 @@ export class App extends DurableObject {
   else in it, no link, and no one else ever wrote its code), and
   `job.invoke(fragment, op, input, {wait?})` (another fragment's operation,
   invoked as this app's owner under an explicit grant set with
-  `fragment grant add <app> <target> <op>`, including from cron runs, while
-  this app stays yours alone; `{wait: true}` waits for a target job's output). A step that
+  `fragment grant add <app> <target> <op>`, for every run of the app: cron
+  runs and the people you share it with; `{wait: true}` waits for a target
+  job's output). Neither works while the app is shared by link or public. A step that
   may pass later (429, 5xx, timeout) is retried with backoff; one that
   cannot throws a `StepError` you may catch. A job that throws is
   **held** until someone replays it.

@@ -41,6 +41,7 @@ impl FragmentCell {
     async fn subscriber(&self, caller: &Caller, channel: &str) -> CellResult<String> {
         let signed = caller.signed.as_ref().ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "subscribing needs a signed request"))?;
         let principal = signed.id.clone();
+        // a membership, not a role: `may_read` below decides the role
         if self.member_role(&principal)?.is_none() {
             return Err(CellError::new(ErrorCode::Forbidden, "only a member subscribes to a channel"));
         }
@@ -90,7 +91,7 @@ impl FragmentCell {
     /// `GET /api/subscriptions`: the caller's (the owner sees every one).
     pub(crate) fn subscriptions(&self, caller: &Caller) -> CellResult<Response> {
         let principal = caller.principal().map(str::to_string).ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "listing subscriptions needs a signed request"))?;
-        let owner = self.must(MetaKey::Owner)? == principal;
+        let owner = self.owned_by(&principal)?;
         let rows = self.rows(
             "SELECT id, principal, channel, url, created_at FROM subs WHERE principal = ? OR ? ORDER BY id",
             vec![principal.as_str().into(), SqlStorageValue::Integer(owner as i64)],
@@ -115,7 +116,7 @@ impl FragmentCell {
     pub(crate) fn unsubscribe(&self, caller: &Caller, id: &str) -> CellResult<Response> {
         let principal = caller.principal().map(str::to_string).ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "unsubscribing needs a signed request"))?;
         let id: i64 = id.parse().map_err(|_| CellError::invalid("a subscription id is a number"))?;
-        let owner = self.must(MetaKey::Owner)? == principal;
+        let owner = self.owned_by(&principal)?;
         let gone = self.rows("DELETE FROM subs WHERE id = ? AND (principal = ? OR ?) RETURNING id", vec![SqlStorageValue::Integer(id), principal.as_str().into(), SqlStorageValue::Integer(owner as i64)])?;
         json_response(&json!({ "ok": true, "removed": gone.len() }))
     }
@@ -135,13 +136,28 @@ impl FragmentCell {
     }
 
     /// An agent's hold, as the registry says it now.
-    async fn registry_hold(&self, principal: &str) -> CellResult<Option<Role>> {
+    pub(crate) async fn registry_hold(&self, principal: &str) -> CellResult<Option<Role>> {
         Ok(crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: principal.to_string() }).await?.held)
     }
 
     /// What this fragment holds of `principal` (as itself, but its hold)
     /// and `channel` now, in one turn: `None`, no member.
     fn subscriber_read(&self, principal: &str, channel: &str) -> CellResult<Option<subscription::Read>> {
+        let Some(standing) = self.as_itself(principal)? else { return Ok(None) };
+        let read = match self.channel_read_role(channel) {
+            Ok(read) => Some(read),
+            Err(gone) if gone.code == ErrorCode::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Some(subscription::Read { visibility: self.visibility()?, standing, channel: read }))
+    }
+
+    /// What `principal` brings here as itself, from its row (a stored
+    /// identity, not a request: a subscriber, a schedule's asker), as
+    /// `standing` reads a request's: its membership, its person's beside
+    /// it, and on a connector whether it is its owner in person. Its hold
+    /// is the registry's (`registry_hold`). `None`: no member.
+    pub(crate) fn as_itself(&self, principal: &str) -> CellResult<Option<Standing>> {
         #[derive(serde::Deserialize)]
         struct Row {
             role: Option<String>,
@@ -156,24 +172,18 @@ impl FragmentCell {
             vec![MetaKey::DoorTemplate.key().into(), MetaKey::Owner.key().into(), principal.into()],
         )?;
         let Some(row) = rows.into_iter().next() else { return Ok(None) };
-        let read = match self.channel_read_role(channel) {
-            Ok(read) => Some(read),
-            Err(gone) if gone.code == ErrorCode::NotFound => None,
-            Err(e) => return Err(e),
-        };
         let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
         let person = row.kind.as_deref() == Some(IdentityKind::Person.as_str());
-        let standing = Standing {
+        Ok(Some(Standing {
             member: role(row.role),
             signed: true,
             // an agent's row names its person (members.rs `entity_of`): one
             // in here, not as its owner, is beside it (fragment.rs `standing`)
             beside_person: role(row.person_role).is_some_and(|r| r != Role::Owner),
             connector: row.door.is_some(),
-            owner_in_person: person && row.owner.as_deref().is_some_and(|o| o == principal || npub::display(o) == principal),
+            owner_in_person: person && row.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(principal, o)),
             ..Standing::default()
-        };
-        Ok(Some(subscription::Read { visibility: self.visibility()?, standing, channel: read }))
+        }))
     }
 
     /// Whether subscription `sub` of this fragment's life `incarnation` is

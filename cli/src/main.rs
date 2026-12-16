@@ -1338,7 +1338,7 @@ enum SecretCmd {
 #[derive(Subcommand)]
 enum GrantCmd {
     /// Grant source fragment `name` permission to call `op` on `target` via
-    /// `job.invoke` (owner in person only; source must be yours alone)
+    /// `job.invoke` (owner in person only; the source app members only)
     Add { name: String, target: String, op: String },
     /// List cross-fragment call grants held by `name`
     List { name: String },
@@ -1706,11 +1706,13 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        // a connection's key (an MCP client's): what it is, and whether it changes things
-        match (&k.label, k.writes) {
-            (Some(label), Some(true)) => println!("  {}  {state}  {label}, reads and changes", k.npub),
-            (Some(label), _) => println!("  {}  {state}  {label}, reads", k.npub),
-            (None, _) => println!("  {}  {state}", k.npub),
+        // a place's key names its place (docs/api.md, Places); a connection's
+        // (an MCP client's), what it is and whether it changes things
+        match (&k.place, &k.label, k.writes) {
+            (Some(place), _, _) => println!("  {}  {state}  {place}", k.npub),
+            (None, Some(label), Some(true)) => println!("  {}  {state}  {label}, reads and changes", k.npub),
+            (None, Some(label), _) => println!("  {}  {state}  {label}, reads", k.npub),
+            (None, None, _) => println!("  {}  {state}", k.npub),
         }
     }
     for a in &v.agents {

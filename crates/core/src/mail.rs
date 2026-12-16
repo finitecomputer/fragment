@@ -194,6 +194,9 @@ pub enum KeyHow<'a> {
     /// yes at the platform's consent page: what its key is called, and
     /// whether they let it change things.
     Connection { label: &'a str, write: bool },
+    /// A place of theirs's own (docs/api.md, Places), paired as they opened
+    /// it signed in here: the place's origin.
+    Place(&'a str),
 }
 
 /// The mail a person is sent on every key added to them (docs/api.md,
@@ -218,6 +221,9 @@ pub fn key_added(to: &str, npub: &str, platform: &str, how: KeyHow<'_>, now_ms: 
             assert!(by.starts_with("npub1") && by.len() > 8, "a key is named by its npub");
             format!("added by your key ending in {} (`fragment keys rotate` adds one this way).", &by[by.len() - 8..])
         }
+        KeyHow::Place(origin) => format!(
+            "your private home's at {origin}, added when you opened it signed in here. Settings shows it under Account, where Disconnect revokes it."
+        ),
     };
     Mail {
         to: to.to_string(),
@@ -397,7 +403,8 @@ mod tests {
         let by_code = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Code(&asked), t + 3 * 60_000);
         let by_key = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::ByKey(by), t);
         let connected = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Connection { label: "Claude (claude.ai)", write: false }, t);
-        for m in [&by_code, &by_key, &connected] {
+        let by_place = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Place("https://home.example.com"), t);
+        for m in [&by_code, &by_key, &connected, &by_place] {
             assert_eq!(refusal(m), None);
             assert_eq!(m.to, "bea@example.com");
             assert!(m.subject.contains(&format!("ending in {}", &npub[npub.len() - 8..])));
@@ -409,5 +416,7 @@ mod tests {
         assert!(by_key.text.contains("added by your key ending in zold4key") && !by_key.text.contains("code"));
         // a connection says which, that it reads alone, and where to revoke it
         assert!(connected.text.contains("Claude (claude.ai)") && connected.text.contains("It can read your fragments") && connected.text.contains("https://finite.chat/settings"));
+        // a place's names the place, and where its Disconnect is
+        assert!(by_place.text.contains("your private home's at https://home.example.com") && by_place.text.contains("Disconnect") && !by_place.text.contains("code"));
     }
 }

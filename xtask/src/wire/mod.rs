@@ -7,6 +7,8 @@
 //! crates/proto's source and held to the serde attributes the wire
 //! supports (source.rs); then every default the document states is held
 //! to serde's reading of its field left out (defaults.rs).
+//! The shell's TypeScript types are written from the same document
+//! (typescript.rs: cell/shell/wire.ts), and held the same way.
 //! wire.retired is appended to by hand, never edited: master's
 //! lines stay as they are. Master is read as the schema lock reads it
 //! (`schema_lock::master_file`).
@@ -32,6 +34,7 @@ mod reference;
 mod source;
 #[cfg(test)]
 mod tests;
+mod typescript;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -42,6 +45,7 @@ pub const OPENAPI_PATH: &str = "docs/wire/openapi.json";
 pub const REFERENCE_PATH: &str = "docs/wire/README.md";
 pub const LOCK_PATH: &str = "crates/proto/wire.lock";
 pub const RETIRED_PATH: &str = "crates/proto/wire.retired";
+pub const TYPESCRIPT_PATH: &str = "cell/shell/wire.ts";
 
 const RETIRED_HEADER: &str = "\
 # Wire facts retired on purpose (crates/proto/wire.lock; xtask/src/wire/).
@@ -56,6 +60,8 @@ pub struct Generated {
     pub openapi: String,
     pub lock: String,
     pub reference: String,
+    /// cell/shell/wire.ts.
+    pub typescript: String,
 }
 
 pub fn generate() -> Result<Generated> {
@@ -74,7 +80,7 @@ pub fn generate() -> Result<Generated> {
     defaults::hold(&doc, &lock)?;
     let mut openapi = serde_json::to_string_pretty(&doc).context("the document is JSON")?;
     openapi.push('\n');
-    Ok(Generated { lock, reference: reference::render(&doc)?, openapi })
+    Ok(Generated { lock, reference: reference::render(&doc)?, typescript: typescript::render_file(&doc)?, openapi })
 }
 
 /// The files as the tree holds them; `None` for one it does not.
@@ -83,13 +89,14 @@ pub struct OnDisk {
     pub openapi: Option<String>,
     pub lock: Option<String>,
     pub reference: Option<String>,
+    pub typescript: Option<String>,
     pub retired: Option<String>,
 }
 
 impl OnDisk {
     pub fn read(root: &Path) -> OnDisk {
         let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
-        OnDisk { openapi: read(OPENAPI_PATH), lock: read(LOCK_PATH), reference: read(REFERENCE_PATH), retired: read(RETIRED_PATH) }
+        OnDisk { openapi: read(OPENAPI_PATH), lock: read(LOCK_PATH), reference: read(REFERENCE_PATH), typescript: read(TYPESCRIPT_PATH), retired: read(RETIRED_PATH) }
     }
 }
 
@@ -130,6 +137,7 @@ pub fn write_files(root: &Path, generated: &Generated) -> Result<Vec<&'static st
         (OPENAPI_PATH, &generated.openapi, &disk.openapi),
         (REFERENCE_PATH, &generated.reference, &disk.reference),
         (LOCK_PATH, &generated.lock, &disk.lock),
+        (TYPESCRIPT_PATH, &generated.typescript, &disk.typescript),
     ] {
         if was.as_ref() != Some(text) {
             let at = root.join(path);
@@ -162,6 +170,7 @@ pub fn verdict(generated: &Generated, disk: &OnDisk, base: Option<&Base>, ci: bo
         (OPENAPI_PATH, &generated.openapi, &disk.openapi),
         (REFERENCE_PATH, &generated.reference, &disk.reference),
         (LOCK_PATH, &generated.lock, &disk.lock),
+        (TYPESCRIPT_PATH, &generated.typescript, &disk.typescript),
     ] {
         match was {
             None => bail!("{path} is missing: run `cargo xtask wire` and commit it"),

@@ -917,6 +917,11 @@ impl FragmentCell {
         Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))
     }
 
+    /// Whether `who` is its owner (`permit::owner_is`).
+    pub(crate) fn owned_by(&self, who: &str) -> CellResult<bool> {
+        Ok(permit::owner_is(who, &self.must(MetaKey::Owner)?))
+    }
+
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
         let rows = self.rows("SELECT role FROM members WHERE principal = ?", vec![principal.into()])?;
         Ok(rows.first().and_then(|r| r["role"].as_str()).and_then(Role::parse))
@@ -966,7 +971,7 @@ impl FragmentCell {
         // read only on a connector, where it lifts the viewer ceiling
         let owner_in_person = match (&row.door, row.owner) {
             (None, _) => false,
-            (Some(_), Some(owner)) => crate::doors::owner_in_person(signed, &owner),
+            (Some(_), Some(owner)) => signed.owner_in_person(&owner),
             (Some(_), None) => return Err(missing(MetaKey::Owner)),
         };
         Ok(Standing {

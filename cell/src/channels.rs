@@ -713,7 +713,7 @@ impl FragmentCell {
         let Some(signed) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Agent && s.acting_for.is_none()) else {
             return Err(refused("is posted by an agent, as itself"));
         };
-        if signed.owner.as_deref() != Some(r.for_.as_str()) {
+        if !signed.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&r.for_, o)) {
             return Err(refused("speaks for its agent's owner alone"));
         }
         if r.at.abs_diff(js::now_ms()) > door::SKEW_MS.unsigned_abs() {
