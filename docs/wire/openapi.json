@@ -526,6 +526,58 @@
         "x-fragment-direction": "out",
         "x-fragment-open": true
       },
+      "ConnectionRef": {
+        "additionalProperties": false,
+        "description": "A connected account of its person's (`GET /api/connections`) lent to apps\nthrough their Vault (`PutSecret::connection`, `Secret::connection`), with\nno token kept here. Single-account providers omit `account`; multi-account\nproviders (`accounts_max`) name the chosen connected account id.",
+        "properties": {
+          "account": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "type": "object",
+        "x-fragment-direction": "both"
+      },
+      "ConnectionState": {
+        "description": "Derived live status of a Vault entry's `connection`, computed on read\n(`GET /api/vault`) from the same account and consent check the fetch path\nruns, never stored in Vault storage.",
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "The exact connected account is active and consent is current.",
+            "type": "string"
+          },
+          {
+            "const": "needs_reauthorization",
+            "description": "The provider account needs reauthorizing in Settings → Connections.",
+            "type": "string"
+          },
+          {
+            "const": "review",
+            "description": "The account was disconnected, replaced, or its permissions expanded:\nreview and re-approve access before apps can use it again.",
+            "type": "string"
+          },
+          {
+            "const": "provider_unavailable",
+            "description": "The provider is no longer offered by this deployment.",
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "The connection service could not be reached to verify status right now.",
+            "type": "string"
+          }
+        ],
+        "x-fragment-direction": "out"
+      },
       "Counts": {
         "properties": {
           "events": {
@@ -3091,7 +3143,8 @@
         "description": "`PUT /api/vault/{secret}`: a secret set (or set again), whole. Only its\nperson sets one, so only they say where its value goes; set again with\nno value, it keeps the one it holds and goes where this says. Its\n`Debug` shows the value, as the wire's checker needs: never print one.",
         "properties": {
           "agents": {
-            "description": "The agents that may use it, each by its fragment's name (Paul,\n2026-11-09: per agent). With `apps`, at least one between them.",
+            "default": [],
+            "description": "The agents that may use it, each by its fragment's name (Paul,\n2026-11-09: per agent). With `apps`, at least one between them.\nOmitted for a connected account (`connection`), which lends to apps.",
             "items": {
               "type": "string"
             },
@@ -3105,6 +3158,18 @@
             },
             "type": "array"
           },
+          "connection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "A connected account of its person's (`GET /api/connections`) lent to\napps through their Vault, with no token kept here (FIN-1101). Its\nprovider's catalog row sets the allowed hosts and placements; `value`,\n`hosts`, `agents` and custom `place` are refused with it."
+          },
           "held": {
             "default": null,
             "description": "The secret as its writer last read it (`Secret::revision`), or\n`none` for a name not kept: one that changed since is refused (409)\nand nothing is written. None, it is set whatever is held.",
@@ -3114,7 +3179,8 @@
             ]
           },
           "hosts": {
-            "description": "The only hosts it is ever sent to (exact DNS names); none, it is\nparked and fills nothing.",
+            "default": [],
+            "description": "The only hosts it is ever sent to (exact DNS names); none, it is\nparked and fills nothing. Omitted for a connected account (`connection`),\nwhose provider's catalog row sets its hosts.",
             "items": {
               "type": "string"
             },
@@ -3127,7 +3193,7 @@
           },
           "renew": {
             "default": [],
-            "description": "With `held`, agents of `agents` it grants as they are now though it\nnames them already: an agent made again since, which its person\nturns on again (Settings). Every other agent and app it grants\nalready keeps the life it was granted, and each it adds is granted\nthe life it holds now (docs/secrets.md, \"A person's Vault\").",
+            "description": "With `held`, agents of `agents` or apps of `apps` it grants as they\nare now though it names them already: a fragment made again since,\nwhich its person turns on again (Settings). Every other agent and app\nit grants already keeps the life it was granted, and each it adds is\ngranted the life it holds now (docs/secrets.md, \"A person's Vault\").",
             "items": {
               "type": "string"
             },
@@ -3142,10 +3208,6 @@
             ]
           }
         },
-        "required": [
-          "hosts",
-          "agents"
-        ],
         "type": "object",
         "x-fragment-direction": "in"
       },
@@ -3722,6 +3784,30 @@
               "$ref": "#/components/schemas/AppUse"
             },
             "type": "array"
+          },
+          "connection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionRef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The connected account this entry lends to its `apps` (no token is\nstored here); none for a pasted or signing secret."
+          },
+          "connectionState": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectionState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Derived status of `connection` when read, never stored."
           },
           "hosts": {
             "items": {

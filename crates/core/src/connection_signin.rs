@@ -56,12 +56,17 @@ pub const FENCED_ACCOUNTS: &str = "SELECT provider, identifier FROM connection_a
 pub const DISCONNECTING: &str = "INSERT INTO connection_disconnects (issuer, subject, provider, account, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET at = excluded.at";
 /// The most disconnects of a person's accounts at a provider kept.
 pub const DISCONNECTS_MAX: u64 = 64;
-/// Keeps a person's newest `DISCONNECTS_MAX` disconnects at a provider:
-/// (issuer, subject, provider).
-pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY at DESC LIMIT 64)";
+/// Keeps a person's newest `DISCONNECTS_MAX` named-account disconnects at a
+/// provider: (issuer, subject, provider). The whole-provider/single-account
+/// slot (`account = ''`) is kept apart so it is never evicted by account churn.
+pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account != '' AND account NOT IN (SELECT account FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account != '' ORDER BY at DESC LIMIT 64)";
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// Most recent disconnect or unverified replacement timestamp for either the
+/// whole provider (`account = ''`) or the named account:
+/// (issuer, subject, provider, account).
+pub const DISCONNECTED_AT: &str = "SELECT MAX(at) AS at FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND (account = '' OR account = ?4)";
 /// Owner-chosen nickname for one of their connected accounts at a provider:
 /// (issuer, subject, provider, account, nickname, updated_at).
 pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";

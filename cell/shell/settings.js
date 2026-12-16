@@ -365,7 +365,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
-    const secrets = secretsSection ? secretsSection(vault) : null;
+    const secrets = secretsSection ? secretsSection(vault, linked) : null;
     const skills = skillsSection();
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };
