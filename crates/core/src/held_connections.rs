@@ -263,12 +263,12 @@ pub fn list_json(by_provider: &[(String, Vec<Held>)]) -> Value {
 }
 
 /// A token answer as Pipes' vend answers one: `{active, access_token:
-/// {access_token, expires_at}}`; for a credential (an account host's
-/// call), `{active, credential: {value, metadata}}`.
+/// {access_token, expires_at, scopes}}`; for a credential (an account host's
+/// call), `{active, credential: {value, metadata, scopes}}`.
 pub fn token_answer(access: &str, held: &Held, credential: bool) -> Value {
     match credential {
-        false => json!({ "active": true, "access_token": { "access_token": access, "expires_at": created_at(held.expires_ms) } }),
-        true => json!({ "active": true, "credential": { "value": access, "metadata": held.metadata.clone().unwrap_or_else(|| json!({})) } }),
+        false => json!({ "active": true, "access_token": { "access_token": access, "expires_at": created_at(held.expires_ms), "scopes": held.scopes } }),
+        true => json!({ "active": true, "credential": { "value": access, "metadata": held.metadata.clone().unwrap_or_else(|| json!({})), "scopes": held.scopes } }),
     }
 }
 

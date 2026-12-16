@@ -663,6 +663,21 @@ out, open. What a command asks. Open (`x-fragment-open`, docs/wire): the mover l
 
 Values: `stop_and_stage`, `retire`, `restart`.
 
+### `ConnectionRef`
+
+both, closed. A connected account of its person's (`GET /api/connections`) lent to apps through their Vault (`PutSecret::connection`, `Secret::connection`), with no token kept here. Single-account providers omit `account`; multi-account providers (`accounts_max`) name the chosen connected account id.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `account` | `string` or `null` | optional |  |
+| `provider` | `string` | required |  |
+
+### `ConnectionState`
+
+out. Derived live status of a Vault entry's `connection`, computed on read (`GET /api/vault`) from the same account and consent check the fetch path runs, never stored in Vault storage.
+
+Values: `active`, `needs_reauthorization`, `review`, `provider_unavailable`, `unavailable`.
+
 ### `Counts`
 
 out. 
@@ -1368,12 +1383,13 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `agents` | `array` of `string` | required | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them. |
+| `agents` | `array` of `string` | optional | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them. Omitted for a connected account (`connection`), which lends to apps. |
 | `apps` | `array` of [`AppUse`](#appuse) | optional | The apps that may use it, each under the name its code fills (FIN-615, PR 12: per app, as per agent). |
+| `connection` | [`ConnectionRef`](#connectionref) or `null` | optional | A connected account of its person's (`GET /api/connections`) lent to apps through their Vault, with no token kept here (FIN-1101). Its provider's catalog row sets the allowed hosts and placements; `value`, `hosts`, `agents` and custom `place` are refused with it. |
 | `held` | `string` or `null` | optional | The secret as its writer last read it (`Secret::revision`), or `none` for a name not kept: one that changed since is refused (409) and nothing is written. None, it is set whatever is held. |
-| `hosts` | `array` of `string` | required | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. |
+| `hosts` | `array` of `string` | optional | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. Omitted for a connected account (`connection`), whose provider's catalog row sets its hosts. |
 | `place` | [`Place`](#place) | optional | Where it goes on a request; none, `Authorization: Bearer {}`. |
-| `renew` | `array` of `string` | optional | With `held`, agents of `agents` it grants as they are now though it names them already: an agent made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
+| `renew` | `array` of `string` | optional | With `held`, agents of `agents` or apps of `apps` it grants as they are now though it names them already: a fragment made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
 | `value` | `string` or `null` | optional | The value: a printable token, or, for `place.sign`, a Nostr secret key as 64 hex. None, the value it holds is kept: a secret it does not hold yet, or one that would go from signing to filling or back, is refused (400). |
 
 ### `Reason`
@@ -1563,6 +1579,8 @@ out. A secret as its person reads it: everything but its value.
 | --- | --- | --- | --- |
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
+| `connection` | [`ConnectionRef`](#connectionref) or `null` | optional | The connected account this entry lends to its `apps` (no token is stored here); none for a pasted or signing secret. |
+| `connectionState` | [`ConnectionState`](#connectionstate) or `null` | optional | Derived status of `connection` when read, never stored. |
 | `hosts` | `array` of `string` | required |  |
 | `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |
