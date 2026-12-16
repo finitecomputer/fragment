@@ -352,10 +352,10 @@ body.reordering iframe { pointer-events: none; }
 .pane-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .pane-sub { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 9; }
 /* an app pane's sharing, after its title (shell.js `openApp`): whole, the title giving way
-   (it ellipsizes), and a narrow pane (a phone's) drops it, keeping its title */
+   (it ellipsizes); a narrow pane drops it, keeping its title */
 .pane { container: pane / inline-size; }
 .pane-sharing { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 12px; color: var(--text-tertiary); white-space: nowrap; }
-@container pane (max-width: 440px) { .pane-sharing { display: none; } }
+@container pane (max-width: 340px) { .pane-sharing { display: none; } }
 .pane-action { width: 32px; height: 32px; border-radius: 7px; }
 .pane-action svg { width: var(--icon-size); height: var(--icon-size); }
 .pane-body { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: auto; scrollbar-width: thin; }
@@ -466,8 +466,6 @@ body.reordering iframe { pointer-events: none; }
      wallpaper re-placed against the whole screen once it stopped
      (Paul, 2026-11-02: the background shifted as a fragment opened) */
   .layout.narrow .viewer { will-change: transform; }
-  /* the sheet is the whole viewer: no pane needs maximizing in it, and its title keeps the room */
-  .layout.narrow .pane-max { display: none; }
   .layout.narrow .gutter-col { display: none; }
   .layout.narrow.left-open .when-left-closed { display: inline-grid; }
   .scrim.on { display: block; position: fixed; inset: 0; z-index: 9; background: rgba(0,0,0,.42); }

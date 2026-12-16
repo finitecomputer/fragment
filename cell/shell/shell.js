@@ -1565,9 +1565,10 @@ function openFiles(name, folder = "") {
 }
 
 // A fragment window's actions, its app's or its files' (FIN-372: the files
-// view has the window's too): Share (its owner), its files (`files`, but on
-// the files pane itself), Reload, a tab of its own, and More. `frame`, the
-// pane's frame (its files', when none: found when asked).
+// view has the window's too): Share (its owner), Comments (an app's),
+// Reload, and More, which holds the rest, its files (`files`, but on the
+// files pane itself) and a tab of its own first. `frame`, the pane's frame
+// (its files', when none: found when asked).
 // An app window's comments (comments.js), made the first time a window asks
 let comments = null;
 // The person's agent a comment on `app` may be sent to (comments.js, Send
@@ -1592,11 +1593,11 @@ function windowActions(name, frame, path, files) {
     ...(f && own(f) ? [{ icon: "share", title: "Share…", onClick: () => share(name) }] : []),
     // comments on its pages: an app's (or a brain's) window, to its members
     ...(files && f && ["app", "brain"].includes(f.kind ?? "app") ? [{ icon: "comment", title: "Comments", onClick: (e) => commentsOf().toggle(name, shown(), e.currentTarget), setup: (b) => commentsOf().menuOn(b, name, shown) }] : []),
-    ...(files ? [{ icon: "folder", title: "Files", onClick: files }] : []),
     { icon: "reload", title: "Reload", onClick: () => shown() && go(shown(), framed(name, path)) },
-    { icon: "external", title: "Open in a new tab", onClick: () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`, "_blank", "noopener") },
     {
       icon: "more", title: "More", onClick: (e) => openMenu(e.currentTarget, [
+        ...(files ? [{ icon: "folder", text: "Files", onClick: files }] : []),
+        { icon: "external", text: "Open in a new tab", onClick: () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`, "_blank", "noopener") },
         { icon: "link", text: "Copy link", onClick: () => at.then((u) => navigator.clipboard.writeText(u)).catch((err) => notice("The link was not copied", err.message)) },
         // an app's, on a phone: never its files', which are the same app's
         ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`, "_blank", "noopener")) }] : []),
