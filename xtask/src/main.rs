@@ -71,9 +71,10 @@
 //!                    crates/proto makes and its lock breaks nothing
 //!                    master's holds (xtask/src/wire/), then host tests and
 //!                    clippy, warnings denied
-//!   audit            every Cargo.lock and package-lock.json against the
-//!                    advisory databases: cargo-deny (RustSec) with each
-//!                    workspace's deny.toml, npm audit on the pinned Node,
+//!   audit            every Cargo.lock, package-lock.json and pnpm-lock.yaml
+//!                    against the advisory databases: cargo-deny (RustSec)
+//!                    with each workspace's deny.toml, npm audit on the
+//!                    pinned Node and pnpm audit on the pinned pnpm,
 //!                    each ignore with its reason (xtask/src/audit.rs,
 //!                    docs/security/dependency-scanning.md); CI's audit.yml
 //!                    runs it, never `check`
@@ -472,12 +473,14 @@ fn dev(args: &[String]) -> Result<()> {
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
         inbox_url: None,
         embedded_by: None,
+        home_of: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         // the CLI release finite.chat names, for its `/cli/` install; none
         // offline, and that install answers 404
         cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
+        allowed_emails: None,
         // dev runs no move (docs/migrations.md)
         migrations: None,
         signins_pending_max: None,
@@ -1015,6 +1018,22 @@ fn javascript_tests(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
+/// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
+/// and the node_modules the pinned pnpm installs. esbuild only strips
+/// types as it bundles (crates/templates/bundle.rs): this is where they
+/// are held.
+fn typescript_checks(root: &Path) -> Result<()> {
+    let tools = root.join(devstack::TOOLS_DIR);
+    let cache = root.join(devstack::CACHE_DIR);
+    let node = devstack::node::locate(&tools)?;
+    devstack::pnpm::ensure_modules(&node, root, &tools, &cache)?;
+    let started = std::time::Instant::now();
+    run(node.script(&root.join("node_modules/typescript/bin/tsc"), &cache)?.args(["--project", "cell/shell"]).current_dir(root))?;
+    println!("TypeScript: cell/shell type-checks (tsc, {:.1?})", started.elapsed());
+    Ok(())
+}
+
 /// No first-party JavaScript turns a string into markup
 /// (xtask/src/html_sinks.rs): text becomes DOM only by the DOM's own
 /// constructors, so no file or message can script a fragment's origin.
@@ -1071,6 +1090,7 @@ fn check() -> Result<()> {
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
+    typescript_checks(&root)?;
     run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])

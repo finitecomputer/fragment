@@ -96,6 +96,31 @@ pub async fn fragment_font_asset(req: &Request, env: &Env, name: &str) -> CellRe
     Ok(resp)
 }
 
+/// Content-hashed built assets of blessed templates (`chat.<hash>.js`,
+/// `chat.<hash>.css`, `agent.<hash>.png`, and source maps) served directly
+/// from the release's Static Assets, bypassing the Fragment and Registry DOs.
+/// Only content-hashed names (`site::hashed`) match, so a fragment's own
+/// unhashed paths are never shadowed and the answer is identical for every host.
+pub async fn blessed_hashed_asset(req: &Request, env: &Env, rest: &str) -> CellResult<Option<Response>> {
+    if rest.is_empty() || rest.contains('/') || !fragment_core::site::hashed(rest) {
+        return Ok(None);
+    }
+    let Some((tpl, site_path)) = fragment_templates::BUILT
+        .iter()
+        .copied()
+        .find(|(at, path)| *at != "shell" && path.strip_prefix("site/") == Some(rest))
+    else {
+        return Ok(None);
+    };
+    let Some(f) = fragment_templates::blessed::site_file(tpl, site_path) else {
+        return Ok(None);
+    };
+    let h = Headers::new();
+    h.set("content-type", fragment_core::site::mime_for_path(site_path))?;
+    h.set("x-content-type-options", "nosniff")?;
+    Ok(Some(revalidated(req, env, f, h, PINNED).await?))
+}
+
 /// Whether the request's `If-None-Match` names `tag`, by the weak
 /// comparison it uses (RFC 9110 13.1.2): Cloudflare weakens the tag of an
 /// answer it compresses (`W/"s-…"`), and the browser sends it back so.
@@ -118,7 +143,21 @@ fn frame_src(cfg: &Config, url: &Url) -> String {
     // agent"): the shell frames a person's own; their names are random, so
     // the list names no one
     let homes: String = cfg.private_homes.iter().map(|h| format!(" {}", h.origin())).collect();
-    format!("'self' {platform} {scheme}://*.{}{port}{homes}", cfg.host_suffix)
+    // and, at a private home, its platform's fragments' pages, which its
+    // shell shows beside its own (`places::frame`)
+    let other = cfg.home_of.as_ref().map(|h| format!(" {}", h.fragments_source())).unwrap_or_default();
+    format!("'self' {platform} {scheme}://*.{}{port}{homes}{other}", cfg.host_suffix)
+}
+
+/// What the shell's page may call and show pictures from beside its own
+/// origin: at a private home, its platform, whose API its shell calls
+/// signed by the home's key, whose live list it opens, and whose
+/// agents' pictures it shows (`places::key`); elsewhere nothing.
+fn other_place(cfg: &Config) -> (String, String) {
+    match &cfg.home_of {
+        Some(h) => (format!(" {} {}", h.platform, h.socket_origin()), format!(" {}", h.platform)),
+        None => (String::new(), String::new()),
+    }
 }
 
 /// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`,
@@ -135,15 +174,18 @@ pub async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResu
     let text = std::str::from_utf8(&bytes).map_err(|_| CellError::host("the release's shell page is not UTF-8"))?;
     // its fragments' origin, `{name}` in it (fragment_templates::ORIGIN_BLANK)
     let origin = cfg.origin(url, fragment_templates::ORIGIN_NAME);
-    let filled = fragment_templates::shell_page(text, &crate::levers::answered_release(cfg, req), cfg.deployed_at, &origin);
+    // a home's platform (fragment_templates::HOME_BLANK), or none
+    let home = cfg.home_of.as_ref().map(|h| h.platform.as_str());
+    let filled = fragment_templates::shell_page(text, &crate::levers::answered_release(cfg, req), cfg.deployed_at, &origin, home);
     let shown = cfg.shown();
+    let (calls, pictures) = other_place(cfg);
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
     h.set(
         "content-security-policy",
         &format!(
-            "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src {}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors {}",
+            "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:{pictures}; connect-src 'self'{calls}; frame-src {}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors {}",
             frame_src(cfg, url),
             shown.shell(),
         ),

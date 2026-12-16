@@ -1,6 +1,6 @@
 # Brain Ingest contract (v1) — Chutes + Gardener
 
-Any private (`only_you`) Fragment app — a **Chute** — can capture normalized
+Any members-only Fragment app — a **Chute** — can capture normalized
 raw items from an external system (email, Slack, Linear, Google Drive, …) and
 deliver them into a brain's `<wiki>/raw/<source>/` archive, while the user's
 normal agent — the **Gardener** — sweeps unsynthesized captures into `wiki/`,
@@ -9,16 +9,16 @@ normal agent — the **Gardener** — sweeps unsynthesized captures into `wiki/`
 The platform stays completely unaware of brains: cross-fragment delivery uses
 the generic `job.invoke` step under explicit per-target grants
 (`PUT /api/f/{chute}/grants`), and batch commits use `job.files.writeBatch`.
-The contract works identically for solo (`only_you`) brains and shared team
-brains while keeping `only_you` isolation on every chute.
+The contract works identically for solo brains and shared team brains; a
+chute is members only, never shared by link (`permit::may_use`).
 
 ## 1. Architecture ("Chutes + a Gardener")
 
 ```
 External source (Gmail / Slack / Linear / Drive)
-  │  cron or webhook on private `only_you` chute app
+  │  cron or webhook on a members-only chute app
   ▼
-Chute fragment (members-only, only owner + owner's agents, no OthersWrote)
+Chute fragment (members-only: what its owner lent it works for its people)
   │  job.invoke(brain, "ingest", { items: [1..=16] }, { wait: true })
   │  routed directly inside the cell (no public HTTP fetch / Error 1042)
   │  authorized by explicit per-target grant + live membership on brain
@@ -55,11 +55,11 @@ agent):
 
 ### Security invariants (checked at grant time AND every use)
 
-1. **Private source only:** The source fragment must be `only_you` (members
-   only, no other people or pending invites), have never had code written at
-   anyone else's ask (`!OthersWrote`), and not be an unmade connector
-   (`!Unmade`). Sharing the chute or letting another person edit its code
-   stops `job.invoke` immediately.
+1. **A grant is a lend** (`permit::may_use`, FIN-1277): the source fragment
+   must be a person's, members only and not an unmade connector (`!Unmade`).
+   It then works for every run of the chute, its triggers' and those of the
+   people its owner shares it with. Sharing it by link or public stops
+   `job.invoke` immediately, saying why.
 2. **Target life binding:** Each grant records the target fragment's life
    (`npub`) at grant time. If the target fragment is deleted and recreated
    under the same name, the grant stops working until re-granted.

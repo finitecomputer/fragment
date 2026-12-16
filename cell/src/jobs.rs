@@ -74,10 +74,6 @@ use crate::fragment::{json_response, missing, Caller, FragmentCell, MetaKey};
 use crate::ops::{Invocation, JOB_ID_PREFIX};
 use crate::{js, keys};
 
-/// Why a key its owner's Vault lends does not go (`lends_not`): its link
-/// opens it, or it was a connector that runs other code now.
-const LENT_WHILE_LINKED: &str = "its owner's Vault lends nothing to an app shared by link or public: make it members only first";
-const LENT_UNMADE: &str = "this app was a connector that runs other code now, so it is lent nothing from its owner's Vault: an editor can set the app's own";
 use fragment_core::gather::Gathered;
 
 /// How far a fetch carries the chain it is part of (another fragment's inbox reads it).
@@ -1069,20 +1065,16 @@ impl FragmentCell {
     /// none of its own by that name: the one its owner bound to this app as
     /// `name`, toward one of its hosts, and checked against them as its own
     /// is. Asked only then, so an app that holds its keys waits on no hop.
-    /// An owner who is no person (an org's app) has no Vault, and while its
-    /// link opens it, it is lent nothing (a key is reach: reach.rs); nor
-    /// ever once it was a connector that ran other code (`Unmade`: what was
-    /// lent it while it was its owner's alone to edit is not the new
-    /// code's to send): `lends_not`.
+    /// An owner who is no person (an org's app) has no Vault; whether a
+    /// lend goes at all is `permit::may_use`'s, for whoever's run this is.
     async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
         let retry = |e: CellError| StepFail::Retry(e.public_message());
         let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
-        let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        let Some(owner) = owner else {
             return Err(needs());
         };
-        if let Some(why) = self.lends_not().map_err(retry)? {
-            return Err(permanent(format!("{name}: {why}")));
-        }
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(format!("{name}: {}", why.message())))?;
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
         // its life's alone: the life its owner lent it to (FIN-678)
         match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
@@ -1096,16 +1088,13 @@ impl FragmentCell {
         }
     }
 
-    /// Why a key its owner's Vault lends may not go now, if it may not:
-    /// ever once it was a connector that ran other code (`Unmade`), and
-    /// while its link opens it (FIN-352: a key is reach). Read before the
-    /// Vault is asked and again as the fetch is sent, so a change meanwhile
-    /// sends none.
-    fn lends_not(&self) -> CellResult<Option<&'static str>> {
-        if self.meta(MetaKey::Unmade)?.is_some() {
-            return Ok(Some(LENT_UNMADE));
-        }
-        Ok((self.visibility()? != fragment_proto::Visibility::Members).then_some(LENT_WHILE_LINKED))
+    /// This app as `permit::may_use` reads it (FIN-1277), and its owner
+    /// when that is a person: read before what its owner lent it is used,
+    /// and again as a fetch is sent, so a change meanwhile sends none.
+    fn app_hand(&self) -> CellResult<(Option<String>, permit::App)> {
+        let owner = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
+        let app = permit::App { person_owned: owner.is_some(), visibility: self.visibility()?, unmade: self.meta(MetaKey::Unmade)?.is_some() };
+        Ok((owner, app))
     }
 
     /// `job.read(fragment, op, input)` (FIN-615, PR 16b): `fragment`'s query
@@ -1116,21 +1105,23 @@ impl FragmentCell {
     /// anyone else's ask (`MetaKey::OthersWrote`). So no one else's code
     /// reads their things, and no one else sees what it read while it stays
     /// so (SHIP IT, 2026-11-26; anyone else's view waits on the one ask, PR
-    /// 10). The fragment read decides what its owner may read there, and
-    /// answers a query alone (`api_op`'s `reads`). Its `result`; a refusal
-    /// fails the step.
+    /// 10). Their reach is lent to nothing, so it is `permit::may_use`'s
+    /// with what they lend (FIN-1277): never while its link opens it, nor
+    /// once it was a connector that runs other code. The fragment read
+    /// decides what its owner may read there, and answers a query alone
+    /// (`api_op`'s `reads`). Its `result`; a refusal fails the step.
     async fn step_read(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value) -> Result<Value, StepFail> {
         let retry = |e: CellError| StepFail::Retry(e.public_message());
         if !fragment_proto::valid_fragment_name(fragment) || !fragment_proto::valid_op_name(op) {
             return Err(permanent("job.read names a fragment (label--suffix) and one of its queries"));
         }
-        let owner = self.must(MetaKey::Owner).map_err(retry)?;
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        let owner = owner.ok_or_else(|| permanent(permit::NotUsable::NoPerson.message()))?;
         let in_person = run.acting_for().is_none() && npub::display(&run.principal) == npub::display(&owner);
-        if !in_person || self.meta(MetaKey::OthersWrote).map_err(retry)?.is_some() || !self.sharing_counts().map_err(retry)?.only_you() {
-            return Err(permanent("This app can read your other apps only while it's yours alone."));
-        }
+        let alone = self.meta(MetaKey::OthersWrote).map_err(retry)?.is_none() && self.sharing_counts().map_err(retry)?.only_you();
+        permit::may_use(permit::Hand::App(app), permit::What::Reach { in_person, alone }).map_err(|why| permanent(why.message()))?;
         let cfg = &self.cfg;
-        let identity = fragment_proto::Identity { id: owner, kind: fragment_proto::IdentityKind::Person, owner: None, held: None };
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
         let url = Url::parse(&format!("{}/api/f/{fragment}/reads/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
         let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
         let body = json!({ "id": format!("read:{}:{index}", run.id), "input": input }).to_string();
@@ -1145,66 +1136,13 @@ impl FragmentCell {
         }
     }
 
-    /// Whether `principal` is currently an editor+ agent member owned by `owner`.
-    fn is_owner_editor_agent(&self, principal: &str, owner: &str) -> CellResult<bool> {
-        #[derive(Deserialize)]
-        struct AgentRow {
-            role: String,
-            owner: Option<String>,
-        }
-        let rows: Vec<AgentRow> = self.typed("SELECT role, owner FROM members WHERE principal = ? AND kind = 'agent'", vec![principal.into()])?;
-        Ok(rows.first().is_some_and(|r| {
-            r.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(owner)) && Role::parse(&r.role).is_some_and(|role| role >= Role::Editor)
-        }))
-    }
-
-    /// Re-validates that this fragment still satisfies the `only_you` + clean-code
-    /// source invariants for `job.invoke` and returns its owner identity.
-    fn check_invoke_source(&self) -> Result<String, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.public_message());
-        let owner = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o));
-        let only_you = self.sharing_counts().map_err(retry)?.only_you();
-        let others_wrote = self.meta(MetaKey::OthersWrote).map_err(retry)?.is_some();
-        let unmade = self.meta(MetaKey::Unmade).map_err(retry)?.is_some();
-        fragment_core::call_grants::check_source(owner.is_some(), only_you, others_wrote, unmade).map_err(|e| permanent(e.message()))?;
-        Ok(owner.expect("checked above"))
-    }
-
-    /// Whether `principal` currently holds authority to use this `only_you`
-    /// source fragment's cross-fragment grants: its own background trigger key
-    /// (`own_key`), its current owner, or a current **unheld** editor+ agent
-    /// member owned by `owner`. Prevents a queued/replayed run from a removed
-    /// member or a held agent from exercising grants.
-    async fn invoke_principal_allowed(&self, principal: &str, owner: &str) -> CellResult<bool> {
-        if principal == self.own_key()? || npub::display(principal) == npub::display(owner) {
-            return Ok(true);
-        }
-        if !self.is_owner_editor_agent(principal, owner)? {
-            return Ok(false);
-        }
-        let life = self.life()?;
-        let identity = match crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: principal.to_string() }).await {
-            Ok(id) => id,
-            Err(e) if e.code == ErrorCode::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-        };
-        if identity.kind != fragment_proto::IdentityKind::Agent
-            || identity.held.is_some()
-            || !identity.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(owner))
-        {
-            return Ok(false);
-        }
-        if self.same_life(life, "checking invoke principal").is_err() {
-            return Ok(false);
-        }
-        self.is_owner_editor_agent(principal, owner)
-    }
-
     /// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): invokes `op` on
     /// `fragment` directly inside the cell as this fragment's owner, under an
-    /// explicit per-target grant (`call_grants`). Works from background cron
-    /// and trigger runs (`own_key`) as well as direct calls, while this
-    /// fragment stays `only_you`, never written by others, and not unmade.
+    /// explicit per-target grant (`call_grants`): what its owner lent it,
+    /// for whoever's run this is, its triggers' too, while it may hold a
+    /// lend (`permit::may_use`, FIN-1277). What is lent is the call as its
+    /// owner: whatever the target's own op does as them comes with it, a
+    /// `job.read` there too while the target is theirs alone (their code).
     /// Live membership, role, and target life (`target_life`) are enforced on
     /// the target fragment on every call. When waiting on a target job, polls
     /// the originally started `wait_run` directly rather than re-invoking `op`.
@@ -1216,13 +1154,9 @@ impl FragmentCell {
         if run.depth >= limits::HOP_DEPTH_MAX {
             return Err(permanent(format!("{} hops deep: cross-fragment invokes reached the hop budget of {}", run.depth + 1, limits::HOP_DEPTH_MAX)));
         }
-        fragment_core::call_grants::check_invoke_actor(run.role, run.asker.is_some()).map_err(permanent)?;
-        let owner = self.check_invoke_source()?;
-        if !self.invoke_principal_allowed(&run.principal, &owner).await.map_err(retry)? {
-            return Err(permanent("this run's caller is no longer authorized to use this app's cross-fragment grants"));
-        }
-        // Re-check source invariants after any registry lookup await.
-        let owner = self.check_invoke_source()?;
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(why.message()))?;
+        let owner = owner.ok_or_else(|| permanent(permit::NotUsable::NoPerson.message()))?;
         let rows = self
             .rows("SELECT target_life FROM call_grants WHERE target = ? AND op = ?", vec![fragment.into(), op.into()])
             .map_err(retry)?;
@@ -1431,12 +1365,11 @@ impl FragmentCell {
         }
         let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
         same_life("before its fetch was sent")?;
-        // a lent key goes only while its link does not open it, decided in
+        // a lent key goes only while it may (`permit::may_use`), decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
-            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.public_message()))? {
-                return Err(permanent(why));
-            }
+            let (_, app) = self.app_hand().map_err(|e| StepFail::Retry(e.public_message()))?;
+            permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(why.message()))?;
         }
         let req = Request::new_with_init(&to, &init).map_err(|e| permanent(redact(e.to_string())))?;
         let host = url.host_str().unwrap_or("").to_string();
@@ -1622,12 +1555,9 @@ impl FragmentCell {
         };
         let name = self.name()?;
         fragment_core::call_grants::check_grant_target(&name, &body.target, &body.op).map_err(CellError::invalid)?;
-        let owner = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
-        let only_you = self.sharing_counts()?.only_you();
-        let others_wrote = self.meta(MetaKey::OthersWrote)?.is_some();
-        let unmade = self.meta(MetaKey::Unmade)?.is_some();
-        fragment_core::call_grants::check_source(owner.is_some(), only_you, others_wrote, unmade)
-            .map_err(|e| CellError::new(ErrorCode::Forbidden, e.message()))?;
+        // a grant is a lend: given only where it may be used (`permit::may_use`)
+        let (_, app) = self.app_hand()?;
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| CellError::new(ErrorCode::Forbidden, why.message()))?;
         self.writable().await?;
         let exists = !self.rows("SELECT 1 FROM call_grants WHERE target = ? AND op = ?", vec![body.target.as_str().into(), body.op.as_str().into()])?.is_empty();
         if !exists && self.count_of("SELECT COUNT(*) AS n FROM call_grants", vec![])? >= limits::CALL_GRANTS_MAX as u64 {
@@ -1639,18 +1569,15 @@ impl FragmentCell {
             .await?
             .ok_or_else(|| CellError::new(ErrorCode::Forbidden, format!("cannot grant call to {}/{}: target fragment not found or you lack access to that operation", body.target, body.op)))?;
         // Re-check source incarnation, owner identity, and eligibility after
-        // the await so a concurrent delete/recreate, share, or code write
-        // cannot land a grant on a different life or shared fragment.
+        // the await so a concurrent delete/recreate, a link, or an unmaking
+        // cannot land a grant on a different life or a linked fragment.
         self.same_life(life, "while checking the target grant")?;
         let owner_now = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
         if owner_now.as_deref().map(npub::display) != Some(npub::display(&me.id)) {
             return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to set, in person"));
         }
-        let only_you = self.sharing_counts()?.only_you();
-        let others_wrote = self.meta(MetaKey::OthersWrote)?.is_some();
-        let unmade = self.meta(MetaKey::Unmade)?.is_some();
-        fragment_core::call_grants::check_source(true, only_you, others_wrote, unmade)
-            .map_err(|e| CellError::new(ErrorCode::Forbidden, e.message()))?;
+        let (_, app) = self.app_hand()?;
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| CellError::new(ErrorCode::Forbidden, why.message()))?;
         let now = js::now_ms();
         self.exec(
             "INSERT INTO call_grants (target, op, target_life, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)

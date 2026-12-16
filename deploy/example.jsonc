@@ -282,6 +282,10 @@
   // with an operator key no person holds (`fragment operator key <file>`
   // makes one and prints the npub to list here).
   "operators": [],
+  // Optional sign-in allowlist (verified emails). Empty/absent (production):
+  // anyone may sign in. Non-empty (team branch previews): only these emails
+  // plus any guests operators add live in /admin may sign in.
+  // "allowed_emails": [],
   // Agents on the platform's own runtime (docs/cloudflare-v1.md, decision
   // 15): operators may put an agent of their own there. Off unless true.
   // "platform_agents": true,

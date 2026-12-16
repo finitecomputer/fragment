@@ -566,8 +566,10 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
 /// notes is refused (queries alone), and Carl's app (hers to read nowhere)
 /// refuses her; while Ben is in her dashboard, her agent's run for her, and
 /// after Carl edited its code and left, it reads none of her apps, saying
-/// why in plain words; and asked by Carl, who can't see her notes, the
-/// route tells a mutation from a missing operation by nothing.
+/// why in plain words; shared by link, none either, saying so as a lent
+/// key does (`permit::may_use`, FIN-1277); and asked by Carl, who can't
+/// see her notes, the route tells a mutation from a missing operation by
+/// nothing.
 fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     let long = Duration::from_secs(40);
     let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?);
@@ -605,6 +607,16 @@ fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(left.status == 200, "Ben removed: {left}");
     let again = read("r5", &notes, "items")?;
     s.ok("Ben gone (a viewer, who wrote none of its code), it reads her notes again", again["status"] == "succeeded" && again["output"] == hers["output"], &again);
+    // shared by link, it reads none of hers, as a lent key goes nowhere a link opens
+    let visibility = |v: &str| api.signed(&ana, "PUT", &format!("/api/f/{dash}/visibility"), Some(&json!({ "visibility": v })));
+    anyhow::ensure!(visibility("link")?.status == 200, "her dashboard by link");
+    let linked = read("r5l", &notes, "items")?;
+    anyhow::ensure!(visibility("members")?.status == 200, "her dashboard members only again");
+    s.ok(
+        "shared by link, it reads none of her apps, saying so as a lent key does",
+        linked["status"] == "held" && linked["error"].as_str().is_some_and(|e| e.contains("shared by link or public")),
+        &linked,
+    );
     // her own agent's run for her: capped where it reads, so as itself
     let (agent, _) = api.own_agent(&ana)?;
     let ana_id = api.identity(&ana)?;
@@ -653,9 +665,11 @@ fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// Goal (FIN-1121): generic cross-fragment `job.invoke` (with explicit
-/// per-target grants, target-life binding, and `job.files.writeBatch`) works
-/// across arbitrary fragments and fails closed on recreation or missing grant.
+/// Goal (FIN-1121; FIN-1277): generic cross-fragment `job.invoke` (with
+/// explicit per-target grants, target-life binding, and
+/// `job.files.writeBatch`) works across arbitrary fragments, for everyone
+/// its owner shares the app with (its owner's agents too, held or not), and
+/// fails closed on a link, recreation or missing grant.
 fn invokes_with_grants(s: &mut Suite, api: &Api) -> Result<()> {
     let long = Duration::from_secs(40);
     let (ana, carl) = (api.person()?, api.person()?);
@@ -721,47 +735,53 @@ fn invokes_with_grants(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "mut": mut_run, "batch": batch_run, "conflict": conflict_run, "dstRuns": dst_batch_runs.len(), "a": a_file.text, "b": b_file.text }),
     );
 
-    // A run started by a temporary editor while `src` was shared must STILL be
-    // refused if replayed after that editor is removed and `src` returns to `only_you`.
+    // What Ana lent `src` works for the people she shares it with (FIN-1277,
+    // `permit::may_use`): Carl, an editor, invokes through it; once removed,
+    // he starts nothing there.
     anyhow::ensure!(api.share(&src, carl.pubkey_hex(), "editor")?.status == 200, "share src with carl");
-    let carl_start = api.op(&carl, &src, "invokes", "inv-carl-stale", json!({ "fragment": dst, "op": "save", "input": { "texts": ["stolen"], "source": "carl" }, "wait": false }))?;
+    let carl_start = api.op(&carl, &src, "invokes", "inv-carl", json!({ "fragment": dst, "op": "save", "input": { "texts": ["by-carl"], "source": "carl" }, "wait": false }))?;
     anyhow::ensure!(carl_start.status == 200, "carl starts invoke: {carl_start}");
-    let carl_id = started(&carl_start);
-    let carl_first = settle(api, &ana, &src, carl_id, &["succeeded", "held", "blocked"], long);
+    let carls = settle(api, &ana, &src, started(&carl_start), &["succeeded", "held", "blocked"], long);
     anyhow::ensure!(api.signed(&ana, "DELETE", &format!("/api/f/{src}/members/{}", carl.pubkey_hex()), None)?.status == 200, "remove carl");
-    let replayed = api.signed(&ana, "POST", &format!("/api/f/{src}/replay"), Some(&json!({ "run": carl_id })))?;
-    anyhow::ensure!(replayed.status == 200, "replay carl run: {replayed}");
-    let carl_after = settle(api, &ana, &src, carl_id, &["succeeded", "held", "blocked"], long);
+    let gone = api.op(&carl, &src, "invokes", "inv-carl-gone", json!({ "fragment": dst, "op": "save", "input": { "texts": ["after-removal"], "source": "carl" }, "wait": false }))?;
     let dst_items = api.op(&ana, &dst, "items", "q-after-carl", json!({}))?;
     s.ok(
-        "a held run started by a removed editor cannot use job.invoke when replayed after returning to only_you",
-        carl_first["status"] == "held"
-            && carl_after["status"] == "held"
-            && carl_after["attempt"] == 2
-            && !dst_items.text.contains("stolen"),
-        json!({ "first": carl_first, "after": carl_after, "dstItems": dst_items.body }),
+        "an app's grant works for the people its owner shares it with, and someone removed starts nothing there",
+        carls["status"] == "succeeded" && dst_items.text.contains("by-carl") && (400..500).contains(&gone.status) && !dst_items.text.contains("after-removal"),
+        json!({ "carl": carls, "removed": gone.status, "dstItems": dst_items.body }),
     );
 
-    // An owner's held agent (even if editor on `src`) cannot exercise cross-fragment grants;
-    // once unheld, the same agent succeeds.
+    // Her agent, held or not, uses the app's grant, which it holds none of
+    // itself: the app holds what she lent it.
     let (agent, agent_id) = api.own_agent(&ana)?;
     anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/members/{agent_id}"), Some(&json!({ "role": "editor" })))?.status == 200, "add ana agent to src");
     anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/identities/{agent_id}/held"), Some(&json!({ "held": "editor" })))?.status == 200, "hold ana agent");
-    let held_start = api.op(&agent, &src, "invokes", "inv-agent-held", json!({ "fragment": dst, "op": "save", "input": { "texts": ["blocked-agent"], "source": "agent" }, "wait": false }))?;
+    let held_start = api.op(&agent, &src, "invokes", "inv-agent-held", json!({ "fragment": dst, "op": "save", "input": { "texts": ["held-agent"], "source": "agent" }, "wait": false }))?;
     anyhow::ensure!(held_start.status == 200, "held agent starts invoke: {held_start}");
     let held_run = settle(api, &ana, &src, started(&held_start), &["succeeded", "held", "blocked"], long);
     anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/identities/{agent_id}/held"), Some(&json!({ "held": null })))?.status == 200, "unhold ana agent");
-    let unheld_start = api.op(&agent, &src, "invokes", "inv-agent-unheld", json!({ "fragment": dst, "op": "save", "input": { "texts": ["allowed-agent"], "source": "agent" }, "wait": false }))?;
-    anyhow::ensure!(unheld_start.status == 200, "unheld agent starts invoke: {unheld_start}");
-    let unheld_run = settle(api, &ana, &src, started(&unheld_start), &["succeeded", "held", "blocked"], long);
     let dst_items_agent = api.op(&ana, &dst, "items", "q-after-agent", json!({}))?;
     s.ok(
-        "a held agent cannot exercise job.invoke grants, whereas an unheld editor agent of the owner can",
-        held_run["status"] == "held"
-            && !dst_items_agent.text.contains("blocked-agent")
-            && unheld_run["status"] == "succeeded"
-            && dst_items_agent.text.contains("allowed-agent"),
-        json!({ "held": held_run, "unheld": unheld_run, "dstItems": dst_items_agent.body }),
+        "her agent uses the app's grant through the app, held or not",
+        held_run["status"] == "succeeded" && dst_items_agent.text.contains("held-agent"),
+        json!({ "held": held_run, "dstItems": dst_items_agent.body }),
+    );
+
+    // Shared by link, it holds no lend: its grants stop, saying why, and
+    // none is given; members only again, they go on.
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/visibility"), Some(&json!({ "visibility": "link" })))?.status == 200, "src by link");
+    let linked = invoke("inv-linked", "save", json!({ "texts": ["by-link"], "source": "chute" }), false)?;
+    let regrant = api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": dst, "op": "items" })))?;
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/visibility"), Some(&json!({ "visibility": "members" })))?.status == 200, "src members only again");
+    let again = invoke("inv-members-again", "save", json!({ "texts": ["members-again"], "source": "chute" }), false)?;
+    s.ok(
+        "shared by link, an app's grants stop and none is given, each saying why; members only again, they go on",
+        linked["status"] == "held"
+            && linked["error"].as_str().is_some_and(|e| e.contains("shared by link or public"))
+            && regrant.status == 403
+            && regrant.message().contains("shared by link or public")
+            && again["status"] == "succeeded",
+        json!({ "linked": linked, "regrant": [regrant.status, regrant.message()], "again": again }),
     );
 
     // Target recreation invalidates the grant (bound to target_life, not name).
@@ -1797,6 +1817,46 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let back = s.eventually(long, || pinged().len() == before + 3);
     let gone = [sid, oid].map(|id| api.signed(&owner, "DELETE", &format!("{path}/{id}"), None).map(|r| r.status).unwrap_or(0));
     s.ok("back in, the maker's fires for them again, beside the owner's; its owner removes both", back && gone == [200, 200] && list().is_empty(), json!({ "removed": gone }));
+
+    // FIN-1277: its asker's role is `permit::decide`'s, as if they asked
+    // now: a person's agent, an editor here on its own, then beside its
+    // person (in after it), asks for one as itself; held below the
+    // channel's post role, it fires no more for it, saying why; let go, it
+    // fires again
+    let dana = api.person()?;
+    let (helper, helper_id) = api.own_agent(&dana)?;
+    let r = api.share(&name, &helper_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "the agent an editor here: {r}");
+    let r = api.share(&name, dana.pubkey_hex(), "editor")?;
+    anyhow::ensure!(r.status == 200, "its person an editor beside it: {r}");
+    let hold = |held: Value| api.signed(&dana, "PUT", &format!("/api/identities/{helper_id}/held"), Some(&json!({ "held": held })));
+    let its = json!({ "source": "schedule", "payload": "the agent's" });
+    let made = add(&helper, "0 0 1 1 *", "pings", its.clone())?;
+    let aid = made.body["schedule"]["id"].as_i64().unwrap_or(0);
+    let before = pinged().len();
+    cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "an agent's schedule, asked as itself beside its person, fires written for it",
+        made.status == 200 && fired && rec["asker"] == helper_id.as_str() && rec["schedule"] == json!(aid),
+        json!({ "added": made.body, "record": rec }),
+    );
+    let held = hold(json!("viewer"))?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    std::thread::sleep(Duration::from_secs(3));
+    let unfired = events(api, &owner, &name).into_iter().rev().find(|e| e["kind"] == "schedule.unfired" && e["data"]["schedule"] == aid).unwrap_or_default();
+    s.ok(
+        "held at viewer by its person, below the channel's post role, it fires no more for it, saying why, as its own request would be refused",
+        held.status == 200 && lever.body["records"] == 1 && pinged().len() == before && unfired.to_string().contains("needs the editor role"),
+        json!({ "held": held.body, "lever": lever.body, "pinged": pinged().len() - before, "event": unfired }),
+    );
+    let freed = hold(Value::Null)?;
+    cron_now(api, &name)?;
+    let again = s.eventually(long, || pinged().len() == before + 1);
+    let gone = api.signed(&owner, "DELETE", &format!("{path}/{aid}"), None)?;
+    s.ok("let go, it fires again; its owner removes it", freed.status == 200 && again && gone.status == 200 && list().is_empty(), json!({ "freed": freed.body, "removed": gone.status }));
 
     // at most 32 a fragment; the same one again at the bound is still that one
     let filled: Vec<i64> = (1..=limits::RECORD_SCHEDULES_MAX).filter_map(|n| add(&editor, "0 0 1 1 *", "pings", json!({ "n": n })).ok().and_then(|r| r.body["schedule"]["id"].as_i64())).collect();

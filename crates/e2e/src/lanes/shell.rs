@@ -92,11 +92,12 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
         "paper-edge.svg",
         "sheet.css",
         "platform-pages.js",
+        "share-people.js",
     ]
         .iter()
         .map(|f| api.unsigned("GET", &format!("/__shell/{f}"), None).map(|r| (r.status, r.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string())))
         .collect::<Result<Vec<_>>>()?;
-    let types = ["text/css", "text/css", "text/css", "font/ttf", "font/ttf", "font/ttf", "font/ttf", "font/woff2", "font/woff2", "font/woff2", "image/svg+xml", "text/css", "text/javascript"];
+    let types = ["text/css", "text/css", "text/css", "font/ttf", "font/ttf", "font/ttf", "font/ttf", "font/woff2", "font/woff2", "font/woff2", "image/svg+xml", "text/css", "text/javascript", "text/javascript"];
     let typed = published.iter().zip(types).all(|((status, got), want)| *status == 200 && got.starts_with(want));
     s.ok(
         "Finite's about page (/about), privacy policy (/privacy) and terms (/terms) answer anyone, signed out: static pages with their titles, in the release's own type (their CSP allows its fonts), their stylesheets and paper published, never framed",
@@ -990,7 +991,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
     let at = deployed.as_deref().and_then(fragment_core::release::deployed);
     // and its fragments' origin, `{name}` where a name goes: each one's own
     let origin = page.text.split_once(r#"<meta name="fragment-origin" content=""#).and_then(|(_, rest)| rest.split_once('"')).map(|(v, _)| v.to_string()).unwrap_or_default();
-    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin);
+    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin, None);
     s.ok(
         "the shell's page is the release's, its metas naming the release that answered and when it was deployed, under the platform's policy",
         page.status == 200
@@ -7834,6 +7835,43 @@ fn making_states(
     );
     archive(b, &mine)?;
     archive(b, &other)?;
+
+    // The reverse order: hold every list read (the live one too). The new
+    // frame can sign in but stays hidden until the shell gets its row.
+    b.eval(page, r#"(() => {
+        const real = window.fetch;
+        const gate = Promise.withResolvers();
+        window.__releaseList = () => {
+            window.fetch = real;
+            gate.resolve();
+        };
+        window.fetch = async (url, o) => {
+            if (new URL(url, location.href).pathname === "/api/fragments") {
+                if (o?.method === "POST") window.__makingName = JSON.parse(o.body).name;
+                else if (window.__makingName) await gate.promise;
+            }
+            return real(url, o);
+        };
+        return true;
+    })()"#)?;
+    let picked = new_chat(b, reader_hero)?;
+    anyhow::ensure!(b.until(page, "!!window.__makingName", wait), "New chat posted");
+    let made = b.eval(page, "window.__makingName")?.as_str().unwrap_or_default().to_owned();
+    let ready = s.eventually(wait, || {
+        b.eval_in_frame(page, &made, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    let hidden = b.eval(page, &format!("{making_shown} && {shown} === null"))?;
+    b.eval(page, "(window.__releaseList(), true)")?;
+    let opened = b.until(page, &format!("{shown} === {}", js(&made)), wait);
+    let want = json!([{ "agent": reader_id, "outside": false }, { "agent": first_id, "outside": true }]);
+    let roster = mentions_until(s, b, page, &made, "@", &want, wait);
+    mention_list(b, page, &made, "");
+    s.ok(
+        "made before its list arrives: the frame signs in out of sight, then opens with the owner's other agent in @",
+        picked && ready && hidden == json!(true) && opened && roster == want,
+        json!({ "ready": ready, "hidden": hidden, "opened": opened, "roster": roster }),
+    );
+    archive(b, &made)?;
 
     // ---- made, but the list's reads refused (a deploy going out): its room
     // waits, never a blank page; the list answering, the chat opens there.

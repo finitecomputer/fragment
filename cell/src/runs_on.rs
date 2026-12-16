@@ -235,7 +235,7 @@ impl FragmentCell {
             _ => return Err(invalid()),
         };
         let changed = change.is_some();
-        if changed && text("owner") != self.must(MetaKey::Owner)? {
+        if changed && !self.owned_by(text("owner"))? {
             return Err(CellError::new(ErrorCode::Forbidden, "only the agent's owner, in person, changes what it may use"));
         }
         let grants = answered(held.as_ref(), taken.as_ref(), change).map_err(|e| CellError::invalid(format!("{e}: {}", invalid().message)))?;
@@ -405,7 +405,7 @@ impl FragmentCell {
             "assign" => {
                 let b: Assign = crate::json_body(body)?;
                 let host = Host::parse(&b.host).ok_or_else(|| CellError::invalid("a host is a computer's id or the platform"))?;
-                if self.must(MetaKey::Owner)? != b.owner {
+                if !self.owned_by(&b.owner)? {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner chooses where it runs"));
                 }
                 // the platform keeps what its agent has read (its runtime
@@ -445,7 +445,7 @@ impl FragmentCell {
             }
             "unassign" => {
                 let b: Assign = crate::json_body(body)?;
-                if self.must(MetaKey::Owner)? != b.owner {
+                if !self.owned_by(&b.owner)? {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner moves it"));
                 }
                 if self.meta(MetaKey::Host)?.as_deref() == Some(b.host.as_str()) {
@@ -463,7 +463,7 @@ impl FragmentCell {
             // when it does
             "hosted" => {
                 let b: Assign = crate::json_body(body)?;
-                if self.must(MetaKey::Owner)? != b.owner {
+                if !self.owned_by(&b.owner)? {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent fragment's owner asks where it runs"));
                 }
                 let here = self.meta(MetaKey::Host)?.as_deref() == Some(b.host.as_str());
@@ -490,7 +490,7 @@ impl FragmentCell {
             "door-ticket" => {
                 let body: Value = crate::json_body(body)?;
                 let text = |k: &str| body[k].as_str().unwrap_or("");
-                if self.must(MetaKey::Owner)? != text("owner") {
+                if !self.owned_by(text("owner"))? {
                     return Err(CellError::new(ErrorCode::Forbidden, "only the agent's owner opens or closes its door"));
                 }
                 self.hosted_on(text("computer"))?;
@@ -564,6 +564,7 @@ impl FragmentCell {
                 if !valid_fragment_name(&b.agent) {
                     return Err(CellError::invalid("a wake subscription names its agent's fragment"));
                 }
+                // a membership, not a role: `may_read` below decides the role
                 if self.member_role(&b.identity)?.is_none() {
                     return Err(CellError::new(ErrorCode::Forbidden, "only a member subscribes to a channel"));
                 }
@@ -616,7 +617,7 @@ impl FragmentCell {
     /// A connector of its owner's bound as one of its doors (`DoorActor`).
     pub(crate) fn door_actor(&self, a: DoorActor) -> CellResult<AgentIdentity> {
         self.created()?;
-        if self.must(MetaKey::Owner)? != a.owner {
+        if !self.owned_by(&a.owner)? {
             return Err(CellError::new(ErrorCode::Forbidden, "only the agent's owner binds a connector as its door"));
         }
         let identity = self.meta(MetaKey::AgentIdentity)?.ok_or_else(|| CellError::new(ErrorCode::Forbidden, "that fragment is no agent that has run on a computer"))?;

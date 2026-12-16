@@ -4,7 +4,7 @@
 
 use crate::registry::signin::*;
 use fragment_core::cli_code::{self, Misses};
-use fragment_core::{levers, site_signin};
+use fragment_core::{levers, oauth, site_signin};
 use fragment_proto::Subject;
 use serde::de::IgnoredAny;
 use sha2::{Digest, Sha256};
@@ -170,6 +170,9 @@ pub(super) struct Live {
 struct ParentRow {
     identity: String,
     expires_at: i64,
+    kind: Option<IdentityKind>,
+    owner: Option<String>,
+    held: Option<fragment_proto::Role>,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +194,10 @@ struct EarliestRow {
     session: Option<i64>,
     cli_code: Option<i64>,
     cli_miss: Option<i64>,
+    oauth_code: Option<i64>,
+    client_token: Option<i64>,
+    oauth_client: Option<i64>,
+    place_ticket: Option<i64>,
 }
 
 /// `cli_codes` (a code waiting).
@@ -256,7 +263,32 @@ impl RegistryCell {
             .len(),
             self.rows::<IgnoredAny>(
                 "DELETE FROM cli_misses WHERE identity IN (SELECT identity FROM cli_misses WHERE since <= ? LIMIT ?) RETURNING identity",
-                vec![SqlStorageValue::Integer(now - cli_code::TTL_MS), batch],
+                vec![SqlStorageValue::Integer(now - cli_code::TTL_MS), batch.clone()],
+            )?
+            .len(),
+            // MCP clients' (oauth.rs): codes, tokens, and registrations no one said yes to
+            self.rows::<IgnoredAny>(
+                "DELETE FROM oauth_codes WHERE hash IN (SELECT hash FROM oauth_codes WHERE created_at <= ? LIMIT ?) RETURNING hash",
+                vec![SqlStorageValue::Integer(now - oauth::CODE_TTL_MS), batch.clone()],
+            )?
+            .len(),
+            // a connection whose refresh token expired ends, as a revoke ends it
+            // (its tokens with it); expired access tokens alone go here, so no
+            // refresh token goes without its connection ending
+            self.end_unused(now, SWEEP_BATCH as i64)?,
+            self.rows::<IgnoredAny>(
+                "DELETE FROM client_tokens WHERE hash IN (SELECT hash FROM client_tokens WHERE refresh = 0 AND expires_at <= ? LIMIT ?) RETURNING hash",
+                vec![SqlStorageValue::Integer(now), batch.clone()],
+            )?
+            .len(),
+            self.rows::<IgnoredAny>(
+                "DELETE FROM oauth_clients WHERE id IN (SELECT id FROM oauth_clients WHERE used_at IS NULL AND created_at <= ? LIMIT ?) RETURNING id",
+                vec![SqlStorageValue::Integer(now - oauth::UNUSED_CLIENT_MS), batch.clone()],
+            )?
+            .len(),
+            self.rows::<IgnoredAny>(
+                "DELETE FROM place_tickets WHERE hash IN (SELECT hash FROM place_tickets WHERE expires_at <= ? LIMIT ?) RETURNING hash",
+                vec![SqlStorageValue::Integer(now), batch],
             )?
             .len(),
         ];
@@ -271,12 +303,15 @@ impl RegistryCell {
             .row::<EarliestRow>(
                 "SELECT (SELECT MIN(expires_at) FROM connection_signins) AS connection, (SELECT MIN(created_at) FROM logins) AS login, (SELECT MIN(expires_at) FROM redemptions) AS redeem,
                         (SELECT MIN(expires_at) FROM sessions) AS session, (SELECT MIN(created_at) FROM cli_codes) AS cli_code,
-                        (SELECT MIN(since) FROM cli_misses) AS cli_miss",
+                        (SELECT MIN(since) FROM cli_misses) AS cli_miss, (SELECT MIN(created_at) FROM oauth_codes) AS oauth_code,
+                        (SELECT MIN(expires_at) FROM client_tokens) AS client_token, (SELECT MIN(created_at) FROM oauth_clients WHERE used_at IS NULL) AS oauth_client,
+                        (SELECT MIN(expires_at) FROM place_tickets) AS place_ticket",
                 vec![],
             )?
             .ok_or_else(|| CellError::host("the sweep's MIN answered no row"))?;
         let cli = [r.cli_code, r.cli_miss].into_iter().flatten().map(|at| at + cli_code::TTL_MS);
-        let earliest = [r.connection, r.login.map(|c| c + LOGIN_TTL_MS), r.redeem, r.session].into_iter().flatten().chain(cli).min();
+        let mcp = [r.oauth_code.map(|c| c + oauth::CODE_TTL_MS), r.client_token, r.oauth_client.map(|c| c + oauth::UNUSED_CLIENT_MS)].into_iter().flatten();
+        let earliest = [r.connection, r.login.map(|c| c + LOGIN_TTL_MS), r.redeem, r.session, r.place_ticket].into_iter().flatten().chain(cli).chain(mcp).min();
         Ok(earliest.map(|at| at + SWEEP_SLACK_MS))
     }
 
@@ -344,6 +379,7 @@ impl RegistryCell {
             SigninsHook::ExpireConnection(state) => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms()), sha(&state).into()])?;
             }
+            SigninsHook::ExpireToken(token) => self.expire_token(&token)?,
             SigninsHook::ExpireConnectionIn { state, ms } => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms() + ms.clamp(0, 600_000)), sha(&state).into()])?;
             }
@@ -476,6 +512,7 @@ impl RegistryCell {
         let Some(email) = email_of(&raw).filter(|_| signed_in.user.email_verified) else {
             return Err(CellError::new(ErrorCode::Forbidden, format!("WorkOS has not verified the email {raw:?}: verify it there, then sign in again")));
         };
+        self.check_signin_allowed(&email)?;
         let key = PersonKey::make(&self.env).await?;
         self.sweep_by(js::now_ms() + SESSION_TTL_MS).await?;
         let done = self.finish(&b.state, &b.issuer, &signed_in.user.id, &email, claims.sid.as_deref(), key)?;
@@ -511,6 +548,10 @@ impl RegistryCell {
         if issuer.is_empty() || subject.is_empty() {
             return Err(CellError::invalid("a sign-in names its issuer and subject"));
         }
+        // Recheck allowlist synchronously right before spending the login or
+        // creating a session so an operator removal during the async key-making
+        // or sweep awaits cannot still sign the removed guest in.
+        self.check_signin_allowed(email)?;
         let login = self
             .row::<LoginRow>(
                 "DELETE FROM logins WHERE state = ? AND created_at > ? RETURNING return_to",
@@ -767,13 +808,23 @@ impl RegistryCell {
             (Consent::Remembered, None) => {}
             _ => return Err(CellError::invalid("a member's mint and a yes name the life they are for (its npub); a remembered yes's names none")),
         }
-        let (hash, session) = match (b.token.as_deref(), b.key.as_deref(), b.embedder.is_some()) {
+        let (hash, session) = match (b.token.as_deref(), b.key.as_deref(), b.embedder.as_deref()) {
             (Some(token), None, _) => {
                 let Live { hash, session } = self.live_session(token, None, false)?;
                 (hash, session)
             }
-            (None, Some(key), false) => self.key_parent(key).await?,
-            _ => return Err(CellError::invalid("a mint names a platform session or a key, and a key's is top-level")),
+            (None, Some(key), None) => self.key_parent(key).await?,
+            // a place's key, for a frame of its own page alone (FIN-1266);
+            // a key no one holds, or revoked, is 401 as any key's mint is
+            (None, Some(key), Some(embedder)) => {
+                self.by(&By::Key(key.to_string()))?;
+                match self.key_place(key)? {
+                    Some(place) if place == embedder => self.key_parent(key).await?,
+                    Some(_) => return Err(CellError::new(ErrorCode::Forbidden, "a key's frame session is for its own place's page")),
+                    None => return Err(CellError::new(ErrorCode::Forbidden, "only a place's own key signs in a frame of its page: this key is no place's")),
+                }
+            }
+            _ => return Err(CellError::invalid("a mint names a platform session or a key")),
         };
         // its one await, ahead of every check below: from here to its
         // redemption's row nothing else runs here (a create's forget among it)
@@ -835,9 +886,11 @@ impl RegistryCell {
             return Err(CellError::new(ErrorCode::Forbidden, "only a person's key signs in to a fragment's pages"));
         }
         let now = js::now_ms();
-        // an expired parent (its site sessions expired with it) makes way
-        // for a new one: one a key (`sessions_device_key`)
-        self.exec("DELETE FROM sessions WHERE device_key = ? AND expires_at <= ?", vec![key.into(), SqlStorageValue::Integer(now)])?;
+        // an expired or revoked parent makes way for a new one: one a key (`sessions_device_key`)
+        self.exec(
+            "DELETE FROM sessions WHERE device_key = ? AND (expires_at <= ? OR revoked_at IS NOT NULL)",
+            vec![key.into(), SqlStorageValue::Integer(now)],
+        )?;
         let hash = match self.row::<IdRow>("SELECT hash AS id FROM sessions WHERE device_key = ?", vec![key.into()])? {
             Some(parent) => parent.id,
             None => {
@@ -908,12 +961,15 @@ impl RegistryCell {
         let p = self
             .row::<ParentRow>(
                 concat!(
-                    "SELECT s.identity, s.expires_at FROM sessions s LEFT JOIN keys k ON k.key = s.device_key AND k.identity = s.identity AND k.revoked_at IS NULL ",
+                    "SELECT s.identity, s.expires_at, i.kind, i.owner, i.held FROM sessions s ",
+                    "LEFT JOIN keys k ON k.key = s.device_key AND k.identity = s.identity AND k.revoked_at IS NULL ",
+                    "LEFT JOIN identities i ON i.id = s.identity ",
                     "WHERE s.hash = ? AND s.fragment IS NULL AND s.revoked_at IS NULL AND s.expires_at > ? AND (s.device_key IS NULL OR k.key IS NOT NULL)"
                 ),
                 vec![parent.into(), SqlStorageValue::Integer(js::now_ms())],
             )?
             .ok_or_else(refused)?;
+        let identity = joined_identity(p.identity.clone(), p.kind, p.owner, p.held, "a redemption's session")?;
         let token = self.new_session(&p.identity, Some((&b.fragment, row.life.as_deref())), Some(parent), None, row.embedder.as_deref(), p.expires_at)?;
         // bounded: this session and the newest others of its kind on this
         // fragment are kept, the oldest end (a browser holds one cookie of
@@ -929,7 +985,7 @@ impl RegistryCell {
                 SqlStorageValue::Integer(limits::SITE_SESSIONS_PER_FRAGMENT_MAX as i64 - 1),
             ],
         )?;
-        Ok(Redeemed { token, return_to: row.return_to })
+        Ok(Redeemed { token, return_to: row.return_to, identity: Some(identity), embedder: row.embedder, life: row.life })
     }
 
     /// A CLI's new key asks for the code its person types (the router
