@@ -40,6 +40,7 @@ mod passkeys;
 mod private_agent;
 pub(crate) use private_agent::PrivateHome;
 mod finite_private;
+mod personal_history;
 mod search;
 mod search_across;
 mod search_bench;
@@ -209,6 +210,7 @@ const LANES: &[Lane] = &[
     box_connections::box_connections,
     box_engine_cut::box_engine_cut,
     export::export,
+    personal_history::personal_history,
     search::search,
     search_across::search_across,
     search_bench::search_bench,
@@ -267,7 +269,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
-        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "personal-history", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
         "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],

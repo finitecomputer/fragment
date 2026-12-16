@@ -1105,6 +1105,7 @@ out. One record whose text matched: where it is, when it was written, and a snip
 | `at` | `integer` | required | When it was written (ms). |
 | `channel` | `string` | required |  |
 | `fragment` | `string` | required |  |
+| `retained` | `boolean` | optional | A received copy with no current membership. Show the snippet without a link. |
 | `seq` | `integer` | required | The record's place in its channel. |
 | `snippet` | `string` | required |  |
 
@@ -1587,7 +1588,7 @@ both, closed. Optional generic pre-fire guard on a scheduled record (`AddSchedul
 
 ### `SearchAnswer`
 
-out. `GET /api/search?q=` (any signer): the signer's fragments whose title or name match every word of the query, then the messages that do, newest first, from the fragments they hold a role on now.
+out. `GET /api/search?q=` (any signer): the signer's fragments whose title or name match every word of the query, then the messages that do, newest first, including chat messages kept after leaving.
 
 | field | type | | |
 | --- | --- | --- | --- |

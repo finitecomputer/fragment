@@ -177,7 +177,7 @@ function element(own = {}) {
     set: (o, k, v) => ((o[k] = v), true),
   });
 }
-function launcherPage(t) {
+function launcherPage(t, messages = []) {
   const listeners = [];
   const els = new Map();
   // the input keeps what listens to it; every element made is kept (`made`)
@@ -195,8 +195,8 @@ function launcherPage(t) {
   t.after(() => { delete globalThis.addEventListener; delete globalThis.matchMedia; });
   const woken = [];
   createLauncher({
-    $, el: (tag, cls) => { const e = element({ tag, cls }); made.push(e); return e; },
-    api: async (method, path) => (path.startsWith("/api/search") ? { fragments: [{ name: "talk--k3x9", kind: "chat" }], messages: [] } : {}),
+    $, el: (tag, cls, text) => { const e = element({ tag, cls, textContent: text ?? "" }); made.push(e); return e; },
+    api: async (method, path) => (path.startsWith("/api/search") ? { fragments: [{ name: "talk--k3x9", kind: "chat" }], messages } : {}),
     seg: (s) => s, state: { fragments: [], agents: new Map(), current: null },
     byName: (name) => ({ name, kind: "chat" }), isChat: () => true, titleOf: (n) => n, chatTitle: (n) => n, mark: () => element(), iconOf: () => element(),
     primaryAgent: () => null, newChatAgent: () => null, agentsOwnChat: () => null, UNTITLED: "New chat",
@@ -219,6 +219,20 @@ test("a framed page's ask opens the launcher and wakes nothing, however late it 
   p.$("search-dialog").open = false;
   await p.fire("keydown", { metaKey: true, code: "KeyK", preventDefault() {} });
   assert.deepEqual(p.woken, ["wake", "wake"], "⌘K in the shell");
+});
+
+test("a retained hit shows the snippet without an open action even with a stale list", async (t) => {
+  const p = launcherPage(t, [{ retained: true, fragment: "old--abcd", seq: 3, at: 5, snippet: "two peppers" }]);
+  await p.fire("message", { data: { fragment: KIND.openLauncher }, source: p.frameWindow, origin: "https://talk--k3x9.example" });
+  const input = p.$("workspace-search");
+  input.value = "peppers";
+  input.heard.input();
+  await new Promise((r) => setTimeout(r, 300));
+  const copy = p.made.find((e) => e.cls === "search-result search-retained");
+  assert.equal(copy.tag, "div");
+  assert.equal(Object.hasOwn(copy, "onclick"), false);
+  assert.ok(p.made.some((e) => e.cls === "search-snippet" && e.textContent === "two peppers"));
+  assert.ok(!p.made.some((e) => e.dataset.fragment === "old--abcd"));
 });
 
 test("a chat picked from the launcher's results is a pick: it races the computer, however the launcher was opened or long ago", async (t) => {

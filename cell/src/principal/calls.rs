@@ -24,6 +24,12 @@ pub(crate) use crate::routed::Call;
 pub(crate) struct IndexChange {
     pub fragment: String,
     pub role: Option<Role>,
+    /// Losing a role preserves received chat messages. Ending the fragment does not.
+    pub left: bool,
+    /// The person's current channel_joins version for a release chat.
+    pub chat_grant: Option<i64>,
+    /// Unsent words from one closed grant. Never confers a role.
+    pub departure: Option<ChatDeparture>,
     pub incarnation: i64,
     pub version: i64,
     pub sharing: Option<Sharing>,
@@ -41,7 +47,7 @@ pub(crate) struct IndexChange {
 impl IndexChange {
     /// The change that takes the row away: its fragment's life ended.
     pub(crate) fn gone(fragment: String, incarnation: i64, version: i64) -> IndexChange {
-        IndexChange { fragment, role: None, incarnation, version, sharing: None, face: None, searched: None, listed: vec![] }
+        IndexChange { fragment, role: None, left: false, chat_grant: None, departure: None, incarnation, version, sharing: None, face: None, searched: None, listed: vec![] }
     }
 }
 
@@ -133,11 +139,35 @@ impl Call for Search {
     type Answer = SearchAnswer;
 }
 
+/// Runtime only. The caller verifies the asking post and its audience.
+/// Return quotes, never source handles or the owner's fragment list.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PrivateMessages {
+    pub q: String,
+    pub chat: String,
+    pub seq: i64,
+    pub context: bool,
+    pub subject: Option<String>,
+}
+
+impl Call for PrivateMessages {
+    const PATH: &'static str = "/private-messages";
+    type Answer = Vec<serde_json::Value>;
+}
+
+/// A page of messages already owed at removal, under its original grant.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ChatDeparture {
+    pub grant: i64,
+    pub entries: Vec<SearchEntry>,
+}
+
 /// A fragment's messages, for this person's search (search.rs sends it).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SearchBatch {
     pub fragment: String,
     pub incarnation: i64,
+    pub chat_grant: Option<i64>,
     pub entries: Vec<SearchEntry>,
 }
 
@@ -150,6 +180,8 @@ pub(crate) struct SearchEntry {
     pub seq: i64,
     pub at: i64,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
 
 /// What a delivery did: `member` is false when this list holds no role on

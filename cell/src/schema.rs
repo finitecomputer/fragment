@@ -221,15 +221,16 @@ pub(crate) fn fragment_lever(raw: &JsValue, sql: SqlStorage, id: &str, op: &str,
                 Some(other) => return Err(CellError::invalid(format!("no shape {other}: people-only or before-code"))),
             };
             // an object from before versions holds step 1's objects alone:
-            // the tables and indexes later steps made go first, and their
-            // columns (each undone by name below)
+            // later tables, indexes and triggers go before the columns
+            // (each undone by name below)
             let first = migrate::declared(class.steps[0].sql);
             let held = migrate::objects(&Sql(sql.clone()), class).map_err(|e| CellError::host(e.to_string()))?;
             for o in held.iter().filter(|o| !first.iter().any(|f| f.kind == o.kind && f.name == o.name)) {
                 match o.kind.as_str() {
                     "table" => sql.exec(&format!("DROP TABLE IF EXISTS {}", o.name), None)?,
                     "index" => sql.exec(&format!("DROP INDEX IF EXISTS {}", o.name), None)?,
-                    other => return Err(CellError::invalid(format!("a later step's {other} {}: this lever drops tables and indexes", o.name))),
+                    "trigger" => sql.exec(&format!("DROP TRIGGER IF EXISTS {}", o.name), None)?,
+                    other => return Err(CellError::invalid(format!("a later step's {other} {}: this lever drops tables, indexes and triggers", o.name))),
                 };
             }
             // and the columns later steps added: step 5's `ended.search`,
@@ -238,7 +239,8 @@ pub(crate) fn fragment_lever(raw: &JsValue, sql: SqlStorage, id: &str, op: &str,
             // 1's tables (a later step's table, `record_schedules`, went
             // whole above); step 1's index step 15 replaced; and step 1's
             // column step 22 renamed (`ended_agents.computer`, its `host`)
-            let later = "ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; ALTER TABLE records DROP COLUMN asker; ALTER TABLE runs DROP COLUMN asker; ALTER TABLE runs DROP COLUMN acting_for; ALTER TABLE members DROP COLUMN lend; ALTER TABLE records DROP COLUMN carried; CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL; ALTER TABLE ended_agents RENAME COLUMN host TO computer; DROP TABLE _schema";
+            // and step 25's checked subject on the search log.
+            let later = "ALTER TABLE search_log DROP COLUMN subject; ALTER TABLE ended DROP COLUMN search; ALTER TABLE records DROP COLUMN author; ALTER TABLE pending DROP COLUMN code; ALTER TABLE records DROP COLUMN asker; ALTER TABLE runs DROP COLUMN asker; ALTER TABLE runs DROP COLUMN acting_for; ALTER TABLE members DROP COLUMN lend; ALTER TABLE records DROP COLUMN carried; CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL; ALTER TABLE ended_agents RENAME COLUMN host TO computer; DROP TABLE _schema";
             sql.exec(&format!("{later}; {plant}"), None)?;
             Ok(json!({ "members": columns(&sql, "members")?, "runs": columns(&sql, "runs")? }))
         }

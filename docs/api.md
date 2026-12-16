@@ -1229,6 +1229,21 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/channels/{channel}` | the channel's `post` role | `PostRecord` → `Posted` (docs/wire, `channels.post`): `body` (any JSON, at most `RECORD_BODY_MAX_BYTES`, 413; with an object whose first key, keys sorted, is serde_json's own `$serde_json::private::RawValue`, 400: `fragment_proto::kept_raw`) appended as a `message` record naming the poster, with no app code, reaching sockets, subscriptions and triggers. The same id and body again answer that record (and finish what the first left); the same id otherwise 409. A channel without `post`, and `events`, `ops`, `inbox`, 403; `signedIn` refuses an anonymous poster (401); `from` refuses all but a member of that kind posting as itself (403). A `public` poster spends a public call |
 | `PUT /api/f/{name}/channels/{channel}/draft` | the channel's `post` role | `PutDraft` → `Done` (docs/wire, `channels.draft`): a record its poster is writing, whole so far (at most `RECORD_BODY_MAX_BYTES`), to the sockets following the channel (`draft` on `__live`), never stored; `text: null` stops it. At most 10 a second a fragment (429); `turn` is `^[A-Za-z0-9._:-]{1,128}$` |
 
+With `GET /api/f/{name}/channels?joined={channel}`, a signed-in person
+who is a direct member can also get `join` alongside `channels`. It holds
+`{fragment, principal, role, channel, version, after}`. The fragment is
+the life's npub. The version identifies this membership within that life,
+increases on rejoin and stays the same on a role change. The first
+subscription uses `after`, the last sequence at join (zero when empty).
+Resume from saved progress only for the same life, person, channel and
+version. A channel can expire records in the meantime.
+
+This applies to declared app channels readable by viewers both at join
+and now. The creator starts at zero for channels installed after creation.
+For memberships predating Fragment step 23 the snapshot starts at upgrade.
+Without a known boundary or a direct person membership, `join` is absent.
+The cursor grants no access. Page and socket reads still check permission.
+
 ### Search (decision 9; docs/cloudflare-v1.md, lesson 12)
 
 Search is FTS5 in each person's `Principal` cell, fed by the fragments as
@@ -1239,13 +1254,26 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   `text`, its first `SEARCH_TEXT_MAX_BYTES`. Only channels every member may
   read (`viewer` or weaker) are searched, never `events`, `ops` or `inbox`.
   Titles and labels are searched from the list. Files are not.
-- **Who gets it.** A fragment sends its messages to its members who are
-  not agents, from an outbox, in batches; one who joins gets what it still
-  logs.
-- **The fence.** A list takes a fragment's messages only while its row for
-  that fragment names a role, at the fragment's incarnation, each once.
-  Leaving, a delete, or a channel tightened past `viewer` drops its
-  entries. Search sees only what the person can see now.
+- **Who gets it.** A fragment sends its messages in batches to its people.
+  The release chat template delivers messages on `chat` only after the
+  person's join sequence, even on rejoin. Other channels send the log
+  they still hold. Agents receive no search deliveries.
+- **Received chat messages.** Live delivery requires a matching role,
+  fragment incarnation and join. Leaving or being removed closes delivery
+  at the last post already made. The fragment retries unsent chat snippets
+  still in its bounded log under the original join, even after a rejoin.
+  A retry never duplicates a hit. Former members can search these snippets.
+  These hits carry `retained: true` and appear without a link. They confer
+  no channel access and return no list row or title. Delivery skips posts
+  made before joining or while away. Earlier removals have no saved range
+  to retry.
+  Entries indexed before this upgrade remain searchable during membership,
+  even if they predate the join. They have no recorded grant and go away
+  on removal, as do messages on other channels.
+- **Deletion.** A deletion notification or a new incarnation clears the
+  fragment's entries. Former members may receive no deletion notification.
+  A channel that stops being readable by all members loses its entries
+  when the person's list receives the updated channel set.
 - **Limits.** `SEARCH_ENTRIES_PER_FRAGMENT_MAX` a fragment and
   `SEARCH_ENTRIES_MAX` in all, oldest first out; an answer has at most
   `SEARCH_FRAGMENTS_MAX` fragments and `SEARCH_MESSAGES_MAX` messages, each
@@ -1254,7 +1282,7 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   dropped) must be in the message as a word or a word's start, ignoring
   case and accents. FTS5's syntax is never read.
 
-A chat's newest entry is its row's `preview`.
+A chat's `preview` and unread count use the current membership only.
 
 ### Who wrote a record
 
@@ -2997,6 +3025,70 @@ turn is open).
 | `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
 | `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
 | `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
+
+On the owner's own request in a members-only chat they own with just
+this agent, FiniteAgent also offers `fragment-search-messages`. A direct
+request such as “Search my messages for North Pier” or “What did Jo say
+about North Pier? Check my messages.” starts that lookup before the
+first model call. Simple English questions about a named plan such as
+“When is our North Pier meeting?” or “What time is the meeting for Alpine
+Harbor?” can start a lookup using the event type and name together. This
+applies to time and place questions about the owner's meetings, calls,
+appointments, check-ins, interviews and visits. Without a match the model
+keeps its ordinary tool choices. A different source request such as “Only
+use my calendar” prevents this automatic lookup. It uses the turn's normal tool
+budget. For other wording the model can still choose the tool. The
+platform checks the original post and the release chat's current readers
+before searching the owner's existing personal index. The tool takes
+only keywords. When the asking post has a verified `fragmentSubject`
+in the chat's search log, messages linked to that life can also match
+after a rename. A different linked life is excluded, including from
+neighboring context. The model sees `sameFragment: true` on matching
+links. That identifies the Fragment alone. Unlinked text remains
+keyword evidence and ambiguous names call for clarification or the
+requested fallback. Without a verified question link the search uses
+keywords alone. The model receives snippets and times, including retained
+messages, without source handles or access to the original chats.
+For ordinary recall, the newest complete quotes that fit the tool's
+byte budget appear oldest first. A marker identifies omitted older hits
+within the page. After fitting the matches, spare bytes can include
+`then`, the next message after a match in the same chat. It may be
+unrelated. Both messages must be consecutive in the chat and search
+log and have the same recorded membership grant. A gap, rejoin or
+the asking post stops expansion. A message already in the matches
+is shown just once. Literal identifier checks and public search
+receive only matches. The agent is instructed to use an explicit revision
+of the same plan for a current question, preserve the previous value
+for a question about that time, and leave conflicting statements
+unresolved when nothing establishes a correction. For simple private
+questions about a named plan's current time, the platform also checks
+the matching messages before posting. If complete statements for the
+same event give different clock times without a clear later revision,
+it asks for clarification or uses the requested fallback word. This
+check recognizes simple English statements with a 24-hour time, such as
+“The call with Iris is at 13:00” and “The call with Iris moved to 12:00”.
+These turns hold back live drafts until the check finishes.
+No `for` delegation is added to personal search. An outside tool and a
+personal lookup cannot run in the same turn. After a lookup only another
+personal lookup may run. The reply stays in the chat, out of the agent's
+automatic memory for later turns that can call outside services.
+The runtime marks private
+drafts and answers with `privateReply=1` so the chat refuses them if it
+has since been shared. A reply already posted is part of that chat's
+history like any other message.
+
+For private questions about a named item's PIN, access code or similar
+identifier, FiniteAgent checks a proposed value against the personal
+search results for that turn. This covers simple English requests with
+one identifiable name, including short follow-ups requesting just a
+code. The turn can use only personal search. It sends no live draft.
+The reply requires a single consistent literal, attached to that name
+and field in a statement such as “The PIN for Eagle West is 0492.”
+A missing, conflicting or unsupported value gets the requested single-word
+fallback when recognized, otherwise a brief statement that verification
+failed. This check establishes what a matching message said. It cannot
+establish who wrote it or whether the value is still current. Other
+questions retain the ordinary model and tool behavior.
 
 ### An agent's awake hold (FIN-1198)
 
