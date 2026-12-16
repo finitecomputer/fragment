@@ -1,0 +1,521 @@
+//! Apps an org owns (FIN-222; docs/cloudflare-v1.md, decisions 66 to 71;
+//! docs/api.md, "An app's owner"), at their public routes on the fakes.
+//! A person's app moves into their org, at once when they are its admin,
+//! or on an admin's yes; an org's app moves to a person on that person's
+//! yes. Its org's admins act as its owner, without a row of their own; a
+//! member who is not one does not, and no agent moves anything. What it
+//! used before a move bills whoever owned it then (the outbox's cut), and
+//! after it its new owner: its hosting and its own AI steps, an agent's
+//! start too, bill the org while it is the org's. It is lent nothing of
+//! anyone's (its call grants go at the move, and none is granted again),
+//! and it never becomes a person's kind. Requests for access to it go
+//! with it to its new owner. An offer is taken back, declined, answered
+//! once, refused by a full app, and forgotten with its app, which its
+//! org's list drops; one waiting outlives a restart. Valid, invalid,
+//! replay and restart.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use fragment_nip98::Keys;
+use serde_json::{json, Value};
+
+use super::jobs::{settle, started};
+use super::ledger::{charged, entries, lever};
+use crate::api::{Api, Reply};
+use crate::browser::Lease;
+use crate::{Need, Suite};
+
+/// How long a run, a meter's flush or a list's row may take here.
+const WAIT: Duration = Duration::from_secs(40);
+const SECTION: &str = "org-fragments";
+
+/// The minutes of a ledger's request rows from one fragment's life (`key`).
+fn minutes(api: &Api, ledger: &str, key: &str) -> Vec<i64> {
+    entries(api, ledger, &format!("req:{key}:")).iter().filter_map(|e| e["ref"].as_str()?.rsplit(':').next()?.parse().ok()).collect()
+}
+
+/// Every meter row of `name` sent and acknowledged, the outbox empty.
+fn drained(s: &Suite, api: &Api, name: &str) -> bool {
+    s.eventually(WAIT, || {
+        let _ = lever(api, name, "meter-now", json!({ "sample": false }));
+        lever(api, name, "meter", json!({})).is_ok_and(|r| r.body["batches"] == json!([]) && r.body["rows"] == json!([]))
+    })
+}
+
+fn owner(api: &Api, who: &Keys, name: &str) -> Value {
+    api.signed(who, "GET", &format!("/api/f/{name}/owner"), None).map(|r| if r.status == 200 { r.body } else { json!({ "status": r.status }) }).unwrap_or(Value::Null)
+}
+
+fn moves(api: &Api, who: &Keys) -> Vec<Value> {
+    api.signed(who, "GET", "/api/moves", None).ok().and_then(|r| r.body["moves"].as_array().cloned()).unwrap_or_default()
+}
+
+fn listed(api: &Api, who: &Keys, path: &str, key: &str, name: &str) -> Option<String> {
+    let r = api.signed(who, "GET", path, None).ok()?;
+    r.body[key].as_array()?.iter().find(|f| f["name"] == name)?["role"].as_str().map(str::to_string)
+}
+
+/// The owner section of a share sheet, brought into view.
+const OWNER_SECTION: &str = "[...document.querySelectorAll('h2')].find((h) => h.textContent === 'Owner')?.scrollIntoView({ block: 'center' })";
+
+/// A platform page as the person signed in as `session` sees it, at 1280
+/// and 390 px, light and dark, into the section's evidence `dir` (none
+/// without Chrome): each file, and whether `ready` held before it was taken.
+#[allow(clippy::too_many_arguments)]
+fn look(dir: &Path, api: &Api, chrome: &mut Option<Lease>, session: &str, path: &str, base: &str, ready: &str, scroll: &str) -> Result<Vec<(String, bool)>> {
+    let Some(b) = chrome.as_mut() else { return Ok(vec![]) };
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let page = b.open(&format!("{}{path}", api.base))?;
+    let mut taken = vec![];
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(&page, scheme)?;
+            let shown = b.until(&page, ready, Duration::from_secs(20));
+            // the shell's colors ease over 150 ms: let them land
+            std::thread::sleep(Duration::from_millis(400));
+            if !scroll.is_empty() {
+                let _ = b.eval(&page, &format!("({scroll}, true)"));
+            }
+            let file = dir.join(format!("{base}-{width}-{scheme}.png"));
+            b.screenshot(&page, &file)?;
+            taken.push((file.display().to_string(), shown));
+        }
+    }
+    b.close(page)?;
+    for (file, shown) in &taken {
+        println!("      {file} {}", if *shown { "shown" } else { "NOT shown" });
+    }
+    Ok(taken)
+}
+
+fn statuses(refused: &[(&str, Reply, u16)]) -> Value {
+    json!(refused.iter().map(|(w, r, want)| json!([w, *want, r.status, r.body])).collect::<Vec<_>>())
+}
+
+pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section_using(SECTION, &[Need::Fakes, Need::Levers, Need::Deployment], &[Need::Chrome]) {
+        return Ok(());
+    }
+    let mut chrome = s.browser()?;
+    let mut shots: Vec<(String, bool)> = vec![];
+    let evidence = s.dir(SECTION);
+    // an org of an operator's comp, its admin a person signed in already,
+    // funded by an operator and its budget set; a member who is not its
+    // admin; and an admin's place offered to a second, who takes it
+    let op_session = api.sign_in("operator@e2e.test")?;
+    let _ = api.approve(&op_session, &s.operator);
+    let op = api.identity(&s.operator)?;
+    let operator = s.operator.clone();
+    let comp = |api: &Api, body: Value| api.signed(&operator, "POST", "/api/admin/seats", Some(&body));
+    let admin = api.person()?;
+    let admin_id = api.identity(&admin)?;
+    let admin_session = api.sign_in(&Api::email_of(&admin))?;
+    let comped = comp(api, json!({ "email": Api::email_of(&admin), "kind": "seat" }))?;
+    let org = comped.body["org"]["id"].as_str().context("the admin's comped org")?.to_string();
+    let org_name = comped.body["org"]["name"].as_str().unwrap_or_default().to_string();
+    let ledger = format!("org:{org}");
+    let grant = api.signed(&s.operator, "POST", &format!("/api/ledger/{ledger}/grant"), Some(&json!({ "id": "fund", "micros": 20_000_000, "by": op, "why": "an org's apps" })))?;
+    let budget = api.signed(&s.operator, "POST", &format!("/api/ledger/{ledger}/budget"), Some(&json!({ "id": "b1", "micros": 10_000_000 })))?;
+    // paid by invoice, as an org with credit of its own is, so its admin offers admins' places
+    let invoiced = api.signed(&s.operator, "PUT", &format!("/api/admin/orgs/{org}/invoiced"), Some(&json!({ "id": format!("inv-{org}"), "invoiced": true })))?;
+    let member = api.person()?;
+    let member_id = api.identity(&member)?;
+    let seated = comp(api, json!({ "email": Api::email_of(&member), "kind": "seat", "org": org }))?;
+    let second = api.person()?;
+    let place = api.signed(&admin, "POST", "/api/org/admins", Some(&json!({ "email": Api::email_of(&second) })))?;
+    let took = super::billing::answer(api, &second, place.body["admin"]["id"].as_str().unwrap_or(""), "accept")?;
+    let member_org = api.signed(&member, "GET", "/api/seat", None)?.body["org"]["id"].clone();
+    anyhow::ensure!(
+        grant.status == 200 && budget.status == 200 && invoiced.status == 200 && seated.status == 200 && place.status == 200 && took.status == 200 && member_org == org.as_str(),
+        "the org, its credit, its member and its second admin: {grant}; {budget}; {invoiced}; {seated}; {place}; {took}; {member_org}"
+    );
+    let org_ref = json!({ "kind": "org", "id": org, "name": org_name });
+
+    // ---- a person's own app, and the org they could move it into (members
+    // only: an owner lends nothing to an app its link opens)
+    let made = api.create_with(&admin, json!({ "label": s.name("orgapp"), "template": "calories", "visibility": "members" }))?;
+    let name = made.body["name"].as_str().context("the admin's app")?.to_string();
+    let other = api.create_with(&admin, json!({ "label": s.name("orgother"), "template": "calories", "visibility": "members" }))?;
+    let other_name = other.body["name"].as_str().context("the admin's other app")?.to_string();
+    let before = owner(api, &admin, &name);
+    s.ok(
+        "a person's app says who owns it (them, by email) and, to them, the org they could move it into",
+        made.status == 200
+            && before["owner"] == json!({ "kind": "person", "id": admin_id, "email": Api::email_of(&admin) })
+            && before["yourOrg"] == json!({ "id": org, "name": org_name })
+            && before.get("moving").is_none(),
+        &before,
+    );
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "sheet-yours", "document.body.innerText.includes('Move to')", OWNER_SECTION)?);
+    // what its owner lent it (a call grant), and their agent in it, an editor
+    let lent = api.signed(&admin, "PUT", &format!("/api/f/{name}/grants"), Some(&json!({ "target": other_name, "op": "today" })))?;
+    let (agent, agent_id) = api.own_agent(&admin)?;
+    let agent_in = api.signed(&admin, "PUT", &format!("/api/f/{name}/members/{agent_id}"), Some(&json!({ "role": "viewer" })))?;
+    anyhow::ensure!(lent.status == 200 && agent_in.status == 200, "the app's grant and agent: {lent}; {agent_in}");
+    let refused = [
+        ("its agent moves nothing (403)", api.signed(&agent, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "org", "id": org })))?, 403),
+        ("into another's org, nothing (403)", api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "org", "id": "org-0000000000000000" })))?, 403),
+        ("nor to another person: a person's app moves only into their org (400)", api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "person", "email": Api::email_of(&member) })))?, 400),
+        ("a move names one owner, of a kind it knows (400)", api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "team", "id": org })))?, 400),
+        ("someone not in it reads none of it (403)", api.signed(&member, "GET", &format!("/api/f/{name}/owner"), None)?, 403),
+    ];
+    s.ok("and refused: each says why", refused.iter().all(|(_, r, want)| r.status == *want), statuses(&refused));
+
+    // ---- its admin moves it into their org at once; the outbox is cut there
+    for i in 0..3 {
+        api.op(&admin, &name, "today", &format!("q{i}"), json!({}))?;
+    }
+    let key = lever(api, &name, "meter", json!({}))?.body["key"].as_str().unwrap_or_default().to_string();
+    let moved = api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
+    let status = api.status(&admin, &name)?;
+    let members = api.signed(&admin, "GET", &format!("/api/f/{name}/members"), None)?;
+    let row = |who: &str| members.body["members"].as_array().into_iter().flatten().find(|m| m["principal"] == who || m["id"] == who).map(|m| m["role"].clone()).unwrap_or(Value::Null);
+    let grants = api.signed(&admin, "GET", &format!("/api/f/{name}/grants"), None)?;
+    s.ok(
+        "its owner, their org's admin, moves it into their org at once: the org owns it, they stay in as its editor (their agent beside them) and act as its owner, and the call it was lent is gone",
+        moved.status == 200
+            && moved.body["owner"] == org_ref
+            && moved.body.get("moving").is_none()
+            && status.body["role"] == "owner"
+            && row(&admin_id) == "editor"
+            && row(&agent_id) == "editor"
+            && grants.body["grants"] == json!([]),
+        json!({ "moved": moved.body, "role": status.body["role"], "members": members.body, "grants": grants.body }),
+    );
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "sheet-orgs", "document.body.innerText.includes('Give it to a person')", OWNER_SECTION)?);
+    let regrant = api.signed(&admin, "PUT", &format!("/api/f/{name}/grants"), Some(&json!({ "target": other_name, "op": "today" })))?;
+    s.ok(
+        "an org's app is lent nothing: its admin grants it no call of theirs (403), saying why",
+        regrant.status == 403 && regrant.message().contains("no person"),
+        &regrant,
+    );
+    for i in 0..4 {
+        api.op(&admin, &name, "today", &format!("after{i}"), json!({}))?;
+    }
+    let flushed = drained(s, api, &name);
+    let (theirs, orgs) = (minutes(api, &admin_id, &key), minutes(api, &ledger, &key));
+    let stored = entries(api, &admin_id, &format!("store:{key}:"));
+    s.ok(
+        "what it used before the move bills its person (its requests, and its storage sampled at the cut); what it used after bills the org, each minute once",
+        flushed && !theirs.is_empty() && !orgs.is_empty() && orgs.iter().min() > theirs.iter().max() && !stored.is_empty(),
+        json!({ "person's": theirs, "org's": orgs, "stored": stored }),
+    );
+    let listed_org = s.eventually(WAIT, || listed(api, &admin, "/api/org/apps", "apps", &name).as_deref() == Some("owner"));
+    let listed_own = s.eventually(WAIT, || listed(api, &admin, "/api/fragments", "fragments", &name).as_deref() == Some("editor"));
+    let org_apps = api.signed(&admin, "GET", "/api/org/apps", None)?;
+    let not_admin = api.signed(&member, "GET", "/api/org/apps", None)?;
+    s.ok(
+        "its org's apps list it for its admins, the org its owner; their own list holds it as its editor; a member who is not an admin lists none (403)",
+        listed_org && listed_own && org_apps.body["org"] == json!({ "id": org, "name": org_name }) && not_admin.status == 403,
+        json!({ "org apps": org_apps.body, "member": not_admin.status }),
+    );
+
+    // ---- the org pays its AI steps, whoever starts them
+    let r = api.op(&admin, &name, "summarize", "s1", json!({}))?;
+    let run = settle(api, &admin, &name, started(&r), &["succeeded", "held"], WAIT);
+    let r = api.op(&agent, &name, "summarize", "s2", json!({}))?;
+    let agents_run = settle(api, &agent, &name, started(&r), &["succeeded", "held"], WAIT);
+    let steps = |who: &str| entries(api, who, &format!("step:{name}@"));
+    let billed = s.eventually(WAIT, || {
+        let _ = lever(api, &name, "meter-now", json!({ "sample": false }));
+        let org_steps = steps(&ledger);
+        org_steps.iter().filter(|e| charged(e).is_some_and(|c| c > 0)).count() >= 2 && org_steps.iter().any(|e| e["entry"]["row"]["agent"] == agent_id.as_str())
+    });
+    s.ok(
+        "its own AI steps bill the org, one its admin's agent started too, and never its admin's ledger",
+        run["status"] == "succeeded" && agents_run["status"] == "succeeded" && billed && steps(&admin_id).is_empty(),
+        json!({ "run": run["status"], "agent's run": agents_run["status"], "org": steps(&ledger), "person": steps(&admin_id) }),
+    );
+
+    // ---- its admins act as its owner: one with no row in it lets a member in
+    let invited = api.signed(&second, "POST", &format!("/api/f/{name}/invites"), Some(&json!({ "email": Api::email_of(&member), "role": "viewer" })))?;
+    let accepted = api.signed(&member, "POST", &format!("/api/invites/{name}/accept"), Some(&json!({})))?;
+    let seen = owner(api, &member, &name);
+    let member_status = api.status(&member, &name)?;
+    let refused = [
+        ("a member who is not its admin invites no one (403)", api.signed(&member, "POST", &format!("/api/f/{name}/invites"), Some(&json!({ "email": "x@e2e.test", "role": "viewer" })))?, 403),
+        ("nor moves it (403)", api.signed(&member, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "person", "email": Api::email_of(&member) })))?, 403),
+        ("nor takes a move back (403)", api.signed(&member, "DELETE", &format!("/api/f/{name}/owner/move"), None)?, 403),
+        ("nor to its own org: it is the org's already (400)", api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "org", "id": org })))?, 400),
+        ("to someone who signs in (404)", api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "person", "email": "no-one-yet@e2e.test" })))?, 404),
+        ("its admin's agent moves nothing (403)", api.signed(&agent, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "person", "email": Api::email_of(&member) })))?, 403),
+    ];
+    s.ok(
+        "its second admin, with no row in it, lets a member in; that member sees who owns it but not its move, and does none of its owner's",
+        invited.status == 200 && accepted.status == 200 && member_status.body["role"] == "viewer" && seen["owner"] == org_ref && seen.get("yourOrg").is_none() && refused.iter().all(|(_, r, want)| r.status == *want),
+        json!({ "invited": invited.body, "seen": seen, "refused": statuses(&refused) }),
+    );
+
+    // ---- a request for access to an org's app reaches its admins
+    let ask_of = |who: &Keys, fragment: &str| -> Result<(String, Reply)> {
+        let session = api.sign_in(&Api::email_of(who))?;
+        let page = format!("/auth/fragment/ask?name={fragment}&return=/");
+        let r = super::signin::with_session(api, "GET", &page, &session)?;
+        std::thread::sleep(Duration::from_millis(fragment_core::form::DELAY_MS as u64 + 100));
+        let fields = [("form", super::share::form_of(&r)), ("life", super::share::value_of(&r, "name=\"life\""))];
+        let sent = super::share::post(api, &page, &session, &api.base, &fields.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())?;
+        Ok((api.identity(who)?, sent))
+    };
+    let asked_on = |who: &Keys, fragment: &str, asker: &str| -> Vec<Value> {
+        let r = api.signed(who, "GET", "/api/notices", None).map(|r| r.body).unwrap_or(Value::Null);
+        r["notices"].as_array().into_iter().flatten().filter(|n| n["kind"] == "access_asked" && n["id"] == format!("asked:{fragment}:{asker}").as_str()).cloned().collect()
+    };
+    let ask = |who: &Keys| ask_of(who, &name);
+    let asked_of = |who: &Keys, asker: &str| asked_on(who, &name, asker);
+    let (asker, stranger) = (api.person()?, api.person()?);
+    let (asker_id, sent) = ask(&asker)?;
+    let (on_admin, on_second, on_member) = (asked_of(&admin, &asker_id), asked_of(&second, &asker_id), asked_of(&member, &asker_id));
+    let mailed = s.hosted() || [&admin, &second].iter().all(|a| s.mail.sent_to(&Api::email_of(a)).iter().any(|m| m.subject.contains("asked for access to")));
+    let viewer = on_second.first().and_then(|n| n["actions"].as_array()?.iter().find(|a| a["label"] == "Share as viewer").cloned()).unwrap_or(Value::Null);
+    let shared = api.signed(&second, "POST", viewer["post"].as_str().unwrap_or("/"), Some(&viewer["body"]))?;
+    let met = s.eventually(WAIT, || asked_of(&admin, &asker_id).is_empty() && asked_of(&second, &asker_id).is_empty());
+    let (stranger_id, _) = ask(&stranger)?;
+    let told = !asked_of(&admin, &stranger_id).is_empty();
+    let dismissed = api.signed(&admin, "POST", &format!("/api/access-requests/{name}/dismiss"), Some(&json!({ "requester": stranger_id })))?;
+    let quiet = s.eventually(WAIT, || asked_of(&admin, &stranger_id).is_empty() && asked_of(&second, &stranger_id).is_empty());
+    let by_member = api.signed(&member, "POST", &format!("/api/access-requests/{name}/dismiss"), Some(&json!({ "requester": asker_id })))?;
+    s.ok(
+        "someone asks for access to an org's app: each of its admins is told (a notice, a mail), a member who is not one is not; one admin's Share as viewer is their invite, and the request leaves every admin's notices; another's request an admin dismisses, for both, and a member dismisses none (404)",
+        sent.status == 200
+            && sent.text.contains("Request sent")
+            && on_admin.len() == 1
+            && on_second.len() == 1
+            && on_member.is_empty()
+            && mailed
+            && shared.status == 200
+            && met
+            && told
+            && dismissed.status == 200
+            && quiet
+            && by_member.status == 404,
+        json!({ "sent": sent.status, "admin": on_admin, "member": on_member, "shared": shared.body, "dismissed": dismissed.status, "by member": by_member.status }),
+    );
+
+    // ---- a move takes the requests for access with it: at once
+    let (early_id, early) = ask_of(&api.person()?, &other_name)?;
+    let on_owner = asked_on(&admin, &other_name, &early_id).len();
+    let moved_other = api.signed(&admin, "POST", &format!("/api/f/{other_name}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
+    let followed = s.eventually(WAIT, || asked_on(&second, &other_name, &early_id).len() == 1);
+    s.ok(
+        "a request for access to a person's app waits on them; once they move it into their org, it waits on each of the org's admins, one who never owned it too",
+        early.status == 200 && on_owner == 1 && moved_other.status == 200 && followed && asked_on(&admin, &other_name, &early_id).len() == 1,
+        json!({ "asked": early.status, "on its owner": on_owner, "moved": moved_other.status, "second": asked_on(&second, &other_name, &early_id) }),
+    );
+
+    // ---- it stays an app: no deploy makes it a person's kind
+    let files = json!([{ "path": "fragment.json", "text": json!({ "kind": "agent" }).to_string() }]);
+    let wrote = api.signed(&admin, "POST", &format!("/api/f/{name}/files"), Some(&json!({ "key": "kind-agent", "message": "a person's kind", "files": files })))?;
+    let deployed = api.signed(&admin, "POST", &format!("/api/f/{name}/deploy"), Some(&json!({})))?;
+    let after = api.status(&admin, &name)?;
+    s.ok(
+        "an org's app installs no person's kind: one declaring an agent is refused at its deploy, saying why, and stays an app",
+        wrote.status == 200 && deployed.status == 200 && after.body["kind"] == "app" && after.body["code"]["error"].as_str().is_some_and(|e| e.contains("its org's")),
+        json!({ "wrote": wrote.status, "deployed": deployed.body, "code": after.body["code"], "kind": after.body["kind"] }),
+    );
+
+    // ---- a member's offer into their org waits for an admin's yes
+    let made = api.create_with(&member, json!({ "label": s.name("orgmember"), "template": "calories", "visibility": "members" }))?;
+    let mine = made.body["name"].as_str().context("the member's app")?.to_string();
+    // two ask for access to it: someone, and an admin of the org it goes to
+    let (outsider_id, _) = ask_of(&api.person()?, &mine)?;
+    let (second_id, _) = ask_of(&second, &mine)?;
+    let on_member_before = asked_on(&member, &mine, &outsider_id).len() + asked_on(&member, &mine, &second_id).len();
+    let offered = api.signed(&member, "POST", &format!("/api/f/{mine}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
+    let on_admins = moves(api, &admin);
+    let on_second = moves(api, &second);
+    let notice = api.signed(&admin, "GET", "/api/notices", None)?.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == format!("move:{mine}").as_str()).cloned().unwrap_or(Value::Null);
+    // an admin's Settings: the move's notice over it, and the org's apps
+    let notice_of = |f: &str| format!("document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-id=\"move:{f}\"]')");
+    let ready = format!("!!{} && !!document.querySelector('#settings-org-apps a[href=\"/share/{name}\"]')", notice_of(&mine));
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/settings", "settings-admin", &ready, "document.getElementById('settings-org-apps')?.scrollIntoView({ block: 'center' })")?);
+    let yes = api.signed(&second, "POST", &format!("/api/moves/{mine}/accept"), Some(&json!({})))?;
+    let late = api.signed(&admin, "POST", &format!("/api/moves/{mine}/accept"), Some(&json!({})))?;
+    let mine_status = api.status(&member, &mine)?;
+    s.ok(
+        "a member who is not an admin offers their app to the org: it waits on its admins (each sees it, and a notice naming the org), the first one's yes moves it, the member its editor, and a second yes finds nothing (404)",
+        offered.status == 200
+            && offered.body["moving"]["to"] == org_ref
+            && on_admins.iter().any(|m| m["fragment"] == mine.as_str() && m["from"]["id"] == member_id.as_str())
+            && on_second.iter().any(|m| m["fragment"] == mine.as_str())
+            && notice["text"].as_str().is_some_and(|t| t.contains(&org_name))
+            && yes.status == 200
+            && yes.body["owner"] == org_ref
+            && late.status == 404
+            && mine_status.body["role"] == "editor",
+        json!({ "offered": offered.body, "notice": notice, "yes": yes.body, "late": late.status, "role": mine_status.body["role"] }),
+    );
+    let followed = s.eventually(WAIT, || asked_on(&admin, &mine, &outsider_id).len() == 1 && asked_on(&second, &mine, &outsider_id).len() == 1);
+    s.ok(
+        "the requests for access to it went with it: its person no longer has them, each admin has someone's, and an admin's own request asks no more (they manage it now)",
+        on_member_before == 2
+            && followed
+            && asked_on(&member, &mine, &outsider_id).is_empty()
+            && [&admin, &second, &member].iter().all(|who| asked_on(who, &mine, &second_id).is_empty()),
+        json!({ "before": on_member_before, "admin": asked_on(&admin, &mine, &outsider_id), "member": asked_on(&member, &mine, &outsider_id) }),
+    );
+
+    // ---- to a person, on their yes: declined, taken back, then taken
+    let taker = api.person()?;
+    let taker_id = api.identity(&taker)?;
+    let to_taker = json!({ "kind": "person", "email": Api::email_of(&taker) });
+    let offered = api.signed(&second, "POST", &format!("/api/f/{name}/owner"), Some(&to_taker))?;
+    let again = api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&to_taker))?;
+    let waiting = moves(api, &taker);
+    let notices = api.signed(&taker, "GET", "/api/notices", None)?;
+    let notice = notices.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == format!("move:{name}").as_str()).cloned().unwrap_or(Value::Null);
+    let admins_view = owner(api, &admin, &name);
+    let taker_session = api.sign_in(&Api::email_of(&taker))?;
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "sheet-waiting", "document.body.innerText.includes('Take back')", OWNER_SECTION)?);
+    shots.extend(look(&evidence, api, &mut chrome, &taker_session, "/settings", "notice-offered", &format!("!!{}", notice_of(&name)), "")?);
+    s.ok(
+        "an admin offers it to a person by email: it waits on their yes, which their moves and notices say (who offered it, and that they would own and pay for it); one offer waits at a time (409)",
+        offered.status == 200
+            && offered.body["moving"]["to"]["email"] == Api::email_of(&taker).as_str()
+            && admins_view["moving"]["to"]["id"] == taker_id.as_str()
+            && again.status == 409
+            && waiting.iter().any(|m| m["fragment"] == name.as_str() && m["from"] == org_ref && m["byEmail"] == Api::email_of(&second).as_str())
+            && notice["kind"] == "move"
+            && notice["text"].as_str().is_some_and(|t| t.contains("you own it and pay for it")),
+        json!({ "offered": offered.body, "again": again.status, "moves": waiting, "notice": notice }),
+    );
+    let not_theirs = api.signed(&member, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({})))?;
+    let agent_answers = api.signed(&agent, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({})))?;
+    let declined = api.signed(&taker, "POST", &format!("/api/moves/{name}/decline"), Some(&json!({})))?;
+    let declined_again = api.signed(&taker, "POST", &format!("/api/moves/{name}/decline"), Some(&json!({})))?;
+    let after_no = owner(api, &admin, &name);
+    let reoffered = api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&to_taker))?;
+    let withdrawn = api.signed(&admin, "DELETE", &format!("/api/f/{name}/owner/move"), None)?;
+    let gone_yes = api.signed(&taker, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({})))?;
+    s.ok(
+        "only whoever it waits on answers it (someone else's yes: 404; an agent's: 403); a no forgets it, once (again: 404); taken back, a yes finds nothing (404), and it is the org's still",
+        not_theirs.status == 404
+            && agent_answers.status == 403
+            && declined.status == 200
+            && declined.body["owner"].is_null()
+            && declined_again.status == 404
+            && after_no.get("moving").is_none()
+            && reoffered.status == 200
+            && withdrawn.status == 200
+            && withdrawn.body.get("moving").is_none()
+            && gone_yes.status == 404
+            && moves(api, &taker).iter().all(|m| m["fragment"] != name.as_str())
+            && owner(api, &admin, &name)["owner"] == org_ref,
+        json!([[not_theirs.status, agent_answers.status], declined.body, declined_again.status, after_no, withdrawn.body, gone_yes.status]),
+    );
+    s.ok(
+        "a move takes no `for` and no body",
+        api.signed(&taker, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({ "yes": true })))?.status == 400
+            && api.signed(&taker, "POST", &format!("/api/moves/{name}/accept?for={admin_id}"), Some(&json!({})))?.status == 400,
+        "",
+    );
+
+    if chrome.is_some() {
+        s.ok(
+            "what a person sees, at 1280 and 390 px, light and dark: their app's sheet offers their org; an org's app's sheet names it, gives it to a person and shows a move waiting; an admin's Settings lists the org's apps under a move's notice; the person offered one is told",
+            shots.len() == 20 && shots.iter().all(|(file, shown)| *shown && Path::new(file).is_file()),
+            json!(shots),
+        );
+    }
+    drop(chrome);
+
+    // its offer, waiting across a restart, then taken
+    api.signed(&second, "POST", &format!("/api/f/{name}/owner"), Some(&to_taker))?;
+    let restarted;
+    let api = if s.runs(SECTION, &[Need::Node]) {
+        s.stop()?;
+        restarted = s.start(false)?;
+        &restarted
+    } else {
+        api
+    };
+    let kept = moves(api, &taker).iter().any(|m| m["fragment"] == name.as_str());
+    let key_before = lever(api, &name, "meter", json!({}))?.body["key"].as_str().unwrap_or_default().to_string();
+    for i in 0..2 {
+        api.op(&admin, &name, "today", &format!("late{i}"), json!({}))?;
+    }
+    let yes = api.signed(&taker, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({})))?;
+    let replay = api.signed(&taker, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({})))?;
+    let theirs_now = owner(api, &taker, &name);
+    let taker_status = api.status(&taker, &name)?;
+    let members = api.signed(&taker, "GET", &format!("/api/f/{name}/members"), None)?;
+    let row = |who: &str| members.body["members"].as_array().into_iter().flatten().find(|m| m["principal"] == who || m["id"] == who).map(|m| m["role"].clone()).unwrap_or(Value::Null);
+    let admin_status = api.status(&admin, &name)?;
+    s.ok(
+        "an offer waiting outlives a restart; their yes moves it to them, once (again: 404): they own it, its offerer stays in as its editor, and its admins are no more its owner",
+        kept && yes.status == 200
+            && yes.body["owner"]["id"] == taker_id.as_str()
+            && replay.status == 404
+            && theirs_now["owner"]["id"] == taker_id.as_str()
+            && taker_status.body["role"] == "owner"
+            && row(&admin_id) == "editor"
+            && row(&api.identity(&second)?) == "editor"
+            && admin_status.body["role"] == "editor",
+        json!({ "kept": kept, "yes": yes.body, "replay": replay.status, "owner": theirs_now, "members": members.body, "admin": admin_status.body["role"] }),
+    );
+    for i in 0..2 {
+        api.op(&taker, &name, "today", &format!("theirs{i}"), json!({}))?;
+    }
+    let flushed = drained(s, api, &name);
+    let (orgs, taker_minutes) = (minutes(api, &ledger, &key_before), minutes(api, &taker_id, &key_before));
+    let gone_from_org = s.eventually(WAIT, || listed(api, &admin, "/api/org/apps", "apps", &name).is_none());
+    let theirs_listed = s.eventually(WAIT, || listed(api, &taker, "/api/fragments", "fragments", &name).as_deref() == Some("owner"));
+    s.ok(
+        "after it, it bills its new owner, the org's minutes ending at the cut; the org's apps no longer list it, and its owner's list holds it as theirs",
+        flushed && !taker_minutes.is_empty() && orgs.iter().max() < taker_minutes.iter().min() && gone_from_org && theirs_listed,
+        json!({ "org's": orgs, "theirs": taker_minutes }),
+    );
+
+    // ---- a full app moves to no one: refused before anything changes
+    let filled = lever(api, &other_name, "members", json!({ "fill": fragment_proto::limits::MEMBERS_MAX }))?;
+    let offered = api.signed(&second, "POST", &format!("/api/f/{other_name}/owner"), Some(&to_taker))?;
+    let full = api.signed(&taker, "POST", &format!("/api/moves/{other_name}/accept"), Some(&json!({})))?;
+    let still = owner(api, &admin, &other_name);
+    let withdrawn = api.signed(&second, "DELETE", &format!("/api/f/{other_name}/owner/move"), None)?;
+    s.ok(
+        "an org's app with no room for the person it goes to and its offerer: their yes is refused, saying why, and it stays the org's, its offer waiting until taken back",
+        filled.status == 200
+            && offered.status == 200
+            && full.status == 400
+            && full.message().contains("members")
+            && still["owner"] == org_ref
+            && still["moving"]["to"]["id"] == taker_id.as_str()
+            && withdrawn.status == 200,
+        json!({ "full": [full.status, full.body], "owner": still }),
+    );
+
+    // ---- deleting an app forgets its offer, and its org lists it no more
+    api.signed(&admin, "POST", &format!("/api/f/{mine}/owner"), Some(&json!({ "kind": "person", "email": Api::email_of(&taker) })))?;
+    let had = moves(api, &taker).iter().any(|m| m["fragment"] == mine.as_str());
+    let listed_before = listed(api, &admin, "/api/org/apps", "apps", &mine).is_some();
+    let deleted = api.signed(&admin, "DELETE", &format!("/api/f/{mine}"), None)?;
+    let forgotten = s.eventually(WAIT, || moves(api, &taker).iter().all(|m| m["fragment"] != mine.as_str()));
+    let answered = api.signed(&taker, "POST", &format!("/api/moves/{mine}/accept"), Some(&json!({})))?;
+    let unlisted = s.eventually(WAIT, || listed(api, &admin, "/api/org/apps", "apps", &mine).is_none());
+    s.ok(
+        "its admin deletes an org's app: the offer of it waiting is forgotten, a yes to it finds nothing (404), and the org's apps list it no more",
+        had && listed_before && deleted.status == 200 && forgotten && answered.status == 404 && unlisted,
+        json!({ "deleted": deleted.status, "answered": answered.status, "listed before": listed_before, "unlisted": unlisted }),
+    );
+
+    // ---- refused: an org that cannot pay, and a person's own kinds
+    let solo = api.person()?;
+    let unfunded = comp(api, json!({ "email": Api::email_of(&solo), "kind": "seat" }))?;
+    let solo_org = unfunded.body["org"]["id"].as_str().context("an unfunded org")?.to_string();
+    let theirs = api.create_with(&solo, json!({ "label": s.name("orgpoor"), "template": "calories" }))?;
+    let theirs = theirs.body["name"].as_str().context("an app of the unfunded org's admin")?.to_string();
+    let poor = api.signed(&solo, "POST", &format!("/api/f/{theirs}/owner"), Some(&json!({ "kind": "org", "id": solo_org })))?;
+    let sessions = api.create_with(&admin, json!({ "label": s.name("orgsessions"), "template": "sessions" }))?;
+    let sessions = sessions.body["name"].as_str().context("the admin's session archive")?.to_string();
+    let archive = api.signed(&admin, "POST", &format!("/api/f/{sessions}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
+    let archive_view = owner(api, &admin, &sessions);
+    s.ok(
+        "an org with no credit of its own takes no app (refused, saying it cannot pay yet), which stays its person's; a session archive stays its person's own (400), and is offered no org",
+        poor.status >= 400 && poor.message().contains("cannot pay for it yet") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
+            && archive.status == 400 && archive.message().contains("stays its person's own") && archive_view.get("yourOrg").is_none(),
+        json!({ "poor": [poor.status, poor.body], "archive": [archive.status, archive.body], "archive's owner": archive_view }),
+    );
+    Ok(())
+}

@@ -429,7 +429,7 @@ impl RegistryCell {
         if (row.parent.is_some() && row.parent_live.is_none()) || (row.parent_key.is_some() && row.key_live.is_none()) {
             return Err(not_signed_in());
         }
-        let identity = joined_identity(row.identity, row.kind, row.owner, row.held, "a session")?;
+        let identity = self.with_admin(joined_identity(row.identity, row.kind, row.owner, row.held, "a session")?)?;
         Ok(Live { hash, session: LiveSession { identity, email: row.email, embedder: row.embedder, life: row.life } })
     }
 
@@ -969,7 +969,7 @@ impl RegistryCell {
                 vec![parent.into(), SqlStorageValue::Integer(js::now_ms())],
             )?
             .ok_or_else(refused)?;
-        let identity = joined_identity(p.identity.clone(), p.kind, p.owner, p.held, "a redemption's session")?;
+        let identity = self.with_admin(joined_identity(p.identity.clone(), p.kind, p.owner, p.held, "a redemption's session")?)?;
         let token = self.new_session(&p.identity, Some((&b.fragment, row.life.as_deref())), Some(parent), None, row.embedder.as_deref(), p.expires_at)?;
         // bounded: this session and the newest others of its kind on this
         // fragment are kept, the oldest end (a browser holds one cookie of

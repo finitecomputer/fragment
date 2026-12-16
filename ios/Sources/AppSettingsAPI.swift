@@ -41,6 +41,32 @@ struct AppMember: Decodable, Identifiable, Sendable {
     var id: String { principal }
 }
 
+/// Who owns an app (`GET /api/f/{name}/owner`, FIN-222): a person or an
+/// org; to its owner, the move waiting and the org it could move into.
+struct AppOwner: Decodable, Sendable {
+    struct Ref: Decodable, Sendable {
+        let kind: String
+        let id: String
+        var email: String?
+        var name: String?
+        var isOrg: Bool { kind == "org" }
+        /// How it is named: an org's name, a person's email, else its id.
+        var shown: String { name ?? email ?? id }
+    }
+    struct Moving: Decodable, Sendable {
+        let to: Ref
+        let by: String
+        let at: Int64
+    }
+    struct Org: Decodable, Sendable {
+        let id: String
+        let name: String
+    }
+    let owner: Ref
+    var moving: Moving?
+    var yourOrg: Org?
+}
+
 struct AppInvite: Decodable, Identifiable, Sendable {
     let email: String
     let role: String
@@ -86,6 +112,8 @@ extension FragmentAPI {
         let result: Response = try await request("api/f/\(name)/members")
         return result.members
     }
+
+    func appOwner(_ name: String) async throws -> AppOwner { try await request("api/f/\(name)/owner") }
 
     func appInvites(_ name: String) async throws -> [AppInvite] {
         struct Response: Decodable { let invites: [AppInvite] }

@@ -347,6 +347,18 @@ enum Cmd {
         #[command(subcommand)]
         sub: Option<InvitesCmd>,
     },
+    /// An app's owner, a person or an org: who it is, or a move to another
+    /// (yours into your org; your org's to a person), in person
+    Owner {
+        #[command(subcommand)]
+        sub: OwnerCmd,
+    },
+    /// The moves of apps waiting for your yes, or your org's (its admins'):
+    /// list them, or accept or decline one, in person
+    Moves {
+        #[command(subcommand)]
+        sub: Option<MovesCmd>,
+    },
     /// A connected service, as this agent (on a computer): call its API
     Connection {
         #[command(subcommand)]
@@ -1403,6 +1415,34 @@ enum InvitesCmd {
     /// and it is in your list (an agent's: its owner is, and its owner's list)
     Accept { name: String },
     /// Decline one: it waits no more
+    Decline { name: String },
+}
+
+#[derive(Subcommand)]
+enum OwnerCmd {
+    /// Who owns it, and (its owner) the move waiting
+    Show { name: String },
+    /// Move it: yours into your org (--org), or your org's to a person
+    /// (--to <email>). It moves at once when you speak for the new owner
+    /// too (an admin of that org, or that person); else it waits for their
+    /// yes. You stay in as an editor
+    Move {
+        name: String,
+        #[arg(long, conflicts_with = "to", required_unless_present = "to")]
+        org: bool,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Take back the move waiting
+    Withdraw { name: String },
+}
+
+#[derive(Subcommand)]
+enum MovesCmd {
+    /// Accept one (its name in full): it is yours, or your org's, and
+    /// billed there from now
+    Accept { name: String },
+    /// Decline one: it stays where it is
     Decline { name: String },
 }
 
@@ -3655,6 +3695,64 @@ fn run(cli: Cli) -> Result<()> {
             match yes {
                 true => println!("accepted: {full} is shared with you now, as {}", v["role"].as_str().unwrap_or("?")),
                 false => println!("declined the invite to {full}"),
+            }
+        }
+        Cmd::Owner { sub } => {
+            use fragment_proto::owner::{AppOwner, MoveTo};
+            let shown = |o: &AppOwner| {
+                let mut out = format!("owner: {} ({})", o.owner.shown(), if matches!(o.owner, fragment_proto::owner::OwnerRef::Org { .. }) { "an org" } else { "a person" });
+                if let Some(m) = &o.moving {
+                    out += &format!("\nwaiting for {}'s yes (`fragment owner withdraw` takes it back)", m.to.shown());
+                }
+                out
+            };
+            let (name, owned) = match sub {
+                OwnerCmd::Show { name } => {
+                    let o: AppOwner = c.call_as(c.get(&format!("/api/f/{name}/owner"))?)?;
+                    (name, o)
+                }
+                OwnerCmd::Move { name, org, to } => {
+                    let to = match (org, to) {
+                        (_, Some(email)) => MoveTo::Person { email: email.trim().to_ascii_lowercase() },
+                        (true, None) => {
+                            let o: AppOwner = c.call_as(c.get(&format!("/api/f/{name}/owner"))?)?;
+                            let org = o.your_org.ok_or_else(|| usage(format!("{name} moves into no org of yours: you are in none, it is not yours, or it is not an app or a brain")))?;
+                            MoveTo::Org { id: org.id }
+                        }
+                        (false, None) => return Err(usage("name the new owner: --org, or --to <email>")),
+                    };
+                    let o: AppOwner = c.call_as(c.post_json(&format!("/api/f/{name}/owner"), &to)?)?;
+                    (name, o)
+                }
+                OwnerCmd::Withdraw { name } => {
+                    let o: AppOwner = c.call_as(c.delete(&format!("/api/f/{name}/owner/move"))?)?;
+                    (name, o)
+                }
+            };
+            json_exit(j, &owned);
+            println!("{name}\n{}", shown(&owned));
+        }
+        Cmd::Moves { sub } => {
+            let Some(sub) = sub else {
+                let waiting: fragment_proto::owner::MovesWaiting = c.call_as(c.get("/api/moves")?)?;
+                json_exit(j, &waiting);
+                if waiting.moves.is_empty() {
+                    println!("no moves wait for a yes");
+                }
+                for m in &waiting.moves {
+                    println!("{}\t{}\tfrom {}, to {}, offered by {}", m.fragment, m.title, m.from.shown(), m.to.shown(), m.by_email.as_deref().unwrap_or(&m.by));
+                }
+                return Ok(());
+            };
+            let (name, yes) = match &sub {
+                MovesCmd::Accept { name } => (name, true),
+                MovesCmd::Decline { name } => (name, false),
+            };
+            let v: fragment_proto::owner::MoveAnswered = c.call_as(c.post_json(&format!("/api/moves/{name}/{}", if yes { "accept" } else { "decline" }), &serde_json::json!({}))?)?;
+            json_exit(j, &v);
+            match &v.owner {
+                Some(owner) => println!("accepted: {name} is {}'s now, billed there", owner.shown()),
+                None => println!("declined the move of {name}"),
             }
         }
         Cmd::Call { name, op, input, id } => {

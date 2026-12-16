@@ -107,6 +107,10 @@ pub mod limits {
     pub const ACCESS_ASK_MAILS_DAILY_MAX: u32 = 20;
     /// Requests an owner's notices show, the newest first.
     pub const ACCESS_ASKS_NOTICED_MAX: usize = 20;
+    /// Moves waiting on one new owner (a person, or an org's admins), across
+    /// the fleet's fragments (FIN-222): past it, an offer waits on someone
+    /// else's answer first.
+    pub const MOVES_WAITING_MAX: usize = 50;
     /// A storage token's lifetime.
     pub const STORAGE_TOKEN_TTL_S: i64 = 900;
     /// A file path in the repo.
@@ -1897,6 +1901,12 @@ pub struct Identity {
     /// anywhere. `None`: as its owner would.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Role>,
+    /// The org whose apps they administer, as the registry answers it at
+    /// their request (FIN-222: an org's admins are its apps' owner); an
+    /// agent's, its owner's. `None` elsewhere (an identity a fragment makes
+    /// up for a call of its own acts as no admin).
+    #[serde(default, rename = "adminOf", skip_serializing_if = "Option::is_none")]
+    pub admin_of: Option<String>,
 }
 
 /// One of a person's sign-ins, as their identity shows it: the email is an
@@ -3276,6 +3286,7 @@ pub mod live;
 pub mod migrations;
 pub mod notice;
 pub mod org;
+pub mod owner;
 #[cfg(feature = "schema")]
 pub mod routes;
 pub mod search;

@@ -212,7 +212,8 @@ impl RegistryCell {
     /// Payment and invoices for whoever pays, where seats are sold), then
     /// their invites; on a local fleet, one to a `must-answer…` fragment as
     /// one that must be answered (`fragment_core::levers::must_answer_invite`);
-    /// then the requests for access to their fragments, the newest first.
+    /// then the moves waiting on them or their org (moves.rs); then the
+    /// requests for access to their fragments, the newest first.
     /// A seat's lapse and its return are told their pages by their ledger,
     /// whose standing follows the seat (`ledger.rs` `told`).
     fn notices_of(&self, b: NoticesOf) -> CellResult<RegistryNotices> {
@@ -232,8 +233,14 @@ impl RegistryCell {
             n.must_answer = levers::must_answer_invite(fleet, s("fragment"));
             n
         });
-        // the requests for access to their fragments (asks.rs)
-        let asked = self.asked_of(&b.person)?;
+        // the moves waiting on them, or their org (moves.rs)
+        let moves = self.moves_noticed(&b.person)?;
+        // the requests for access to their fragments, and to their org's
+        // apps when they administer them (asks.rs)
+        let mut asked = self.asked_of(&b.person)?;
+        if let Some(org) = self.apps_admin_of(&b.person)? {
+            asked.extend(self.asked_of(&fragment_core::owner::Owner::Org(org).name())?);
+        }
         let (announced, unseated_announcements) = match mine.seat.as_ref() {
             Some(s) => {
                 let recipient = fragment_core::notice::AnnouncementRecipient::classify(Some(s.good), false);
@@ -243,7 +250,7 @@ impl RegistryCell {
         };
         Ok(RegistryNotices {
             notices: fragment_proto::notice::NoticeList {
-                notices: seat.into_iter().chain(invites).chain(asked).chain(announced).collect(),
+                notices: seat.into_iter().chain(invites).chain(moves).chain(asked).chain(announced).collect(),
                 changelog: None,
             },
             unseated_announcements,
@@ -315,6 +322,8 @@ impl RegistryCell {
                 if let Some(life) = &f.life {
                     self.asks_met(&f.fragment, super::asks::Met::Ended(life)).await?;
                 }
+                // nor a move of it (moves.rs)
+                self.moves_ended(&f.fragment, f.life.as_deref()).await?;
                 gone.into_iter().take(limits::INVITES_MAX).map(|r| r.email).collect()
             }
         };

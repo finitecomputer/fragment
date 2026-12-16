@@ -375,6 +375,26 @@ impl Call for InviteAnswer {
     type Answer = Option<Claimed>;
 }
 
+/// `POST /call/move`: this fragment's life `life` (its npub) moves from
+/// `from` to `to`, each an `owner` row's name (moves.rs, FIN-222): on the
+/// yes of whoever speaks for `to`, which the registry checked, or in its
+/// offer's own act when its offerer speaks for both. `mover`, who offered
+/// it, stays in as an editor. 404 once its life ended, 409 when its owner
+/// or kind is not what was offered (the offer is spent either way); the
+/// new owner's ledger's refusal as it said it (the offer waits).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ApplyMove {
+    pub life: String,
+    pub from: String,
+    pub to: String,
+    pub mover: String,
+}
+
+impl Call for ApplyMove {
+    const PATH: &'static str = "/call/move";
+    type Answer = ();
+}
+
 /// A wipe's end of a fragment its person `owner` owns (wipe.rs; ended.rs
 /// `wipe_owned`): its life ended, its repo with it, and what one pass of
 /// its alarm would clean, cleaned now. The lists of `owner` and `agents`

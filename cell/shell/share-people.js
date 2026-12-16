@@ -7,7 +7,7 @@
 // this sheet already (its `data-here`, as the sheet lists them, since the
 // access view may hold only some of a fragment's; and its row there, read
 // later), and the owner, are never offered.
-const field = document.querySelector("main.share form.add input[type=email]");
+const field = document.querySelector("main.share form.add:not(.move) input[type=email]");
 const MAX = 5;
 
 if (field) {

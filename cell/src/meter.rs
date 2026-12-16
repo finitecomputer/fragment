@@ -59,6 +59,17 @@ pub const QUEUE: &str = "fragment-ledger";
 pub const QUEUE_BINDING: &str = "METERS";
 /// A row into the outbox, once by its reference: `(ref, row)`.
 pub(crate) const OUTBOX_INSERT: &str = "INSERT OR IGNORE INTO meter_rows (ref, row, batch) VALUES (?, ?, NULL)";
+/// The row just put in the outbox (`OUTBOX_INSERT`) of a spend that began
+/// under another owner (a move between, FIN-222), in a batch of its own
+/// named theirs, so whoever owns it now never pays for it: `(payer, ref)`
+/// for the batch, then `(ref)` for its row, in the caller's transaction.
+/// A row batched already (a replay) makes no batch.
+pub(crate) const OUTBOX_BATCH_FOR: [&str; 2] = [
+    "INSERT INTO meter_batches (sent_at, payer) SELECT NULL, ?1 WHERE EXISTS (SELECT 1 FROM meter_rows WHERE ref = ?2 AND batch IS NULL)",
+    "UPDATE meter_rows SET batch = (SELECT MAX(id) FROM meter_batches) WHERE ref = ?1 AND batch IS NULL",
+];
+/// The versions a day's `DynamicWorkerNoted` row remembers at most.
+const DW_NOTED_MAX: usize = 32;
 /// A batch not acknowledged this long after it was sent is sent again.
 const RESEND_AFTER_MS: i64 = 5 * 60_000;
 /// Storage is sampled at most this often (from the alarm's daily pass).
@@ -103,6 +114,9 @@ const OPEN_COUNT_KEY: &str = "meter:open";
 struct Waiting {
     id: i64,
     sent_at: Option<i64>,
+    /// The ledger it goes to: the owner it was made under, once a move
+    /// cut the outbox (`meter_cut`); none, the owner now.
+    payer: Option<String>,
 }
 
 impl FragmentCell {
@@ -228,7 +242,10 @@ impl FragmentCell {
 
     /// The first time `version` (a loader id: one fragment's code, as the
     /// runtime runs it) runs on a UTC day: one dynamic worker. The
-    /// activation remembers the last it noted, so a call costs no write.
+    /// activation remembers the last it noted, so a call costs no write;
+    /// its row (`DynamicWorkerNoted`) remembers the day's, across restarts,
+    /// so a row sent to one owner's ledger is never made again for the next
+    /// (a move between: each ledger takes a reference once, its own).
     pub(crate) fn note_dynamic_worker(&self, version: &str) {
         let now = js::now_ms();
         let day = now / DAY_MS;
@@ -236,7 +253,27 @@ impl FragmentCell {
             return;
         }
         let id = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(version.as_bytes()))[..16];
-        let noted = self.meter_key().and_then(|key| self.outbox(&format!("dw:{key}:{id}:{day}"), Usage::DynamicWorkers { count: 1 }, now, None));
+        // the versions noted today, `<day>:<id>,<id>…` (an earlier day's, none)
+        let stored = self.meta(MetaKey::DynamicWorkerNoted).ok().flatten().unwrap_or_default();
+        let mut today: Vec<&str> = match stored.split_once(':') {
+            Some((d, ids)) if d == day.to_string() => ids.split(',').filter(|i| !i.is_empty()).collect(),
+            _ => vec![],
+        };
+        if today.contains(&id) {
+            *self.dw_noted.borrow_mut() = Some((version.to_string(), day));
+            return;
+        }
+        // bounded: past the most, the oldest is forgotten (noted again, it
+        // bills at most its current owner twice in a day)
+        if today.len() >= DW_NOTED_MAX {
+            today.remove(0);
+        }
+        today.push(id);
+        let mark = format!("{day}:{}", today.join(","));
+        let noted = self
+            .meter_key()
+            .and_then(|key| self.outbox(&format!("dw:{key}:{id}:{day}"), Usage::DynamicWorkers { count: 1 }, now, None))
+            .and_then(|()| self.set_meta(MetaKey::DynamicWorkerNoted, &mark));
         match noted {
             Ok(()) => *self.dw_noted.borrow_mut() = Some((version.to_string(), day)),
             Err(e) => console_error!("{}", json!({ "event": "meter.dw-failed", "error": e.code })),
@@ -300,22 +337,13 @@ impl FragmentCell {
             self.exec("DELETE FROM meter_requests WHERE minute <= ?", vec![SqlStorageValue::Integer(last.minute)])?;
             self.set_meta(MetaKey::MeterClosed, &last.minute.to_string())?;
         }
-        let waiting: Option<Waiting> = self.typed("SELECT id, sent_at FROM meter_batches ORDER BY id LIMIT 1", vec![])?.into_iter().next();
+        let waiting: Option<Waiting> = self.typed("SELECT id, sent_at, payer FROM meter_batches ORDER BY id LIMIT 1", vec![])?.into_iter().next();
         let batch = match waiting {
             Some(b) => b,
-            None => {
-                let rows = self.count("SELECT COUNT(*) AS n FROM meter_rows WHERE batch IS NULL")?;
-                if rows == 0 {
-                    return Ok(());
-                }
-                let made = self.rows("INSERT INTO meter_batches (sent_at) VALUES (NULL) RETURNING id", vec![])?;
-                let id = made.first().and_then(|r| r["id"].as_i64()).ok_or_else(|| CellError::host("a batch made has an id"))?;
-                self.exec(
-                    "UPDATE meter_rows SET batch = ? WHERE ref IN (SELECT ref FROM meter_rows WHERE batch IS NULL ORDER BY ref LIMIT ?)",
-                    vec![SqlStorageValue::Integer(id), SqlStorageValue::Integer(BATCH_ROWS)],
-                )?;
-                Waiting { id, sent_at: None }
-            }
+            None => match self.batch_rows(None)? {
+                Some(id) => Waiting { id, sent_at: None, payer: None },
+                None => return Ok(()),
+            },
         };
         if batch.sent_at.is_some_and(|at| now - at < RESEND_AFTER_MS) {
             return Ok(());
@@ -328,7 +356,11 @@ impl FragmentCell {
         let rows: Vec<Row> = self.typed("SELECT row FROM meter_rows WHERE batch = ? ORDER BY ref", vec![SqlStorageValue::Integer(batch.id)])?;
         let rows: Vec<MeterRow> = rows.iter().map(|r| crate::json_text(&r.row)).collect::<Result<_, _>>().map_err(|e| CellError::host(format!("a meter row: {e}")))?;
         assert!(!rows.is_empty() && rows.len() <= BATCH_ROWS as usize, "a batch holds 1 to BATCH_ROWS rows");
-        let message = MeterBatch { payer: self.must(MetaKey::Owner)?, source: self.name()?, seq: batch.id, meter: Meter { batch: format!("frag:{key}:{}", batch.id), rows } };
+        let payer = match batch.payer {
+            Some(payer) => payer,
+            None => self.must(MetaKey::Owner)?,
+        };
+        let message = MeterBatch { payer, source: self.name()?, seq: batch.id, meter: Meter { batch: format!("frag:{key}:{}", batch.id), rows } };
         let body = serde_json::to_value(&message).expect("a batch serializes");
         match js::queue_send(self.env.as_ref(), QUEUE_BINDING, &[body]).await {
             Ok(()) => self.exec("UPDATE meter_batches SET sent_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(batch.id)]),
@@ -338,6 +370,60 @@ impl FragmentCell {
                 Ok(())
             }
         }
+    }
+
+    /// The rows not in a batch yet, at most `BATCH_ROWS` of them, made a
+    /// batch for `payer` (none: the owner when it is sent): its id, or none
+    /// when no row waits.
+    fn batch_rows(&self, payer: Option<&str>) -> CellResult<Option<i64>> {
+        if self.count("SELECT COUNT(*) AS n FROM meter_rows WHERE batch IS NULL")? == 0 {
+            return Ok(None);
+        }
+        let payer = payer.map_or(SqlStorageValue::Null, SqlStorageValue::from);
+        let made = self.rows("INSERT INTO meter_batches (sent_at, payer) VALUES (NULL, ?) RETURNING id", vec![payer])?;
+        let id = made.first().and_then(|r| r["id"].as_i64()).ok_or_else(|| CellError::host("a batch made has an id"))?;
+        self.exec(
+            "UPDATE meter_rows SET batch = ? WHERE ref IN (SELECT ref FROM meter_rows WHERE batch IS NULL ORDER BY ref LIMIT ?)",
+            vec![SqlStorageValue::Integer(id), SqlStorageValue::Integer(BATCH_ROWS)],
+        )?;
+        Ok(Some(id))
+    }
+
+    /// Its outbox cut for a move from `owner` (moves.rs, FIN-222): every
+    /// minute counted closed into its row, its storage sampled now, and
+    /// every row made so far, and any batch waiting, named `owner`'s, so
+    /// what it used before the move is billed to whoever owned it then,
+    /// and only what it uses after goes to the next. In the move's turn,
+    /// no await: a request meanwhile counts in a minute after the cut.
+    pub(crate) fn meter_cut(&self, owner: &str) -> CellResult<()> {
+        let key = self.meter_key()?;
+        let now = js::now_ms();
+        // the open minute, as this activation holds it (a move answers a
+        // request, which read it already); its borrow ends before the fold
+        // takes it mutably
+        let open = self.meter_open.borrow().clone().flatten();
+        if let Some(open) = open {
+            self.fold_open(&open)?;
+        }
+        let minutes: Vec<Minute> = self.typed("SELECT minute, count FROM meter_requests ORDER BY minute", vec![])?;
+        for m in &minutes {
+            let count = u64::try_from(m.count).map_err(|_| CellError::host("a negative request count"))?;
+            let at = ((m.minute + 1) * MINUTE_MS - 1).min(now);
+            self.outbox(&format!("req:{key}:{}", m.minute), Usage::Requests { count }, at, None)?;
+        }
+        if let Some(last) = minutes.last() {
+            self.exec("DELETE FROM meter_requests WHERE minute <= ?", vec![SqlStorageValue::Integer(last.minute)])?;
+            self.set_meta(MetaKey::MeterClosed, &last.minute.to_string())?;
+        }
+        self.sample_storage(true)?;
+        self.exec("UPDATE meter_batches SET payer = ? WHERE payer IS NULL", vec![owner.into()])?;
+        // bounded: the rows waiting, BATCH_ROWS a batch
+        let waiting = self.count("SELECT COUNT(*) AS n FROM meter_rows WHERE batch IS NULL")?;
+        for _ in 0..waiting.div_ceil(BATCH_ROWS as u64) {
+            self.batch_rows(Some(owner))?;
+        }
+        assert_eq!(self.count("SELECT COUNT(*) AS n FROM meter_rows WHERE batch IS NULL")?, 0, "a cut leaves no row without its payer");
+        Ok(())
     }
 
     /// When the outbox next needs the alarm: the end of the oldest minute

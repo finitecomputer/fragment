@@ -45,6 +45,21 @@ export type AnswerAsk = {
 };
 
 /**
+ * `GET /api/f/{name}/owner` (its members): who owns it; to its owner
+ * (the person, or an admin of its org), the move waiting, if any, and
+ * the org they could move it into.
+ */
+export type AppOwner = {
+  moving?: Moving | null;
+  owner: OwnerRef;
+  /**
+   * The asker's own org, when they own it in person and it may move
+   * there (an app or a brain): what "Move to" names.
+   */
+  yourOrg?: OrgRef | null;
+};
+
+/**
  * An app of its person's that may use a secret, and the name its code
  * fills it by: `{{KEY}}` in a job's fetch, which an app's own secret of
  * that name fills first (docs/secrets.md, "A person's Vault").
@@ -903,6 +918,15 @@ export type Microphone = {
   name: string;
 };
 
+/**
+ * `POST /api/moves/{name}/accept` or `…/decline`: its owner now on a
+ * yes, none on a no.
+ */
+export type MoveAnswered = {
+  fragment: string;
+  owner?: OwnerRef | null;
+};
+
 /** The move's state, after a call that may have changed it. */
 export type MoveAt = {
   state: MoveState;
@@ -915,6 +939,50 @@ export type MoveAt = {
  * state it does not know as one it does not act on.
  */
 export type MoveState = "listed" | "open" | "later" | "never" | "asked" | "staging" | "importing" | "retiring" | "moved" | "held" | "archiving" | "archived" | "expired" | "withdrawn" | (string & {});
+
+/**
+ * `POST /api/f/{name}/owner` (its owner, in person): offers it to a new
+ * owner, its person's own org (`{"kind": "org", "id": "<org id>"}`) or,
+ * an org's, a person by their email (`{"kind": "person", "email": "…"}`).
+ * An offerer who speaks for the new owner too (an admin of that org, or
+ * that person) moves it at once.
+ */
+export type MoveTo = {
+  id: string;
+  kind: "org";
+} | {
+  email: string;
+  kind: "person";
+};
+
+/**
+ * A move waiting on someone: on them, or on an org whose apps they
+ * administer (`GET /api/moves`).
+ */
+export type MoveWaiting = {
+  at: number;
+  /** Who offered it (an npub), and their email. */
+  by: string;
+  byEmail?: string | null;
+  fragment: string;
+  from: OwnerRef;
+  /** Its title as it was offered. */
+  title: string;
+  to: OwnerRef;
+};
+
+/** `GET /api/moves`: the moves waiting on the signer's yes. */
+export type MovesWaiting = {
+  moves: MoveWaiting[];
+};
+
+/** A move waiting on its new owner's yes. */
+export type Moving = {
+  at: number;
+  /** Who offered it (an npub): its owner, or one of its org's admins. */
+  by: string;
+  to: OwnerRef;
+};
 
 /**
  * One thing a person is told, in the server's words, with what they may do
@@ -1122,6 +1190,38 @@ export type OpDecl = {
 };
 
 export type OpKind = ("query" | "mutation") | "job";
+
+/**
+ * `GET /api/org/apps` (its admins): the apps their org owns, a row each,
+ * its role `owner`.
+ */
+export type OrgApps = {
+  apps: ListedFragment[];
+  org: OrgRef;
+};
+
+/**
+ * An org's name and id: as a seat's holder sees it (`org::MySeat`), and
+ * as an app's owner, or the org its owner could move it into.
+ */
+export type OrgRef = {
+  id: string;
+  name: string;
+};
+
+/**
+ * Who owns a fragment: a person (their npub, and their email where the
+ * asker may see it) or an org (its id and name).
+ */
+export type OwnerRef = {
+  email?: string | null;
+  id: string;
+  kind: "person";
+} | {
+  id: string;
+  kind: "org";
+  name?: string | null;
+};
 
 export type PageError = {
   kind: PageErrorKind;
@@ -1890,6 +1990,21 @@ export interface Routes {
     body: Lend;
     answer: Lend;
   };
+  /** `owners.get`: Who owns an app, to its members; to its owner (the person, or an admin of its org), the move waiting on it and the org it could move into. */
+  "GET /api/f/{name}/owner": {
+    body: undefined;
+    answer: AppOwner;
+  };
+  /** `owners.offer`: Offers an app to a new owner (a person's to their org; an org's to a person, by email), moved at once when the offerer speaks for the new owner too: its owner's, in person. */
+  "POST /api/f/{name}/owner": {
+    body: MoveTo;
+    answer: AppOwner;
+  };
+  /** `owners.withdraw`: Takes back the move waiting on an app: its owner's, in person. */
+  "DELETE /api/f/{name}/owner/move": {
+    body: undefined;
+    answer: AppOwner;
+  };
   /** `schedules.list`: A fragment's scheduled records whose channels the caller may read, oldest first. */
   "GET /api/f/{name}/schedules": {
     body: undefined;
@@ -2060,6 +2175,21 @@ export interface Routes {
     body: undefined;
     answer: Blob;
   };
+  /** `owners.moves`: The moves waiting on the signer's yes, or on the org whose apps they administer: a person's, in person. */
+  "GET /api/moves": {
+    body: undefined;
+    answer: MovesWaiting;
+  };
+  /** `owners.accept`: The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}). */
+  "POST /api/moves/{name}/accept": {
+    body: undefined;
+    answer: MoveAnswered;
+  };
+  /** `owners.decline`: The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}). */
+  "POST /api/moves/{name}/decline": {
+    body: undefined;
+    answer: MoveAnswered;
+  };
   /** `notices.list`: What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions. */
   "GET /api/notices": {
     query: {
@@ -2078,6 +2208,11 @@ export interface Routes {
   "POST /api/notices/read": {
     body: MarkNoticesRead;
     answer: Done;
+  };
+  /** `owners.orgApps`: The apps the signer's org owns: its admins'. */
+  "GET /api/org/apps": {
+    body: undefined;
+    answer: OrgApps;
   };
   /** `places.keyForget`: At a private home, to its owner alone: forgets its key for its platform, as one the platform revoked, and answers the next, not yet paired. */
   "DELETE /api/places/key": {

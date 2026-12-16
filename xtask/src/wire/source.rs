@@ -125,7 +125,7 @@ pub const OPEN: [(&str, &str); 8] = [
 
 /// The modules the wire's types live in, at their top level alone, each
 /// reached from `lib.rs` by a plain `mod` line.
-pub const WIRE_MODULES: [&str; 6] = ["crate", "crate::live", "crate::migrations", "crate::notice", "crate::routes", "crate::vault"];
+pub const WIRE_MODULES: [&str; 7] = ["crate", "crate::live", "crate::migrations", "crate::notice", "crate::owner", "crate::routes", "crate::vault"];
 
 /// The modules declared under `#[cfg(feature = "schema")]` (the one
 /// spelling allowed on a `mod`, beside `#[cfg(test)]`): the routes' table

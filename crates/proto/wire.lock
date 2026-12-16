@@ -10,6 +10,8 @@ bound AddSchedule.when default null
 bound AnswerAsk.allow default false
 bound AnswerAsk.replace default false
 bound AnswerAsk.value default null
+bound AppOwner.moving default null
+bound AppOwner.yourOrg default null
 bound AskSecret.hosts default []
 bound AskSecret.replace default false
 bound CallGrant.grantedAt range i64
@@ -101,6 +103,10 @@ bound Member.lend default null
 bound Member.owner default null
 bound MessageHit.at range i64
 bound MessageHit.seq range i64
+bound MoveAnswered.owner default null
+bound MoveWaiting.at range i64
+bound MoveWaiting.byEmail default null
+bound Moving.at range i64
 bound Notice.actions default []
 bound Notice.agent default null
 bound Notice.at default null
@@ -129,6 +135,8 @@ bound OldBrain.bytes range u64
 bound OpDecl.description default null
 bound OpDecl.ephemeral default false
 bound OpDecl.input default null
+bound OwnerRef.org.name default null
+bound OwnerRef.person.email default null
 bound PageError.source default null
 bound PageReport.at range i64
 bound PageReport.dropped range u32
@@ -228,6 +236,9 @@ field AnswerAsk.allow optional boolean
 field AnswerAsk.held required string
 field AnswerAsk.replace optional boolean
 field AnswerAsk.value optional string|null
+field AppOwner.moving optional Moving|null
+field AppOwner.owner required OwnerRef
+field AppOwner.yourOrg optional OrgRef|null
 field AppUse.app required string
 field AppUse.key required string
 field Archived.archived required boolean
@@ -464,7 +475,24 @@ field MessageHit.seq required integer
 field MessageHit.snippet required string
 field Microphone.microphone required boolean
 field Microphone.name required string
+field MoveAnswered.fragment required string
+field MoveAnswered.owner optional OwnerRef|null
 field MoveAt.state required MoveState
+field MoveTo.org.id required string
+field MoveTo.org.kind required "org"
+field MoveTo.person.email required string
+field MoveTo.person.kind required "person"
+field MoveWaiting.at required integer
+field MoveWaiting.by required string
+field MoveWaiting.byEmail optional string|null
+field MoveWaiting.fragment required string
+field MoveWaiting.from required OwnerRef
+field MoveWaiting.title required string
+field MoveWaiting.to required OwnerRef
+field MovesWaiting.moves required array<MoveWaiting>
+field Moving.at required integer
+field Moving.by required string
+field Moving.to required OwnerRef
 field Notice.actions required array<NoticeAction>
 field Notice.agent optional string|null
 field Notice.at optional integer|null
@@ -511,6 +539,16 @@ field OpDecl.ephemeral optional boolean
 field OpDecl.input optional any
 field OpDecl.kind required OpKind
 field OpDecl.role required Role
+field OrgApps.apps required array<ListedFragment>
+field OrgApps.org required OrgRef
+field OrgRef.id required string
+field OrgRef.name required string
+field OwnerRef.org.id required string
+field OwnerRef.org.kind required "org"
+field OwnerRef.org.name optional string|null
+field OwnerRef.person.email optional string|null
+field OwnerRef.person.id required string
+field OwnerRef.person.kind required "person"
 field PageError.kind required PageErrorKind
 field PageError.source optional string|null
 field PageError.text required string
@@ -728,6 +766,11 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
+field owners.accept.path.name required string
+field owners.decline.path.name required string
+field owners.get.path.name required string
+field owners.offer.path.name required string
+field owners.withdraw.path.name required string
 field schedules.add.path.name required string
 field schedules.fire.path.id required integer
 field schedules.fire.path.name required string
@@ -996,6 +1039,49 @@ route notices.read path notices.read.path
 route notices.read query notices.read.query
 route notices.read request MarkNoticesRead
 route notices.read response Done
+route owners.accept POST /api/moves/{name}/accept
+route owners.accept accepts nip98
+route owners.accept accepts session
+route owners.accept path owners.accept.path
+route owners.accept query owners.accept.query
+route owners.accept response MoveAnswered
+route owners.decline POST /api/moves/{name}/decline
+route owners.decline accepts nip98
+route owners.decline accepts session
+route owners.decline path owners.decline.path
+route owners.decline query owners.decline.query
+route owners.decline response MoveAnswered
+route owners.get GET /api/f/{name}/owner
+route owners.get accepts nip98
+route owners.get accepts session
+route owners.get path owners.get.path
+route owners.get query owners.get.query
+route owners.get response AppOwner
+route owners.moves GET /api/moves
+route owners.moves accepts nip98
+route owners.moves accepts session
+route owners.moves path owners.moves.path
+route owners.moves query owners.moves.query
+route owners.moves response MovesWaiting
+route owners.offer POST /api/f/{name}/owner
+route owners.offer accepts nip98
+route owners.offer accepts session
+route owners.offer path owners.offer.path
+route owners.offer query owners.offer.query
+route owners.offer request MoveTo
+route owners.offer response AppOwner
+route owners.orgApps GET /api/org/apps
+route owners.orgApps accepts nip98
+route owners.orgApps accepts session
+route owners.orgApps path owners.orgApps.path
+route owners.orgApps query owners.orgApps.query
+route owners.orgApps response OrgApps
+route owners.withdraw DELETE /api/f/{name}/owner/move
+route owners.withdraw accepts nip98
+route owners.withdraw accepts session
+route owners.withdraw path owners.withdraw.path
+route owners.withdraw query owners.withdraw.query
+route owners.withdraw response AppOwner
 route places.key GET /api/places/key
 route places.key accepts session
 route places.key path places.key.path
@@ -1110,6 +1196,7 @@ route vault.remove query vault.remove.query
 route vault.remove response SecretRemoved
 type AddSchedule in object closed
 type AnswerAsk in object closed
+type AppOwner out object
 type AppUse both object closed
 type Archived out object
 type AskSecret in object closed
@@ -1204,8 +1291,15 @@ type Member out object
 type MemberList out object
 type MessageHit out object
 type Microphone out object
+type MoveAnswered out object
 type MoveAt out object
 type MoveState out enum open
+type MoveTo in union(kind)
+type MoveTo.org in object closed
+type MoveTo.person in object closed
+type MoveWaiting out object
+type MovesWaiting out object
+type Moving out object
 type Notice out object
 type NoticeAction out object
 type NoticeField out object
@@ -1218,6 +1312,11 @@ type OldBrain in object
 type OldSite in object
 type OpDecl out object
 type OpKind out enum
+type OrgApps out object
+type OrgRef out object
+type OwnerRef out union(kind)
+type OwnerRef.org out object
+type OwnerRef.person out object
 type PageError out object
 type PageErrorKind out enum
 type PageReport out object
@@ -1359,6 +1458,20 @@ type notices.list.path in object
 type notices.list.query in object
 type notices.read.path in object
 type notices.read.query in object
+type owners.accept.path in object
+type owners.accept.query in object
+type owners.decline.path in object
+type owners.decline.query in object
+type owners.get.path in object
+type owners.get.query in object
+type owners.moves.path in object
+type owners.moves.query in object
+type owners.offer.path in object
+type owners.offer.query in object
+type owners.orgApps.path in object
+type owners.orgApps.query in object
+type owners.withdraw.path in object
+type owners.withdraw.query in object
 type places.key.path in object
 type places.key.query in object
 type places.keyForget.path in object
@@ -1513,11 +1626,15 @@ value MoveState open
 value MoveState retiring
 value MoveState staging
 value MoveState withdrawn
+value MoveTo org
+value MoveTo person
 value NoticeLevel info
 value NoticeLevel warn
 value OpKind job
 value OpKind mutation
 value OpKind query
+value OwnerRef org
+value OwnerRef person
 value PageErrorKind console
 value PageErrorKind exception
 value PageErrorKind network

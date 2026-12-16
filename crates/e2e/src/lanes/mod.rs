@@ -69,6 +69,7 @@ mod phone;
 mod pipe_live;
 mod offload;
 mod orgs;
+mod org_fragments;
 mod seat_history;
 mod plane;
 mod platform_agents;
@@ -195,6 +196,7 @@ const LANES: &[Lane] = &[
     members_only::members_only,
     finite_private::finite_private,
     orgs::orgs,
+    org_fragments::org_fragments,
     seat_history::seat_history,
     billing::billing,
     governance::governance,
@@ -278,7 +280,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "org-fragments", "seat-history", "keys", "offload", "idor", "add-to-phone",
         "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
     ],
 ];

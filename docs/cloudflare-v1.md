@@ -412,34 +412,46 @@ computers) returns once this product works.
     falls back out of them; Standard has Cloudflare behind both. A
     person's own models name a model and a reasoning for each mode.
 
-### Orgs own fragments
+### Orgs own apps
 
-An org owns and pays for fragments as a person does, and the people it
-appoints control who may use them.
+An org owns and pays for apps as a person does, and its admins act as
+their owner.
 
 66. **An org pays from credit of its own.** Its ledger (`org:<id>`) holds
     credit operators grant it, as orgs pay out of band, the person it is
     invoiced to named in its governance log. It has no plan, seat,
     included or free credit, and buys none itself; a seat's included
     credit stays its holder's.
-67. **Org credit pays for the org's fragments, never a person's agent.**
-    An org-owned app's hosting, storage and AI steps bill the org; a
-    person's agent turns, desktop and computer bill that person, in an
-    org's fragment too.
+67. **Org credit pays for the org's apps, never a person's agent.** An
+    org-owned app's hosting, storage and AI steps bill the org, a step one
+    of its people's agents starts too (the step is the app's); an agent's
+    own model calls, desktop and computer bill its person, in an org's app
+    too. What an app used before a move bills whoever owned it then
+    (`meter_cut`).
 68. **No overdraft, an explicit budget, the cap for everyone.** At zero
-    an org's fragments are read-only; past the monthly budget an operator
-    sets (zero until set) their AI steps stop. Each fragment's cap holds
-    for every caller, admins included.
-69. **Content admins are appointed, never inherited:** a role apart from
-    billing admins. Who pays appoints the first, by an offer they accept;
-    no billing admin is promoted; the last is never removed.
-70. **Deletion, full export and transfer out are deliberate:** each a
-    content admin's own action, never an agent's; a transfer waits for
-    its target's yes. Offboarding does none of them.
-71. **Content admins control access to the org's fragments, visibly:**
-    every grant is in the org's governance log and the fragment's events.
-    They may grant themselves access, but administer no personal
-    fragment, read no secret, and act as no one else.
+    an org's apps are read-only, and it takes no app moving in; past the
+    monthly budget an operator sets (zero until set) their AI steps stop.
+    Each app's cap holds for every caller, admins included.
+69. **An org's admins are its apps' owner.** They act as the owner of
+    every app the org owns, with no row in it (fragment.rs `standing`), as
+    the registry answers at each request (`Identity::admin_of`). Today they
+    are its billing admins, read in one place (`apps_admin_of`), so app
+    admins can part from billing admins without moving a row. Its content
+    admins (`org_content`) are appointed, never inherited, and keep its
+    governance log; they administer no app.
+70. **A move is one owner change, either way** (`fragment_core::owner`): a
+    person's app or brain into their org, or an org's app to a person. Its
+    owner offers it, in person; whoever speaks for the new owner says yes
+    (an admin of the org, or that person), and an offerer who speaks for
+    both moves it at once. The mover stays in as an editor. Agents, chats,
+    skills, session archives and connectors stay a person's own, and an
+    org's app never installs as one. Moving and deleting are a person's
+    own acts, never an agent's.
+71. **An org's app is lent nothing of anyone's** (`permit::may_use`): no
+    Vault key and no call grant, and its owner's grants go at a move. It
+    uses its own secrets, and its schedules run as itself, so they outlive
+    whoever made it. Its admins' changes to who is in show in its events,
+    as any owner's do.
 
 ### Carried from the ROADMAP
 
