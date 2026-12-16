@@ -99,6 +99,8 @@ if (field) {
     list.classList.toggle("up", up);
     list.style.maxHeight = `${Math.floor(Math.max(up ? above : below, 0))}px`;
     box.dataset.open = up ? "up" : "down";
+    // the one marked stays in view, as Enter would pick it
+    if (active >= 0) list.children[active]?.scrollIntoView({ block: "nearest" });
   };
   addEventListener("resize", () => { if (!list.hidden) place(); });
   const pick = (p) => {
@@ -145,9 +147,10 @@ if (field) {
     if (!shown.length) return close();
     list.replaceChildren(...shown.map((p, n) => option(p, n, q)));
     list.hidden = false;
+    list.scrollTop = 0;
+    mark(-1);
     place();
     field.setAttribute("aria-expanded", "true");
-    mark(-1);
   };
 
   field.addEventListener("focus", () => void load(), { once: true });
