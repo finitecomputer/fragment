@@ -579,6 +579,46 @@ fn fill(api: &Api, name: &str, by: &str, channel: &str, posts: impl IntoIterator
     Ok(())
 }
 
+/// Pause the subscriptions themselves. The first page should already be on
+/// screen, and a post between that page and subscribing must come exactly once.
+pub(super) fn first_page(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrome: &mut Browser) -> Result<()> {
+    let name = s.named(api, owner, "chat-first-page")?;
+    let made = api.create_with(owner, json!({ "name": name, "template": "chat" }))?;
+    anyhow::ensure!(made.status == 200, "making the chat: {made}");
+    s.owned(&made.body, owner);
+    let who = api.identity(owner)?;
+    let text = "</script><i id=escaped>hello</i> & <";
+    fill(api, &name, &who, "chat", [("first".into(), json!({ "text": text }))])?;
+    let cookie = format!("fragment_site={}", super::site_cookie(api, session, &name)?);
+    let page = api.page(&name, "", Some(&cookie))?;
+    let guest = api.page(&name, "", None)?;
+    s.ok(
+        "only a member gets the first page, never reusable as the template or as markup from a post",
+        page.status == 200 && page.header("cache-control") == "no-store" && page.header("etag").is_empty()
+            && page.text.contains("chat-bootstrap") && !page.text.contains(text) && guest.status == 401 && !guest.text.contains("chat-bootstrap"),
+        json!({ "member": page.status, "guest": guest.status, "cache": page.header("cache-control") }),
+    );
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let hold = r#"const send = WebSocket.prototype.send, held = [];
+        WebSocket.prototype.send = function(data) {
+          const m = JSON.parse(data);
+          if (m.type === "subscribe") held.push(() => send.call(this, data));
+          else send.call(this, data);
+        };
+        window.subscriptions = held;
+        window.resumeLive = () => { WebSocket.prototype.send = send; held.forEach(sendIt => sendIt()); };"#;
+    let page = chrome.open_with_script(&api.site_url(&name, "__signin?return=/"), hold)?;
+    let held = super::shows(chrome, &page, "window.subscriptions?.length === 2");
+    let visible = chrome.eval(&page, "document.querySelector('.msg.mine[data-seq=\"1\"]')?.textContent ?? ''")?;
+    s.ok("the first message is text and already drawn before either subscription", held && visible.as_str().is_some_and(|v| v.contains(text)), &visible);
+    fill(api, &name, &who, "chat", [("second".into(), json!({ "text": "while subscribing" }))])?;
+    chrome.eval(&page, "window.resumeLive(); true")?;
+    let caught = super::shows(chrome, &page, "[...document.querySelectorAll('.msg.mine[data-seq]')].map(m => m.dataset.seq).join() === '1,2'");
+    s.ok("the live chat picks up where the page ended, without a gap or duplicate", caught, "");
+    chrome.close(page)?;
+    Ok(())
+}
+
 /// Audit M7: an editor once re-posted an agent's pending approval card
 /// with its own words, and the chat's owner read the forger's text on
 /// the agent's card. Goal: no person posts on `work`, and on the page a
@@ -766,9 +806,23 @@ pub(super) fn working_card(s: &mut Suite, api: &Api, owner: &Keys, chrome: &mut 
     chrome.eval(&page, "(() => { document.querySelector('.msg.agent[data-step]').scrollIntoView({block:'start'}); return true; })()")?;
     let shots = s.dir("working-card");
     chrome.screenshot(&page, &shots.join("desktop.png"))?;
-    // the folded cards opened, as a person opens one: their steps are measured once shown
-    chrome.eval(&page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); a.querySelector('summary').click(); b.querySelector('summary').click(); return true; })()")?;
+    // A width read can force layout even inside closed details. Narrow the
+    // column while the cards are folded, then open them at the new width.
+    chrome.eval(&page, r#"(() => {
+        window.foldedReads = 0;
+        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth').get;
+        for (const line of document.querySelectorAll('details.tools:not([open]) .step-args')) {
+            Object.defineProperty(line, 'clientWidth', { get() {
+                if (!this.closest('details').open) window.foldedReads++;
+                return width.call(this);
+            } });
+        }
+        return true;
+    })()"#)?;
     super::fit(chrome, &page, 375, 1000, true)?;
+    let reads = chrome.eval(&page, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.foldedReads))))")?;
+    s.ok("resizing the chat measures no folded tool arguments", reads == 0, reads);
+    chrome.eval(&page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); a.querySelector('summary').click(); b.querySelector('summary').click(); return true; })()")?;
     s.ok("a narrow step stays one line, shortening directories in the middle while keeping the filename", super::shows(chrome, &page, "(() => { const a = document.querySelectorAll('.step-args')[1]; const h = Number.parseFloat(getComputedStyle(a).lineHeight); return a.textContent.startsWith('~/') && a.textContent.includes('…/') && a.textContent.endsWith('/WorkingCard.tsx') && a.scrollWidth <= a.clientWidth && a.clientHeight <= h + 1 && a.title.endsWith('/layout/WorkingCard.tsx'); })()"), chrome.eval(&page, "document.querySelectorAll('.step-args')[1].textContent")?);
     s.ok("the older bridge's path also keeps its filename visible when shortened on a phone", super::shows(chrome, &page, "(() => { const a = document.querySelectorAll('.step-args')[2]; return a.textContent.startsWith('ls -R skills/') && a.textContent.includes('…/') && a.textContent.endsWith('/engineering-style.md') && a.title.startsWith('ls -R /data/hermes/managed-skills/') && a.scrollWidth <= a.clientWidth; })()"), chrome.eval(&page, "document.querySelectorAll('.step-args')[2].textContent")?);
     s.ok("the working turn fits the phone without horizontal page scrolling", chrome.eval(&page, "document.documentElement.scrollWidth <= innerWidth && document.getElementById('scroll').scrollWidth === document.getElementById('scroll').clientWidth")? == true, "");

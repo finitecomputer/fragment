@@ -25,7 +25,7 @@
 
 use std::ops::Deref;
 
-use fragment_core::{npub, public_error, release};
+use fragment_core::{npub, permit, public_error, release};
 use fragment_proto::{routed, valid_fragment_name, ErrorBody, ErrorCode, Identity, IdentityKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -71,23 +71,40 @@ pub struct Signed {
     /// name made again since knows no one. None for every other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub life: Option<String>,
+    /// A frame session's: the origin of the page it was made for (its
+    /// embedder, `calls::LiveSession::embedder`), whose page it speaks to
+    /// when this deployment shows its pages there (`Config::frame_page`).
+    /// None for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedder: Option<String>,
 }
 
 impl Signed {
     /// Who signed, acting as themselves.
     pub fn new(identity: Identity, key: Option<String>) -> Signed {
-        Signed { identity, key, acting_for: None, mandated: false, mandate: None, life: None }
+        Signed { identity, key, acting_for: None, mandated: false, mandate: None, life: None, embedder: None }
     }
 
-    /// Who a fragment's site session names, signed in to the life it names.
+    /// Who a fragment's site session names, signed in to the life it
+    /// names, and a frame session's page.
     pub fn of_site(live: calls::LiveSession) -> Signed {
-        Signed { life: live.life, ..Signed::new(live.identity, None) }
+        Signed { life: live.life, embedder: live.embedder, ..Signed::new(live.identity, None) }
     }
 
     /// Whom an agent's request acts for when that is not its owner, proven
     /// by a mandate: another person, as themselves (FIN-720).
     pub fn other_asker(&self) -> Option<&str> {
-        self.acting_for.as_deref().filter(|a| self.owner.as_deref() != Some(*a))
+        self.acting_for.as_deref().filter(|a| !self.owner.as_deref().is_some_and(|o| permit::owner_is(a, o)))
+    }
+
+    /// A person signing as themselves (no `for`): never an agent.
+    pub fn in_person(&self) -> bool {
+        self.kind == IdentityKind::Person && self.acting_for.is_none()
+    }
+
+    /// `owner` (`permit::owner_is`), in person (`in_person`).
+    pub fn owner_in_person(&self, owner: &str) -> bool {
+        self.in_person() && permit::owner_is(&self.id, owner)
     }
 }
 

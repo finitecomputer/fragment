@@ -7,9 +7,10 @@
 //! and checks live membership (`GET /api/f/{brain}/members`) for FIN-720 safety.
 
 use anyhow::{anyhow, bail, Context, Result};
+use fragment_core::permit::{self, Action, Cap, Facts, Standing, Verdict};
 use fragment_proto::{
     AddSchedule, FireSchedule, FragmentKind, FragmentStatus, IdentityKind, Member, MemberList, OpCall, OpResult, Role, ScheduleAdded,
-    ScheduleFired, ScheduleList, ScheduleWhen,
+    ScheduleFired, ScheduleList, ScheduleWhen, Visibility,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,7 +25,7 @@ pub struct GardenerHealth {
 }
 
 /// Evaluates live Gardener health from `gardener_status` and the brain's live
-/// member list (`FIN-720`), matching `fragment_core::permit::decide`.
+/// member list (`FIN-720`), as `fragment_core::permit::decide` decides it.
 pub fn assess_health(status: &Value, members: Option<&[Member]>) -> GardenerHealth {
     let cadence = status["cadence"].as_str().unwrap_or("off");
     if cadence == "off" {
@@ -43,26 +44,24 @@ pub fn assess_health(status: &Value, members: Option<&[Member]>) -> GardenerHeal
     if let Some(members) = members {
         let owner_id = status["agentOwner"].as_str().filter(|s| !s.is_empty());
         let agent_id = status["agentIdentity"].as_str().filter(|s| !s.is_empty());
-        let owner_role = owner_id.and_then(|id| members.iter().find(|m| m.principal == id).map(|m| m.role));
-        let agent_role = agent_id.and_then(|id| members.iter().find(|m| m.principal == id).map(|m| m.role));
-        if owner_id.is_some() {
-            // Mirrors `as_whom` + `permit::decide`: when the owner is a member,
-            // the agent acts for them and is capped by `owner_role`; only when
-            // the owner is not a member does the agent act on its own row.
-            let effective = owner_role.or(agent_role);
-            if effective.is_none_or(|r| r < Role::Editor) {
-                return GardenerHealth {
-                    state: "needs_gardener",
-                    needs_gardener: true,
-                    reason: Some("The Gardener's owner no longer has editor access to this brain. Pick a new Gardener.".into()),
-                };
-            }
-        } else if agent_id.is_some() && agent_role.is_none_or(|r| r < Role::Editor) {
-            return GardenerHealth {
-                state: "needs_gardener",
-                needs_gardener: true,
-                reason: Some("The designated Gardener agent no longer has editor access to this brain. Pick a new Gardener.".into()),
+        let role_of = |id: Option<&str>| id.and_then(|id| members.iter().find(|m| m.principal == id).map(|m| m.role));
+        let (owner_role, agent_role) = (role_of(owner_id), role_of(agent_id));
+        // as the brain decides the Gardener's request (fragment.rs `as_whom`):
+        // for its owner, capped, or as itself where its owner is not in.
+        // Acting needs a standing of one's own, so the brain's visibility
+        // lends it nothing; its hold is the registry's, not shown here.
+        let for_owner = owner_id.is_some() && !permit::acts_as_itself(owner_role, agent_role);
+        let standing = match for_owner {
+            true => Standing { member: owner_role, signed: true, cap: Some(Cap { agent: agent_role, owner: owner_role }), ..Standing::default() },
+            false => Standing { member: agent_role, signed: true, ..Standing::default() },
+        };
+        let edits = matches!(permit::decide(&Facts { visibility: Visibility::Members, standing, action: Action::Act(Role::Editor) }), Verdict::Allow(_));
+        if (owner_id.is_some() || agent_id.is_some()) && !edits {
+            let who = match owner_id {
+                Some(_) => "The Gardener's owner",
+                None => "The designated Gardener agent",
             };
+            return GardenerHealth { state: "needs_gardener", needs_gardener: true, reason: Some(format!("{who} no longer has editor access to this brain. Pick a new Gardener.")) };
         }
     }
     GardenerHealth { state: "active", needs_gardener: false, reason: None }
@@ -510,6 +509,14 @@ mod tests {
         // Removed completely -> needs reassignment.
         let removed = assess_health(&active, Some(&[member("npub1alice", Role::Owner, IdentityKind::Person)]));
         assert!(removed.needs_gardener);
+
+        // Owner not in, the agent's own editor row -> it acts as itself (`permit::acts_as_itself`).
+        assert!(!assess_health(&active, Some(&[member("npub1wren", Role::Editor, IdentityKind::Agent)])).needs_gardener);
+        // FIN-1277: owner not in, an owner row of the agent's -> owning is never an agent's
+        // (`permit::AGENT_ROLE_MAX`), so it acts for its owner, who holds nothing here: the
+        // brain refuses its writes, and its health says so.
+        let agent_owns = assess_health(&active, Some(&[member("npub1wren", Role::Owner, IdentityKind::Agent)]));
+        assert!(agent_owns.needs_gardener);
 
         // Standalone agent (no owner row) demoted to viewer -> needs reassignment.
         let standalone = json!({

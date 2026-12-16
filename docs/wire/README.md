@@ -102,9 +102,18 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 `GET /api/fragments/watch`: A socket that says when the signer's list, or what they are told, changes.
 
-- Credentials: NIP-98, the shell's session
+- Credentials: NIP-98, the shell's session, none
+- Query `ticket` (`string`, optional): A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).
 - A WebSocket; receives: [`ListWatchFrame`](#listwatchframe)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`
+
+#### `fragments.watchTicket`
+
+`POST /api/fragments/watch/ticket`: A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.
+
+- Credentials: NIP-98
+- Answer: [`WatchTicket`](#watchticket)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 ### notices
 
@@ -495,6 +504,19 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Query `held` (`string`, optional): The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.
 - Answer: [`SecretRemoved`](#secretremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`
+
+### places
+
+A person's other places (their private home): its key paired with them, signed by that key.
+
+#### `places.pair`
+
+`POST /api/places/pair`: A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.
+
+- Credentials: NIP-98
+- Body: [`PairPlace`](#pairplace)
+- Answer: [`PlacePaired`](#placepaired)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 ## Shapes
 
@@ -932,7 +954,7 @@ Exactly one of these holds:
 
 out, open. A frame the fragment sends. Open (`x-fragment-open`, docs/wire): a reader skips a frame it does not know (the CLI's `channel --follow`, cell/client.mjs, the iOS app).
 
-`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform). `inbox`: the origin outside senders reach apps' inboxes at, where it is not the platform's (a self-hosted box's public inbox; add-only, and absent where senders use the platform's).
+`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the origin of the one page that frames it with its person's session, whose messages a framed page may take (`platform`: the platform's, or a private home's for a frame session made for that home; docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform). `inbox`: the origin outside senders reach apps' inboxes at, where it is not `platform` (a self-hosted box's public inbox, or the platform's own when `platform` names a private home; add-only, and absent where senders use `platform`).
 
 | field | type | | |
 | --- | --- | --- | --- |
@@ -1265,6 +1287,14 @@ out. The errors a page reported as the platform loaded it for its preview card, 
 | `errors` | `array` of [`PageError`](#pageerror) | required | The first it reported, in order (at most `fragment_core::card::ERRORS_MAX`). |
 | `live` | `string` | required | The live commit the shot loaded. |
 
+### `PairPlace`
+
+in, closed. `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket this deployment sent the place's page, redeemed signed by the key it names.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ticket` | `string` | required |  |
+
 ### `Phase`
 
 both. Which phase a stage is of: one the person asked for (`p1`), or one we made at the cutoff for someone who never answered (`p2`).
@@ -1300,6 +1330,15 @@ both, closed. Where a secret goes on a request: one of a header in a format (`{"
 | `header` | `string` or `null` | optional |  |
 | `query` | `string` or `null` | optional |  |
 | `sign` | `string` or `null` | optional | `nip98`: a NIP-98 signature over the request (kind 27235, its URL, method and body), in `Authorization: Nostr …`. |
+
+### `PlacePaired`
+
+out. `POST /api/places/pair`'s answer: whose the key is now, as which place's.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `identity` | `string` | required |  |
+| `origin` | `string` | required |  |
 
 ### `PostRecord`
 
@@ -1770,3 +1809,12 @@ out.
 out. Who can see a fragment: everyone, holders of its share link, or members.
 
 Values: `public`, `link`, `members`.
+
+### `WatchTicket`
+
+out. `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that opens the signer's live list (`GET /api/fragments/watch?ticket=`) from their place's page, which a browser's socket cannot sign.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `expiresAt` | `integer` | required |  |
+| `ticket` | `string` | required |  |

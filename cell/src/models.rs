@@ -84,7 +84,7 @@
 
 use fragment_core::models::{self as bounds, Bounded, Model, Named, Stream, Tried, Tries, Upstream};
 use fragment_core::price::Usage;
-use fragment_core::{decide, embed, multipart, transcribe};
+use fragment_core::{decide, embed, multipart, permit, transcribe};
 use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
 use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt;
@@ -643,8 +643,8 @@ async fn caller(env: &Env, req: &Request, url: &Url, body: &[u8]) -> CellResult<
         return Err(CellError::new(ErrorCode::Forbidden, format!("a model call names a fragment its agent is in, and it is not in {name}")));
     }
     // the owner's own: the agent acting as itself, or for its owner, in its owner's fragment
-    let for_owner = agent.acting_for.as_deref().is_none_or(|asker| asker == owner);
-    let by_owner = whose.owner == owner && for_owner;
+    let for_owner = agent.acting_for.as_deref().is_none_or(|asker| permit::owner_is(asker, &owner));
+    let by_owner = permit::owner_is(&whose.owner, &owner) && for_owner;
     Ok(Caller { agent: agent.id.clone(), owner, fragment: Some((name, whose.owner, by_owner)) })
 }
 
