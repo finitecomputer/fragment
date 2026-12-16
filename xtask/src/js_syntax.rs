@@ -106,6 +106,7 @@ const SHELL_TESTS: &[&str] = &[
     "cell/shell-tests/restart-follow.test.mjs",
     "cell/shell-tests/schedules-cron.test.mjs",
     "cell/shell-tests/schedules-page.test.mjs",
+    "cell/shell-tests/schedules-sources.test.mjs",
     "cell/shell-tests/screen-attend.test.mjs",
     "cell/shell-tests/secrets-settings.test.mjs",
     "cell/shell-tests/session-archive.test.mjs",
@@ -361,7 +362,7 @@ mod tests {
         // and the SimpleX, Slack and Telegram connectors' apps' and their question's
         // and SimpleX's, Slack's and Telegram's setup pages', and the slides' build's and presenter's (beside the
         // templates crate: a file under templates/ would ship with its template)
-        assert_eq!(tests(&found), [&[".github/scripts/pr-preview-reconcile.test.mjs", "cell/backups.test.mjs", "cell/clock.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"], SHELL_TESTS, &["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/setup_page_copy.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slack_connector.test.mjs", "crates/templates/tests/slack_setup_page.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_connect.test.mjs", "crates/templates/tests/telegram_setup_page.test.mjs"], &["xtask/preview-oauth/relay.test.mjs"]].concat());
+        assert_eq!(tests(&found), [&[".github/scripts/pr-preview-reconcile.test.mjs", "cell/backups.test.mjs", "cell/clock.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"], SHELL_TESTS, &["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/calendar_app.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/setup_page_copy.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slack_connector.test.mjs", "crates/templates/tests/slack_setup_page.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_connect.test.mjs", "crates/templates/tests/telegram_setup_page.test.mjs"], &["xtask/preview-oauth/relay.test.mjs"]].concat());
         // sorted, each once, so two changes conflict only where they add
         // beside each other (no count to bump)
         assert!(SHELL_TESTS.windows(2).all(|w| w[0] < w[1]), "SHELL_TESTS is sorted, each once");

@@ -12,6 +12,34 @@ use crate::Suite;
 /// An agent fragment, titled, with its routines' channel (templates/agent).
 const AGENT_JSON: &[u8] = br#"{ "kind": "agent", "meta": { "title": "Maple" }, "channels": { "tasks": { "read": "editor", "post": "editor" } } }"#;
 
+/// A custom read-only Calendar Source v1 fragment (no write ops) demonstrating
+/// that any agent-built app implementing the contract overlays into Schedules.
+const CUSTOM_CAL_MANIFEST: &[u8] = br#"{
+  "calendar": { "version": 1 },
+  "meta": { "title": "Milestones" },
+  "operations": {
+    "calendars": { "kind": "query", "role": "viewer", "input": { "type": "object", "additionalProperties": false } },
+    "events": {
+      "kind": "query",
+      "role": "viewer",
+      "input": { "type": "object", "required": ["from", "to"], "additionalProperties": false, "properties": { "from": { "type": "integer" }, "to": { "type": "integer" } } }
+    }
+  }
+}"#;
+
+const CUSTOM_CAL_APP: &[u8] = br##"import { DurableObject } from "cloudflare:workers";
+export class App extends DurableObject {
+  calendars() {
+    return { calendars: [{ id: "ship", name: "Ship dates", color: "#a88bea", shown: true, writable: false }] };
+  }
+  events({ from, to }) {
+    const day = Math.floor(Date.now() / 86400000) * 86400000;
+    const ev = { id: "m1", calendar: "ship", title: "v1.4 Launch", start: day, end: day + 86400000, allDay: true, location: "Production" };
+    return { events: ev.end > from && ev.start < to ? [ev] : [] };
+  }
+}
+"##;
+
 /// Valid: an agent's routine and an app's cron trigger are both listed,
 /// the soonest first, each named (the routine by its text, the cron by its
 /// job), with its schedule in words, its next run, and its fragment by its
@@ -51,6 +79,34 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         ]);
     })?;
 
+    // FIN-1100: a native `calendar` template fragment (writable) + a custom read-only Calendar Source v1 fragment
+    let native_cal = s.named(api, &keys, "personalcal")?;
+    let cal_res = api.create_with(&keys, json!({ "name": native_cal, "template": "calendar", "visibility": "members", "title": "My Calendar" }))?;
+    s.ok("native calendar template creates cleanly as members-only", cal_res.status == 200, &cal_res);
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let day_ms = (now_ms / 86_400_000) * 86_400_000;
+    let add_ev = api.signed(
+        &keys,
+        "POST",
+        &format!("/api/f/{native_cal}/ops/add"),
+        Some(&json!({
+            "id": "e2e-seed-1",
+            "input": {
+                "calendar": "personal",
+                "title": "Design review",
+                "start": day_ms + 18 * 3_600_000,
+                "end": day_ms + 19 * 3_600_000,
+                "location": "Studio"
+            }
+        })),
+    )?;
+    s.ok("native calendar accepts an event via Calendar Source v1 add op", add_ev.status == 200 && add_ev.body["result"]["event"]["title"] == "Design review", &add_ev);
+
+    let custom_cal = s.named(api, &keys, "milestones")?;
+    let custom_made = s.create(api, &keys, &custom_cal)?;
+    s.commit(&custom_made, &[("fragment.json", Some(CUSTOM_CAL_MANIFEST)), ("app.mjs", Some(CUSTOM_CAL_APP))]);
+    s.deploy(&custom_made);
+
     let session = api.sign_in(&crate::cli_email(&fragment_core::npub::encode(keys.pubkey_hex()))?)?;
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
@@ -60,17 +116,22 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
 
-    // Calendar tab opens by default: Repeating Band holds `ping` (*/5)
+    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds Calendar Source events
     let cal_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1",
+        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && document.querySelectorAll('.schedules-ev-block').length >= 1 && document.querySelectorAll('.schedules-allday-bar').length >= 1",
         wait,
     );
     s.ok(
-        "Schedules opens on Calendar with the 5-min cron in the Repeating Band",
+        "Schedules opens on Calendar with Repeating Band, native calendar event block, and custom read-only all-day bar",
         cal_ready,
-        b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length })")?,
+        b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, evs: document.querySelectorAll('.schedules-ev-block').length, allDay: document.querySelectorAll('.schedules-allday-bar').length })")?,
     );
+    let rail_has_both = b.eval(
+        &page,
+        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Read-only'); })()",
+    )?;
+    s.ok("Schedules rail shows both the native calendar and custom read-only calendar source", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
     // Daily pins are looked for in next week, all of it ahead: a week starts
     // Monday and its past shows only runs that happened, so late on a Sunday
     // this week holds none (and this lane records no runs).
@@ -104,6 +165,39 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
     b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+
+    // Click custom read-only all-day bar -> Read-only popover with no Edit/Delete
+    b.eval(&page, "[...document.querySelectorAll('.schedules-allday-bar')].find((e) => e.textContent.includes('v1.4 Launch'))?.click()")?;
+    let ro_pop = b.until(
+        &page,
+        "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'v1.4 Launch' && document.querySelector('.schedules-popover').textContent.includes('Read-only') && ![...document.querySelectorAll('.schedules-popover button')].some((x) => x.textContent === 'Edit' || x.textContent === 'Delete')",
+        wait,
+    );
+    s.ok("clicking a read-only calendar source event shows Read-only with no Edit or Delete", ro_pop, b.eval(&page, "document.querySelector('.schedules-popover')?.textContent")?);
+
+    // Click native writable event block -> shows Edit and Delete
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('Design review'))?.click()")?;
+    let rw_pop = b.until(
+        &page,
+        "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'Design review' && [...document.querySelectorAll('.schedules-popover button')].some((x) => x.textContent === 'Edit') && [...document.querySelectorAll('.schedules-popover button')].some((x) => x.textContent === 'Delete')",
+        wait,
+    );
+    s.ok("clicking a writable native calendar event offers Edit and Delete", rw_pop, b.eval(&page, "document.querySelector('.schedules-popover')?.textContent")?);
+
+    // Create a new event from Schedules via + Event -> persists to native calendar
+    b.click(&page, ".schedules-new-ev-btn")?;
+    let editor_open = b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(
+        &page,
+        "(() => { const i = document.querySelector('.schedules-ev-form input[type=\"text\"]'); i.value = 'Coffee chat'; i.dispatchEvent(new Event('input', { bubbles: true })); })()",
+    )?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let created_visible = b.until(
+        &page,
+        "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Coffee chat'))",
+        wait,
+    );
+    s.ok("creating an event from Schedules saves it to the native calendar and renders it on the grid", editor_open && created_visible, b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].map((e) => e.textContent)")?);
 
     // Click Repeating Band bar -> popover opens with Pause control and no Delete button
     b.click(&page, ".schedules-repeat-bar")?;
@@ -173,5 +267,51 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, ".schedules-row")?;
     let opened = b.until(&page, &format!("!!document.querySelector('#stack .pane[data-key=\"app:{app}\"]')"), wait);
     s.ok("a row opens its fragment", opened, b.eval(&page, "[...document.querySelectorAll('#stack .pane')].map((p) => p.dataset.key)")?);
+
+    // The native Calendar's own page (FIN-1100 polish): an all-day event reads
+    // as its UTC day in any time zone, one press of Add makes one event, and
+    // × asks before it deletes. Screenshots at 1280 and 390, light and dark.
+    let in_two_days = day_ms + 2 * 86_400_000;
+    let all_day = api.signed(
+        &keys,
+        "POST",
+        &format!("/api/f/{native_cal}/ops/add"),
+        Some(&json!({ "id": "e2e-seed-allday", "input": { "calendar": "personal", "title": "Studio offsite", "start": in_two_days, "end": in_two_days + 86_400_000, "allDay": true } })),
+    )?;
+    let cal_page = b.open(&api.site_url(&native_cal, "__signin?return=/"))?;
+    b.viewport(&cal_page, 1280, 900, false)?;
+    let listed = b.until(&cal_page, "[...document.querySelectorAll('#events li')].some((li) => li.textContent.includes('Studio offsite'))", wait);
+    let utc_day = b.eval(
+        &cal_page,
+        &format!("(() => {{ const li = [...document.querySelectorAll('#events li')].find((l) => l.textContent.includes('Studio offsite')); const want = new Date({in_two_days}).toLocaleDateString([], {{ weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' }}); return {{ meta: li?.querySelector('.ev-meta')?.textContent ?? null, want, ok: li?.querySelector('.ev-meta')?.textContent === want + ' · All day' }}; }})()"),
+    )?;
+    s.ok("the Calendar page reads an all-day event as its own UTC day, not the local day before", all_day.status == 200 && listed && utc_day["ok"] == true, &utc_day);
+    for (scheme, name) in [("light", "calendar-page-1280-light.png"), ("dark", "calendar-page-1280-dark.png")] {
+        b.color_scheme(&cal_page, scheme)?;
+        b.screenshot(&cal_page, &shots.join(name))?;
+    }
+    b.viewport(&cal_page, 390, 844, true)?;
+    let page_fits = b.until(&cal_page, "document.documentElement.scrollWidth <= innerWidth", wait);
+    for (scheme, name) in [("light", "calendar-page-390-light.png"), ("dark", "calendar-page-390-dark.png")] {
+        b.color_scheme(&cal_page, scheme)?;
+        b.screenshot(&cal_page, &shots.join(name))?;
+    }
+    s.ok("the Calendar page fits a phone's width", page_fits, b.eval(&cal_page, "({ sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+    b.color_scheme(&cal_page, "light")?;
+    b.viewport(&cal_page, 1280, 900, false)?;
+    // two presses of Add before the first answers: one event
+    b.eval(&cal_page, "(() => { document.getElementById('title').value = 'Double press'; const f = document.getElementById('add'); f.requestSubmit(); f.requestSubmit(); return true; })()")?;
+    let added_once = b.until(&cal_page, "[...document.querySelectorAll('#events li')].some((li) => li.textContent.includes('Double press')) && !document.getElementById('add-btn').disabled", wait);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let count = b.eval(&cal_page, "[...document.querySelectorAll('#events li')].filter((li) => li.textContent.includes('Double press')).length")?;
+    s.ok("one press of Add makes one event: the button waits for its answer", added_once && count == json!(1), &count);
+    // × asks once, then deletes
+    let x_js = "[...document.querySelectorAll('#events li')].find((li) => li.textContent.includes('Double press'))?.querySelector('.x')";
+    b.eval(&cal_page, &format!("({x_js}).click()"))?;
+    let asked = b.eval(&cal_page, &format!("({{ still: !!({x_js}), says: ({x_js})?.textContent ?? null }})"))?;
+    b.eval(&cal_page, &format!("({x_js}).click()"))?;
+    let gone = b.until(&cal_page, &format!("!({x_js})"), wait);
+    s.ok("× on the Calendar page asks once (Delete), and only the second press deletes", asked["still"] == true && asked["says"] == "Delete" && gone, &asked);
+    b.close(cal_page)?;
     Ok(())
 }
