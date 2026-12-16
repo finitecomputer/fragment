@@ -87,8 +87,10 @@ function world({ cut = Infinity, legacy = false } = {}) {
       page: () => null,
     },
     navigation: { openChat() {}, leaveSidebar() {} },
-    rendered: () => {},
+    rendered: () => { shown.states = drawn(); },
   });
+  // what the shell drew last as a refresh asked it to (`rendered`)
+  const shown = { states: null };
   // The asking chat's lines as drawn now (the chat list drawn again draws
   // them), as their states; and once read again.
   const drawn = () => {
@@ -108,7 +110,7 @@ function world({ cut = Infinity, legacy = false } = {}) {
     work(ASKING, ANN, "turn.start", `answer-${turn}`, { cause: { fragment: ANN.fragment, channel: "tasks", seq: a.seq } });
     work(ASKING, ANN, "turn.end", `answer-${turn}`, { outcome: "idle" });
   };
-  return { publish, lines, drawn, hooks, ask, work, answer, post, read, records, rows };
+  return { publish, lines, drawn, shown, hooks, ask, work, answer, post, read, records, rows };
 }
 
 test("the pair chat's label is the CLI's (cli/src/ask.rs pair_label)", () => {
@@ -208,35 +210,88 @@ test("as a page loads, a thread not answered yet is drawn once its answer is loo
   }
 });
 
-// Codex's review of the above: a refresh whose answers are still read
-// as a newer one draws keeps nothing over what the newer one read. Ann
-// asked twice; the first's answer came, the second runs; the older
-// refresh, which read only the first, finishes last.
-test("an older refresh finishing after a newer one keeps the newer's working thread", async () => {
-  mock.timers.enable({ apis: ["setTimeout"] });
-  try {
-    const w = world();
-    const q1 = w.ask("first");
-    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q1.seq } });
-    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
-    w.answer("t1");
-    w.publish(PAIR);
-    w.publish(ASKING);
-    let release;
-    const held = new Promise((r) => { release = r; });
-    w.hooks.read = (path) => { if (path.startsWith(`/api/f/${ASKING}/channels/work?`) && release) return held; };
-    const older = w.lines();
-    await new Promise((r) => setImmediate(r));
+// Codex's review of the above: refreshes that overlap. Ann asked twice;
+// the first's answer came, the second runs. A refresh whose look for the
+// first's answer is held, and one asked for meanwhile, are drawn as the
+// later one read: neither keeps, nor draws, what the other read past.
+const overlapping = () => {
+  const w = world();
+  const q1 = w.ask("first");
+  w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q1.seq } });
+  w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+  w.answer("t1");
+  w.publish(PAIR);
+  w.publish(ASKING);
+  let release;
+  const held = new Promise((r) => { release = r; });
+  let holding = true;
+  w.hooks.read = (path) => { if (path.startsWith(`/api/f/${ASKING}/channels/work?`) && holding) { holding = false; return held; } };
+  const older = w.lines();
+  const second = () => {
     const q2 = w.ask("second");
     w.work(PAIR, BOB, "turn.start", "t2", { cause: { channel: "chat", seq: q2.seq } });
     w.work(PAIR, BOB, "turn.step", "t2");
+  };
+  return { w, older, release, second };
+};
+const settle = () => new Promise((r) => setImmediate(r));
+
+test("refreshes that overlap: the later one's read of a running thread is what stays", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const { w, older, release, second } = overlapping();
+    await settle();
+    second();
     w.publish(PAIR);
-    const hold = release;
-    release = null;
-    assert.deepEqual(await w.lines(), ["working"]);
-    hold();
+    const newer = w.lines();
+    await settle();
+    release();
     await older;
-    assert.deepEqual(w.drawn(), ["working"], "the older refresh, finished last, drew over it");
+    await newer;
+    assert.deepEqual(w.drawn(), ["working"], "the older refresh, finished last, put back what it read");
+    assert.deepEqual(w.shown.states, ["working"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("refreshes that overlap: the later one's failed read leaves the running thread drawn", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const { w, older, release, second } = overlapping();
+    second();
+    w.publish(PAIR);
+    await settle();
+    w.post(PAIR, "chat", BOB.identity, { text: "on it", turn: "t2" });
+    w.publish(PAIR);
+    const prior = w.hooks.read;
+    w.hooks.read = (path) => { if (path.startsWith(`/api/f/${PAIR}/`)) throw new Error("offline"); return prior(path); };
+    const newer = w.lines();
+    await settle();
+    release();
+    await older;
+    await newer;
+    assert.deepEqual(w.shown.states, ["working"], "drawn last: nothing, its Stop gone");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("refreshes that overlap: a pair chat no longer a pair stays gone", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const { w, older, release, second } = overlapping();
+    second();
+    w.publish(PAIR);
+    await settle();
+    w.rows.get(PAIR).agents = [ANN.identity];
+    const newer = w.lines();
+    await settle();
+    release();
+    await older;
+    await newer;
+    assert.deepEqual(w.drawn(), [], "the older refresh put its threads back");
+    assert.deepEqual(w.shown.states, []);
   } finally {
     mock.timers.reset();
   }

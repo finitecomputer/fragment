@@ -40,16 +40,15 @@ export function pairLabel(a, b) {
 export function createThreads({ $, el, patch, api, seg, avatar, data, navigation, rendered }) {
   const { byName, own, chats, titleOf, labelOf, agentFace, ownAgents, current, page } = data;
   const { openChat, leaveSidebar } = navigation;
-  // a pair chat's last read kept: its row's signature then, its threads,
-  // and its place among the reads begun (`begun`: a read kept never gives
-  // way to one begun before it, which answered late)
+  // a pair chat's last read: its row's signature then, and its threads
   const reads = new Map();
-  let begun = 0;
   // the asked turns whose answer has come; an asking chat's row's signature
   // when its answers were last looked for
   const answeredTurns = new Set();
   const answerChecks = new Map();
-  let reading = 0;
+  // the refresh running, and the one asked for while it runs
+  let running = null;
+  let again = null;
 
   // The person's pair chats: theirs, with exactly two of their agents, and
   // labelled as `fragment ask` labels their pair. A group chat of theirs
@@ -151,22 +150,31 @@ export function createThreads({ $, el, patch, api, seg, avatar, data, navigation
   // read kept, and the lines drawn. So a thread already answered never
   // shows, not even while its answer is read: as the page loaded, any
   // drawing between the two showed every answered thread for a moment,
-  // and the chat under them jumped.
-  async function refresh() {
-    const mine = ++reading;
+  // and the chat under them jumped. One runs at a time: asked for while
+  // one runs, it is the next, once (every ask meanwhile waits for that
+  // one), so no refresh keeps what a later one read past, or put away.
+  function refresh() {
+    if (!running) {
+      running = refreshing().finally(() => { running = null; });
+      return running;
+    }
+    again ??= running.catch(() => {}).then(() => { again = null; return refresh(); });
+    return again;
+  }
+  async function refreshing() {
     const pairs = chats().filter(isPair);
     for (const name of [...reads.keys()]) if (!pairs.some((f) => f.name === name)) reads.delete(name);
     for (const name of [...tails.keys()]) if (!byName(name)) tails.delete(name);
     const due = pairs.filter((f) => reads.get(f.name)?.signature !== signature(f));
     const fresh = new Map();
     await Promise.all(due.map(async (f) => {
-      const read = { signature: signature(f), n: ++begun };
+      const sig = signature(f);
       const threads = await threadsOf(f.name).catch(() => null);
-      if (threads) fresh.set(f.name, { ...read, threads });
+      if (threads) fresh.set(f.name, { signature: sig, threads });
     }));
     await answersCame([...new Map([...reads, ...fresh]).values()].flatMap((r) => r.threads));
-    for (const [name, read] of fresh) if (byName(name) && !(reads.get(name)?.n > read.n)) reads.set(name, read);
-    if (mine === reading) rendered();
+    for (const [name, read] of fresh) reads.set(name, read);
+    rendered();
   }
   // Each ended thread's answer, looked for in the chat it was asked from
   // once that chat's row changes, or a thread of it is newly seen to end
