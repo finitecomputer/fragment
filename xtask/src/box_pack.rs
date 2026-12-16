@@ -553,6 +553,11 @@ mod tests {
         for (name, dir) in &found {
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
             assert_eq!(manifest["name"], serde_json::json!(name), "{}", dir.display());
+            // what stage_cell copies of it: files and directories alone,
+            // as copy_dir takes them (pnpm's links are beside a package)
+            let to = std::env::temp_dir().join(format!("xtask-box-pack-copy-{}", devstack::random_hex(6)));
+            copy_dir(dir, &to).unwrap_or_else(|e| panic!("{name} copies: {e:#}"));
+            fs::remove_dir_all(&to).unwrap();
         }
     }
 
