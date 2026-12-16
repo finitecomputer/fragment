@@ -22,7 +22,7 @@ use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAs
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
-    SetDock, SetMicrophone, SetPinned,
+    SetDock, SetMicrophone, SetPinned, PairPlace, PlacePaired, WatchTicket,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -62,6 +62,9 @@ pub enum Auth {
     Frame,
     /// Its share link's token (`?view=`).
     Link,
+    /// A one-use ticket a person's place's key asked for (`?ticket=`,
+    /// docs/api.md, Places), from that place's page alone.
+    Ticket,
     /// None: whoever the fragment's visibility lets in (an anonymous
     /// visitor of a public fragment).
     Anyone,
@@ -165,7 +168,7 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 9] = [
+pub const TAGS: [(&str, &str); 10] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
@@ -175,6 +178,7 @@ pub const TAGS: [(&str, &str); 9] = [
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
     ("vault", "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered."),
+    ("places", "A person's other places (their private home): its key paired with them, signed by that key."),
 ];
 
 // Each route's credentials are what its dispatch takes (cell/src/lib.rs):
@@ -188,6 +192,8 @@ const SIGNED: &[Auth] = &[Auth::Nip98, Auth::Session];
 // (its npub the deployment's `migrations.mover`) or a new agent's; but a
 // person's answers to its offer (`/api/migrations/offers/…`), signed.
 const SIGNATURE: &[Auth] = &[Auth::Nip98];
+// The live list's: signed, or a place's ticket.
+const WATCHER: &[Auth] = &[Auth::Nip98, Auth::Session, Auth::Ticket];
 const VISITOR: &[Auth] = &[Auth::Nip98, Auth::Site, Auth::Frame, Auth::Link, Auth::Anyone];
 
 const NAME: Param = Param { name: "name", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The fragment's name, in full." };
@@ -222,11 +228,39 @@ pub const ROUTES: &[Route] = &[
         method: Method::Get,
         path: "/api/fragments/watch",
         summary: "A socket that says when the signer's list, or what they are told, changes.",
-        auth: SIGNED,
-        params: &[],
+        auth: WATCHER,
+        params: &[Param {
+            name: "ticket",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).",
+        }],
         request: None,
         answer: Answer::Socket { sends: None, receives: ty::<ListWatchFrame>() },
         errors: &[Unauthenticated, InvalidRequest, RateLimited],
+    },
+    Route {
+        operation: "fragments.watchTicket",
+        method: Method::Post,
+        path: "/api/fragments/watch/ticket",
+        summary: "A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.",
+        auth: SIGNATURE,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<WatchTicket>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "places.pair",
+        method: Method::Post,
+        path: "/api/places/pair",
+        summary: "A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.",
+        auth: SIGNATURE,
+        params: &[],
+        request: Some(Body::Json(ty::<PairPlace>())),
+        answer: Answer::Json(ty::<PlacePaired>()),
+        errors: &[Unauthenticated, InvalidRequest, Conflict, RegistryUnavailable],
     },
     Route {
         operation: "notices.list",
@@ -869,12 +903,17 @@ mod tests {
 
     /// Goal: each route's credentials are what its dispatch takes. Method:
     /// an `/api/…` route is a signer's alone (`signer`, `signer_for`), the
-    /// move's a signature alone (cell/src/migrations.rs), and a fragment's
-    /// page's (`/f/{name}/…`) a visitor's (`site_credential`).
+    /// move's a signature alone (cell/src/migrations.rs), a place's a
+    /// signature alone and the live list a place's ticket too
+    /// (cell/src/places.rs, lib.rs `watch_list`), and a fragment's page's
+    /// (`/f/{name}/…`) a visitor's (`site_credential`).
     #[test]
     fn credentials_are_the_dispatchs() {
         for r in ROUTES {
             match r.path {
+                "/api/fragments/watch" => assert_eq!(r.auth, WATCHER, "{}", r.operation),
+                "/api/fragments/watch/ticket" => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
+                p if p.starts_with("/api/places/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/migrations/offers") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
                 p if p.starts_with("/api/migrations/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/") => assert_eq!(r.auth, SIGNED, "{}", r.operation),

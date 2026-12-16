@@ -811,7 +811,7 @@ impl FragmentCell {
         let [created_at, owner, name] = self.metas([MetaKey::CreatedAt, MetaKey::Owner, MetaKey::Name])?;
         let ended_now = match (created_at, owner) {
             (None, _) => None,
-            (Some(_), Some(owner)) if owner == b.owner => Some((self.end_life_wiped()?, owner)),
+            (Some(_), Some(owner)) if fragment_core::permit::owner_is(&b.owner, &owner) => Some((self.end_life_wiped()?, owner)),
             (Some(_), Some(_)) => return Err(CellError::new(ErrorCode::Forbidden, format!("{} is someone else's: a wipe ends only its person's", name.unwrap_or_default()))),
             (Some(_), None) => return Err(missing(MetaKey::Owner)),
         };

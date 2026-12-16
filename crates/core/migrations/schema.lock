@@ -48,6 +48,8 @@ step Registry 19 connection_account_prefs 6c5ec4b30f387730
 step Registry 20 site_signin_lives eb7b1c7d2b1f1457
 step Registry 21 vault_binds 5e5547e1d44a894a
 step Registry 22 announcements 5e484e1ce87b70e5
+step Registry 23 signin_allowlist be7c7a1b4ccd4b4e
+step Registry 24 places 97d3116d9975e227
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -193,7 +195,7 @@ Registry index invite_claims_due: CREATE INDEX invite_claims_due ON invite_claim
 Registry table invite_mails: CREATE TABLE invite_mails ( sharer TEXT NOT NULL, day INTEGER NOT NULL, mailed INTEGER NOT NULL, PRIMARY KEY (sharer, day))
 Registry table invites_waiting: CREATE TABLE invites_waiting ( email TEXT NOT NULL, fragment TEXT NOT NULL, expires_at INTEGER NOT NULL, role TEXT, title TEXT, sharer TEXT, PRIMARY KEY (email, fragment))
 Registry index invites_waiting_expiry: CREATE INDEX invites_waiting_expiry ON invites_waiting (expires_at)
-Registry table keys: CREATE TABLE keys ( key TEXT PRIMARY KEY, identity TEXT NOT NULL, added_at INTEGER NOT NULL, added_by TEXT NOT NULL, revoked_at INTEGER)
+Registry table keys: CREATE TABLE keys ( key TEXT PRIMARY KEY, identity TEXT NOT NULL, added_at INTEGER NOT NULL, added_by TEXT NOT NULL, revoked_at INTEGER, place TEXT)
 Registry index keys_identity: CREATE INDEX keys_identity ON keys (identity)
 Registry table logins: CREATE TABLE logins ( state TEXT PRIMARY KEY, return_to TEXT NOT NULL, link_to TEXT, created_at INTEGER NOT NULL)
 Registry index logins_created: CREATE INDEX logins_created ON logins (created_at)
@@ -217,6 +219,9 @@ Registry table orgs: CREATE TABLE orgs ( id TEXT PRIMARY KEY, name TEXT NOT NULL
 Registry index orgs_synced: CREATE INDEX orgs_synced ON orgs (synced_at) WHERE subscription IS NOT NULL
 Registry table person_keys: CREATE TABLE person_keys ( identity TEXT PRIMARY KEY, sealed TEXT NOT NULL)
 Registry table pictures: CREATE TABLE pictures ( identity TEXT PRIMARY KEY, sha TEXT NOT NULL, mime TEXT NOT NULL, set_at INTEGER NOT NULL)
+Registry table place_tickets: CREATE TABLE place_tickets ( hash TEXT PRIMARY KEY, kind TEXT NOT NULL, identity TEXT NOT NULL, origin TEXT NOT NULL, key TEXT, expires_at INTEGER NOT NULL )
+Registry index place_tickets_expires: CREATE INDEX place_tickets_expires ON place_tickets (expires_at)
+Registry index place_tickets_identity: CREATE INDEX place_tickets_identity ON place_tickets (identity, kind)
 Registry table plan_seq: CREATE TABLE plan_seq ( one INTEGER PRIMARY KEY CHECK (one = 1), seq INTEGER NOT NULL)
 Registry table plan_syncs: CREATE TABLE plan_syncs ( person TEXT PRIMARY KEY, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
 Registry index plan_syncs_due: CREATE INDEX plan_syncs_due ON plan_syncs (due)
@@ -233,6 +238,7 @@ Registry index sessions_expires: CREATE INDEX sessions_expires ON sessions (expi
 Registry index sessions_fragment: CREATE INDEX sessions_fragment ON sessions (fragment) WHERE fragment IS NOT NULL
 Registry index sessions_parent_fragment: CREATE INDEX sessions_parent_fragment ON sessions (parent, fragment, created_at) WHERE parent IS NOT NULL
 Registry index sessions_unbound: CREATE INDEX sessions_unbound ON sessions (fragment) WHERE fragment IS NOT NULL AND life IS NULL
+Registry table signin_allowlist: CREATE TABLE signin_allowlist ( email TEXT PRIMARY KEY, added_at INTEGER NOT NULL, added_by TEXT NOT NULL, note TEXT )
 Registry table site_lives: CREATE TABLE site_lives ( fragment TEXT PRIMARY KEY, life INTEGER NOT NULL )
 Registry table stripe_cancels: CREATE TABLE stripe_cancels ( subscription TEXT PRIMARY KEY, org TEXT NOT NULL, why TEXT NOT NULL, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
 Registry index stripe_cancels_org: CREATE INDEX stripe_cancels_org ON stripe_cancels (org)

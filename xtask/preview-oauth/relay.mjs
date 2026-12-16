@@ -15,7 +15,8 @@ function route(url) {
   return /^\/api\/connections\/([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)\/callback$/.exec(url.pathname)?.[1];
 }
 const isState = s => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
-const isBranch = s => typeof s === "string" && /^sc-[a-f0-9]{12}$/.test(s);
+// Matches xtask/src/deploy/preview.rs::managed_branch (`sc-<12 hex>` or `pr-<1..=6 digits, no leading zero>`).
+const isBranch = s => typeof s === "string" && /^(?:sc-[a-f0-9]{12}|pr-[1-9][0-9]{0,5})$/.test(s);
 
 export class Register extends WorkerEntrypoint {
   async fetch(request) {

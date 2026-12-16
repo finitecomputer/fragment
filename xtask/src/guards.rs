@@ -372,7 +372,7 @@ mod tests {
                     if !["target", "build", "node_modules", "fixtures"].contains(&name) && !name.starts_with('.') {
                         dirs.push(path);
                     }
-                } else if ["rs", "js", "mjs", "swift"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) {
+                } else if ["rs", "js", "mjs", "ts", "swift"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) {
                     let rel = path.strip_prefix(&root).expect("under the root").to_string_lossy().into_owned();
                     if rel == "xtask/src/guards.rs" {
                         continue;

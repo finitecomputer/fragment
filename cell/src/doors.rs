@@ -40,13 +40,12 @@ use fragment_core::connectors::{Action, Policy};
 use fragment_core::door::{self, Hosted};
 use fragment_core::ended::{self as rules, Failure};
 use fragment_core::npub;
-use fragment_proto::{ErrorCode, IdentityKind, Role, SetRole};
+use fragment_proto::{ErrorCode, Role, SetRole};
 use serde_json::{json, Value};
 
 use crate::error::{CellError, CellResult};
 use crate::fragment::calls::DoorActor;
 use crate::fragment::{Caller, FragmentCell, MetaKey};
-use crate::routed::Signed;
 
 /// Ends a SimpleX connector's door (cell/door.mjs `/door/end`): its
 /// container with no last save, its files under its prefix and its
@@ -92,13 +91,6 @@ impl Binding {
     fn stored(&self) -> String {
         format!("{} {} {}", self.door, self.agent, self.identity)
     }
-}
-
-/// Whether `signed` is the owner a fragment was made by (`owner`, its
-/// `Owner` row), in person: a person signing (or in their session) as
-/// themselves, by that id or its display, never an agent.
-pub(crate) fn owner_in_person(signed: &Signed, owner: &str) -> bool {
-    signed.kind == IdentityKind::Person && signed.acting_for.is_none() && (signed.id == owner || signed.id == npub::display(owner))
 }
 
 impl FragmentCell {
@@ -235,7 +227,7 @@ impl FragmentCell {
     /// lets it go.
     pub(crate) async fn bind_door(&self, caller: &Caller, body: &Value) -> CellResult<Value> {
         let owner = self.must(MetaKey::Owner)?;
-        if !caller.signed.as_ref().is_some_and(|s| owner_in_person(s, &owner)) {
+        if !caller.signed.as_ref().is_some_and(|s| s.owner_in_person(&owner)) {
             return Err(CellError::new(ErrorCode::Forbidden, "only its owner, in person, binds a connector as their agent's door: never an agent, whomever it acts for"));
         }
         let text = |k: &str| body[k].as_str().unwrap_or("");

@@ -2,6 +2,7 @@
 //! the cell is `cell/src/registry.rs`). Who may change an identity's keys,
 //! and who may look at it.
 
+pub mod allowlist;
 pub mod asks;
 pub mod said;
 

@@ -136,6 +136,7 @@ pub fn shell_page(text: &str, release: &str, deployed: Option<u64>, origin: &str
 #[cfg(feature = "platform")]
 const SHELL_PUBLISHED: &[(&str, &str)] = &[
     // the operators' admin page (`/admin`)
+    ("admin-allowlist.js", "text/javascript; charset=utf-8"),
     ("admin-glance.js", "text/javascript; charset=utf-8"),
     ("admin.css", "text/css; charset=utf-8"),
     ("admin.js", "text/javascript; charset=utf-8"),
@@ -295,13 +296,19 @@ pub(crate) mod tests {
         PathBuf::from("../..")
     }
 
-    /// A built file's bytes: embedded, or, without `embed`, none to read
-    /// (the build's directory is its own): its index entry's own.
-    pub(crate) fn built_bytes(f: &File) -> Vec<u8> {
-        #[cfg(feature = "embed")]
-        return f.bytes.to_vec();
-        #[cfg(not(feature = "embed"))]
-        panic!("{}: a built file's bytes are embedded alone", f.path)
+    /// Read the build's output independently of the embedded bytes. Images
+    /// are named anew in the index but still point at their source files.
+    fn built_bytes(t: &Template, f: &File) -> Vec<u8> {
+        let name = f.path.strip_prefix("site/").unwrap();
+        let path = if name.ends_with(".png") {
+            let (stem, rest) = name.split_once('.').unwrap();
+            let (hash, ext) = rest.split_once('.').unwrap();
+            assert!(fragment_core::site::hashed(name) && f.sha256.starts_with(hash), "{name}: its content hash");
+            repo().join("templates").join(t.name).join("site").join(format!("{stem}.{ext}"))
+        } else {
+            PathBuf::from(env!("OUT_DIR")).join("web").join(t.name).join(name)
+        };
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
     /// A template's file's bytes, as the repo holds them.
@@ -328,7 +335,7 @@ pub(crate) mod tests {
         for t in ALL {
             let mut release = Sha256::new();
             for f in t.files {
-                let bytes = if built(t.name, f.path) { built_bytes(f) } else { bytes_of(t, f) };
+                let bytes = if built(t.name, f.path) { built_bytes(t, f) } else { bytes_of(t, f) };
                 check(&format!("templates/{}/{}", t.name, f.path), f, &bytes);
                 release.update(f.path.as_bytes());
                 release.update([0]);
@@ -483,6 +490,9 @@ pub(crate) mod tests {
         assert!(SHELL.iter().chain([&SKILL_MD, &GUIDE_MD]).all(|f| hashes.contains(f.sha256)));
         assert!(NOTES.files.iter().all(|f| !hashes.contains(f.sha256)), "notes is the CLI's alone");
         assert_eq!(CATALOG.map(|t| t.name), ["blank", "todo", "inbox", "calories", "doc"]);
+        // the platform's tools make only from the catalog (`fragment-create`)
+        let made = fragment_core::tools::agent::TEMPLATES.map(|(t, _)| t);
+        assert!(made.iter().all(|t| CATALOG.iter().any(|c| c.name == *t)), "{made:?}");
     }
 
     /// A doc's text with each run of whitespace one space, so a list it

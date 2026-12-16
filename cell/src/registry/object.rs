@@ -24,6 +24,7 @@ use worker::*;
 
 mod addresses;
 mod admin;
+mod allowlist;
 mod announcements;
 mod asks;
 mod billing;
@@ -32,6 +33,7 @@ mod content;
 mod invites;
 mod offers;
 mod orgs;
+mod places;
 mod seat_log;
 mod seats;
 mod signin;
@@ -235,6 +237,7 @@ struct KeyViewRow {
     added_at: i64,
     added_by: String,
     revoked_at: Option<i64>,
+    place: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -460,7 +463,7 @@ impl RegistryCell {
     fn view(&self, who: &Identity, created: Option<bool>) -> CellResult<IdentityView> {
         let mut keys = vec![];
         let key_rows = self.rows::<KeyViewRow>(
-            "SELECT key, added_at, added_by, revoked_at FROM keys WHERE identity = ? ORDER BY added_at, key",
+            "SELECT key, added_at, added_by, revoked_at, place FROM keys WHERE identity = ? ORDER BY added_at, key",
             vec![who.id.as_str().into()],
         )?;
         // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
@@ -468,7 +471,7 @@ impl RegistryCell {
             if !npub::is_hex_key(&r.key) {
                 return Err(CellError::host(format!("keys.key {:?} is not 64 hex", r.key)));
             }
-            keys.push(KeyView { npub: npub::encode(&r.key), added_at: r.added_at, added_by: r.added_by, revoked_at: r.revoked_at });
+            keys.push(KeyView { npub: npub::encode(&r.key), added_at: r.added_at, added_by: r.added_by, revoked_at: r.revoked_at, place: r.place });
         }
         let agents = self
             .rows::<IdRow>("SELECT id FROM identities WHERE owner = ? AND kind = 'agent' ORDER BY created_at, id", vec![who.id.as_str().into()])?
@@ -496,6 +499,7 @@ impl RegistryCell {
             // the router's to say, which reads the deployment (lib.rs `identities`)
             platform_agents: None,
             private_home: None,
+            places: vec![],
         })
     }
 
@@ -532,7 +536,7 @@ impl RegistryCell {
             Some(row) => {
                 let holder = self.stored_identity(&row.identity, &format!("the key {}", b.key))?;
                 // a replay of the same registration answers the same agent
-                if holder.kind != IdentityKind::Agent || holder.owner.as_deref() != Some(owner.id.as_str()) {
+                if holder.kind != IdentityKind::Agent || !holder.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&owner.id, o)) {
                     return Err(conflict("this key already belongs to someone"));
                 }
                 (holder, false)
@@ -590,7 +594,7 @@ impl RegistryCell {
     fn hold(&self, b: Hold) -> CellResult<IdentityView> {
         let by = self.by(&b.by)?;
         let agent = self.named_identity(&b.agent)?;
-        if agent.kind != IdentityKind::Agent || agent.owner.as_deref() != Some(by.id.as_str()) {
+        if agent.kind != IdentityKind::Agent || !agent.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&by.id, o)) {
             return Err(CellError::new(ErrorCode::Forbidden, "only an agent's owner holds it"));
         }
         if b.held.is_some_and(|r| r == Role::Public || r > fragment_core::permit::AGENT_ROLE_MAX) {
@@ -842,6 +846,12 @@ impl RegistryCell {
             return answer;
         }
         if let Some(answer) = self.announcements_route(&path, &bytes) {
+            return answer;
+        }
+        if let Some(answer) = self.allowlist_route(&path, &bytes) {
+            return answer;
+        }
+        if let Some(answer) = self.places_route(&path, &bytes).await {
             return answer;
         }
         if let Some(answer) = self.content_route(&path, &bytes) {

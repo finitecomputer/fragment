@@ -25,7 +25,7 @@
 
 use std::ops::Deref;
 
-use fragment_core::{npub, public_error, release};
+use fragment_core::{npub, permit, public_error, release};
 use fragment_proto::{routed, valid_fragment_name, ErrorBody, ErrorCode, Identity, IdentityKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -87,7 +87,17 @@ impl Signed {
     /// Whom an agent's request acts for when that is not its owner, proven
     /// by a mandate: another person, as themselves (FIN-720).
     pub fn other_asker(&self) -> Option<&str> {
-        self.acting_for.as_deref().filter(|a| self.owner.as_deref() != Some(*a))
+        self.acting_for.as_deref().filter(|a| !self.owner.as_deref().is_some_and(|o| permit::owner_is(a, o)))
+    }
+
+    /// A person signing as themselves (no `for`): never an agent.
+    pub fn in_person(&self) -> bool {
+        self.kind == IdentityKind::Person && self.acting_for.is_none()
+    }
+
+    /// `owner` (`permit::owner_is`), in person (`in_person`).
+    pub fn owner_in_person(&self, owner: &str) -> bool {
+        self.in_person() && permit::owner_is(&self.id, owner)
     }
 }
 
