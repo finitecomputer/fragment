@@ -328,6 +328,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     // their sign-ins, when they linked several before linking went (off
     // until WorkOS offers an account picker: docs/api.md, Sign-in)
     if (emails.length > 1) account.append(line("Sign-ins", emails.join(", ")));
+    account.append(...placeLines());
     // their old finite.computer agents, when they have any: the move's page
     // (FIN-463), where one said Never to is asked again (none, or no move
     // on this deployment: no line)
@@ -437,6 +438,32 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     renderAgentFaces();
     paintHomes();
   }
+  // Their other places (docs/api.md, Places): each private home of theirs,
+  // and whether its key is paired here. A home pairs itself when it is
+  // opened, with no page between; Disconnect revokes its key, and the home
+  // pairs a new one the next time it is opened.
+  function placeLines() {
+    return (person().places ?? []).map((p) => {
+      const host = new URL(p.origin).host;
+      if (!p.key) return line("Private home", `${host} · connects when you open it`);
+      const off = el("button", null, "Disconnect");
+      off.type = "button";
+      off.onclick = async () => {
+        if (!confirm(`Disconnect ${host}? It stops seeing your apps here until you open it again.`)) return;
+        off.disabled = true;
+        let refused = null;
+        try {
+          await api("DELETE", `/api/identities/me/keys/${encodeURIComponent(p.key)}`);
+          setPerson(await api("GET", "/api/identities/me"));
+        } catch (e) {
+          refused = e;
+        }
+        await reopenSettings(refused ? [`${host} is still connected`, refused.message] : null);
+      };
+      return line("Private home", `${host} · Connected`, off);
+    });
+  }
+
   // An action's reload of settings, only while they are shown: an answer that
   // comes once the person has gone to a chat leaves them there, and says
   // nothing there (#439). `failed`: openSettings'.

@@ -1702,7 +1702,11 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        println!("  {}  {state}", k.npub);
+        // a place's key names its place (docs/api.md, Places)
+        match &k.place {
+            Some(place) => println!("  {}  {state}  {place}", k.npub),
+            None => println!("  {}  {state}", k.npub),
+        }
     }
     for a in &v.agents {
         println!("  agent {a}");
