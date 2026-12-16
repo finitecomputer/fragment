@@ -297,6 +297,7 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
         r.status == 400 && says(&r.text) && r.header("location").is_empty(),
         &r,
     );
+    shots(s, api, client, &session)?;
     let late = fragment_nip98::Keys::generate();
     let begun = api.cli_begin(&late)?;
     let code = begun.body["code"].as_str().unwrap_or_default().to_string();
@@ -355,6 +356,39 @@ fn room(s: &mut Suite, api: &Api, client: &str) -> Result<()> {
     s.ok("and Connect says so on its page", r.status == 400 && r.text.contains(&format!("kept {KEPT} keys")) && r.header("location").is_empty(), &r);
     let r = api.signed(&keys, "POST", path, Some(&json!({ "proof": api.proof(&devices[0], "POST", path, &keys) })))?;
     s.ok("a revoked key still never comes back (409)", r.status == 409, &r);
+    Ok(())
+}
+
+/// Connect pressed in a browser by a person at the live bound: the page it
+/// lands on says why, whole at 1280 and 390, light and dark (kept in the
+/// run's scratch, `mcp-connect-room`).
+fn shots(s: &mut Suite, api: &Api, client: &str, session: &str) -> Result<()> {
+    let Some(mut b) = s.browser()? else {
+        s.skip("in a browser, Connect at the live bound lands on a page saying why", "no Chrome found (set CHROME_BIN)");
+        return Ok(());
+    };
+    let dir = s.dir("mcp-connect-room");
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let (_, challenged) = pkce();
+    let page = b.open(&format!("{}/oauth/authorize?{}", api.base, authorize_query(client, &challenged, "s-browser")))?;
+    b.viewport(&page, 1280, 800, false)?;
+    let armed = b.until(&page, "!!document.querySelector('button[value=yes]') && !document.querySelector('button[value=yes]').disabled", Duration::from_secs(10));
+    b.eval(&page, "document.querySelector('button[value=yes]').click(), true")?;
+    let told = b.until(&page, "document.body.innerText.includes('Revoke one it no longer uses')", Duration::from_secs(10));
+    let mut fits = true;
+    for (w, h, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, w, h, mobile)?;
+        fits &= b.until(&page, &format!("innerWidth === {w} && document.documentElement.scrollWidth <= innerWidth"), Duration::from_secs(5));
+        for scheme in ["light", "dark"] {
+            b.color_scheme(&page, scheme)?;
+            b.until(&page, &format!("matchMedia('(prefers-color-scheme: {scheme})').matches"), Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = b.screenshot(&page, &dir.join(format!("connect-refused-{w}-{scheme}.png")));
+        }
+    }
+    let text = b.eval(&page, "document.body.innerText")?;
+    s.ok("in a browser, Connect at the live bound lands on a page saying why and how to make room, whole at 1280 and 390", armed && told && fits, text);
+    b.close(page)?;
     Ok(())
 }
 
