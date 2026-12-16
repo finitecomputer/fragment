@@ -5,7 +5,7 @@ use fragment_proto::{ErrorCode, IdentityKind};
 use serde::Deserialize;
 use worker::SqlStorageValue;
 
-use super::{RegistryCell, calls::{BeginConnection, ConnectionBegun, ConnectionFences, ConnectionFinished, Disconnected, FenceConnection, FencedAccount, FencedProviders, FinishConnectionIn, SubjectAnswer, SubjectOf, WasDisconnected}, signin::{fresh_token, sha}};
+use super::{RegistryCell, calls::{BeginConnection, ConnectionAuth, ConnectionAuthAnswer, ConnectionBegun, ConnectionFences, ConnectionFinished, Disconnected, FenceConnection, FencedAccount, FencedProviders, FinishConnectionIn, SubjectAnswer, SubjectOf, WasDisconnected}, signin::{fresh_token, sha}};
 use crate::{error::{CellError, CellResult}, js, keys};
 
 /// How often a callback waiting for another's decision at the same
@@ -157,6 +157,7 @@ impl RegistryCell {
             },
             None => None,
         };
+        let mut previous_identifier: Option<String> = None;
         let import = match several {
             Some(max) => {
                 let listed = accounts::listed(&crate::custody::accounts(&self.env, self.cfg, api, whose).await?, &b.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
@@ -168,7 +169,12 @@ impl RegistryCell {
                 let subject = self.subject_of(SubjectOf { identity: live.session.identity.id, issuer: pending.issuer.clone() })?.subject;
                 if subject.as_deref() != Some(&pending.subject) || pending.expires_at <= js::now_ms() { return Ok(NotUnderWay); }
                 match accounts::import_of(&intent, &listed, identifier.as_deref(), max) {
-                    Ok(import) => Some(import),
+                    Ok(import) => {
+                        if let Import::Reauthorize(ref id) = import {
+                            previous_identifier = listed.iter().find(|a| a.id.as_deref() == Some(id.as_str())).and_then(|a| a.identifier.clone());
+                        }
+                        Some(import)
+                    }
                     Err(accounts::Full) => return Ok(AccountLimit),
                 }
             }
@@ -236,11 +242,28 @@ impl RegistryCell {
         }
         // known to have imported, in the turn it answered and before it is
         // no longer under way, so no disconnect comes between: the fence of
-        // the provider goes, and of several, that account's
+        // the provider goes, and of several, that account's. When a reconnect
+        // cannot prove the same external account stayed connected (single-account
+        // providers, or a multi-account reauth with missing or changed sub),
+        // record a replacement timestamp so prior app lends ask for fresh review
+        // while ordinary token refresh leaves this table untouched.
         let row = || -> Vec<SqlStorageValue> { vec![pending.issuer.as_str().into(), pending.subject.as_str().into(), b.provider.as_str().into()] };
         self.exec(connection_signin::UNFENCE, row())?;
         if let (Some(_), Some(identifier)) = (&import, &identifier) {
             self.exec(connection_signin::UNFENCE_ACCOUNT, [row(), vec![identifier.as_str().into()]].concat())?;
+        }
+        match &import {
+            None => {
+                self.record_invalidation(&pending.issuer, &pending.subject, &b.provider, "")?;
+            }
+            Some(Import::Reauthorize(id)) => {
+                let same_account = previous_identifier.is_some() && previous_identifier == identifier;
+                if !same_account {
+                    self.record_invalidation(&pending.issuer, &pending.subject, &b.provider, id)?;
+                    self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
+                }
+            }
+            Some(Import::Compatibility | Import::Add) => {}
         }
         Ok(Connected)
     }
@@ -305,15 +328,35 @@ impl RegistryCell {
         // again once Pipes deleted it, it is the person's own; clear its
         // nickname and default preference too
         if let Some(id) = &b.account {
-            self.exec(connection_signin::DISCONNECTING, [row(), vec![id.as_str().into(), SqlStorageValue::Integer(js::now_ms())]].concat())?;
+            self.record_invalidation(&account.issuer, &account.subject, &account.provider, id)?;
             self.exec(connection_signin::TRIM_DISCONNECTS, row())?;
             self.exec(connection_signin::DELETE_ACCOUNT_NICKNAME, [row(), vec![id.as_str().into()]].concat())?;
             self.exec(connection_signin::DELETE_ACCOUNT_DEFAULT, [row(), vec![id.as_str().into()]].concat())?;
         } else if matches!(b.lasting, Lasting::Provider) {
+            self.record_invalidation(&account.issuer, &account.subject, &account.provider, "")?;
             self.exec(connection_signin::DELETE_PROVIDER_NICKNAMES, row())?;
             self.exec(connection_signin::DELETE_PROVIDER_DEFAULT, row())?;
         }
         Ok(answer)
+    }
+
+    /// Records a strictly monotonic disconnect/replacement timestamp for
+    /// `(issuer, subject, provider, slot)` so same-millisecond connect→grant
+    /// stays active while a disconnect racing a grant always wins.
+    fn record_invalidation(&self, issuer: &str, subject: &str, provider: &str, slot: &str) -> CellResult<()> {
+        #[derive(Deserialize)]
+        struct AtRow {
+            at: Option<i64>,
+        }
+        let prev = self
+            .row::<AtRow>(connection_signin::DISCONNECTED_AT, vec![issuer.into(), subject.into(), provider.into(), slot.into()])?
+            .and_then(|r| r.at)
+            .unwrap_or(0);
+        let at = js::now_ms().max(prev.saturating_add(1));
+        self.exec(
+            connection_signin::DISCONNECTING,
+            vec![issuer.into(), subject.into(), provider.into(), slot.into(), SqlStorageValue::Integer(at)],
+        )
     }
 
     /// Whether a person disconnected that account of theirs (`calls::Disconnected`).
@@ -321,6 +364,43 @@ impl RegistryCell {
         let Some(subject) = self.subject_of(SubjectOf { identity: b.identity, issuer: b.issuer.clone() })?.subject else { return Ok(WasDisconnected { disconnected: false }) };
         let n = self.count(connection_signin::DISCONNECTED, vec![b.issuer.into(), subject.into(), b.provider.into(), b.account.into()])?;
         Ok(WasDisconnected { disconnected: n > 0 })
+    }
+
+    /// Resolves subject, active fences, disconnect/replacement timestamp, and
+    /// held-import status for one `(person, provider, account)` in a single
+    /// Registry round trip (`calls::ConnectionAuth`).
+    pub(super) fn connection_auth(&self, b: ConnectionAuth) -> CellResult<ConnectionAuthAnswer> {
+        let Some(subject) = self.subject_of(SubjectOf { identity: b.identity, issuer: b.issuer.clone() })?.subject else {
+            return Ok(ConnectionAuthAnswer { subject: None, fenced: false, disconnected_at: None, importing: false });
+        };
+        #[derive(Deserialize)]
+        struct ProviderRow {
+            provider: String,
+        }
+        #[derive(Deserialize)]
+        struct AtRow {
+            at: Option<i64>,
+        }
+        let pair = || -> Vec<SqlStorageValue> { vec![b.issuer.as_str().into(), subject.as_str().into()] };
+        let provider_fenced = self.rows::<ProviderRow>(connection_signin::FENCED, pair())?.iter().any(|r| r.provider == b.provider);
+        let account_fenced = match b.identifier.as_deref() {
+            Some(ident) => self
+                .rows::<FencedAccount>(connection_signin::FENCED_ACCOUNTS, pair())?
+                .iter()
+                .any(|f| f.provider == b.provider && f.identifier == ident),
+            None => false,
+        };
+        let slot = b.account.as_deref().unwrap_or("");
+        let disconnected_at = self
+            .row::<AtRow>(connection_signin::DISCONNECTED_AT, vec![b.issuer.as_str().into(), subject.as_str().into(), b.provider.as_str().into(), slot.into()])?
+            .and_then(|r| r.at);
+        let importing = self.count(connection_signin::IMPORTS_HELD, vec![b.issuer.as_str().into(), subject.as_str().into(), SqlStorageValue::Integer(js::now_ms())])? > 0;
+        Ok(ConnectionAuthAnswer {
+            subject: Some(subject),
+            fenced: provider_fenced || account_fenced,
+            disconnected_at,
+            importing,
+        })
     }
 
     /// Sets or clears an owner's nickname and/or default account preference.

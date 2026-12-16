@@ -783,6 +783,33 @@ impl Call for Disconnected {
     type Answer = WasDisconnected;
 }
 
+/// `POST /connection/auth`: resolves a person's WorkOS subject together with
+/// whether a provider/account stands fenced, its most recent disconnect or
+/// unverified replacement timestamp, and whether an uncertain import is held.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ConnectionAuth {
+    pub identity: String,
+    pub issuer: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ConnectionAuthAnswer {
+    pub subject: Option<String>,
+    pub fenced: bool,
+    pub disconnected_at: Option<i64>,
+    pub importing: bool,
+}
+
+impl Call for ConnectionAuth {
+    const PATH: &'static str = "/connection/auth";
+    type Answer = ConnectionAuthAnswer;
+}
+
 impl Call for FenceConnection {
     const PATH: &'static str = "/connection/fence";
     type Answer = SubjectAnswer;

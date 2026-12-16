@@ -236,6 +236,10 @@ lists their templates:
 - `calendar`: a personal or shared calendar implementing the Calendar
   Source v1 contract (`docs/calendar-source.md`); overlays into Schedules
   automatically.
+- `google-calendar`: live Google Calendar connector implementing Calendar
+  Source v1 (`docs/calendar-source.md`) using a lent Google connection
+  (`GOOGLE_TOKEN`); reads and writes Google Calendar live without
+  mirroring events.
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
@@ -247,7 +251,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc`, `calendar` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `calendar`, `google-calendar` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
@@ -1313,14 +1317,16 @@ made public (403 `private_while_reaching`; a secret on one its link
 opens is 403 `unshare_first`). People you add by name, at any role, are
 fine, and they can use its keys.
 
-A key that is its owner's, not the app's (their API key, their bot's
-token), stays in their Vault: they lend it to the app themselves
-(`fragment vault set <secret> --app my-thing--k3x9=API_KEY --to
-api.example.com`; an agent can't), and `{{API_KEY}}` fills from there
-wherever the app holds no `API_KEY` of its own. Its own comes first.
-Anyone who can edit the app can make it use the key, toward its hosts
-alone; it is lent nothing while its link opens it. Until it is lent, the
-fetch fails saying the app needs it.
+A key or connected account that is its owner's, not the app's (their API
+key, bot token, or OAuth connection), stays in their Vault: they lend it
+to the app themselves (`fragment vault set <secret> --app my-thing--k3x9=API_KEY
+--to api.example.com`, or `fragment vault set <name> --connection google
+--account <id> --app my-thing--k3x9=GOOGLE_TOKEN`; an agent can't), and
+`{{API_KEY}}` / `{{GOOGLE_TOKEN}}` fills from there wherever the app holds
+no secret of its own by that name. Its own comes first. Anyone you share
+the app with can run its operations using what you lent it, and editors can
+change how the app uses it; it is lent nothing while its link or public
+opens it. Until it is lent, the fetch fails saying the app needs it.
 
 ### Asking your person for a secret
 
@@ -1446,6 +1452,7 @@ fragment gardener status <brain>         # show brain Gardener cadence, agent, d
 fragment gardener set <brain> [--cadence off|hourly|daily|weekly] [--agent A] [--digest-chat C | --quiet]
 fragment gardener run <brain> [--force]  # trigger the brain's Gardener immediately ("Garden now")
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
+fragment vault set <name> --connection PROVIDER [--account ID] --app APP=KEY   # lend one of your connected accounts to an app without storing tokens (multi-account providers require --account)
 fragment vault list                      fragment vault rm <secret>
 fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
 fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in

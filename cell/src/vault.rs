@@ -57,7 +57,7 @@ use fragment_core::catalog::Kind;
 use fragment_core::own_signin;
 use fragment_core::vault::{self as rules, LifeUse, Placing};
 use fragment_proto::computer::ProviderState;
-use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretRemoved};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, ConnectionRef, ConnectionState, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use fragment_proto::{ErrorCode, IdentityKind};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -115,9 +115,9 @@ pub(crate) struct FillAsk {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Filled(pub String, pub Place, pub bool);
 
-/// What a use reads of a kept `Secret`: its hosts, its place, its agents
-/// and its apps (none, in a row from before apps), and the life each was
-/// granted in (none, in a row from before lives).
+/// What a use reads of a kept `Secret`: its hosts, its place, its agents,
+/// its apps (none, in a row from before apps), its optional connected account
+/// reference, and the life each was granted in (none, in a row from before lives).
 #[derive(Deserialize)]
 struct Bound {
     hosts: Vec<String>,
@@ -125,6 +125,8 @@ struct Bound {
     agents: Vec<String>,
     #[serde(default)]
     apps: Vec<AppUse>,
+    #[serde(default)]
+    connection: Option<ConnectionRef>,
     #[serde(default)]
     lives: Lives,
 }
@@ -162,11 +164,33 @@ struct LendAsk(String, String, String, String);
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Ended(pub String, pub String);
 
-/// `vault/lent`'s answer: the value, and the hosts its person set it
-/// toward (the app checks its fetch against them as against its own
-/// secret's). A tuple on the wire.
+/// `vault/lent`'s answer: either a pasted secret's value and allowed hosts,
+/// or a lent connected account reference and its consent snapshot.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Lent(pub String, pub Vec<String>);
+pub(crate) enum Lent {
+    Secret(String, Vec<String>),
+    Connection(ConnectionRef, rules::ConnectionConsent),
+}
+
+/// Internal body for `vault/put-conn/<name>`: a `PutSecret` carrying a
+/// `connection` together with the live `ConnectionConsent` resolved by the
+/// router (or why it could not be resolved, tolerated only for pure app removal).
+#[derive(Serialize, Deserialize)]
+struct PutConn {
+    put: PutSecret,
+    consent: Option<rules::ConnectionConsent>,
+    #[serde(default)]
+    consent_error: Option<(ErrorCode, String)>,
+}
+
+/// Internal response for `vault/list-with-consents`: all stored secrets plus
+/// any stored connection consents so `GET /api/vault` can derive live status
+/// without storing status in Vault storage.
+#[derive(Serialize, Deserialize)]
+struct ListWithConsents {
+    secrets: Vec<Secret>,
+    consents: BTreeMap<String, rules::ConnectionConsent>,
+}
 
 /// `vault/fill`'s answer, in the order asked.
 #[derive(Serialize, Deserialize)]
@@ -395,10 +419,60 @@ pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method,
     }
     let person = signed.identity.id.as_str();
     let answer = match (method, rest) {
-        (Method::Get, []) => return json_bytes(ask(env, person, "vault/list", None).await?),
+        (Method::Get, []) => {
+            let mut listed: ListWithConsents = crate::routed::ask_object(env, "VAULT", person, "vault/list-with-consents", &()).await?;
+            let conn_entries: Vec<(String, ConnectionRef, Option<rules::ConnectionConsent>)> = listed
+                .secrets
+                .iter()
+                .filter_map(|s| s.connection.clone().map(|c| (s.name.clone(), c, listed.consents.remove(&s.name))))
+                .collect();
+            if !conn_entries.is_empty() {
+                let states = crate::connections::derive_connection_states(env, Config::from_env(env), person, &conn_entries).await;
+                for s in &mut listed.secrets {
+                    if s.connection.is_some() {
+                        s.connection_state = states.get(&s.name).copied();
+                    }
+                }
+            }
+            let bytes = serde_json::to_vec(&SecretList { secrets: listed.secrets }).map_err(|e| CellError::host(e.to_string()))?;
+            return json_bytes(bytes);
+        }
         (Method::Put, [name]) => {
-            let raw: Box<RawValue> = crate::json_body(body)?;
-            put(env, person, name, &raw).await?
+            let parsed: PutSecret = crate::json_body(body)?;
+            if let Some(ref conn) = parsed.connection {
+                let cfg = Config::from_env(env);
+                let (consent, consent_error) = match crate::connections::resolve_consent_for_grant(env, cfg, person, conn).await {
+                    Ok(c) => (Some(c), None),
+                    Err(e) => (None, Some((e.code, e.message))),
+                };
+                let fresh = consent.is_some();
+                let saved_bytes = crate::routed::ask_bytes(
+                    env,
+                    "VAULT",
+                    person,
+                    &op_path("put-conn", name)?,
+                    &PutConn { put: parsed, consent, consent_error },
+                )
+                .await?;
+                let mut saved: Secret = crate::json_body(&saved_bytes)?;
+                if saved.connection.is_some() {
+                    saved.connection_state = Some(if fresh {
+                        ConnectionState::Active
+                    } else {
+                        let listed: ListWithConsents = crate::routed::ask_object(env, "VAULT", person, "vault/list-with-consents", &()).await?;
+                        let entry = vec![(saved.name.clone(), saved.connection.clone().expect("checked"), listed.consents.get(&saved.name).cloned())];
+                        crate::connections::derive_connection_states(env, cfg, person, &entry)
+                            .await
+                            .get(&saved.name)
+                            .copied()
+                            .unwrap_or(ConnectionState::Unavailable)
+                    });
+                }
+                serde_json::to_vec(&saved).map_err(|e| CellError::host(e.to_string()))?
+            } else {
+                let raw: Box<RawValue> = crate::json_body(body)?;
+                put(env, person, name, &raw).await?
+            }
         }
         (Method::Delete, [name]) => {
             let held = url.query_pairs().find(|(k, _)| k == "held").map(|(_, v)| v.into_owned());
@@ -559,6 +633,10 @@ struct KeptAsk {
 
 /// The prefix of each kept ask's key.
 const ASK_KEY: &str = "ask:";
+/// The prefix of each Vault connection entry's consent snapshot key:
+/// `consent:<name>`, kept beside the Vault's tables so zero SQL migration is
+/// needed and internal consent metadata never leaks into `Secret` JSON.
+const CONSENT_KEY: &str = "consent:";
 
 #[cfg(feature = "cell")]
 impl DurableObject for VaultCell {
@@ -607,6 +685,7 @@ impl VaultCell {
         if self.wiped.get() {
             self.forget_asks()?;
             self.forget_held()?;
+            self.forget_consents()?;
         }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
@@ -629,11 +708,13 @@ impl VaultCell {
         let answer = match path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..] {
             ["vault", "held", ref rest @ ..] => self.held(rest, &req.bytes().await?).await?,
             ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None, None).await?,
+            ["vault", "put-conn", name] => self.put_connection(name, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "handoff", name] => {
                 let HandOff(receipt, put) = crate::json_body(&req.bytes().await?)?;
                 self.put(name, &put, Some(&receipt), None, None).await?
             }
             ["vault", "list"] => self.list()?,
+            ["vault", "list-with-consents"] => self.list_with_consents()?,
             ["vault", "delete", name] => self.delete(name, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
             ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
@@ -707,15 +788,16 @@ impl VaultCell {
         };
         // as the rules check it and it is kept: its ends' whitespace trimmed
         let value = rules::trimmed(value);
-        // with a value, what is held is not read by the rules
-        let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+        // check against any kept entry so a saved secret and a connected account
+        // entry never silently switch kinds without removing first
+        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+        let checked = rules::check(name, put, kept.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
         if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(value).is_none() {
             return Err(CellError::invalid(format!("a secret's value: {}", rules::NOSTR_KEY)));
         }
         // the lives it grants, and its seal, first (each may yield): the
         // checks and the write below share one turn, and a wipe that ended
         // meanwhile stops it
-        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
         let lives = self.lives_granted(kept.as_ref(), &checked, put, given).await?;
         let sealed = crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?;
         if self.wiped.get() {
@@ -727,6 +809,12 @@ impl VaultCell {
             still()?;
         }
         let existing = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        if let Some(row) = existing.first() {
+            let held_now: Secret = stored(row)?;
+            if held_now.connection.is_some() {
+                return Err(CellError::invalid(format!("a secret's connection: {name} lends a connected account: remove it first to save a secret under this name")));
+            }
+        }
         if let Some(r) = receipt {
             // a hand-off beside this one put it while this one sealed
             if received(r)? {
@@ -744,7 +832,18 @@ impl VaultCell {
         }
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms(), revision: None };
+        let secret = Secret {
+            name: name.to_string(),
+            hosts: checked.hosts,
+            place: checked.place,
+            agents: checked.agents,
+            apps: checked.apps,
+            connection: None,
+            connection_state: None,
+            lives,
+            set_at: js::now_ms(),
+            revision: None,
+        };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec(
             "INSERT INTO secrets (name, sealed, secret) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret",
@@ -777,12 +876,86 @@ impl VaultCell {
     /// again in the turn that writes: the revision it names (`held`), and
     /// `still` (an ask's Allow: `answer`). The lives it grants:
     /// `lives_granted`.
+    /// Creates or updates a connected-account Vault entry (`sealed = ""`,
+    /// `connection: Some(...)`). A pure app-removal edit (strict subset of
+    /// existing `apps`, same `connection`, `held` named, `renew` empty)
+    /// preserves existing consent without requiring the account to be live;
+    /// any other write stores the fresh `ConnectionConsent` resolved by the
+    /// router in the same synchronous turn.
+    async fn put_connection(&self, name: &str, body: PutConn) -> CellResult<String> {
+        let wiped = || CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing");
+        if self.wiped.get() {
+            return Err(wiped());
+        }
+        self.still_held(name, body.put.held.as_deref())?;
+        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+        let checked = rules::check(name, &body.put, kept.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+        let is_pure_removal = |h: Option<&Secret>| {
+            body.put.held.is_some()
+                && checked.renew.is_empty()
+                && h.is_some_and(|held| {
+                    held.connection == checked.connection
+                        && checked.apps.len() < held.apps.len()
+                        && checked.apps.iter().all(|a| held.apps.contains(a))
+                })
+        };
+        if !is_pure_removal(kept.as_ref()) && body.consent.is_none() {
+            let (code, msg) = body.consent_error.unwrap_or_else(|| (ErrorCode::NotConnected, "connect this account in Settings → Connections before lending it".into()));
+            return Err(CellError::new(code, msg));
+        }
+        let lives = self.lives_granted(kept.as_ref(), &checked, &body.put, None).await?;
+        if self.wiped.get() {
+            return Err(wiped());
+        }
+        self.still_held(name, body.put.held.as_deref())?;
+        let kept_now: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+        let checked = rules::check(name, &body.put, kept_now.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+        let pure_removal = is_pure_removal(kept_now.as_ref());
+        if !pure_removal && body.consent.is_none() {
+            let (code, msg) = body.consent_error.unwrap_or_else(|| (ErrorCode::NotConnected, "connect this account in Settings → Connections before lending it".into()));
+            return Err(CellError::new(code, msg));
+        }
+        if kept_now.is_none() {
+            self.room_for_one_more()?;
+        }
+        self.binds_alone(name, &checked.apps)?;
+        let set_at = if pure_removal {
+            kept_now.as_ref().map(|h| h.set_at).unwrap_or_else(js::now_ms)
+        } else {
+            js::now_ms()
+        };
+        let secret = Secret {
+            name: name.to_string(),
+            hosts: vec![],
+            place: Place::default(),
+            agents: vec![],
+            apps: checked.apps,
+            connection: checked.connection,
+            connection_state: None,
+            lives,
+            set_at,
+            revision: None,
+        };
+        let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+        self.sql().exec(
+            "INSERT INTO secrets (name, sealed, secret) VALUES (?, '', ?) ON CONFLICT (name) DO UPDATE SET sealed = '', secret = excluded.secret",
+            vec![name.into(), text.as_str().into()],
+        )?;
+        if let (false, Some(consent)) = (pure_removal, &body.consent) {
+            self.keep_consent(name, consent)?;
+        }
+        answered("", &text)
+    }
+
     async fn place(&self, name: &str, put: &PutSecret, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
+        if put.connection.is_some() {
+            return Err(CellError::host("connected accounts go through vault/put-conn"));
+        }
         let checked = || -> CellResult<(Secret, rules::Checked, String)> {
             let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
             let held: Option<Secret> = rows.first().map(stored).transpose()?;
             let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
-            let checked = rules::check(name, put, held.as_ref().map(|s| &s.place), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+            let checked = rules::check(name, put, held.as_ref(), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
             Ok((held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?, checked, sealed))
         };
         let lives = {
@@ -796,7 +969,18 @@ impl VaultCell {
         let (held, checked, sealed) = checked()?;
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at, revision: None };
+        let secret = Secret {
+            name: name.to_string(),
+            hosts: checked.hosts,
+            place: checked.place,
+            agents: checked.agents,
+            apps: checked.apps,
+            connection: None,
+            connection_state: None,
+            lives,
+            set_at: held.set_at,
+            revision: None,
+        };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
         answered(&sealed, &text)
@@ -838,7 +1022,11 @@ impl VaultCell {
         let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
         let mut held: Secret = rows.first().map(stored).transpose()?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no secret {name} in your vault (GET /api/vault lists them)")))?;
         let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
+        if held.connection.is_some() && self.kept_consent(name)?.is_none() {
+            return Err(CellError::new(ErrorCode::NotConnected, format!("{name} needs account approval first (PUT /api/vault/{name})")));
+        }
         held.apps = rules::lend(&held.apps, &held.place, app, &lend.key).map_err(|e| CellError::invalid(e.to_string()))?;
+        held.connection_state = None;
         held.revision = None;
         // the app's grant alone: an agent's of the same name keeps its own life
         held.lives.apps.append(&mut lives);
@@ -875,6 +1063,18 @@ impl VaultCell {
         Ok(format!("{{\"secrets\":[{}]}}", texts.join(",")))
     }
 
+    fn list_with_consents(&self) -> CellResult<String> {
+        let rows = self.rows("SELECT sealed, secret FROM secrets ORDER BY name", vec![])?;
+        assert!(rows.len() <= rules::SECRETS_MAX, "a vault keeps at most SECRETS_MAX secrets");
+        let mut secrets = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let text = answered(row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default())?;
+            secrets.push(crate::json_text::<Secret>(&text).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?);
+        }
+        let consents = self.kept_consents()?;
+        serde_json::to_string(&ListWithConsents { secrets, consents }).map_err(|e| CellError::host(e.to_string()))
+    }
+
     /// `query`'s one count, `n`.
     fn count(&self, query: &str) -> CellResult<u64> {
         Ok(self.rows(query, vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0))
@@ -886,7 +1086,7 @@ impl VaultCell {
         let mut usable = vec![];
         for r in self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])? {
             let s: Bound = stored(&r)?;
-            if s.hosts.is_empty() {
+            if s.connection.is_some() || s.hosts.is_empty() {
                 continue;
             }
             let name = r["name"].as_str().unwrap_or_default();
@@ -1058,7 +1258,7 @@ impl VaultCell {
             let not_its = || CellError::new(ErrorCode::NotConnected, format!("{name} is no secret of {}'s: its person keeps it in their vault, for this agent (PUT /api/vault/{name})", b.agent));
             let row = rows.first().ok_or_else(not_its)?;
             let s: Bound = stored(row)?;
-            if !s.agents.contains(&b.agent) {
+            if s.connection.is_some() || !s.agents.contains(&b.agent) {
                 return Err(not_its());
             }
             if rules::life_use(&s.lives.agents, &b.agent, &b.life) != LifeUse::Its {
@@ -1120,17 +1320,32 @@ impl VaultCell {
             return Err(lends_none());
         }
         let name = name.as_str();
+        if let Some(conn) = s.connection {
+            if !self.cfg.providers.named(&conn.provider, true).is_some_and(|p| p.takes(&host).is_some()) {
+                return Err(CellError::new(ErrorCode::Forbidden, format!("{} is lent toward other hosts than this fetch's", want.key)));
+            }
+            let Some(consent) = self.kept_consent(name)? else {
+                return Err(CellError::new(
+                    ErrorCode::Forbidden,
+                    format!("{} access for {} needs approval again. Open Settings → Secrets to grant access again.", conn.provider, want.key),
+                ));
+            };
+            return serde_json::to_string(&Lent::Connection(conn, consent)).map_err(|e| CellError::host(e.to_string()));
+        }
         if s.hosts.is_empty() || !s.hosts.contains(&host) || s.place.sign.is_some() {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{} is lent toward other hosts than this fetch's", want.key)));
         }
         let sealed = row["sealed"].as_str().unwrap_or_default().to_string();
+        if sealed.is_empty() {
+            return Err(CellError::host("a secret row has no sealed value"));
+        }
         let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
         if let Some(resealed) = opened.resealed {
             // only over the value opened: its person may have set another meanwhile
             self.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", vec![resealed.into(), name.into(), sealed.into()])?;
         }
         let value = String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?;
-        serde_json::to_string(&Lent(value, s.hosts)).map_err(|e| CellError::host(e.to_string()))
+        serde_json::to_string(&Lent::Secret(value, s.hosts)).map_err(|e| CellError::host(e.to_string()))
     }
 
     /// The life each of `named` (fragments' names) holds now (fragment/
@@ -1286,6 +1501,7 @@ impl VaultCell {
         }
         let removed = !self.rows("SELECT name FROM secrets WHERE name = ?", vec![name.into()])?.is_empty();
         self.sql().exec("DELETE FROM secrets WHERE name = ?", vec![name.into()])?;
+        self.delete_consent(name)?;
         serde_json::to_string(&SecretRemoved { name: name.to_string(), removed }).map_err(|e| CellError::host(e.to_string()))
     }
 
@@ -1319,6 +1535,38 @@ impl VaultCell {
     /// Every ask kept, deleted.
     fn forget_asks(&self) -> CellResult<()> {
         for (key, _) in js::kv_list(&self.raw, ASK_KEY)? {
+            js::kv_delete(&self.raw, &key)?;
+        }
+        Ok(())
+    }
+
+    fn kept_consent(&self, name: &str) -> CellResult<Option<rules::ConnectionConsent>> {
+        js::kv_get(&self.raw, &format!("{CONSENT_KEY}{name}"))?
+            .map(|text| crate::json_text(&text).map_err(|e| CellError::host(format!("a kept consent: {e}"))))
+            .transpose()
+    }
+
+    fn kept_consents(&self) -> CellResult<BTreeMap<String, rules::ConnectionConsent>> {
+        let mut out = BTreeMap::new();
+        for (key, text) in js::kv_list(&self.raw, CONSENT_KEY)? {
+            let name = key.strip_prefix(CONSENT_KEY).unwrap_or(&key).to_string();
+            let consent = crate::json_text(&text).map_err(|e| CellError::host(format!("a kept consent: {e}")))?;
+            out.insert(name, consent);
+        }
+        Ok(out)
+    }
+
+    fn keep_consent(&self, name: &str, consent: &rules::ConnectionConsent) -> CellResult<()> {
+        let text = serde_json::to_string(consent).map_err(|e| CellError::host(format!("a consent's JSON: {e}")))?;
+        js::kv_put(&self.raw, &format!("{CONSENT_KEY}{name}"), &text)
+    }
+
+    fn delete_consent(&self, name: &str) -> CellResult<()> {
+        js::kv_delete(&self.raw, &format!("{CONSENT_KEY}{name}"))
+    }
+
+    fn forget_consents(&self) -> CellResult<()> {
+        for (key, _) in js::kv_list(&self.raw, CONSENT_KEY)? {
             js::kv_delete(&self.raw, &key)?;
         }
         Ok(())
@@ -1527,7 +1775,7 @@ impl VaultCell {
         // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || self.holds_held()?)
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || !js::kv_list(&self.raw, CONSENT_KEY)?.is_empty() || self.holds_held()?)
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
@@ -1542,6 +1790,7 @@ impl VaultCell {
                 self.set_aside()?;
                 self.wipe_tables()?;
                 self.forget_asks()?;
+                self.forget_consents()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }

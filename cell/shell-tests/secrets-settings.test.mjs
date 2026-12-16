@@ -8,7 +8,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSecrets, parseHosts, placeLabel } from "../shell/secrets.js";
+import { createSecrets, parseHosts, placeLabel, availableConnections, connectionStatus } from "../shell/secrets.js";
 
 class Node {
   constructor(tag, cls, text) {
@@ -73,7 +73,7 @@ const sheetSays = (sheet) => walk(sheet).find((x) => x.className.includes("secre
 
 // `vault`: what `GET /api/vault` answers (the secret as it is now); `vaultApi`,
 // in its place, a Vault of the test's own
-function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false) {
+function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false, apps = []) {
   globalThis.MutationObserver ??= class {
     observe() {}
     disconnect() {}
@@ -111,6 +111,7 @@ function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { f
       return node;
     },
     computer: () => ({ agents }),
+    apps: () => apps,
     asks,
     isOpen: () => true,
     embedded,
@@ -717,4 +718,120 @@ test("Settings left open draw Secrets again when an agent is made again under it
   // once per change
   secretsChanged();
   assert.equal(next.replacedBy, undefined);
+});
+
+const linkedAccounts = () => ({
+  providers: [
+    {
+      provider: "google",
+      name: "Google",
+      kind: "connection",
+      state: "connected",
+      accounts: [
+        { id: "acct_1", account: "alice@work.test", nickname: "Work", state: "connected", granted: ["gmail.readonly"] },
+        { id: "acct_2", account: "alice@home.test", state: "needs_reauthorization", granted: ["gmail.readonly"] },
+      ],
+    },
+    { provider: "linear", name: "Linear", kind: "connection", state: "connected", account: "alice@linear.test", granted: ["read"] },
+    { provider: "openrouter", name: "OpenRouter", kind: "own", state: "set" },
+  ],
+});
+
+test("availableConnections and connectionStatus derive live labels and states without stored copies", () => {
+  const avail = availableConnections(linkedAccounts());
+  assert.deepEqual(avail.map((c) => [c.provider, c.account, c.label]), [
+    ["google", "acct_1", "Google · Work"],
+    ["linear", null, "Linear · alice@linear.test"],
+  ]);
+  const active = connectionStatus({ connection: { provider: "google", account: "acct_1" }, connectionState: "active" }, linkedAccounts());
+  assert.equal(active.active, true);
+  assert.equal(active.accountLabel, "Work");
+  assert.equal(active.stateLabel, "Connected");
+
+  const review = connectionStatus({ connection: { provider: "linear" }, connectionState: "review" }, linkedAccounts());
+  assert.equal(review.active, false);
+  assert.equal(review.needsReview, true);
+  assert.equal(review.stateLabel, "Review account access");
+
+  const missing = connectionStatus({ connection: { provider: "gone" }, connectionState: "provider_unavailable" }, linkedAccounts());
+  assert.equal(missing.stateLabel, "Provider unavailable");
+});
+
+test("Vault connected account card supports lend dialog (no preselected app), review approval, app removal, per-app renewal, and embedded read-only", async () => {
+  const apps = [
+    { name: "cal--k3x9", title: "Calendar" },
+    { name: "chute--k3x9", title: "Chute" },
+  ];
+  const entry = {
+    name: "google-cal",
+    hosts: [],
+    place: {},
+    agents: [],
+    apps: [
+      { app: "cal--k3x9", key: "GOOGLE_TOKEN" },
+      { app: "chute--k3x9", key: "GOOGLE_TOKEN" },
+    ],
+    connection: { provider: "google", account: "acct_1" },
+    connectionState: "review",
+    lives: { agents: {}, apps: { "cal--k3x9": "npub-cal", "chute--k3x9": null } },
+    setAt: 1700000000000,
+    revision: "rev-conn-1",
+  };
+
+  // Embedded frame is strictly read-only for connected accounts too
+  const emb = setup({ secrets: [entry] }, undefined, null, null, undefined, true, apps);
+  const embSec = emb.secretsSection({ secrets: [entry] }, linkedAccounts());
+  assert.ok(walk(embSec).some((n) => n.dataset?.secret === "google-cal"));
+  assert.deepEqual(walk(embSec).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "select"), []);
+
+  // Full settings: review approval, per-app renewal, app removal, and new lend dialog
+  const { secretsSection, calls } = setup({ secrets: [entry] }, undefined, null, null, undefined, false, apps);
+  const page = secretsSection({ secrets: [entry] }, linkedAccounts());
+  const card = walk(page).find((n) => n.dataset?.secret === "google-cal");
+  assert.ok(card, "connection card rendered");
+  assert.ok(walk(card).some((n) => n.className === "provider-light warn"), "amber warning light when review needed");
+  assert.ok(walk(card).some((n) => n.textContent.includes("Anyone you share an app with")), "sharing notice shown");
+
+  // Approve again
+  const approve = walk(card).find((n) => n.dataset?.action === "approve-connection");
+  assert.ok(approve, "approve button shown for review state");
+  await approve.onclick();
+  assert.equal(calls[0].method, "PUT");
+  assert.equal(calls[0].path, "/api/vault/google-cal");
+  assert.deepEqual(calls[0].body, {
+    connection: { provider: "google", account: "acct_1" },
+    apps: entry.apps,
+    held: "rev-conn-1",
+  });
+
+  // Renew only the recreated app (chute--k3x9)
+  const renew = walk(card).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
+  assert.ok(renew, "Grant again shown for null-life app");
+  await renew.onclick();
+  assert.deepEqual(calls[1].body.renew, ["chute--k3x9"]);
+
+  // Remove one app without deleting whole entry
+  const rmApp = walk(card).find((n) => n.dataset?.action === "remove-app" && n.dataset?.app === "chute--k3x9");
+  await rmApp.onclick();
+  assert.deepEqual(calls[2].body.apps, [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }]);
+
+  // Lend connected account dialog never preselects an app
+  const dialog = walk(page).find((n) => n.dataset?.addConnection === "1");
+  assert.ok(dialog, "lend connected account dialog rendered");
+  const appSel = walk(dialog).find((n) => n.dataset?.field === "app");
+  const submit = walk(dialog).find((n) => n.tag === "button" && n.type === "submit");
+  assert.equal(appSel.value, "", "no app preselected");
+  assert.equal(submit.disabled, true, "submit disabled until app chosen");
+  appSel.value = "cal--k3x9";
+  appSel.onchange();
+  assert.equal(submit.disabled, false);
+  const form = walk(dialog).find((n) => n.tag === "form");
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(calls[3].method, "PUT");
+  assert.equal(calls[3].path, "/api/vault/google-cal-2");
+  assert.deepEqual(calls[3].body, {
+    connection: { provider: "google", account: "acct_1" },
+    apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }],
+    held: "none",
+  });
 });
