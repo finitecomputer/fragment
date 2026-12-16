@@ -1189,7 +1189,7 @@ impl MigrationsCell {
             ("later", _) => machine::later(&m, now),
             ("never", _) => machine::never(&m, now),
             ("ask-again" | "ask_again", _) => machine::ask_again(&m, now),
-            ("yes", Some((agent, owner))) if fragment_core::permit::owner_is(&theirs, &owner) => {
+            ("yes", Some((agent, owner))) if fragment_core::permit::owner_is(&theirs, owner) => {
                 machine::yes_into(&m, agent, self.bound_elsewhere(old, agent)?, now)
             }
             ("yes", _) => return Err(CellError::new(ErrorCode::Forbidden, "yes binds an agent of the person's own")),

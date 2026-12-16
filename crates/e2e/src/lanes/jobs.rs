@@ -1799,12 +1799,17 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     s.ok("back in, the maker's fires for them again, beside the owner's; its owner removes both", back && gone == [200, 200] && list().is_empty(), json!({ "removed": gone }));
 
     // FIN-1277: its asker's role is `permit::decide`'s, as if they asked
-    // now: the editor's own agent, an editor here beside its person, asks
-    // for one as itself; held below the channel's post role, it fires no
-    // more for it, saying why; let go, it fires again
-    let (helper, helper_id) = api.own_agent(&editor)?;
-    anyhow::ensure!(api.share(&name, &helper_id, "editor")?.status == 200, "the editor's agent an editor here");
-    let hold = |held: Value| api.signed(&editor, "PUT", &format!("/api/identities/{helper_id}/held"), Some(&json!({ "held": held })));
+    // now: a person's agent, an editor here on its own, then beside its
+    // person (in after it), asks for one as itself; held below the
+    // channel's post role, it fires no more for it, saying why; let go, it
+    // fires again
+    let dana = api.person()?;
+    let (helper, helper_id) = api.own_agent(&dana)?;
+    let r = api.share(&name, &helper_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "the agent an editor here: {r}");
+    let r = api.share(&name, dana.pubkey_hex(), "editor")?;
+    anyhow::ensure!(r.status == 200, "its person an editor beside it: {r}");
+    let hold = |held: Value| api.signed(&dana, "PUT", &format!("/api/identities/{helper_id}/held"), Some(&json!({ "held": held })));
     let its = json!({ "source": "schedule", "payload": "the agent's" });
     let made = add(&helper, "0 0 1 1 *", "pings", its.clone())?;
     let aid = made.body["schedule"]["id"].as_i64().unwrap_or(0);

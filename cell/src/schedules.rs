@@ -466,21 +466,20 @@ impl FragmentCell {
         let by = self.caller_id(caller)?.to_string();
         let id = schedule_id(id)?;
         self.writable().await?;
-        let row = self.schedule_row(id)?;
-        if !self.schedule_shown(role, &row.channel)? {
-            return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
-        }
         // A fire appends the record as its asker's, with their authority and
         // at their cost, so it fires early only on their word: in person or
         // through their own agent, as `add_schedule` names the asker. Another
         // editor could otherwise run someone's routine (and its guard) at will.
         let caller_asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref()).unwrap_or(by.as_str());
+        // their hold, asked before the reads that decide (`asker_hold`)
+        let held = self.asker_hold(caller_asker).await?;
+        let row = self.schedule_row(id)?;
+        if !self.schedule_shown(role, &row.channel)? {
+            return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
+        }
         if !permit::owner_is(caller_asker, row.asker()) {
             return Err(CellError::new(ErrorCode::Forbidden, format!("schedule #{id} fires early only for whoever asked for it")));
         }
-        // its asker's hold, where one applies: its own request's, firing its
-        // own as itself (an asker named in `for` is a person, held by no one)
-        let held = caller.signed.as_ref().filter(|s| s.acting_for.is_none()).and_then(|s| s.held);
         let builtin = BUILTIN_CHANNELS.contains(&row.channel.as_str());
         let decl = if builtin { None } else { self.declared_channel(&row.channel)? };
         let record = row.record();
@@ -499,6 +498,8 @@ impl FragmentCell {
             if let WhenOutcome::Refused(reason) = outcome {
                 return Err(CellError::new(ErrorCode::Forbidden, reason));
             }
+            // the guard awaited: their hold again, before the reads below
+            let held = self.asker_hold(caller_asker).await?;
             // Re-verify incarnation, triggering caller's permission, and fresh
             // schedule visibility after the await (for both Fire and Skip).
             self.same_life(life, "while evaluating the schedule guard")?;
@@ -509,6 +510,9 @@ impl FragmentCell {
             }
             if let WhenOutcome::Skip(reason) = outcome {
                 return json_response(&ScheduleFired { fired: false, skipped: true, reason: Some(reason), record: None, schedule: fresh.view() });
+            }
+            if !permit::owner_is(caller_asker, fresh.asker()) {
+                return Err(CellError::new(ErrorCode::Forbidden, format!("schedule #{id} fires early only for whoever asked for it")));
             }
             let decl_now = if builtin { None } else { self.declared_channel(&fresh.channel)? };
             self.asker_role(fresh.asker(), held)?
@@ -578,7 +582,7 @@ impl FragmentCell {
         for snapshot in &due {
             let at = snapshot.next_at.expect("a due schedule names its minute");
             // its asker's hold, asked before the read that decides (`asker_hold`)
-            let held = self.asker_hold(snapshot.asker()).await?;
+            let held = self.asker_hold(snapshot.asker()).await;
             // Re-read immediately before admission/append so an edit, pause, or
             // removal that landed while an earlier row awaited `append_own` is
             // never overwritten with stale instructions or channel.
@@ -599,8 +603,17 @@ impl FragmentCell {
             // gone, and it fires no more); and its record relays no one
             // (one kept by a release before `check` refused it)
             // a skipped fire moves on without claiming it fired (`lastAt` keeps the last real one)
-            let admitted = self.asker_role(r.asker(), held)?.ok_or(schedule::Refusal::AskerGone).and_then(|role| schedule::admit_channel(&r.channel, decl.as_ref(), builtin, role));
-            let fired = match admitted.and_then(|()| schedule::fires(&record)) {
+            // (a hold the registry could not say: it fires no more this minute)
+            let admitted = match held {
+                Ok(held) => self
+                    .asker_role(r.asker(), held)?
+                    .ok_or(schedule::Refusal::AskerGone)
+                    .and_then(|role| schedule::admit_channel(&r.channel, decl.as_ref(), builtin, role))
+                    .and_then(|()| schedule::fires(&record))
+                    .map_err(|why| why.to_string()),
+                Err(e) => Err(format!("its asker's hold is unknown: {}", e.public_message())),
+            };
+            let fired = match admitted {
                 Ok(()) => {
                     let proceed = match r.when() {
                         None => true,
@@ -608,6 +621,8 @@ impl FragmentCell {
                             let call_id = format!("when:{}:{at}", r.id);
                             match self.evaluate_when(&when, r.when_life.as_deref(), r.asker(), false, &call_id).await {
                                 WhenOutcome::Fire => {
+                                    // its asker's hold again, before the reads below
+                                    let held = self.asker_hold(r.asker()).await;
                                     // Re-verify incarnation, schedule row, and asker role after awaiting `when`.
                                     if self.same_life(life, "while evaluating schedule guard").is_err() {
                                         return Ok(());
@@ -619,11 +634,14 @@ impl FragmentCell {
                                         )?
                                         .is_empty();
                                     let decl_now = if builtin { None } else { self.declared_channel(&r.channel)? };
-                                    let still_admitted = self
-                                        .asker_role(r.asker(), held)?
-                                        .ok_or(schedule::Refusal::AskerGone)
-                                        .and_then(|role| schedule::admit_channel(&r.channel, decl_now.as_ref(), builtin, role))
-                                        .is_ok();
+                                    let still_admitted = match held {
+                                        Ok(held) => self
+                                            .asker_role(r.asker(), held)?
+                                            .ok_or(schedule::Refusal::AskerGone)
+                                            .and_then(|role| schedule::admit_channel(&r.channel, decl_now.as_ref(), builtin, role))
+                                            .is_ok(),
+                                        Err(_) => false,
+                                    };
                                     still_due && still_admitted
                                 }
                                 WhenOutcome::Skip(reason) => {
