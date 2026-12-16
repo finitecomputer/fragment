@@ -115,9 +115,10 @@
 //!   Its bound: a person's app, members only (a key is reach: no link
 //!   opens it, reach.rs), never a connector that runs other code now.
 //! - **Their reach, lent to nothing** (their other apps, read as them:
-//!   `job.read`), goes through it only on their own ask: them in person,
-//!   or their own agent, which reads as itself for them, so its caps hold
-//!   where it reads. Anyone else's run reads none of theirs.
+//!   `job.read`), goes through it only while it is theirs alone: no one
+//!   else in it, its code never written at anyone else's ask, and the run
+//!   theirs in person. Acting as them is not a lend: it lends nothing to
+//!   the people it is shared with, nor to code they wrote.
 
 use fragment_proto::ledger::{Plan, SeatState};
 use fragment_proto::{valid_channel_name, Author, FragmentKind, IdentityKind, Lend, Member, Role, Visibility};
@@ -950,17 +951,14 @@ pub enum What {
     /// What they lent it: a Vault key bound to its life, a call grant.
     Lent,
     /// Their reach, lent to nothing: their other apps, read as them
-    /// (`job.read`), on whose ask.
-    Reach(On),
-}
-
-/// Whose ask a use is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum On {
-    /// The owner's own: them in person, or their own agent for them.
-    Owner,
-    /// Anyone else's, or no one's (a trigger's, its own key).
-    Other,
+    /// (`job.read`). Asked only of it, since only it needs to know:
+    Reach {
+        /// the run is theirs in person (not their agent's, nor a trigger's);
+        in_person: bool,
+        /// and the app theirs alone: no one else in it (`Sharing::only_you`),
+        /// its code never written at anyone else's ask (`MetaKey::OthersWrote`).
+        alone: bool,
+    },
 }
 
 /// Why `may_use` refused: each its own words, the same on every path.
@@ -972,8 +970,8 @@ pub enum NotUsable {
     Linked,
     /// It was a connector that runs other code now.
     Unmade,
-    /// Their reach, on anyone else's ask.
-    NotTheirAsk,
+    /// Their reach, while it is not theirs alone or the run not theirs.
+    NotAlone,
 }
 
 impl NotUsable {
@@ -982,7 +980,7 @@ impl NotUsable {
             NotUsable::NoPerson => "this app's owner is no person, so it is lent nothing",
             NotUsable::Linked => "its owner lends nothing to an app shared by link or public: make it members only first",
             NotUsable::Unmade => "this app was a connector that runs other code now, so it is lent nothing of its owner's",
-            NotUsable::NotTheirAsk => "This app reads your other apps only when you run it, or your agent runs it for you.",
+            NotUsable::NotAlone => "This app can read your other apps only while it's yours alone.",
         }
     }
 }
@@ -1002,8 +1000,8 @@ pub fn may_use(hand: Hand, what: What) -> Result<(), NotUsable> {
         return Err(NotUsable::Linked);
     }
     match what {
-        What::Lent | What::Reach(On::Owner) => Ok(()),
-        What::Reach(On::Other) => Err(NotUsable::NotTheirAsk),
+        What::Lent | What::Reach { in_person: true, alone: true } => Ok(()),
+        What::Reach { .. } => Err(NotUsable::NotAlone),
     }
 }
 
@@ -2078,20 +2076,26 @@ mod tests {
     }
 
     /// `may_use` (FIN-1277): a person's members-only app holds what they
-    /// lent it on anyone's ask, and their reach on their own alone; an
-    /// org's, a linked or public one, or an unmade connector, nothing.
+    /// lent it on anyone's run, shared or not; their reach only while it
+    /// is theirs alone, on their own run in person; an org's, a linked or
+    /// public one, or an unmade connector, nothing.
     #[test]
     fn an_app_holds_what_its_owner_lent_it_for_everyone_it_is_shared_with() {
         let app = |person_owned, visibility, unmade| Hand::App(App { person_owned, visibility, unmade });
         let mine = app(true, V::Members, false);
-        // valid: what they lent it, whoever's ask (a member's, an agent's
-        // for someone else, a trigger's), and their reach on their own ask
+        let reach = |in_person, alone| What::Reach { in_person, alone };
+        // valid: what they lent it, whoever's run (a member's, an agent's
+        // for someone else, a trigger's), shared or not; and their reach
+        // on their own run in person, while it is theirs alone
         assert_eq!(may_use(mine, What::Lent), Ok(()));
-        assert_eq!(may_use(mine, What::Reach(On::Owner)), Ok(()));
-        // invalid: their reach on anyone else's ask
-        assert_eq!(may_use(mine, What::Reach(On::Other)), Err(NotUsable::NotTheirAsk));
+        assert_eq!(may_use(mine, reach(true, true)), Ok(()));
+        // invalid: their reach on anyone else's run (their agent's too),
+        // or once it is not theirs alone (someone else in it, or their code)
+        for (in_person, alone) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(may_use(mine, reach(in_person, alone)), Err(NotUsable::NotAlone), "{in_person} {alone}");
+        }
         // the bound, the same for each use: no person, unmade, linked
-        for what in [What::Lent, What::Reach(On::Owner), What::Reach(On::Other)] {
+        for what in [What::Lent, reach(true, true), reach(false, false)] {
             assert_eq!(may_use(app(false, V::Members, false), what), Err(NotUsable::NoPerson), "{what:?}");
             assert_eq!(may_use(app(true, V::Members, true), what), Err(NotUsable::Unmade), "{what:?}");
             for v in [V::Link, V::Public] {
@@ -2099,7 +2103,7 @@ mod tests {
             }
         }
         // each refusal says itself, in its own words
-        let all = [NotUsable::NoPerson, NotUsable::Linked, NotUsable::Unmade, NotUsable::NotTheirAsk];
+        let all = [NotUsable::NoPerson, NotUsable::Linked, NotUsable::Unmade, NotUsable::NotAlone];
         let words: std::collections::BTreeSet<_> = all.iter().map(|n| n.message()).collect();
         assert_eq!(words.len(), all.len());
     }

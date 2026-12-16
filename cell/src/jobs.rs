@@ -1088,33 +1088,32 @@ impl FragmentCell {
     }
 
     /// `job.read(fragment, op, input)` (FIN-615, PR 16b): `fragment`'s query
-    /// `op`, read for this app's owner on their own ask: their reach, lent
-    /// to nothing, goes through their app only so (`permit::may_use`,
-    /// FIN-1277). Them in person, it reads as them; their own agent for
-    /// them, as the agent acting for them, so its caps hold where it reads.
-    /// Anyone else's run reads none of theirs (their own waits on the one
-    /// ask: docs/technical-debt-ledger.md). What it read is then the app's,
-    /// for the people its owner shares it with. The fragment read decides
-    /// what may be read there, and answers a query alone (`api_op`'s
-    /// `reads`). Its `result`; a refusal fails the step.
+    /// `op`, asked as this app's viewer, and only where that is its owner in
+    /// person (whose own call started the run: an agent's is capped where
+    /// it reads, so it reads as itself) while the app is theirs alone: no
+    /// one else in it (`Sharing::only_you`), and its code never written at
+    /// anyone else's ask (`MetaKey::OthersWrote`). So no one else's code
+    /// reads their things, and no one else sees what it read while it stays
+    /// so (SHIP IT, 2026-11-26; anyone else's view waits on the one ask, PR
+    /// 10). Their reach is lent to nothing, so it is `permit::may_use`'s
+    /// with what they lend (FIN-1277): never while its link opens it, nor
+    /// once it was a connector that runs other code. The fragment read
+    /// decides what its owner may read there, and answers a query alone
+    /// (`api_op`'s `reads`). Its `result`; a refusal fails the step.
     async fn step_read(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value) -> Result<Value, StepFail> {
         let retry = |e: CellError| StepFail::Retry(e.public_message());
         if !fragment_proto::valid_fragment_name(fragment) || !fragment_proto::valid_op_name(op) {
             return Err(permanent("job.read names a fragment (label--suffix) and one of its queries"));
         }
-        let (owner, _) = self.app_hand().map_err(retry)?;
-        let reader = match owner.as_deref() {
-            Some(owner) => self.owners_reader(run, owner).await.map_err(retry)?,
-            None => None,
-        };
-        // asked again after the registry's answer: the app as it is now
-        let (_, app) = self.app_hand().map_err(retry)?;
-        let on = if reader.is_some() { permit::On::Owner } else { permit::On::Other };
-        permit::may_use(permit::Hand::App(app), permit::What::Reach(on)).map_err(|why| permanent(why.message()))?;
-        let signed = reader.ok_or_else(|| permanent(permit::NotUsable::NotTheirAsk.message()))?;
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        let owner = owner.ok_or_else(|| permanent(permit::NotUsable::NoPerson.message()))?;
+        let in_person = run.acting_for().is_none() && npub::display(&run.principal) == npub::display(&owner);
+        let alone = self.meta(MetaKey::OthersWrote).map_err(retry)?.is_none() && self.sharing_counts().map_err(retry)?.only_you();
+        permit::may_use(permit::Hand::App(app), permit::What::Reach { in_person, alone }).map_err(|why| permanent(why.message()))?;
         let cfg = &self.cfg;
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
         let url = Url::parse(&format!("{}/api/f/{fragment}/reads/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
-        let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(signed), credential: None };
+        let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
         let body = json!({ "id": format!("read:{}:{index}", run.id), "input": input }).to_string();
         let mut resp = routed.ask(&self.env, Method::Post, &format!("/api/reads/{op}"), Some(&body), None).await.map_err(retry)?;
         let status = resp.status_code();
@@ -1127,33 +1126,13 @@ impl FragmentCell {
         }
     }
 
-    /// Who reads for `owner` when this run is on their own ask: them in
-    /// person, or their own agent for them, as itself acting for them, its
-    /// hold with it (the registry's word, asked now). No one, else.
-    async fn owners_reader(&self, run: &RunRow, owner: &str) -> CellResult<Option<crate::routed::Signed>> {
-        if run.asker.is_some() || run.principal == self.own_key()? || !npub::is_identity(&run.principal) {
-            return Ok(None);
-        }
-        if npub::display(&run.principal) == npub::display(owner) {
-            let them = Identity { id: owner.to_string(), kind: IdentityKind::Person, owner: None, held: None };
-            return Ok(run.acting_for().is_none().then(|| crate::routed::Signed::new(them, None)));
-        }
-        let agent = match crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: run.principal.clone() }).await {
-            Ok(id) => id,
-            Err(e) if e.code == ErrorCode::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if agent.kind != IdentityKind::Agent || !agent.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(owner)) {
-            return Ok(None);
-        }
-        Ok(Some(crate::routed::Signed { acting_for: Some(owner.to_string()), ..crate::routed::Signed::new(agent, None) }))
-    }
-
     /// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): invokes `op` on
     /// `fragment` directly inside the cell as this fragment's owner, under an
     /// explicit per-target grant (`call_grants`): what its owner lent it,
     /// for whoever's run this is, its triggers' too, while it may hold a
-    /// lend (`permit::may_use`, FIN-1277).
+    /// lend (`permit::may_use`, FIN-1277). What is lent is the call as its
+    /// owner: whatever the target's own op does as them comes with it, a
+    /// `job.read` there too while the target is theirs alone (their code).
     /// Live membership, role, and target life (`target_life`) are enforced on
     /// the target fragment on every call. When waiting on a target job, polls
     /// the originally started `wait_run` directly rather than re-invoking `op`.
@@ -1480,7 +1459,7 @@ impl FragmentCell {
         let key = format!("{JOB_ID_PREFIX}{}:{index}", run.id);
         let message = format!("{} run {}: {} {path}", run.op, run.id, if bytes.is_some() { "write" } else { "remove" });
         let writes = [crate::files::FileWrite { path, bytes }];
-        match self.commit_files(&key, &writes, &expected, &message, &run.principal, run.depth).await.map_err(settle_files)? {
+        match self.commit_files(&key, &writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
             crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
             crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
         }
@@ -1532,7 +1511,7 @@ impl FragmentCell {
         let digest = hex::encode(hasher.finalize());
         let key = format!("{JOB_ID_PREFIX}{}:{index}:{}", run.id, &digest[..16]);
         let message = format!("{} run {}: write {} file{}", run.op, run.id, file_writes.len(), if file_writes.len() == 1 { "" } else { "s" });
-        match self.commit_files(&key, &file_writes, &expected, &message, &run.principal, run.depth).await.map_err(settle_files)? {
+        match self.commit_files(&key, &file_writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
             crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
             crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
         }

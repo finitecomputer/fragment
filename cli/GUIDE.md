@@ -544,9 +544,9 @@ export class App extends DurableObject {
   (`write(path, content, {expect: sha})` and `writeBatch([{path, content, expect}])`
   compare and swap, up to 16 files in one commit),
   `job.push(who, payload)`, `job.ai.text|decide|image|video(...)`,
-  `job.read(fragment, query, input)` (another of your apps' query, read for
-  you when you, or your agent for you, started the run; anyone else's run
-  reads none of yours), and
+  `job.read(fragment, query, input)` (another of your apps' query, read as
+  you when you started the run, only while this app is yours alone: no one
+  else in it, no link, and no one else ever wrote its code), and
   `job.invoke(fragment, op, input, {wait?})` (another fragment's operation,
   invoked as this app's owner under an explicit grant set with
   `fragment grant add <app> <target> <op>`, for every run of the app: cron

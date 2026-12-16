@@ -2264,18 +2264,24 @@ steps:
 - `job.sleep(ms | "N seconds|minutes|hours|days")`, up to 30 days.
 - `job.members()`, `job.people(ids)` (at most 64), `job.presence()`: as the
   page reads `__members`, `__people` and its presence.
-- `job.read(fragment, op, input)` (FIN-615, PR 16b; FIN-1277): another
-  fragment's query `op`, read for this app's owner on their own ask: their
-  reach, lent to nothing (`permit::may_use`). Started by them in person,
-  it reads as them; by their own agent for them, as that agent acting for
-  them, so its caps hold where it reads. Anyone else's run reads none of
-  theirs, and an app shared by link or public, or a connector that runs
-  other code now, reads none: the step fails, saying why ("This app reads
-  your other apps only when you run it, or your agent runs it for you.").
-  What it read is then the app's, for the people its owner shares it
-  with. The fragment read decides what may be read there, and answers a
-  query alone (`POST /api/f/{name}/reads/{op}`: `ops/{op}` for a query,
-  any other kind 403 once the caller may see the fragment). Its `result`.
+- `job.read(fragment, op, input)` (FIN-615, PR 16b): another fragment's
+  query `op`, asked as this app's viewer, its owner in person (whose own
+  call started the run; an agent's run reads nothing, as its caps hold
+  where it reads), and only while the app is theirs alone: no one else in
+  it or invited (`Sharing::only_you`, the label "Only you": members only)
+  and its code never written at anyone else's ask (`others_wrote`, set
+  for good by any commit to it at someone else's ask: `POST /api/files`,
+  a job's or a mutation's files, an AI step's, or a token that writes the
+  repo). An app someone else has written code into can't read your other
+  apps. Else the step fails: "This app can read your other apps only
+  while it's yours alone." Nor while its link or public opens it, or once
+  it was a connector that runs other code: the same bound as what its
+  owner lends it (`permit::may_use`, FIN-1277), saying why ("…shared by
+  link or public: make it members only first"). What it read is then the
+  app's: sharing the app later shares what it kept. The fragment read
+  decides what its owner may read there, and answers a query alone
+  (`POST /api/f/{name}/reads/{op}`: `ops/{op}` for a query, any other kind
+  403 once the caller may see the fragment). Its `result`.
 - `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
   fragment's operation `op` (query, mutation, or job), routed directly
   inside the cell as this fragment's owner under an explicit per-target
@@ -2285,7 +2291,9 @@ steps:
   app (`permit::may_use`, FIN-1277): it works for every run of the app,
   its cron and trigger runs (`own_key`) and those of anyone its owner
   shares it with, their agents' too, while the app is a person's, members
-  only and not an unmade connector; given only then. Bound to the
+  only and not an unmade connector; given only then. What is lent is the
+  call as its owner: whatever the target's own op does as them comes with
+  it. Bound to the
   target's life (`npub`) at grant time and checked against live membership
   and role on the target on every call, propagating `x-fragment-hops`
   (`depth + 1`). For queries and mutations, resolves to the operation's
