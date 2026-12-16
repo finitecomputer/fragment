@@ -240,20 +240,21 @@ impl RegistryCell {
     }
 
     /// It moved (a yes here, or the fragment's own move at once,
-    /// `Moved`): a move of it still waiting is spent; its life's requests
+    /// `Moved`): a move of that life still waiting from its old owner is
+    /// spent (one its new owner offered since stays); that life's requests
     /// for access wait on its new owner, one from whoever speaks for that
     /// owner met; and whoever any of it concerns told.
     async fn moved_here(&self, b: &Moved) -> CellResult<()> {
         let mut told = Vec::new();
-        if let Some(row) = self.move_of(&b.fragment)? {
-            self.exec("DELETE FROM moves_waiting WHERE fragment = ?", vec![b.fragment.as_str().into()])?;
+        if let Some(row) = self.move_of(&b.fragment)?.filter(|m| m.life == b.life && m.from_owner == b.from) {
+            self.exec("DELETE FROM moves_waiting WHERE fragment = ? AND life = ? AND from_owner = ?", vec![b.fragment.as_str().into(), b.life.as_str().into(), b.from.as_str().into()])?;
             told.extend(self.speakers(&row.to_owner)?);
             told.push(row.offered_by);
         }
         self.exec(asks::MOVED, vec![b.fragment.as_str().into(), b.life.as_str().into(), b.to.as_str().into()])?;
         let owners = self.speakers(&b.to)?;
         for person in &owners {
-            self.exec(asks::MET_AS_OWNER, vec![b.fragment.as_str().into(), person.as_str().into()])?;
+            self.exec(asks::MET_AS_OWNER, vec![b.fragment.as_str().into(), b.life.as_str().into(), person.as_str().into()])?;
         }
         told.extend(owners);
         told.extend(self.speakers(&b.from)?);

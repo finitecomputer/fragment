@@ -184,6 +184,12 @@ impl FragmentCell {
         // who let the step start, pays for it (read in this turn, so no
         // move lands between this and the charge)
         let began_under = (self.meta(MetaKey::Owner).map_err(retry)?.as_deref() != Some(p.owner.as_str())).then(|| p.owner.clone());
+        // another attempt kept its receipt first (read in this turn, as
+        // above): that one's charge is the step's, and this one charges
+        // nothing, so a row its ledger took already is never made again
+        // for another owner's
+        let first = self.rows("SELECT 1 AS n FROM paid WHERE key = ?", vec![p.key.as_str().into()]).map_err(retry)?.is_empty();
+        let charge = charge.filter(|_| first);
         let (sql, key, reference, run, result) = (self.sql(), p.key.clone(), p.reference.clone(), p.run, result.to_string());
         let charged = charge.is_some();
         crate::js::transaction_sync(&self.raw, move || {

@@ -68,6 +68,8 @@ pub(crate) const OUTBOX_BATCH_FOR: [&str; 2] = [
     "INSERT INTO meter_batches (sent_at, payer) SELECT NULL, ?1 WHERE EXISTS (SELECT 1 FROM meter_rows WHERE ref = ?2 AND batch IS NULL)",
     "UPDATE meter_rows SET batch = (SELECT MAX(id) FROM meter_batches) WHERE ref = ?1 AND batch IS NULL",
 ];
+/// The versions a day's `DynamicWorkerNoted` row remembers at most.
+const DW_NOTED_MAX: usize = 32;
 /// A batch not acknowledged this long after it was sent is sent again.
 const RESEND_AFTER_MS: i64 = 5 * 60_000;
 /// Storage is sampled at most this often (from the alarm's daily pass).
@@ -241,8 +243,8 @@ impl FragmentCell {
     /// The first time `version` (a loader id: one fragment's code, as the
     /// runtime runs it) runs on a UTC day: one dynamic worker. The
     /// activation remembers the last it noted, so a call costs no write;
-    /// its row (`DynamicWorkerNoted`) remembers it across restarts, so a
-    /// row sent to one owner's ledger is never made again for the next
+    /// its row (`DynamicWorkerNoted`) remembers the day's, across restarts,
+    /// so a row sent to one owner's ledger is never made again for the next
     /// (a move between: each ledger takes a reference once, its own).
     pub(crate) fn note_dynamic_worker(&self, version: &str) {
         let now = js::now_ms();
@@ -251,11 +253,23 @@ impl FragmentCell {
             return;
         }
         let id = &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(version.as_bytes()))[..16];
-        let mark = format!("{id}:{day}");
-        if self.meta(MetaKey::DynamicWorkerNoted).ok().flatten().as_deref() == Some(mark.as_str()) {
+        // the versions noted today, `<day>:<id>,<id>…` (an earlier day's, none)
+        let stored = self.meta(MetaKey::DynamicWorkerNoted).ok().flatten().unwrap_or_default();
+        let mut today: Vec<&str> = match stored.split_once(':') {
+            Some((d, ids)) if d == day.to_string() => ids.split(',').filter(|i| !i.is_empty()).collect(),
+            _ => vec![],
+        };
+        if today.contains(&id) {
             *self.dw_noted.borrow_mut() = Some((version.to_string(), day));
             return;
         }
+        // bounded: past the most, the oldest is forgotten (noted again, it
+        // bills at most its current owner twice in a day)
+        if today.len() >= DW_NOTED_MAX {
+            today.remove(0);
+        }
+        today.push(id);
+        let mark = format!("{day}:{}", today.join(","));
         let noted = self
             .meter_key()
             .and_then(|key| self.outbox(&format!("dw:{key}:{id}:{day}"), Usage::DynamicWorkers { count: 1 }, now, None))

@@ -89,10 +89,12 @@ impl FragmentCell {
     }
 
     /// Whether the caller sees and ends every subscription, not only its
-    /// own: its owner, a person, or an admin of the org that owns it
-    /// (FIN-222: `standing`'s role, as every other decision reads it).
+    /// own: its owner, a person signing as themselves, or an admin of the
+    /// org that owns it, in person (FIN-222: `standing`'s role). An agent
+    /// never does, whoever it acts for, as `owned_by` admits none.
     fn sees_every_sub(&self, caller: &Caller, principal: &str) -> CellResult<bool> {
-        Ok(self.owned_by(principal)? || self.standing(caller, false)?.member == Some(Role::Owner))
+        let in_person = caller.signed.as_ref().is_some_and(|s| s.in_person());
+        Ok(self.owned_by(principal)? || (in_person && self.standing(caller, false)?.member == Some(Role::Owner)))
     }
 
     /// `GET /api/subscriptions`: the caller's (the owner sees every one).

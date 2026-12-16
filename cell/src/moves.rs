@@ -99,10 +99,15 @@ impl FragmentCell {
         if offered.now {
             self.apply_move(ApplyMove { life: life.clone(), from: from.clone(), to: offered.to.clone(), mover: by.clone() }).await?;
             // an earlier offer of it, to someone else, is spent, and its
-            // requests for access wait on its new owner
+            // requests for access wait on its new owner: asked again a
+            // little later, twice at most, when the registry does not answer
             let moved = Moved { fragment: self.name()?, life, from, to: offered.to };
-            if let Err(e) = crate::ask_registry(&self.env, &moved).await {
-                console_error!("{}", json!({ "event": "owner.moved-not-told", "code": e.code }));
+            for attempt in 1..=3u64 {
+                match crate::ask_registry(&self.env, &moved).await {
+                    Ok(()) => break,
+                    Err(e) if attempt == 3 => console_error!("{}", json!({ "event": "owner.moved-not-told", "code": e.code })),
+                    Err(_) => Delay::from(std::time::Duration::from_millis(250 * attempt)).await,
+                }
             }
         }
         json_response(&self.owner_view(Some(&by)).await?)
@@ -146,6 +151,11 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "it was deleted since it was offered"));
             }
             let name = name.ok_or_else(|| crate::fragment::missing(MetaKey::Name))?;
+            // this move made already (its answer lost on the way back, and
+            // the yes asked again): done, so the registry finishes it
+            if owner_now.as_deref() == Some(m.to.as_str()) {
+                return Ok(());
+            }
             if owner_now.as_deref() != Some(m.from.as_str()) {
                 return Err(CellError::new(ErrorCode::Conflict, "its owner changed since it was offered"));
             }

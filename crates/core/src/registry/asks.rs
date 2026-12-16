@@ -109,9 +109,9 @@ pub const ENDED: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND life = 
 /// newer life's untouched: (fragment, the life, the new owner).
 pub const MOVED: &str = "UPDATE access_asks SET owner = ?3 WHERE fragment = ?1 AND life = ?2";
 
-/// A requester who speaks for its new owner now asks no more: (fragment,
-/// requester).
-pub const MET_AS_OWNER: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND requester = ?2";
+/// A requester who speaks for its new owner now asks no more, of the life
+/// that moved: (fragment, the life, requester).
+pub const MET_AS_OWNER: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND life = ?2 AND requester = ?3";
 
 /// A person's wipe: their requests, those to fragments of theirs, and
 /// their counts: (identity).
@@ -380,7 +380,9 @@ mod tests {
         assert_eq!(noticed(&db, OWNER, T0), [("barn--k3x9".to_string(), "npub1bea".to_string())], "the old owner keeps only what is still theirs");
         assert_eq!(n(&db, WAITS, params![NAME, "npub1dee", org]), 0, "a dismissed one stays quiet");
         assert_eq!(n(&db, "SELECT COUNT(*) FROM access_asks WHERE fragment = ?1 AND requester = 'npub1dee' AND owner = ?2", params![NAME, org]), 1);
-        db.execute(MET_AS_OWNER, params![NAME, "npub1cy"]).unwrap();
+        db.execute(MET_AS_OWNER, params![NAME, "npub1other-life", "npub1cy"]).unwrap();
+        assert_eq!(noticed(&db, org, T0).len(), 2, "another life's move meets none of this one's");
+        db.execute(MET_AS_OWNER, params![NAME, LIFE, "npub1cy"]).unwrap();
         assert_eq!(noticed(&db, org, T0), [(NAME.to_string(), "npub1bea".to_string())], "one who speaks for the new owner asks no more");
     }
 }

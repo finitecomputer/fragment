@@ -549,7 +549,7 @@ pub(crate) enum MetaKey {
     /// The last minute whose open request count was folded into its row
     /// (meter.rs `fold_open`): a count at or below it is never folded again.
     MeterFolded,
-    /// The dynamic worker last noted, `<id>:<day>` (meter.rs
+    /// The dynamic workers noted today, `<day>:<id>,<id>…` (meter.rs
     /// `note_dynamic_worker`): one a version and day across restarts, so a
     /// move between never bills its next owner for it again.
     DynamicWorkerNoted,
