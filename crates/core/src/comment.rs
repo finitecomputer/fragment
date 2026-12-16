@@ -6,12 +6,34 @@
 //! kit, each did).
 //!
 //! Here: what a comment may be, checked once for every way one is added
-//! (`check`), and who may resolve and delete one (`may_resolve`,
-//! `may_delete`).
+//! (`check`), and what each use of them asks `permit::decide` for (`READ`,
+//! `WRITE`, `RESOLVE`, `delete`). Who may is `decide`'s alone, and whose a
+//! comment is, `permit::owner_is`.
 
 use std::fmt;
 
+use crate::permit::Action;
 use fragment_proto::{limits, AddComment, CommentTarget, ErrorCode, FragmentKind, Role};
+
+/// Reading an app's comments: a member's read, signed in. No share link or
+/// public floor reaches it: a link counts as a viewer only where it is
+/// brought, and the comments' routes never bring it.
+pub const READ: Action = Action::Read(Role::Viewer);
+/// Adding a comment or a reply: a member's act of their own. An agent's
+/// owner reads through it (`READ`) but never comments through it.
+pub const WRITE: Action = Action::Act(Role::Viewer);
+/// Resolving or reopening a thread: its editors' and its owner's.
+pub const RESOLVE: Action = Action::Act(Role::Editor);
+
+/// Deleting a comment: its author's own act (`own`, `permit::owner_is`), or
+/// an editor's on anyone's.
+pub fn delete(own: bool) -> Action {
+    if own {
+        WRITE
+    } else {
+        RESOLVE
+    }
+}
 
 /// An element's size, and its page's width, at most this many CSS pixels:
 /// anything larger is not a page.
@@ -120,18 +142,6 @@ fn check_target(t: &CommentTarget) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Whether `role` may resolve or reopen a thread: its editors and its
-/// owner (an agent for its owner among them, at most an editor).
-pub fn may_resolve(role: Role) -> bool {
-    role >= Role::Editor
-}
-
-/// Whether someone holding `role` may delete a comment: its own author,
-/// or an editor or the owner, anyone's.
-pub fn may_delete(role: Role, own: bool) -> bool {
-    own || role >= Role::Editor
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,13 +241,39 @@ mod tests {
         assert!(check(add("x", Some(custom), None)).is_ok());
     }
 
-    /// Goal: editors and the owner resolve; an author deletes their own,
-    /// an editor anyone's; a viewer nothing else.
+    /// Goal: what each use of comments asks `permit::decide` for lets a
+    /// member read and comment, editors and the owner resolve, an author
+    /// delete their own and an editor anyone's; and nothing for a share
+    /// link's holder, a public app's stranger, the signed-out, or an
+    /// agent's owner commenting through it.
     #[test]
-    fn who_resolves_and_deletes() {
-        assert!(!may_resolve(Role::Viewer) && may_resolve(Role::Editor) && may_resolve(Role::Owner));
-        assert!(may_delete(Role::Viewer, true) && !may_delete(Role::Viewer, false));
-        assert!(may_delete(Role::Editor, false) && may_delete(Role::Owner, false));
+    fn who_reads_comments_resolves_and_deletes() {
+        use crate::permit::{decide, Facts, Standing, Verdict};
+        use fragment_proto::Visibility;
+        let may = |visibility, standing, action| matches!(decide(&Facts { visibility, standing, action }), Verdict::Allow(_));
+        let member = |role| Standing { member: Some(role), signed: true, ..Standing::default() };
+        for visibility in [Visibility::Members, Visibility::Link, Visibility::Public] {
+            let viewer = member(Role::Viewer);
+            assert!(may(visibility, viewer, READ) && may(visibility, viewer, WRITE) && may(visibility, viewer, delete(true)));
+            assert!(!may(visibility, viewer, RESOLVE) && !may(visibility, viewer, delete(false)), "{visibility:?}");
+            for role in [Role::Editor, Role::Owner] {
+                assert!(may(visibility, member(role), RESOLVE) && may(visibility, member(role), delete(false)), "{role:?}");
+            }
+            // a stranger, signed in; the signed-out
+            let stranger = Standing { signed: true, ..Standing::default() };
+            for s in [stranger, Standing::default()] {
+                assert!(!may(visibility, s, READ) && !may(visibility, s, WRITE), "{visibility:?} {s:?}");
+            }
+            // an agent's owner reads what it reads, and comments nothing through it
+            let through = Standing { owns_member_agent: true, signed: true, ..Standing::default() };
+            assert!(may(visibility, through, READ) && !may(visibility, through, WRITE));
+        }
+        // the comments' routes never bring the link: a link-holder is a stranger
+        let held = Standing { link: true, signed: true, ..Standing::default() };
+        assert!(may(Visibility::Link, held, READ), "what a link would lend, were it brought");
+        // an agent for its owner: capped at editor, so it resolves at most as one
+        let agent = Standing { member: Some(Role::Owner), signed: true, cap: Some(crate::permit::Cap { agent: None, owner: Some(Role::Owner) }), ..Standing::default() };
+        assert!(may(Visibility::Members, agent, RESOLVE) && may(Visibility::Members, agent, delete(false)));
     }
 
     /// Goal: apps' pages take comments, and brains' (a site of pages);

@@ -1798,8 +1798,10 @@ other kinds take none (400).
 | `DELETE /api/f/{name}/comments/{id}` | its author, or an editor | → `{removed}`; a first comment's replies go with it |
 
 - **Who.** Its members alone, signed in: a share link's holder and a
-  public app's other visitors see none (403). Writing one is an act of
-  one's own (`permit::Action::Act(Viewer)`): an agent's owner does not
+  public app's other visitors see none (403). Each use asks
+  `permit::decide` for its action (`comment::READ`, `WRITE`, `RESOLVE`,
+  `delete`), and `permit::owner_is` says whose a comment is. Writing one
+  is an act of one's own (`Act(Viewer)`): an agent's owner does not
   comment through their agent's membership.
 - **A comment** is `text` (at most `COMMENT_TEXT_MAX_CHARS`) and either a
   `target` (a first comment) or `replyTo`, a thread's first comment (a
