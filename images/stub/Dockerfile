@@ -68,6 +68,7 @@ COPY templates/board templates/board
 COPY templates/calories templates/calories
 COPY templates/doc templates/doc
 COPY templates/inbox templates/inbox
+COPY templates/linear-chute templates/linear-chute
 COPY templates/notes templates/notes
 COPY templates/slides templates/slides
 COPY templates/todo templates/todo
