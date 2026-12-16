@@ -97,6 +97,7 @@ const ASKER_CHECKS: &[&str] = &[
     "app code's words, said in an app's chat for whoever called it, are an ask no one proves: the agent's call for its owner on them is refused outside that app, and lends no one its owner's reach",
     "on them it acts in that app alone, as itself (a bridge from before telling that turn on its old route answered 404, nothing to tell); and its owner's next ask is its owner's again, narrowing nothing",
     "with no turn open, its owner's routine runs a job for its owner, its computer naming no one: Calories is told them, and sums their own day",
+    "its owner's overnight routine (FIN-1277: one they set up, fired the next day with no one's ask open) uses their account as their own ask does: the provider reached, the call answered 200",
     "words its bridge drops (an attachment with nothing to read it by) hold the agent no longer than an unclaimed ask may: its owner's ask elsewhere is refused while it holds, and is its owner's once that time passed, and not before",
     "an ask claimed after that time opens again at its claim: their call goes as them, never wider",
 ];
@@ -530,6 +531,21 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
     let removed = api.signed(w.owner, "DELETE", &format!("{schedules}/{}", made.body["schedule"]["id"]), None)?;
     s.ok(ASKER_CHECKS[20], summed && last.contains("porridge") && !last.contains("toast") && removed.status == 200, json!({ "summed": summed, "reply": last, "removed": removed.status }));
 
+    // Paul's overnight job (FIN-1277): a routine its owner set up, fired
+    // later with no one's ask open, uses their account as their own ask
+    // does (`permit::may_use`: all they granted it), never asking a card
+    let replies_here = || agent_replies(&records(api, w.owner, chat, "chat"), w.identity);
+    let (before, seen) = (replies_here().len(), s.upstream.seen().len());
+    let drive = format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
+    let made = api.signed(w.owner, "POST", &schedules, Some(&json!({ "cron": "0 0 1 1 *", "channel": "tasks", "record": routine(&drive, chat) })))?;
+    anyhow::ensure!(made.status == 200, "the overnight routine made: {made}");
+    turns.set(turns.get() + 1);
+    cron_now(api, w.agent)?;
+    let replied = s.eventually(wake + Duration::from_secs(30), || replies_here().len() > before);
+    let said = replies_here().last().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    let removed = api.signed(w.owner, "DELETE", &format!("{schedules}/{}", made.body["schedule"]["id"]), None)?;
+    s.ok(ASKER_CHECKS[21], replied && said.starts_with("fetched 200") && s.upstream.seen().len() > seen && removed.status == 200, json!({ "said": said, "removed": removed.status }));
+
     // an ask its agent hasn't claimed lets go (FIN-825), shortened here
     let unclaimed = |on: &str, ms: Option<u64>| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": on, "op": "unclaimed", "ms": ms })));
     let holds = |place: &str| {
@@ -548,7 +564,7 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
     let took = said_at.elapsed();
     let after = asked_by(s, w.owner, "owner-after-dropped", &for_owner(&private, "owner-after-dropped"))?;
     s.ok(
-        ASKER_CHECKS[21],
+        ASKER_CHECKS[22],
         held && during.starts_with("fetched 403") && let_go && took + Duration::from_secs(2) >= UNCLAIMED && whose(&after) == json!({ "principal": owner_id, "role": "editor" }),
         json!({ "held": held, "during": during, "let go": let_go, "after s": took.as_secs(), "after": after }),
     );
@@ -556,7 +572,7 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
     let r = unclaimed(chat, Some(1))?;
     anyhow::ensure!(r.status == 200, "the chat's unclaimed limit: {r}");
     let late = asked_by_ben(s, 16, &op("whoami", "who-late-claim"))?;
-    s.ok(ASKER_CHECKS[22], whose(&late) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "said": late }));
+    s.ok(ASKER_CHECKS[23], whose(&late) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "said": late }));
     for on in [chat, says.as_str()] {
         let r = unclaimed(on, None)?;
         anyhow::ensure!(r.status == 200, "{on}'s unclaimed limit as it is: {r}");

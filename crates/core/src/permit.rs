@@ -97,7 +97,7 @@
 //!   myself in the UI"): the asker's, when they own it, else the agent's
 //!   own owner's (`decide`'s rule 8). Its Confirm is the owner's own
 //!   request, in person; the agent never holds the right.
-//! - **Someone else's ask needs what its place doesn't lend** (`lend_asks`):
+//! - **Someone else's ask needs what its place doesn't lend** (`may_use`):
 //!   asked of the agent's owner, who answers Allow once (the asker's next
 //!   request there), Always here (the place's lend) or No.
 //!
@@ -114,6 +114,11 @@
 //!   started them, its triggers' too. Who may start a run is `decide`'s.
 //!   Its bound: a person's app, members only (a key is reach: no link
 //!   opens it, reach.rs), never a connector that runs other code now.
+//! - **Their agent holds what they granted it** (their credit for paid
+//!   tools, their accounts and keys), narrowed to what they named
+//!   (decision 44: its specialization, not a wall). On someone else's ask
+//!   it uses of theirs only what that ask's place lends (FIN-720), and asks
+//!   them on a card for the rest: their choice, made once where they lend.
 //! - **Their reach, lent to nothing** (their other apps, read as them:
 //!   `job.read`), goes through it only while it is theirs alone: no one
 //!   else in it, its code never written at anyone else's ask, and the run
@@ -238,7 +243,7 @@ pub enum Verdict {
 /// (docs/api.md, "One ask"). The grant and device rules will add theirs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ask {
-    /// Someone else's ask needs what its place does not lend (`lend_asks`):
+    /// Someone else's ask needs what its place does not lend (`may_use`):
     /// asked of the agent's owner.
     Lend(Lent),
     /// A dangerous action, asked of `of` each time (rule 8).
@@ -362,8 +367,8 @@ impl Answer {
 
 /// Whether someone else's ask may use `needs` of its agent's owner's,
 /// where its places lend `lend` now: `None` lent, else what it asks the
-/// owner (FIN-720; the swap, computer.rs).
-pub fn lend_asks(lend: Lend, needs: Lent) -> Option<Ask> {
+/// owner (FIN-720): `may_use`'s, for an agent.
+fn lend_asks(lend: Lend, needs: Lent) -> Option<Ask> {
     (!needs.in_lend(lend)).then_some(Ask::Lend(needs))
 }
 
@@ -931,6 +936,24 @@ pub fn guest(plan: Plan, seat: SeatState) -> bool {
 pub enum Hand {
     /// One of their apps, as it stands now.
     App(App),
+    /// Their agent, for the one provider a use takes, as its fragment
+    /// answers at this use (`computer/grants`).
+    Agent(Agent),
+}
+
+/// An agent as `may_use` reads it, for one provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Agent {
+    /// What someone else's open ask lends of its owner's there, its
+    /// place's word (runs_on.rs `lent_now`); `None`, its owner's own ask or no one's:
+    /// all they granted it.
+    pub lend: Option<Lend>,
+    /// What the provider takes of theirs: their credit (an operator key)
+    /// or their accounts and keys (a connection, their own key, a Vault's).
+    pub takes: Lent,
+    /// Its owner narrowed it to providers other than this one
+    /// (`Grants::may_use`).
+    pub narrowed: bool,
 }
 
 /// An app as `may_use` reads it: its own metas, read once by its caller.
@@ -948,7 +971,8 @@ pub struct App {
 /// What a use takes of the owner's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
-    /// What they lent it: a Vault key bound to its life, a call grant.
+    /// What they lent it (an app: a Vault key bound to its life, a call
+    /// grant) or granted it (an agent: its `takes`).
     Lent,
     /// Their reach, lent to nothing: their other apps, read as them
     /// (`job.read`). Asked only of it, since only it needs to know:
@@ -972,6 +996,11 @@ pub enum NotUsable {
     Unmade,
     /// Their reach, while it is not theirs alone or the run not theirs.
     NotAlone,
+    /// Someone else's ask, where its place does not lend this of theirs:
+    /// asked of them on a card (`owner_ask::lend_card(Ask::Lend(..))`).
+    Unlent(Lent),
+    /// Their agent, narrowed to providers other than this one.
+    Narrowed,
 }
 
 impl NotUsable {
@@ -981,6 +1010,9 @@ impl NotUsable {
             NotUsable::Linked => "its owner lends nothing to an app shared by link or public: make it members only first",
             NotUsable::Unmade => "this app was a connector that runs other code now, so it is lent nothing of its owner's",
             NotUsable::NotAlone => "This app can read your other apps only while it's yours alone.",
+            NotUsable::Unlent(Lent::Spend) => "its owner hasn't lent it their credit for someone else's ask here",
+            NotUsable::Unlent(Lent::Accounts) => "its owner hasn't lent it their accounts and keys for someone else's ask here",
+            NotUsable::Narrowed => "its owner narrowed what it may use",
         }
     }
 }
@@ -989,7 +1021,17 @@ impl NotUsable {
 /// may be used of a person's"). Pure: its caller reads each fact from
 /// its one home (the app's metas, the run), and asks again as it sends.
 pub fn may_use(hand: Hand, what: What) -> Result<(), NotUsable> {
-    let Hand::App(app) = hand;
+    let app = match hand {
+        Hand::App(app) => app,
+        // their agent acts as itself: it never reads as them
+        Hand::Agent(_) if matches!(what, What::Reach { .. }) => return Err(NotUsable::NotAlone),
+        Hand::Agent(agent) => {
+            if lend_asks(agent.lend.unwrap_or(Lend::OWNER), agent.takes).is_some() {
+                return Err(NotUsable::Unlent(agent.takes));
+            }
+            return if agent.narrowed { Err(NotUsable::Narrowed) } else { Ok(()) };
+        }
+    };
     if !app.person_owned {
         return Err(NotUsable::NoPerson);
     }
@@ -2103,8 +2145,36 @@ mod tests {
             }
         }
         // each refusal says itself, in its own words
-        let all = [NotUsable::NoPerson, NotUsable::Linked, NotUsable::Unmade, NotUsable::NotAlone];
+        let all = [NotUsable::NoPerson, NotUsable::Linked, NotUsable::Unmade, NotUsable::NotAlone, NotUsable::Unlent(Lent::Spend), NotUsable::Unlent(Lent::Accounts), NotUsable::Narrowed];
         let words: std::collections::BTreeSet<_> = all.iter().map(|n| n.message()).collect();
         assert_eq!(words.len(), all.len());
+    }
+
+    /// `may_use` (FIN-1277) for their agent: all they granted it on their
+    /// own ask or no one's (an overnight job they set up: no one else's
+    /// ask is open); on someone else's, only what its place lends, else a
+    /// card; never a provider they narrowed it from (decision 44), nor
+    /// reading as them. The lend is asked first: a card, then narrowing.
+    #[test]
+    fn an_agent_uses_what_its_owner_granted_it_and_on_another_ask_what_its_place_lends() {
+        let agent = |lend, takes, narrowed| Hand::Agent(Agent { lend, takes, narrowed });
+        let (spend_only, accounts_only) = (Lend { spend: true, accounts: false }, Lend { spend: false, accounts: true });
+        for takes in [Lent::Spend, Lent::Accounts] {
+            // valid: their own ask or no one's, and a place that lends it
+            assert_eq!(may_use(agent(None, takes, false), What::Lent), Ok(()), "{takes:?}");
+            assert_eq!(may_use(agent(Some(Lend::OWNER), takes, false), What::Lent), Ok(()), "{takes:?}");
+            // invalid: a place that lends none of it asks them; narrowed away, refused
+            assert_eq!(may_use(agent(Some(Lend::NONE), takes, false), What::Lent), Err(NotUsable::Unlent(takes)), "{takes:?}");
+            assert_eq!(may_use(agent(None, takes, true), What::Lent), Err(NotUsable::Narrowed), "{takes:?}");
+            // the card before the narrowing: the place's lend is asked first
+            assert_eq!(may_use(agent(Some(Lend::NONE), takes, true), What::Lent), Err(NotUsable::Unlent(takes)), "{takes:?}");
+            // never as them
+            assert_eq!(may_use(agent(None, takes, false), What::Reach { in_person: true, alone: true }), Err(NotUsable::NotAlone), "{takes:?}");
+        }
+        // each kind lent on its own
+        assert_eq!(may_use(agent(Some(spend_only), Lent::Spend, false), What::Lent), Ok(()));
+        assert_eq!(may_use(agent(Some(spend_only), Lent::Accounts, false), What::Lent), Err(NotUsable::Unlent(Lent::Accounts)));
+        assert_eq!(may_use(agent(Some(accounts_only), Lent::Accounts, false), What::Lent), Ok(()));
+        assert_eq!(may_use(agent(Some(accounts_only), Lent::Spend, false), What::Lent), Err(NotUsable::Unlent(Lent::Spend)));
     }
 }
