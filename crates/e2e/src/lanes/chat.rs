@@ -62,6 +62,13 @@ fn shows(chrome: &mut Browser, page: &Page, cond: &str) -> bool {
     chrome.until(page, cond, TURN)
 }
 
+/// From now on, where the focus goes each time it leaves the composer's box
+/// (FIN-1251), read with `FOCUS_LEFT`.
+const WATCH_FOCUS: &str = "(() => { const t = document.getElementById('text'); window.__left = []; if (!t.__watched) { t.__watched = true; t.addEventListener('blur', (e) => window.__left.push(e.relatedTarget?.id || 'nothing')); } return true; })()";
+/// Where the focus went since `WATCH_FOCUS`, and what holds it now:
+/// `[[], "text"]` when it never left the box.
+const FOCUS_LEFT: &str = "[window.__left, document.activeElement?.id]";
+
 /// The message box while a card waits on its owner that no message answers
 /// (buttons, or a code for the computer alone): its agent waits for them,
 /// not works (FIN-353).
@@ -869,15 +876,22 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
 
     // sent with the Send button, the composer keeps the focus as with Enter
     // (FIN-1251): a button that took it, then disabled, left nothing focused
-    // while the message posted, and words dictated then went nowhere
+    // while the message posted, and words dictated then went nowhere. Words
+    // put in the moment after the press (as a dictation app pastes them)
+    // land in the box.
     let pressed = "sent with the button";
+    let at_once = "and dictated at once";
     chrome.click(&page, "#text")?;
     chrome.type_text(&page, pressed)?;
-    chrome.eval(&page, "(() => { window.__left = []; document.getElementById('text').addEventListener('blur', (e) => window.__left.push(e.relatedTarget?.id || 'nothing')); return true; })()")?;
+    chrome.eval(&page, WATCH_FOCUS)?;
     chrome.click(&page, "#send")?;
+    chrome.type_text(&page, at_once)?;
     let went = shows(&mut chrome, &page, &format!("{} && {}", mine(pressed), replied(pressed)));
-    let kept = chrome.eval(&page, "[window.__left, document.activeElement?.id]")?;
+    let kept = chrome.eval(&page, FOCUS_LEFT)?;
+    let landed = chrome.eval(&page, "document.getElementById('text').value")?;
     s.ok("sent with the Send button, the message goes and the composer never loses the focus", went && kept == json!([[], "text"]), &kept);
+    s.ok("words put in the moment after Send is pressed land in the composer", landed == at_once, &landed);
+    chrome.eval(&page, "(() => { const t = document.getElementById('text'); t.value = ''; t.dispatchEvent(new Event('input')); return true; })()")?;
 
     // a tool step, as a card: what it does (its category's icon, its verb
     // the icon's name), then its arguments and what came of it; the words
@@ -1043,8 +1057,11 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     let turn = turn_of(&agent_name, &chat_name, "chat", seq.unwrap_or(0));
     let stoppable = chrome.until(&page, &format!("(() => {{ const b = document.getElementById('stop'); return !b.hidden && !b.disabled && b.dataset.turn === {}; }})()", js(&turn)), TURN);
     s.ok("while the owner's turn runs, the send circle is Stop", stoppable && document_hidden(&mut chrome, &page, "send")?, &turn);
+    chrome.eval(&page, WATCH_FOCUS)?;
     chrome.click(&page, "#stop")?;
     let notice = shows(&mut chrome, &page, &format!("document.querySelector('.msg.notice.stopped[data-turn={}]') && document.getElementById('stop').hidden", js(&turn)));
+    let kept = chrome.eval(&page, FOCUS_LEFT)?;
+    s.ok("pressing Stop leaves the focus in the composer (FIN-1251)", kept == json!([[], "text"]), &kept);
     let ended = work_of(&records(api, &owner, &chat_name, "work"), &turn).iter().any(|r| r["body"]["kind"] == "turn.end" && r["body"]["outcome"] == "stopped");
     let full = agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).iter().any(|r| r["body"]["turn"] == turn.as_str());
     s.ok("clicking Stop stops the turn: it ends stopped, its answer never whole", notice && ended && !full, chrome.eval(&page, "document.getElementById('messages').innerText")?);
@@ -1873,8 +1890,11 @@ fn commands_queued_and_quotes(s: &mut Suite, api: &Api, chrome: &mut Browser, pa
     let steerable = shows(chrome, "!document.getElementById('steer').hidden && !document.getElementById('steer').disabled");
     let _ = chrome.screenshot(page, &shots.join("steer.png"));
     s.ok("words typed while it works offer Steer beside Send", steerable, "");
+    chrome.eval(page, WATCH_FOCUS)?;
     chrome.click(page, "#steer")?;
     s.ok("Steer tells the running turn: it goes on with them", shows(chrome, &replied("(steered: use blue)")), chrome.eval(page, "document.getElementById('messages').innerText.slice(-400)")?);
+    let kept = chrome.eval(page, FOCUS_LEFT)?;
+    s.ok("pressing Steer leaves the focus in the composer (FIN-1251)", kept == json!([[], "text"]), &kept);
     let steer = chat_records().into_iter().find(|r| r["body"]["kind"] == "command" && r["body"]["command"] == "steer").unwrap_or_default();
     s.ok(
         "Steer is the owner's `/steer` command, no turn of its own",
