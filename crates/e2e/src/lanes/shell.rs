@@ -991,7 +991,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
     let at = deployed.as_deref().and_then(fragment_core::release::deployed);
     // and its fragments' origin, `{name}` where a name goes: each one's own
     let origin = page.text.split_once(r#"<meta name="fragment-origin" content=""#).and_then(|(_, rest)| rest.split_once('"')).map(|(v, _)| v.to_string()).unwrap_or_default();
-    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin);
+    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin, None);
     s.ok(
         "the shell's page is the release's, its metas naming the release that answered and when it was deployed, under the platform's policy",
         page.status == 200
@@ -2829,8 +2829,8 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     // open, renamed elsewhere; then nothing the shell draws, nor any page it
     // frames, says a name it had, in its text, its labels or its titles. A
     // surface that copies a name once fails here, wherever it is.
-    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=Files]", js(&format!("app:{agent}"))))))?;
-    let files_open = b.until(page, &format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&format!("tree:{agent}"))))), wait);
+    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=More]", js(&format!("app:{agent}"))))))?;
+    let files_open = menu_item(b, page, "Files")? && b.until(page, &format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&format!("tree:{agent}"))))), wait);
     b.click(page, "#chat-options")?;
     let screen_open = menu_item(b, page, "Its screen")? && screen_named(s, b, "Frankie");
     b.click(page, "#settings")?;

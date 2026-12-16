@@ -62,6 +62,9 @@ pub const SUFFIX: &str = "fragment.localhost";
 /// The fragments' suffix on a node shaped as fragment.club is since the
 /// move to fragment.boats (`Shape::TwoSites`).
 pub const BOATS: &str = "boats.localhost";
+/// The fragments' suffix on a person's private home started beside the
+/// node (`Suite::start_home`), its own page at `localhost`.
+pub const HOME_SUFFIX: &str = "home.localhost";
 /// Where the next node puts the platform and the fragments, as a browser
 /// tells sites apart: Chrome takes an unknown top-level domain's last label
 /// as its suffix, so every `*.fragment.localhost` is one site.
@@ -1130,7 +1133,32 @@ impl Suite {
             // before the fleet seeds the local store in it again
             devstack::clear_state(&self.project)?;
         }
-        let fleet = devstack::Fleet {
+        let fleet = self.fleet(deploy_id)?;
+        fleet.configure(Some(tools), &self.project)?;
+        let opts = devstack::NodeOptions {
+            project: self.project.clone(),
+            listener: self.listener.clone().context("a local run holds the node's port")?,
+            // each boot's log, in this run's scratch: a FAIL comes with the
+            // node's side of it, the logs of a node a lane killed included
+            log_dir: self.scratch.clone(),
+            // a crash kills wrangler and workerd as one
+            own_group: true,
+        };
+        let (node, _) = match &self.celld {
+            None => devstack::Node::start(tools, &opts)?,
+            Some(celld) => devstack::celld::start(celld, &opts)?,
+        };
+        self.node = Some(node);
+        // Stripe's events go to the platform's host, as its endpoint would
+        self.stripe.node().set_endpoint(&format!("{}/api/stripe/webhook", fleet.platform_url), STRIPE_WEBHOOK);
+        Ok(Api::new(self.port, self.suffix(), &self.shared))
+    }
+
+    /// The next node's fleet, in its shape (`self.shape`), on the node's
+    /// port: what `start_release` configures, and a home's cell starts
+    /// from (`start_home`).
+    fn fleet(&self, deploy_id: Option<String>) -> Result<devstack::Fleet> {
+        Ok(devstack::Fleet {
             host_secret: self.host_secret.clone(),
             codestorage_org: ORG.into(),
             codestorage_key_pem: self.org_key.clone(),
@@ -1213,6 +1241,7 @@ impl Suite {
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
             embedded_by: self.embedder.clone(),
+            home_of: None,
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
             deploy_id,
@@ -1278,25 +1307,39 @@ impl Suite {
                 Some(bao) => devstack::Secrets::OpenBao(bao.target()),
                 None => self.secrets.clone(),
             },
-        };
-        fleet.configure(Some(tools), &self.project)?;
-        let opts = devstack::NodeOptions {
-            project: self.project.clone(),
-            listener: self.listener.clone().context("a local run holds the node's port")?,
-            // each boot's log, in this run's scratch: a FAIL comes with the
-            // node's side of it, the logs of a node a lane killed included
-            log_dir: self.scratch.clone(),
-            // a crash kills wrangler and workerd as one
-            own_group: true,
-        };
-        let (node, _) = match &self.celld {
-            None => devstack::Node::start(tools, &opts)?,
-            Some(celld) => devstack::celld::start(celld, &opts)?,
-        };
-        self.node = Some(node);
-        // Stripe's events go to the platform's host, as its endpoint would
-        self.stripe.node().set_endpoint(&format!("{}/api/stripe/webhook", fleet.platform_url), STRIPE_WEBHOOK);
-        Ok(Api::new(self.port, self.suffix(), &self.shared))
+        })
+    }
+
+    /// Starts a person's private home beside the node: a cell of its own
+    /// (`FRAGMENT_HOME_OF` = `home_of`; docs/api.md, Places), its project
+    /// staged apart and its state its own, at `http://localhost:<port>` on
+    /// `listener`, its fragments under `HOME_SUFFIX`. The node's vendors'
+    /// fakes, a host secret of its own, and nothing it sells, mails, runs
+    /// computers for or lists as anyone's home. Its process ends as the
+    /// answer drops. A local wrangler run's alone.
+    pub fn start_home(&self, listener: Arc<std::net::TcpListener>, home_of: String) -> Result<devstack::Node> {
+        anyhow::ensure!(self.preview.is_none() && !self.on_celld(), "a home's cell is a local wrangler run's: a section that starts one declares Need::Node and runs on no celld");
+        let tools = self.tools.as_ref().context("a local run locates its tools")?;
+        let port = listener.local_addr()?.port();
+        let mut fleet = self.fleet(None)?;
+        fleet.host_secret = devstack::random_hex(32);
+        fleet.host_suffix = HOME_SUFFIX.into();
+        fleet.host_label_suffix = None;
+        fleet.platform_url = format!("http://localhost:{port}");
+        fleet.home_of = Some(home_of);
+        fleet.private_homes = None;
+        fleet.embedded_by = None;
+        fleet.inbox_url = None;
+        fleet.allowed_emails = None;
+        fleet.operators = None;
+        fleet.migrations = None;
+        fleet.stripe = None;
+        (fleet.mail_url, fleet.mail_from) = (None, None);
+        (fleet.computers, fleet.doors, fleet.computer_image, fleet.computer_disks) = (false, false, None, None);
+        let project = devstack::stage_project(&self.scratch.join("home-cell"))?;
+        fleet.configure(Some(tools), &project)?;
+        let opts = devstack::NodeOptions { project, listener, log_dir: self.scratch.clone(), own_group: true };
+        Ok(devstack::Node::start(tools, &opts)?.0)
     }
 
     /// The fragments' suffix in the next node's shape.

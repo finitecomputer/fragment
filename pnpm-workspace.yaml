@@ -1,0 +1,22 @@
+# pnpm's settings for node_modules, which the pinned pnpm installs from
+# package.json and pnpm-lock.yaml (crates/devstack/src/pnpm.rs,
+# docs/pinned-node.md). The repo root is the one project: no `packages`.
+#
+# The two packages whose install scripts run, as npm ran them before pnpm:
+# each puts its native binary where its JavaScript shim was
+# (node_modules/esbuild/bin/esbuild, workerd's bin/workerd). Every other
+# package's scripts are refused, and a new one fails the install until it
+# is named here.
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+# A version a package asks for, overridden for every package that asks
+# (npm's `overrides` in package.json, which pnpm ignores, held it before).
+# ws 8.23.0 under wrangler's miniflare, which pins 8.21.0: 8.21.0 has a
+# denial of service (GHSA-37g9-w4hg-h9qr, FIN-928). It goes when the
+# pinned wrangler's miniflare asks for 8.23.0 or later
+# (docs/technical-debt-ledger.md, "The root lock's ws is newer than
+# miniflare asks for").
+overrides:
+  ws: 8.23.0

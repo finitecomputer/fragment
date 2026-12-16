@@ -604,6 +604,28 @@ tickets.
   speaks to, and the deployment's as its `inbox`, where outside senders
   reach it. An embedder the deployment does not list, or a key that is no
   place's or another place's, is 403.
+- **At the home.** A private home's cell names its platform
+  (`FRAGMENT_HOME_OF`: `{platform, fragments, email}`, `fragments` its
+  fragments' origin with `{name}` where the name goes, `email` its
+  owner's). It keeps one key for its owner there, sealed in its registry;
+  the secret never leaves the cell. Its owner's shell session alone (the
+  email a session signed in with, any case; no key, no agent) reaches it:
+  `GET /api/places/key` → `PlaceKey {platform, fragments, email, key,
+  paired}`; `POST /api/places/key {ticket}` redeems a pairing's ticket
+  there; `DELETE /api/places/key?key=<npub>` forgets that key, as one the
+  platform revoked, and answers the next; `POST /api/places/sign {method,
+  url, payload?}` → `{authorization}`, the NIP-98 header of a call the
+  shell makes there itself (GET, POST, PUT or DELETE, under the platform's
+  `/api/`, `payload` the body's SHA-256 hex; anything else 400, a key not
+  paired 409). `GET /auth/frame?name=&return=&at=<platform>` mints the
+  frame's session there with the key (embedder: the home) and sends the
+  frame to its sign-in, so the platform's pages show in the home's.
+  Anyone else is 403, no session 401, and a cell that is no home 404.
+  The home's page names its platform (`<meta
+  name="fragment-home-platform">`, empty at any other cell, whose shell
+  asks for no key) and may call, picture and frame it (its CSP); the
+  shell lists both places' things in one sidebar, and pairs a key never
+  paired once a tab, by itself; one revoked waits for a tap.
 
 ## Operators: wiping a person
 
@@ -1207,6 +1229,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/card` | editor | → `{ok, live, since, joined}`: a shot of the live again (Cards). A chat, agent or members-only fragment, or nothing deployed, 400; an owner who pays for nothing 402; within `card::AGAIN_EVERY_MS` of the last ask, 429 |
 | `PUT /api/f/{name}/card` | editor | a 1280×800 JPEG of at most `card::BYTES_MAX`, whole (`media::jpeg_whole`) → `{ok, blob, size}`. Anything else, or a chat or agent, 400; too big 413; past the overdraft 402 |
 | `GET /api/f/{name}/icon`, `PUT`, `DELETE`, `POST …/icon/make` | Icons | |
+| `GET /api/f/{name}/comments`, `POST`, `PUT …/comments/{id}`, `DELETE …/comments/{id}` | Comments | |
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}`. An `input` with an object whose first key, keys sorted, is `$serde_json::private::RawValue` is 400: serde_json keeps that key for itself, and will not keep such JSON as raw JSON (`fragment_proto::kept_raw`); so are a record's body (a post, an app's or a job's publish) and a scheduled record |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
@@ -1781,6 +1804,52 @@ later moves shoot nothing until the next deploy.
   owner_pays}`, `card.failed` `{failures}`, `page.errors`.
 
 A page's Open Graph image stays `__preview.svg`: the card is its members'.
+
+### Comments (FIN-205)
+
+A fragment's **comments** are its members' notes on its pages: each first
+comment points at an element of a page, its replies hang on it, and an
+agent told to act on them reads what each points at (`fragment comment
+list`). One store for every app and brain (`fragment_core::comment`,
+cell/src/comments.rs), kept in its `comments` table; a chat, an agent and
+other kinds take none (400).
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /api/f/{name}/comments` | its members | → `CommentList {comments, authors}`: every comment, oldest first; `authors` names them (a person's email to a member, an agent's title) |
+| `POST /api/f/{name}/comments` | its members, signed in | `AddComment {text, target?, replyTo?}` → the `Comment` |
+| `PUT /api/f/{name}/comments/{id}` | editors | `SetComment {resolved}` on a thread's first comment → the `Comment` |
+| `DELETE /api/f/{name}/comments/{id}` | its author, or an editor | → `{removed}`; a first comment's replies go with it |
+
+- **Who.** Its members alone, signed in: a share link's holder and a
+  public app's other visitors see none (403). Each use asks
+  `permit::decide` for its action (`comment::READ`, `WRITE`, `RESOLVE`,
+  `delete`), and `permit::owner_is` says whose a comment is. Writing one
+  is an act of one's own (`Act(Viewer)`): an agent's owner does not
+  comment through their agent's membership.
+- **A comment** is `text` (at most `COMMENT_TEXT_MAX_CHARS`) and either a
+  `target` (a first comment) or `replyTo`, a thread's first comment (a
+  reply to a reply is 400). A fragment keeps at most `COMMENTS_MAX`.
+- **Its target** is what the page's picker said of the element clicked:
+  `{path, selector, tag, text, html, width, height, viewport, atX?, atY?}`
+  (`atX`, `atY`: where in the element it was clicked, in thousandths of
+  its size, where its pin is drawn; an area dragged out adds `atW`, `atH`,
+  its size within the deepest element holding it, from that point), each held
+  to `COMMENT_*_MAX_CHARS`. An agent names its element by selector alone
+  (`fragment comment add --on`): its tag and sizes none, its pin on the
+  element's top left. The page's own code could alter it: a hint for
+  whoever acts, never a grant. The shell shows the note and a pin, and
+  names the element in words; the rest is for agents. `live` is the live
+  deploy its page showed, so a later deploy says the page changed.
+- **The picker.** Each HTML page of an app (its live's and a blessed
+  template's), every reader's, carries one tag after all of its own
+  (`site::inject_comments`): `__comments.js` from its own origin
+  (cell/comments.mjs), asleep until the shell wakes it over the frame
+  messages (`comments`, `comment-pick`, …: frame-messages.js). Its page's
+  entity tag names it (`site::COMMENTS_TAG`).
+- **Writes** are refused while the owner's fragments are read-only.
+- **Events:** `comment.added` `{comment, replyTo, by}`, `comment.resolved`,
+  `comment.reopened`, `comment.removed` `{comment, by}`.
 
 ### Icons (issue #587)
 
