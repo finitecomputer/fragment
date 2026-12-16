@@ -618,6 +618,8 @@ pub struct Fleet {
     pub cli_version: Option<String>,
     /// Who may grant credit and set plans (`FRAGMENT_OPERATORS`).
     pub operators: Option<String>,
+    /// Optional comma-separated sign-in allowlist (`FRAGMENT_ALLOWED_EMAILS`).
+    pub allowed_emails: Option<String>,
     /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
     /// `FRAGMENT_MIGRATIONS_CUTOFF_MS`: the mover's npub, and phase 2's
     /// cutoff in ms): the e2e's `move` lane's.
@@ -920,6 +922,9 @@ impl Fleet {
         }
         if let Some(o) = &self.operators {
             vars.push(("FRAGMENT_OPERATORS", o.as_str()));
+        }
+        if let Some(a) = &self.allowed_emails {
+            vars.push(("FRAGMENT_ALLOWED_EMAILS", a.as_str()));
         }
         // its operators may run an agent on the platform (cell/src/finite_agent.rs)
         vars.push(("FRAGMENT_PLATFORM_AGENTS", "on"));

@@ -588,8 +588,9 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
         // to this agent, toward this host; a signature over the request as
         // it goes, over https
         let vaulted: Vec<&Placeholder> = found.iter().filter(|p| vault_s(cfg, p)).collect();
+        // `accounts`: `permit::may_use`'s, asked by the computer as it swapped
         if !vaulted.is_empty() && !accounts {
-            let unasked = format!("{agent}'s owner hasn't lent it their accounts and keys for someone else's ask here");
+            let unasked = format!("{agent}: {}", permit::NotUsable::Unlent(Lent::Accounts).message());
             return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(permit::Ask::Lend(Lent::Accounts)), &unasked).await);
         }
         if !vaulted.is_empty() {
@@ -676,12 +677,16 @@ pub(crate) async fn egress_vendor(mut req: Request, env: &Env, ctx: &Context) ->
         return Err(CellError::host(format!("{agent} answered grants no agent may hold")));
     }
     let grants_ms = Some(js::now_ms() - asked_at);
-    if let Some(ask) = permit::lend_asks(grants.lend.unwrap_or(fragment_proto::Lend::OWNER), Lent::Spend) {
-        let unasked = format!("{agent}'s owner hasn't lent it their credit for someone else's ask here");
-        return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(ask), &unasked).await);
-    }
-    if !grants.may_use(&row.name) {
-        return Err(CellError::new(ErrorCode::Forbidden, format!("{agent} may not use {}: its owner narrowed what it may use", row.name)));
+    // its owner's credit, on someone else's ask only as its place lends it
+    // (else asked of them on a card), and never narrowed away: `permit::may_use`
+    let hand = permit::Hand::Agent(permit::Agent { lend: grants.lend, takes: Lent::Spend, narrowed: !grants.may_use(&row.name) });
+    match permit::may_use(hand, permit::What::Lent) {
+        Ok(()) => {}
+        Err(why @ permit::NotUsable::Unlent(lent)) => {
+            let unasked = format!("{agent}: {}", why.message());
+            return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(permit::Ask::Lend(lent)), &unasked).await);
+        }
+        Err(why) => return Err(CellError::new(ErrorCode::Forbidden, format!("{agent} may not use {}: {}", row.name, why.message()))),
     }
     let key = crate::keys::operator_key(env, &row.name).await?;
     if key.is_empty() || !key.bytes().all(|b| (0x21..=0x7e).contains(&b)) {

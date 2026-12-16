@@ -1950,6 +1950,19 @@ pub struct KeyView {
     pub added_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
+    /// The place whose key it is (docs/api.md, "Places"), by its origin:
+    /// a private home of its person's, paired with no page between. A
+    /// CLI's, an app's or an agent's names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// What its holder is called, where the platform knows: an MCP
+    /// client's connection, by the client's name and the host it sends
+    /// its person back to (docs/api.md, "Connecting an MCP client").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A live connection's: whether its person let it change things.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
 }
 
 /// An identity as it, or its owner, sees it.
@@ -1988,6 +2001,54 @@ pub struct IdentityView {
     /// agent"): where the shell frames it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_home: Option<PrivateHome>,
+    /// On a person's own `GET /api/identities/me`, their other places
+    /// (docs/api.md, "Places"): each private home the deployment lists for
+    /// them, and whether its key is paired. None listed, none named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceView>,
+}
+
+/// One of a person's other places, as their own view names it: its
+/// origin, and the key it acts here with once paired (an npub: revoking
+/// it unpairs the place), none until then.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceView {
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket
+/// this deployment sent the place's page, redeemed signed by the key it
+/// names.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairPlace {
+    pub ticket: String,
+}
+
+/// `POST /api/places/pair`'s answer: whose the key is now, as which
+/// place's.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacePaired {
+    pub identity: String,
+    pub origin: String,
+}
+
+/// `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that
+/// opens the signer's live list (`GET /api/fragments/watch?ticket=`)
+/// from their place's page, which a browser's socket cannot sign.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchTicket {
+    pub ticket: String,
+    pub expires_at: i64,
 }
 
 /// A person's private home, as their own view names it: its origin, which
