@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use worker::*;
 
-use crate::config::Config;
+use crate::config::StripeConfig;
 use crate::error::{CellError, CellResult};
 
 /// A call to Stripe is answered within this, or is `UpstreamFailed`.
@@ -37,9 +37,10 @@ struct RefusalError {
     kind: Option<String>,
 }
 
-/// The deployment's Stripe, when it sells seats.
-pub async fn client(env: &Env, cfg: &Config) -> CellResult<Stripe> {
-    let api = cfg.stripe()?.api.clone();
+/// The deployment's Stripe (`cfg.stripe`), when it sells seats: else a 400
+/// that says so (`config::configured_stripe`).
+pub async fn client(env: &Env, stripe: &Option<StripeConfig>) -> CellResult<Stripe> {
+    let api = crate::config::configured_stripe(stripe)?.api.clone();
     let key = crate::keys::stripe_key(env).await?;
     Ok(Stripe { api, key })
 }
@@ -51,6 +52,7 @@ impl Stripe {
 
     /// A DELETE: Stripe's take no idempotency key, each being idempotent of
     /// itself (a subscription's cancel; its caller fetches it first).
+    #[cfg(feature = "registry")]
     pub async fn delete<T: DeserializeOwned>(&self, path: &str) -> CellResult<T> {
         Self::parse(path, self.send(Method::Delete, path, None, None).await?)
     }
@@ -64,7 +66,11 @@ impl Stripe {
     /// An answer's body, read as `T`: the one generic step, so each type
     /// read costs the cell's Wasm a parse, not a copy of `send`.
     fn parse<T: DeserializeOwned>(path: &str, body: Vec<u8>) -> CellResult<T> {
-        serde_json::from_slice(&body).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("Stripe's answer to {path}: {e}")).because(Reason::StripeRefused))
+        serde_json::from_slice(&body).map_err(|e| {
+            // our path names Stripe's ids: the logs' alone
+            crate::error::vendor_said("Stripe", path, 200, &format!("its answer did not decode: {e}"));
+            CellError::new(ErrorCode::UpstreamFailed, "Stripe's answer did not decode").because(Reason::StripeRefused)
+        })
     }
 
     /// One call to Stripe: its 200's body, or why not.
@@ -85,9 +91,14 @@ impl Stripe {
             init.with_body(Some(b.into()));
         }
         let req = Request::new_with_init(&format!("{}{path}", self.api), &init)?;
-        let a = crate::cs::fetch_all(req, TIMEOUT, ANSWER_MAX_BYTES).await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("Stripe did not answer {path}: {}", e.message)).because(Reason::StripeRefused))?;
+        // our path names Stripe's ids: in the logs alone, as its words are
+        let a = crate::cs::fetch_all(req, TIMEOUT, ANSWER_MAX_BYTES).await.map_err(|e| {
+            crate::error::vendor_said("Stripe", path, 0, &format!("no answer: {}", e.message));
+            CellError::new(ErrorCode::UpstreamFailed, "Stripe did not answer").because(Reason::StripeRefused)
+        })?;
         if a.cut {
-            return Err(CellError::new(ErrorCode::UpstreamFailed, format!("Stripe's answer to {path} is over {ANSWER_MAX_BYTES} bytes")).because(Reason::StripeRefused));
+            crate::error::vendor_said("Stripe", path, a.status, "its answer was cut");
+            return Err(CellError::new(ErrorCode::UpstreamFailed, format!("Stripe's answer is over {ANSWER_MAX_BYTES} bytes")).because(Reason::StripeRefused));
         }
         if a.status == 200 {
             return Ok(a.body);
@@ -102,6 +113,8 @@ impl Stripe {
             400..=499 => ErrorCode::InvalidRequest,
             _ => ErrorCode::UpstreamFailed,
         };
-        Err(CellError::new(code, format!("Stripe refused {path} ({}): {why}", a.status)).because(Reason::StripeRefused))
+        // its words and our path (which names its ids) are the logs' alone
+        crate::error::vendor_said("Stripe", path, a.status, &why);
+        Err(CellError::new(code, format!("Stripe refused the call ({})", a.status)).because(Reason::StripeRefused))
     }
 }

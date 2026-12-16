@@ -65,7 +65,7 @@ pub(crate) enum By {
     Identity(String),
 }
 
-fn identity_checked(identity: Identity) -> CellResult<Identity> {
+pub(crate) fn identity_checked(identity: Identity) -> CellResult<Identity> {
     if fragment_core::npub::is_identity(&identity.id) {
         Ok(identity)
     } else {
@@ -437,6 +437,62 @@ impl Call for WipeBilling {
     type Answer = WipeBilled;
 }
 
+/// `POST /wipe/connections`: the `connections` step of a wipe of
+/// `identity` may act (registry/wipe.rs `wipe_connections`): in one turn,
+/// its wipe stands before that step (`wipe_connections::may_end`), every
+/// connection of the catalog fenced for their WorkOS user (refused, 429,
+/// while an import of theirs is under way), and their WorkOS user (none:
+/// they have no connection) with what each account's revokes failed so
+/// far. The step asks it before it lists their accounts at Pipes and
+/// again after, and acts only on a list made between the two.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WipeConnections {
+    pub identity: String,
+    pub issuer: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WipeConnectionsFenced {
+    pub subject: Option<String>,
+    pub failures: Vec<WipeRevokeFailures>,
+}
+
+/// What a wipe's earlier calls kept of an account (`wipe_revokes`): its
+/// failed revokes, and how its revoke ended (`wipe_connections::Ended::code`).
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct WipeRevokeFailures {
+    pub provider: String,
+    pub account: String,
+    pub tries: u32,
+    pub first_ms: i64,
+    #[serde(default)]
+    pub ended: i64,
+}
+
+impl Call for WipeConnections {
+    const PATH: &'static str = "/wipe/connections";
+    type Answer = WipeConnectionsFenced;
+}
+
+/// `POST /wipe/revoke-noted`: in this call of a wipe's `connections`
+/// step, an account's revoke failed (`ended` none: counted, the first's
+/// time kept), or ended so (`wipe_connections::Ended::code`, 1 or 2: kept
+/// until its delete), while the wipe stands at that step. Answers what is
+/// kept of it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WipeRevokeNoted {
+    pub identity: String,
+    pub provider: String,
+    pub account: String,
+    #[serde(default)]
+    pub ended: Option<i64>,
+}
+
+impl Call for WipeRevokeNoted {
+    const PATH: &'static str = "/wipe/revoke-noted";
+    type Answer = WipeRevokeFailures;
+}
+
 /// `POST /test`: the levers of a fleet with a test secret
 /// (`FRAGMENT_TEST_SECRET`; cell/src/levers.rs).
 #[derive(Serialize, Deserialize)]
@@ -480,14 +536,15 @@ pub(crate) enum TestHook {
     /// The steps its schema holds (schema.rs `view`), answered by a
     /// registry that refuses its schema too.
     Schema,
-    /// Makes every invite waiting on this email one mailed before invites
-    /// waited for a yes (decision 63: no role, title or sharer kept), which
-    /// a sign-in as it still meets (`{before}`: how many).
-    InvitesBefore(String),
     /// When each comped seat held by, or offered to, this email ends by
     /// itself (`{ends}`, each null when it never does), which no route
     /// shows.
     CompEnds(String),
+    /// Whether the sweep asking every person's Vault to bind its grants
+    /// from before lives is still under way (`{sweeping}`, registry/
+    /// vaults.rs); a place (an npub, or any text that sorts among them)
+    /// sets it going again from there, its next run now.
+    VaultBinds(Option<String>),
 }
 
 /// `TestHook::E2eSignIn`: who, and the paid calls they are lent (the
@@ -516,6 +573,7 @@ pub(crate) struct E2ePeople {
 }
 
 /// One e2e person, as the sweep finds them.
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct E2ePerson {
     pub identity: String,
@@ -524,6 +582,7 @@ pub(crate) struct E2ePerson {
 
 /// A page of e2e people (at most `E2E_PEOPLE_PAGE`), and the identity to
 /// ask after for the next (`None`: this was the last).
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct E2ePeopleAnswer {
     pub people: Vec<E2ePerson>,
@@ -531,9 +590,11 @@ pub(crate) struct E2ePeopleAnswer {
 }
 
 /// The e2e people one page lists.
+#[cfg(feature = "registry")]
 pub(crate) const E2E_PEOPLE_PAGE: u32 = 100;
 
 /// The longest `TestHook::Hold`.
+#[cfg(feature = "registry")]
 pub(crate) const TEST_HOLD_MAX_MS: u32 = 10_000;
 
 /// `TestHook::DownFor`: which call (a `Call`'s path), and how many times.
@@ -545,10 +606,12 @@ pub(crate) struct DownFor {
 }
 
 /// The most calls one `TestHook::DownFor` fails (or `SkewFor` refuses).
+#[cfg(feature = "registry")]
 pub(crate) const TEST_DOWN_FOR_MAX: u32 = 100;
 
 /// The release `TestHook::SkewFor` answers its calls as: no deploy's
 /// (`FRAGMENT_DEPLOY_ID` is a commit, or `dev`).
+#[cfg(feature = "registry")]
 pub(crate) const SKEWED: &str = "another-release-a-test-hook";
 
 /// `TestHook::SkewFor`: which call (a `Call`'s path), and how many times.
@@ -584,8 +647,13 @@ pub(crate) enum SigninsHook {
     /// Every connect import whose outcome was unknown is let go, as its
     /// while running out (`connection_accounts::Deciding`).
     ForgetUncertainImports,
+    /// This fragment's site sessions, redemptions and yeses name no life,
+    /// as rows from before lives were kept do (docs/technical-debt-ledger.md,
+    /// "Sign-in rows from before lives were kept").
+    AsBeforeLives(String),
 }
 
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SigninCounts {
     pub logins: u64,
@@ -594,6 +662,8 @@ pub(crate) struct SigninCounts {
     /// CLI codes waiting to be typed, and the people with wrong ones counted.
     pub cli_codes: u64,
     pub cli_misses: u64,
+    /// Site sessions, redemptions and yeses that name no life yet.
+    pub unbound: u64,
 }
 
 impl Call for TestHook {
@@ -643,6 +713,7 @@ impl FinishConnection {
     }
 }
 
+#[cfg(feature = "registry")]
 #[derive(Deserialize)]
 pub(in crate::registry) struct FinishConnectionIn {
     pub state: String,
@@ -723,12 +794,16 @@ pub(crate) struct ConnectionFences {
     pub subject: String,
 }
 
-/// The providers fenced whole, and each account fenced alone, at most
-/// `connection_signin::ACCOUNT_FENCES_MAX` a provider.
+/// The providers fenced whole, each account fenced alone, and owner-chosen
+/// account preferences (nicknames and per-provider defaults).
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct FencedProviders {
     pub providers: Vec<String>,
     pub accounts: Vec<FencedAccount>,
+    #[serde(default)]
+    pub nicknames: Vec<AccountNickname>,
+    #[serde(default)]
+    pub defaults: Vec<ProviderDefault>,
 }
 
 /// One account a disconnect fenced: its provider, and its identifier.
@@ -736,6 +811,52 @@ pub(crate) struct FencedProviders {
 pub(crate) struct FencedAccount {
     pub provider: String,
     pub identifier: String,
+}
+
+/// An owner-chosen nickname for one of their connected accounts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct AccountNickname {
+    pub provider: String,
+    pub account: String,
+    pub nickname: String,
+}
+
+/// An owner-chosen default account id for a multi-account provider.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ProviderDefault {
+    pub provider: String,
+    pub account: String,
+}
+
+/// How an account's nickname changes on `SetConnectionAccountPref`.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", content = "value", rename_all = "snake_case")]
+pub(crate) enum NicknameOp {
+    Keep,
+    Set(String),
+    Clear,
+}
+
+/// `POST /connection/account-pref`: set or clear an owner-chosen nickname
+/// and/or default account for one of their connected accounts at `provider`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SetConnectionAccountPref {
+    pub issuer: String,
+    pub subject: String,
+    pub provider: String,
+    pub account: String,
+    pub nickname: NicknameOp,
+    pub default: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OkAnswer {
+    pub ok: bool,
+}
+
+impl Call for SetConnectionAccountPref {
+    const PATH: &'static str = "/connection/account-pref";
+    type Answer = OkAnswer;
 }
 
 impl Call for ConnectionFences {
@@ -787,6 +908,7 @@ impl Exchange {
 }
 
 /// `Exchange`'s body as the Registry decodes it.
+#[cfg(feature = "registry")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::registry) struct ExchangeIn {
@@ -838,6 +960,12 @@ pub(crate) struct LiveSession {
     /// page its answers may show in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<String>,
+    /// A fragment's session: the life it was signed in to (its npub,
+    /// `fragment_core::site_signin`), which the fragment holds it to
+    /// (`routed::Signed::life`); none for the platform's, or one from before
+    /// lives were kept, until the registry binds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<String>,
 }
 
 impl Call for Session {
@@ -859,6 +987,23 @@ pub(crate) struct EndSession {
 
 impl Call for EndSession {
     const PATH: &'static str = "/session/end";
+    type Answer = ();
+}
+
+/// `POST /session/forget`: a fragment's name begins a life (its create,
+/// before the life is written: `ended` none) or ended one (its delete,
+/// naming the life it ended, its npub). The registry forgets the site and
+/// frame sessions, unspent redemptions and remembered yeses of the name's
+/// earlier lives (a create's), or of the life that ended (a delete's), so
+/// a life made since keeps its own (`fragment_core::site_signin`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ForgetSite {
+    pub fragment: String,
+    pub ended: Option<String>,
+}
+
+impl Call for ForgetSite {
+    const PATH: &'static str = "/session/forget";
     type Answer = ();
 }
 
@@ -919,6 +1064,14 @@ pub(crate) struct Mint {
     /// person is asked to accept it rather than signed in as a stranger.
     #[serde(default)]
     pub invite_first: bool,
+    /// The life it mints for (its npub, `fragment_core::site_signin`): a
+    /// member's (`Consent::Member`), the life the fragment answered as it
+    /// said it knows them (or an invite's claim); a yes's (`Consent::Given`),
+    /// the life it was given to, which the yes is kept for. Each is the
+    /// fragment's word, and required. A remembered yes's names none: it
+    /// mints for the life the yes was given to (`Minted::life`).
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -935,6 +1088,12 @@ pub(crate) struct Minted {
     /// that route passes it (registry/invites.rs `waiting_on`).
     #[serde(default)]
     pub invite: Option<serde_json::Value>,
+    /// The life its redemption is for (its npub): the one the mint named,
+    /// or a remembered yes's, which the router holds to the life the
+    /// fragment answers beside it. None with no redemption, or for a yes
+    /// from before lives were kept, until the registry binds it.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for Mint {
@@ -961,6 +1120,16 @@ pub(crate) struct Redeemed {
     /// The site session's token.
     pub token: String,
     pub return_to: String,
+    /// The session's resolved identity, so a direct-served frame needs no
+    /// second registry lookup.
+    #[serde(default)]
+    pub identity: Option<Identity>,
+    /// Frame embedder origin, when framed.
+    #[serde(default)]
+    pub embedder: Option<String>,
+    /// Bound life (npub) of the newly created site session.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for Redeem {

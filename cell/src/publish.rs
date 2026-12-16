@@ -20,6 +20,16 @@ use crate::js;
 /// `live` moving under a deploy this many times is an error.
 const DEPLOY_ATTEMPTS: usize = 5;
 
+/// Where a deploy left `live`, and whether `live` moved from where the
+/// deploy found it (by the deploy, by its template's seed in the same
+/// call, or by another writer meanwhile). One that found main's files live
+/// already (live at main's tip, or a restore of it after a rollback)
+/// commits nothing and leaves it where it was: `moved` false.
+pub(crate) struct WentLive {
+    pub(crate) tip: String,
+    pub(crate) moved: bool,
+}
+
 /// The name of the repo of `fragment` in the life whose own key is `life`
 /// (its npub): derived here alone, from both, so a name made again never
 /// finds an earlier life's repo (`fragment_core::codestorage::repo_name`).
@@ -229,7 +239,7 @@ impl FragmentCell {
                     return Err(ended);
                 }
                 self.set_meta(MetaKey::Repo, &repo)?;
-                // named by this life's key above: a delete takes it
+                // for a rollback alone (`MetaKey::RepoOfLife`)
                 self.set_meta(MetaKey::RepoOfLife, "1")?;
                 self.event("template.repo", &format!("{name}'s repo is made ({repo})"), json!({ "repo": repo }));
                 Ok(vec![Event::RepoMade])
@@ -256,7 +266,7 @@ impl FragmentCell {
             }
             Effect::Deploy => {
                 let repo = self.must(MetaKey::Repo)?;
-                let live = self.go_live_in(&repo, owner, &format!("deploy {name}")).await?;
+                let live = self.go_live_in(&repo, owner, &format!("deploy {name}")).await?.tip;
                 // what follows live installed from it with the deploy, or
                 // was left to the poll
                 let installed = self.meta(MetaKey::LiveReadAt)?.as_deref() == Some(live.as_str());
@@ -292,21 +302,29 @@ impl FragmentCell {
     /// Moves `live` to `main`'s tip: the first deploy makes the branch,
     /// later ones fast-forward it (after a rollback, restore commits and a
     /// merge: `Cs::promote_live`), each guarded against a `live` that moved
-    /// meanwhile. Answers the new tip.
-    pub(crate) async fn go_live(&self, principal: &str, message: &str) -> CellResult<String> {
-        // (a deploy before its template's first commit lands that first: `repo_ready`)
+    /// meanwhile. Answers the new tip, and whether live moved.
+    pub(crate) async fn go_live(&self, principal: &str, message: &str) -> CellResult<WentLive> {
+        // a deploy before its template's first commit lands that first, and
+        // the seed's own deploy makes live (`repo_ready`): this call made it
+        let seeds = self.stage()?.waits_template();
         let repo = self.repo_ready().await?;
-        self.go_live_in(&repo, principal, message).await
+        let went = self.go_live_in(&repo, principal, message).await?;
+        Ok(WentLive { moved: went.moved || seeds, ..went })
     }
 
     /// [`Self::go_live`] in `repo`, made: the template's seed's own.
-    async fn go_live_in(&self, repo: &str, principal: &str, message: &str) -> CellResult<String> {
+    async fn go_live_in(&self, repo: &str, principal: &str, message: &str) -> CellResult<WentLive> {
         let repo = repo.to_string();
         let cs = self.cs()?;
         let main = cs.branch_head(&repo, "main").await?.ok_or_else(|| CellError::invalid("nothing to deploy: main has no commits"))?;
         let (author, email) = crate::files::author(principal);
+        // live as this deploy found it, its first read: a tip that is
+        // still this, after it, moved nothing
+        let mut found = None;
         for _ in 0..DEPLOY_ATTEMPTS {
-            let moved = match cs.branch_head(&repo, "live").await? {
+            let head = cs.branch_head(&repo, "live").await?;
+            let found: &Option<String> = found.get_or_insert_with(|| head.clone());
+            let moved = match head {
                 None => cs.create_branch(&repo, &main, "live").await?,
                 Some(tip) if tip == main => Some(tip),
                 Some(_) => {
@@ -318,12 +336,20 @@ impl FragmentCell {
                 }
             };
             if let Some(tip) = moved {
-                // the pin follows now; failing that, the poll backstop
-                if let Err(e) = self.interpret(&["live"]).await {
-                    self.event("deploy.refresh-failed", &e.message, json!({ "live": tip }));
-                    self.may_lag().await?;
-                }
-                return Ok(tip);
+                // the pin follows now, reading live as it stands under the
+                // plane lock (another's rollback meanwhile included);
+                // failing that, the poll backstop
+                let stands = match self.interpret(&["live"]).await {
+                    Ok(read) => read.into_iter().find(|(which, _)| which == "live").and_then(|(_, pin)| pin.to),
+                    Err(e) => {
+                        self.event("deploy.refresh-failed", &e.message, json!({ "live": tip }));
+                        self.may_lag().await?;
+                        None
+                    }
+                };
+                // live not where this deploy found it, by its step or another's
+                let moved = found.as_ref() != Some(&tip) || stands.is_some_and(|s| found.as_ref() != Some(&s));
+                return Ok(WentLive { moved, tip });
             }
         }
         Err(CellError::new(ErrorCode::UpstreamFailed, format!("live kept moving under {DEPLOY_ATTEMPTS} deploys; try again")))
@@ -395,6 +421,8 @@ impl FragmentCell {
     }
 
     /// `POST /api/deploy {note?}`: `live` to `main`'s tip, for editors.
+    /// `changed` says whether it moved live: false when main's files were
+    /// live already, so a client can say nothing changed.
     pub(crate) async fn deploy_api(&self, caller: &Caller, body: Value) -> CellResult<Response> {
         self.require(caller, false, Role::Editor)?;
         let life = self.life()?;
@@ -404,8 +432,8 @@ impl FragmentCell {
         let who = self.caller_id(caller)?.to_string();
         let name = self.name()?;
         let message = format!("deploy {name}{}", body["note"].as_str().map(|n| format!(": {n}")).unwrap_or_default());
-        let live = self.go_live(&who, &message).await?;
-        json_response(&json!({ "live": live, "canonical": self.cfg.canonical(&caller.url, &name) }))
+        let went = self.go_live(&who, &message).await?;
+        json_response(&json!({ "live": went.tip, "changed": went.moved, "canonical": self.cfg.canonical(&caller.url, &name) }))
     }
 }
 

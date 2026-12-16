@@ -15,6 +15,8 @@
 //! member; and a page grown past 1 MiB leaves the index by the brain's own
 //! fenced delete, while a delete a newer writer fenced is stale, no failure.
 
+#[path = "brain_ingest.rs"]
+mod ingest;
 #[path = "brain_parent.rs"]
 mod parent;
 
@@ -331,7 +333,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     // an asset: its bytes a blob, named by its source note, served
     // its repo, made by its first sync
     let repo = api.status(&keys, &name)?.body["repo"].as_str().unwrap_or("").to_string();
-    let pointer = s.fake.file_at(&repo, "main", ASSET).unwrap_or_default();
+    let pointer = s.file_at(&repo, "main", ASSET).unwrap_or_default();
     s.ok(
         "an asset of 1 MiB or more is a blob: a pointer in git",
         blob::parse(&pointer).is_some_and(|p| p.sha256 == asset_sha && p.size == asset.len() as u64),
@@ -416,6 +418,9 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
     let mut page = PAGE.to_string();
     page.push_str(BATTERIES);
     write(&dir, SOLAR, page.as_bytes())?;
+    let draft = s.cli(api, &home, &["verify", &name, "--page", SOLAR, "--dir", &dir_s, "--json"]);
+    let answer = serde_json::from_slice::<Value>(&draft.stdout).unwrap_or_default();
+    s.ok("a local edit alone cannot confirm a Brain update", draft.status.code() == Some(3) && answer["data"]["state"] == "different", answer);
     std::fs::remove_file(dir.join(CAFE))?;
     let out = s.cli(api, &home, &["sync", &name, "--dir", &dir_s]);
     let followed = s.eventually(WAIT, || {
@@ -439,10 +444,16 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
         let st = index(api, &keys, &name);
         st["pending"] == 0 && st["skipped"].as_array().is_some_and(|l| l.iter().any(|x| x["path"] == "garden/wiki/wind.md" && x["why"].as_str().is_some_and(|w| w.contains("full"))))
     });
+    let check = ["verify", &name, "--page", "garden/wiki/wind.md", "--dir", &dir_s, "--json"];
+    let saved = s.cli(api, &home, &check);
+    let answer = serde_json::from_slice::<Value>(&saved.stdout).unwrap_or_default();
+    s.ok("a page left out of search is only saved", saved.status.code() == Some(6) && answer["data"]["state"] == "saved", answer);
     let roomy = lever(api, &name, "search-index", json!({ "chunks_max": 50_000 }))?;
     let r = api.op(&keys, &name, "changed", "after-room", json!({ "paths": ["garden/wiki/wind.md"] }))?;
     jobs::settle(api, &keys, &name, jobs::started(&r), &["succeeded", "held"], WAIT);
     let taken = search(api, &keys, &name, json!({ "q": "turbine ridge" }))?;
+    let receipt = s.cli_json(api, &home, &check)?;
+    s.ok("the same file verifies once search holds its revision", receipt["state"] == "indexed", &receipt);
     s.ok(
         "a page past the index's room is left out (\"the index is full\", in index_status), and taken at its next pass once there is room",
         capped.status == 200 && out.status.success() && left_out && roomy.status == 200 && found(&taken).first().is_some_and(|f| f.0 == "garden/wiki/wind.md"),
@@ -720,6 +731,7 @@ pub fn brain(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "index": index(api, &keys, &name), "gale": stands.body }),
     );
     parent::run(s, api, &keys)?;
+    ingest::run(s, api, &keys, &home)?;
     Ok(())
 }
 

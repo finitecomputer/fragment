@@ -154,7 +154,11 @@ export async function setup(root) {
         declined = true;
         draw();
       });
-      return say(el("p", null, "Your bot is ready to connect."), row(go, other));
+      return say(
+        el("p", null, "Your bot is ready to connect."),
+        el("p", null, "Direct text with you carries over; resend anything sent during the move. Other approved users, groups, photos, voice, files and Telegram routines don't carry over."),
+        row(go, other),
+      );
     }
     if (!state.bot || replacing || state.error) {
       const input = el("input");

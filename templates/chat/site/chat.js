@@ -64,7 +64,7 @@ import "./tooltips.js";
 import { KIND } from "./frame-messages.js";
 import { moreOf } from "./pages.js";
 import { over, refusal } from "./limits.js";
-import { noteSaid, relayedOwner as relayedOwnerOf, saidSince, speakerOf } from "./speakers.js";
+import { contextOf, heardSpeaker, noteSaid, parseDoorFields, relayedOwner as relayedOwnerOf, roomOf, saidSince, speakerOf, viaLabel } from "./speakers.js";
 
 // A message's text and files (docs/chat-records.md).
 const TEXT_MAX_BYTES = 32 * 1024;
@@ -835,9 +835,10 @@ export function mount(root) {
     } else f.textContent = w.initial ?? "?";
     return f;
   }
-  function byline(principal, w = who(principal)) {
+  function byline(principal, w = who(principal), tag = null) {
     const line = el("div", "who");
     line.append(face(principal, w, "small"), w.name);
+    if (tag) line.append(el("span", "room-tag", tag));
     return line;
   }
 
@@ -870,7 +871,7 @@ export function mount(root) {
   function turnOf(agent, id) {
     const key = turnKey(agent, id);
     if (!state.turns.has(key)) {
-      state.turns.set(key, { key, id, agent, asker: null, cause: null, startAt: null, lastAt: null, lastN: 0, steps: new Map(), calls: new Map(), prompts: new Map(), closed: new Map(), notices: new Map(), asked: null, end: null });
+      state.turns.set(key, { key, id, agent, asker: null, cause: null, room: null, startAt: null, lastAt: null, lastN: 0, steps: new Map(), calls: new Map(), prompts: new Map(), closed: new Map(), notices: new Map(), asked: null, end: null });
     }
     return state.turns.get(key);
   }
@@ -912,18 +913,33 @@ export function mount(root) {
   const waiting = (t) => [...t.prompts.values()].some((p) => !t.closed.has(p.prompt) && !expired(p));
   // a turn waiting on its asker's words (`turn.asked`): until they say
   // something to the chat after it, or the turn goes on or ends
-  // A relayed message (docs/chat-records.md): its owner's words, said
-  // through one of their agent's doors (SimpleX, Telegram, …), posted by
-  // that agent, or by a connector chat's own key. It is theirs, "via" that
-  // door, once the members say its poster is that person's agent or none
-  // of the chat's members; until then, or from any other member, it is
-  // the poster's own.
-  // a door's id, as the platform's (a connector's), and what to call it
-  const doorId = (v) => typeof v === "string" && /^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){0,31}$/.test(v);
-  const DOOR_NAMES = { simplex: "SimpleX", telegram: "Telegram" };
-  const doorName = (v) => DOOR_NAMES[v] ?? v;
+  // A relayed or heard message (docs/chat-records.md): an owner's words
+  // relayed through a door, or an outside speaker's words heard in a room.
+  // Trust is checked against `state.members` as last read (speakers.js).
   const relayedOwner = (m) => relayedOwnerOf(m, state.members);
   const speaker = (m) => speakerOf(m, state.members);
+  function whoMessage(m) {
+    const h = heardSpeaker(m, state.members);
+    if (h) return { agent: false, name: h.name, picture: null, initial: h.name.charAt(0).toUpperCase() || "?" };
+    return who(speaker(m));
+  }
+  // Display name of a room (`#deploys`, `DM`, …) from the highest-seq trusted
+  // message seen in it (paging up appends older history unsorted until the
+  // window trims), falling back to its room id.
+  function roomLabel(roomId) {
+    if (!roomId) return "";
+    let bestSeq = -1;
+    let bestName = "";
+    for (const m of state.chat) {
+      const r = roomOf(m, state.members);
+      if (r?.id === roomId && r.name && m.seq > bestSeq) {
+        bestSeq = m.seq;
+        bestName = r.name;
+      }
+    }
+    return bestName || roomId;
+  }
+  const causeMessage = (t) => (t?.cause?.channel === "chat" ? state.chat.find((x) => x.seq === t.cause.seq) ?? null : null);
   const waitsOnWords = (t) => running(t) && !!t.asked && !saidSince(state.spoke, state.members, t.asked.asks, t.asked.at);
   // a card that takes words (an option answered in words): its asker's
   // message in the chat while it is open answers it as that option, as if
@@ -934,14 +950,15 @@ export function mount(root) {
   const cardFor = (t, principal) => running(t) && [...t.prompts.values()].some((p) => takesWords(p) && p.asks === principal && !t.closed.has(p.prompt) && !expired(p));
   // an agent waiting on this person's words, or on their card that takes
   // words: what they type is the answer
-  const answeringMe = () => [...state.turns.values()].find((t) => (waitsOnWords(t) && t.asked.asks === state.me?.principal) || cardFor(t, state.me?.principal));
+  const answeringMe = () => [...state.turns.values()].find((t) => (waitsOnWords(t) && t.asked.asks === state.me?.principal) || (!t.room && cardFor(t, state.me?.principal)));
   // a card this page's person may answer now: theirs, neither closed nor
   // gone (expired, or its turn stopped); open past its turn's end, as a
   // card outlives its turn (docs/bridge.md)
   const mayAnswer = (t, p) => !!state.me && p.asks === state.me.principal && !t.closed.has(p.prompt) && !expired(p) && t.end?.outcome !== "stopped";
-  // whether message `m` answered one of turn `t`'s cards: by its asker, said
-  // after the card and before its close
-  const answeredCard = (t, m) => !m.code && [...t.prompts.values()].some((p) => takesWords(p) && p.asks === speaker(m) && p.at <= m.at && t.closed.get(p.prompt)?.outcome === "answered" && t.closed.get(p.prompt).at >= m.at);
+  // whether message `m` answered one of turn `t`'s cards: by its asker in the
+  // same room (outside speakers never answer cards), said after the card and
+  // before its close
+  const answeredCard = (t, m) => !m.code && !heardSpeaker(m, state.members) && (roomOf(m, state.members)?.id ?? null) === (t.room ?? null) && [...t.prompts.values()].some((p) => takesWords(p) && p.asks === speaker(m) && p.at <= m.at && t.closed.get(p.prompt)?.outcome === "answered" && t.closed.get(p.prompt).at >= m.at);
 
   // A message the window holds; one past its newest end while the reader is
   // up the chat is kept aside (and read again as the window reaches it).
@@ -983,7 +1000,8 @@ export function mount(root) {
     // what app code wrote (the platform's stamp, docs/chat-records.md "Who
     // wrote a record") is no one's word, as the agent's computer hears it:
     // it answers no card and no question here either
-    const code = record.author === "code";
+    const author = typeof record.author === "string" ? record.author : null;
+    const code = author === "code";
     if (body.kind === "prompt_response") {
       // each poster's first answer, for the card it names (its agent's turn
       // and prompt; an answer naming none, the API's, is the prompt's); a
@@ -1018,10 +1036,9 @@ export function mount(root) {
     if (body.kind !== undefined && body.kind !== "message") return;
     const turn = typeof body.turn === "string" ? body.turn : null;
     const replyTo = Number.isInteger(body.reply_to) && body.reply_to > 0 ? body.reply_to : null;
-    // a message an agent relays from its owner through a door (shown as theirs: `speaker`)
-    const r = body.relayed;
-    const relayed = !turn && r && typeof r === "object" && doorId(r.via) && typeof r.for === "string" && r.for.startsWith("npub1") ? { for: r.for, by: record.principal, via: r.via } : null;
-    keep(record, historical, { seq: record.seq, at: record.at, n, principal: record.principal, text: typeof body.text === "string" ? body.text : "", command: null, turn, to, attachments: attachmentsOf(body), replyTo, post: sentIds.get(record.seq) ?? null, relayed, code });
+    // a message relayed from its owner or heard from an outside speaker in a room
+    const { relayed, heard, room, context } = parseDoorFields(body, record.principal, turn, code);
+    keep(record, historical, { seq: record.seq, at: record.at, n, principal: record.principal, text: typeof body.text === "string" ? body.text : "", command: null, turn, to, attachments: attachmentsOf(body), replyTo, post: sentIds.get(record.seq) ?? null, relayed, heard, room, context, author, code });
     if (caughtUp && !stuck && !historical && record.seq > latestSeq) newMessages++;
     latestSeq = Math.max(latestSeq, record.seq);
     if (turn) {
@@ -1092,6 +1109,7 @@ export function mount(root) {
       // a hand-off's: whose ask its agent's words were on (FIN-615, PR 16a)
       t.carried = typeof b.carried === "string" ? b.carried : null;
       t.cause = b.cause ?? null;
+      t.room = typeof b.room === "string" && b.room.trim() ? b.room : null;
       t.startAt = record.at;
       if (state.pending && b.cause?.channel === "chat" && b.cause?.seq === state.pending.seq) state.pending = null;
     } else if (b.kind === "turn.step" && Number.isInteger(b.step)) {
@@ -1308,7 +1326,7 @@ export function mount(root) {
       const drafts = [...drafted];
       scheduled = false;
       drafted.clear();
-      if (whole || !redrawDrafts(drafts)) render();
+      if (whole || (drafts.length && !redrawDrafts(drafts))) render();
     });
   }
   function schedule() {
@@ -1361,7 +1379,30 @@ export function mount(root) {
     }
   }
 
-  function render() {
+  // On opening, draw from the end until the viewport is full. Double
+  // the batch each time so even a page of short lines needs few layouts.
+  // The next draw adds the rest above it, keeping the reader's place as
+  // when a page of older messages comes in.
+  function firstScreen(items, col) {
+    const height = $("scroll").clientHeight;
+    const rows = [];
+    let end = items.length;
+    while (end) {
+      const start = Math.max(0, end - Math.max(1, rows.length));
+      const batch = items.slice(start, end).map(drawn);
+      col.prepend(...batch.map(([, node]) => node));
+      rows.unshift(...batch);
+      end = start;
+      if (end && col.offsetHeight >= height) {
+        requestAnimationFrame(schedule);
+        break;
+      }
+    }
+    return rows;
+  }
+
+  function render(opening = false) {
+    scheduled = false;
     const col = $("messages");
     const { node: anchor, top } = history.anchor ?? (!stuck ? visibleAnchor() : {});
     const used = new Set();
@@ -1370,8 +1411,9 @@ export function mount(root) {
       used.add(key);
       shown.push(node);
     }
-    for (const it of timeline()) {
-      const [key, node] = drawn(it);
+    const items = timeline();
+    const rows = opening && stuck && !col.childElementCount && col.clientWidth ? firstScreen(items, col) : items.map(drawn);
+    for (const [key, node] of rows) {
       used.add(key);
       shown.push(node);
     }
@@ -1620,16 +1662,22 @@ export function mount(root) {
   }
 
   function messageNode(entry) {
-    // a relayed message shows as its owner's, saying how they sent it
+    // a relayed message shows as its owner's; a heard message shows as its outside speaker
     const owner = relayedOwner(entry);
-    const m = owner ? { ...entry, principal: owner, via: doorName(entry.relayed.via) } : entry;
-    const w = who(m.principal);
-    const mine = m.principal === state.me?.principal;
+    const heard = heardSpeaker(entry, state.members);
+    const room = roomOf(entry, state.members);
+    const context = contextOf(entry, state.members);
+    const via = viaLabel(entry, state.members);
+    const m = owner ? { ...entry, principal: owner, heard: null, via, room, context } : { ...entry, heard, via, room, context };
+    const w = whoMessage(entry);
+    const mine = !heard && m.principal === state.me?.principal;
     const key = `m:${m.seq}`;
     const quoted = m.replyTo ? (state.chat.find((x) => x.seq === m.replyTo) ?? null) : null;
     const waits = !w.agent && queued(m);
-    const sig = [w.name, w.agent, mine, w.picture ?? "", w.color ?? "", canPost(), waits, quoted ? `${quoted.seq}:${who(speaker(quoted)).name}` : m.replyTo ?? "", m.error ?? "", m.retrying ?? false, m.sending ?? false, m.post ?? "", m.via ?? ""].join("|");
-    return [key, cached(key, sig, () => (w.agent ? agentMessage(m, w) : userMessage(m, w, mine, quoted, waits)))];
+    const turnRoom = w.agent && m.turn ? roomLabel(state.turns.get(turnKey(m.principal, m.turn))?.room) : "";
+    const ctxSig = context.length ? `${context.length}:${context[0].name}:${context[context.length - 1].text.length}` : "";
+    const sig = [w.name, w.agent, mine, w.picture ?? "", w.color ?? "", canPost(), waits, quoted ? `${quoted.seq}:${whoMessage(quoted).name}` : m.replyTo ?? "", m.error ?? "", m.retrying ?? false, m.sending ?? false, m.post ?? "", m.via ?? "", heard?.from ?? "", room?.id ?? "", room?.name ?? "", ctxSig, turnRoom].join("|");
+    return [key, cached(key, sig, () => (w.agent ? agentMessage(m, w, true, turnRoom || null) : userMessage(m, w, mine, quoted, waits)))];
   }
 
   /// Whether a person's message waits for its agent: no turn started on it
@@ -1646,6 +1694,10 @@ export function mount(root) {
       if (!running(t) || !targets.includes(t.agent) || t.startAt > m.at) return false;
       // it answered the turn's card: it waits for nothing
       if (answeredCard(t, m)) return false;
+      if ((t.room ?? null) !== (roomOf(m, state.members)?.id ?? null)) return true;
+      // owner Stop on an outside speaker's door turn does not make an owner's
+      // message an answer to that turn
+      if (t.cause?.channel !== "tasks" && t.asker !== m.principal) return true;
       if (controllerOf(t, state.members) !== m.principal) return true;
       // Chat and work have independent sequence cursors. Compare their
       // times so loading older work cannot change whether a reply waits.
@@ -1676,7 +1728,7 @@ export function mount(root) {
       q.disabled = true;
       return q;
     }
-    q.append(el("span", "quote-who", who(speaker(quoted)).name), quoteText(el("span", "quote-text"), quoted));
+    q.append(el("span", "quote-who", whoMessage(quoted).name), quoteText(el("span", "quote-text"), quoted));
     q.onclick = () => $("messages").querySelector(`[data-seq="${quoted.seq}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
     return q;
   }
@@ -1699,13 +1751,31 @@ export function mount(root) {
     return span;
   }
 
+  // Recent room messages carried beside a room message (`context`), folded
+  // quietly above the bubble so the timeline stays calm until opened.
+  function roomContextNode(context, room) {
+    const d = el("details", "room-context");
+    const s = el("summary");
+    const where = room?.name ? ` in ${room.name}` : "";
+    s.append(icon("chevron", "chev"), el("span", null, `${plural(context.length, "earlier message")}${where}`));
+    const list = el("div", "room-context-list");
+    for (const c of context) {
+      const row = el("div", "room-context-item");
+      row.append(el("span", "room-context-who", c.name), el("span", "room-context-text", c.text));
+      list.append(row);
+    }
+    d.append(s, list);
+    return d;
+  }
+
   function userMessage(m, w, mine, quoted, waits) {
     const wrap = el("div", `msg user ${mine ? "mine" : "other"}${m.sending ? " sending" : ""}`);
     wrap.dataset.seq = m.seq;
     // this page's post: the same id while it sends and once it is sent
     const post = m.sending ? m.id : m.post;
     if (post) wrap.dataset.post = post;
-    if (!mine) wrap.append(byline(m.principal, w));
+    if (!mine) wrap.append(byline(m.principal, w, m.heard ? m.via : null));
+    if (m.context?.length) wrap.append(roomContextNode(m.context, m.room));
     if (m.replyTo) wrap.append(quoteNode(m, quoted));
     if (m.attachments.length) wrap.append(attachmentsNode(m.attachments));
     if (m.command) {
@@ -1730,7 +1800,7 @@ export function mount(root) {
       actions.append(label);
     }
     // said elsewhere (through its agent's door), and relayed here
-    if (m.via) actions.append(el("span", "via", `via ${m.via}`));
+    if (m.via && !m.heard) actions.append(el("span", "via", `via ${m.via}`));
     // sent once the platform has its record: until then it says so, no time
     actions.append(m.sending ? el("span", "time", "Sending…") : el("span", "time", time(m.at)));
     wrap.append(actions);
@@ -1750,14 +1820,14 @@ export function mount(root) {
     return wrap;
   }
 
-  function agentMessage(m, w, quotable = true) {
+  function agentMessage(m, w, quotable = true, roomTag = null) {
     const wrap = el("div", "msg agent");
     if (m.seq !== null) wrap.dataset.seq = m.seq;
     if (m.turn) wrap.dataset.turn = m.turn;
     const body = el("div", "md");
     body.append(renderMarkdown(m.text));
     openBeside(body);
-    wrap.append(byline(m.principal, w), body);
+    wrap.append(byline(m.principal, w, roomTag), body);
     if (m.attachments.length) wrap.append(attachmentsNode(m.attachments));
     const actions = el("div", "actions");
     const copy = el("button", "icon-button copy");
@@ -1825,11 +1895,17 @@ export function mount(root) {
   // on a line of its own: its icon, which names its verb in the tense it is
   // in, and its arguments. A step opened shows its whole arguments and what
   // came of it.
+  // Reading widths inside closed details forces the browser to lay out
+  // hidden steps. Fit a card when it opens, and only open cards on resize.
+  function fitSteps(card) {
+    if (!card.open || !card.isConnected) return;
+    for (const args of card.querySelectorAll(".step-args")) fitStepArgs(args);
+  }
   let stepWidth = 0;
   const stepWidths = new ResizeObserver(([entry]) => {
     if (entry.contentRect.width === stepWidth) return;
     stepWidth = entry.contentRect.width;
-    for (const args of $("messages").querySelectorAll(".step-args")) fitStepArgs(args);
+    for (const card of $("messages").querySelectorAll("details.tools[open]")) fitSteps(card);
   });
   stepWidths.observe($("messages"));
   // Each live card's head counts the time its turn has worked.
@@ -1905,7 +1981,7 @@ export function mount(root) {
           const whole = state.toggled.get(key) === true;
           d.open = live || whole;
           d.classList.toggle("rolling", live && !whole);
-          requestAnimationFrame(() => { for (const args of d.querySelectorAll(".step-args")) fitStepArgs(args); });
+          if (d.open) requestAnimationFrame(() => fitSteps(d));
         };
         const toggle = () => {
           if (state.toggled.get(key) === true) state.toggled.delete(key);
@@ -1995,7 +2071,8 @@ export function mount(root) {
     const theirs = mayAnswer(t, p);
     const asks = who(p.asks);
     const by = closed?.by ? who(closed.by).name : "";
-    const sig = JSON.stringify([closed?.outcome, closed?.option, by, sent, handed, !!rosterOrigin, gone, theirs, asks.name, who(t.agent).name]);
+    const roomTag = t.room ? roomLabel(t.room) : "";
+    const sig = JSON.stringify([closed?.outcome, closed?.option, by, sent, handed, !!rosterOrigin, gone, theirs, asks.name, who(t.agent).name, roomTag]);
     return [
       key,
       cached(key, sig, () => {
@@ -2005,6 +2082,7 @@ export function mount(root) {
         const head = el("div", "prompt-head");
         head.replaceChildren(icon("shield"));
         head.append(closed || gone ? `${who(t.agent).name} asked` : `${who(t.agent).name} asks`);
+        if (roomTag) head.append(el("span", "room-tag", roomTag));
         card.append(head, inline(el("div", "prompt-text"), typeof p.text === "string" ? p.text : ""));
         const label = (id) => p.options.find((o) => o.id === id)?.label ?? id;
         const answered = typeof closed?.text === "string" && closed.text ? closed.text : label(closed?.option);
@@ -2293,12 +2371,14 @@ export function mount(root) {
   function draftNode(turnKey, d) {
     const key = `d:${turnKey}`;
     const w = who(d.principal);
+    const roomTag = roomLabel(state.turns.get(turnKey)?.room);
+    const sig = `${w.name}|${roomTag}`;
     let c = nodes.get(key);
-    if (!c || c.sig !== w.name) {
+    if (!c || c.sig !== sig) {
       const node = el("div", "msg agent streaming");
       node.dataset.turn = d.turn;
-      node.append(byline(d.principal, w), el("div", "md"));
-      c = { sig: w.name, node, text: null };
+      node.append(byline(d.principal, w, roomTag || null), el("div", "md"));
+      c = { sig, node, text: null };
       nodes.set(key, c);
     }
     if (c.text !== d.text) {
@@ -2313,11 +2393,21 @@ export function mount(root) {
 
   function workingNode(t) {
     const agent = t ? t.agent : state.pending?.target;
-    // whose ask it works on: an ask carried on from another agent names
-    // both ("for Ben (via Juniper)"); its reader's own, no one
+    // whose ask it works on: someone a door heard, by name, in their room;
+    // an ask carried on from another agent names both ("for Ben (via
+    // Juniper)"); its reader's own, no one
     const me = state.me?.principal;
-    const forWhom = t?.carried && t.carried !== me && t.asker ? ` for ${who(t.carried).name} (via ${who(t.asker).name})`
-      : t?.asker && t.asker !== me ? ` for ${who(t.asker).name}` : "";
+    const cause = causeMessage(t);
+    const heard = cause ? heardSpeaker(cause, state.members) : null;
+    const room = t?.room ? roomLabel(t.room) : "";
+    const inRoom = room ? ` in ${room}` : "";
+    const forWhom = heard
+      ? ` for ${heard.name}${inRoom}`
+      : t?.carried && t.carried !== me && t.asker
+        ? ` for ${who(t.carried).name} (via ${who(t.asker).name})${inRoom}`
+        : t?.asker && t.asker !== me
+          ? (!t.room || state.members.some((m) => m.principal === t.asker) ? ` for ${who(t.asker).name}${inRoom}` : inRoom)
+          : inRoom;
     const name = agent ? who(agent).name : "The agent";
     const phase = inRoster(agent)?.phase;
     const present = state.here.some((p) => p.principal === agent);
@@ -2347,7 +2437,14 @@ export function mount(root) {
   // A turn waiting on its asker's words, in place of its working line: whose.
   function askedNode(t) {
     const asks = t.asked.asks;
-    const said = asks === state.me?.principal ? "Waiting for your answer" : `Waiting for ${who(asks).name}'s answer`;
+    const cause = causeMessage(t);
+    const heard = cause ? heardSpeaker(cause, state.members) : null;
+    const room = t.room ? roomLabel(t.room) : "";
+    const said = asks === state.me?.principal
+      ? "Waiting for your answer"
+      : heard && asks === cause.principal
+        ? `Waiting for ${heard.name}'s answer${room ? ` in ${room}` : ""}`
+        : `Waiting for ${who(asks).name}'s answer`;
     const key = `q:${t.key}`;
     return [
       key,
@@ -2471,9 +2568,10 @@ export function mount(root) {
   // A wrapped bubble shrinks to its longest line, not the width cap.
   function fitUserBubbles(bubbles = [...$("messages").querySelectorAll(".bubble")]) {
     const live = bubbles.filter((b) => b.isConnected);
+    if (!live.length) return;
     for (const bubble of live) bubble.style.removeProperty("width");
+    const range = document.createRange();
     const widths = live.map((bubble) => {
-      const range = document.createRange();
       range.selectNodeContents(bubble);
       const longest = Math.max(0, ...Array.from(range.getClientRects(), (rect) => rect.width));
       const css = getComputedStyle(bubble);
@@ -2554,6 +2652,37 @@ export function mount(root) {
     newMessages = 0;
     showLatest();
   };
+  // ---- a card of the shell's above the composer (FIN-1056): one of this
+  // chat's agent's, a Vault ask's, drawn on the shell's own page over this
+  // frame, so its field is never this page's. The page keeps the room
+  // (`#dock`, as tall as the shell says) and says where it is (`dock-at`),
+  // to its owner's shell alone (the one that answered `agents`), whenever
+  // the composer under it moves. ----
+  let dockSaid = "";
+  function sayDock() {
+    if (!framed || !rosterOrigin) return;
+    const r = $("dock").getBoundingClientRect();
+    const at = { left: Math.round(r.left), width: Math.round(r.width), bottom: Math.round(innerHeight - r.bottom) };
+    const said = JSON.stringify(at);
+    if (said === dockSaid) return;
+    dockSaid = said;
+    window.parent.postMessage({ fragment: KIND.dockAt, ...at }, rosterOrigin);
+  }
+  // as tall as asked, never more than most of the page: the messages keep
+  // room above it (a page shorter than its card shows it over them)
+  function keepDock(height) {
+    const h = Number.isFinite(height) ? Math.max(0, Math.min(Math.round(height), Math.round(innerHeight * 0.6))) : 0;
+    $("dock").style.height = `${h}px`;
+  }
+  // the reader at the end stays there as the room opens and closes (the
+  // messages' box shrinks or grows under them, frame by frame)
+  const dockMoved = new ResizeObserver(() => {
+    if (stuck) toEnd();
+    sayDock();
+  });
+  dockMoved.observe($("say"));
+  dockMoved.observe($("scroll"));
+  addEventListener("resize", sayDock);
   $("latest").onclick = async () => {
     if (!history.live && !(await toLatest())) return;
     stuck = true;
@@ -2641,7 +2770,7 @@ export function mount(root) {
   function renderQuoting() {
     const q = state.replyTo;
     $("quoting").hidden = !q;
-    $("quoting-who").textContent = q ? `Replying to ${who(q.principal).name}` : "";
+    $("quoting-who").textContent = q ? `Replying to ${whoMessage(q.m).name}` : "";
     $("quoting-text").replaceChildren();
     if (q) quoteText($("quoting-text"), q.m);
     // a quote chosen is kept by no storage: the shell is told
@@ -3087,6 +3216,11 @@ export function mount(root) {
   }
   function fromShell(event) {
     const d = event.data;
+    // the room the shell's card keeps above the composer (`dock`)
+    if (d?.fragment === KIND.dock && event.origin === rosterOrigin) {
+      keepDock(d.height);
+      return;
+    }
     // what came of an answer this page handed its agent's computer
     if (d?.fragment === KIND.computerAnswered && typeof d.nonce === "string" && event.origin === rosterOrigin) {
       const card = state.toComputer.get(d.nonce);
@@ -3097,6 +3231,7 @@ export function mount(root) {
     }
     if (d?.fragment === KIND.agents && Array.isArray(d.agents)) {
       rosterOrigin = event.origin;
+      sayDock();
       const was = new Map(state.roster.map((a) => [a.identity, a.phase]));
       state.roster = d.agents
         .filter((a) => a && typeof a.identity === "string" && a.identity.startsWith("npub1") && typeof a.name === "string" && HANDLE.test(a.name))
@@ -3140,7 +3275,11 @@ export function mount(root) {
   // came lately, off after a send or TYPING_MS of quiet
   // with whether the chat is on screen (`looking`), which keeps the
   // chat's code from pushing its replies to this page's person (app.mjs)
-  const onScreen = () => document.visibilityState === "visible";
+  // A hidden frame shares its tab's visibility. It can load before the
+  // shell has the chat's row. Only a displayed chat is being read, and
+  // only then can the shell answer its roster and notification requests.
+  let displayed = !framed;
+  const onScreen = () => displayed && document.visibilityState === "visible";
   const shared = { typing: false, looking: onScreen() };
   let typingTimer = 0;
   function setTyping(on) {
@@ -3150,10 +3289,19 @@ export function mount(root) {
     shared.typing = on;
     fragment.presence.set({ ...shared });
   }
-  document.addEventListener("visibilitychange", () => {
+  function looking() {
     if (onScreen() === shared.looking) return;
     shared.looking = onScreen();
     fragment.presence.set({ ...shared });
+  }
+  document.addEventListener("visibilitychange", looking);
+  const shown = new Promise((resolve) => {
+    if (!framed) return resolve();
+    new IntersectionObserver((entries) => {
+      displayed = entries.at(-1).isIntersecting;
+      looking();
+      if (displayed) resolve();
+    }).observe(document.documentElement);
   });
   input.addEventListener("input", () => {
     grow();
@@ -3546,7 +3694,10 @@ export function mount(root) {
     else fromShell(event);
   });
   // asks once: a shell that is its owner's answers (and again on a change)
-  if (framed) window.parent.postMessage({ fragment: KIND.agentsAsk }, "*");
+  if (framed) shown.then(() => window.parent.postMessage(
+    { fragment: KIND.agentsAsk, ...(state.me?.principal ? { principal: state.me.principal } : {}) },
+    state.me?.platform || "*",
+  ));
   addEventListener("keydown", event => {
     if (!framed || event.isComposing || event.repeat || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== "KeyK") return;
     event.preventDefault();
@@ -3554,45 +3705,32 @@ export function mount(root) {
   });
 
   // ---- who this page is, then the channels it may read, and who is here ----
-  fragment.subscribe("chat", onChat, { last: CHAT_LAST, onDraft, onReady: () => {
-    // the chat's first record shown: nothing older to read (a trimmed
-    // chat's oldest kept is found by one read that comes back with none)
-    if (!caughtUp && (history.first.chat === null || history.first.chat <= 1)) history.done = true;
-    caughtUp = true;
-    // connected again (a reconnect after a blip): older messages that failed
-    // are read again as the sentinel is next seen, or from the button; work
-    // that failed is read again now (its Try again said until it is in)
-    history.failed = false;
-    history.laterFailed = false;
-    if (history.workFailed && history.workReady) readWork();
-    historyStatus();
-    windowStatus();
-    history.watch = true;
-    arrive();
-    schedule();
-  } });
-  readMembers();
-  fragment.presence.set({ ...shared });
-  fragment.presence.on((list) => {
-    state.here = list;
-    schedule();
-  });
-  fragment.me().then((hello) => {
+  // The member's page can carry the same identity, members and newest pages
+  // we would get over live. A backwards page's `next` points to its oldest
+  // record. Subscribe after the newest one so posts made while the document
+  // loaded come too.
+  const initial = document.getElementById("chat-bootstrap");
+  const first = initial && JSON.parse(initial.textContent);
+  const { chat, work } = first?.channels ?? {};
+  const from = (page, last) => page ? { after: page.records.at(-1)?.seq ?? 0 } : { last };
+  let workSubscribed = false;
+  const subscribeWork = () => {
+    if (workSubscribed) return;
+    workSubscribed = true;
+    fragment.subscribe("work", onWork, { ...from(work, WORK_LAST), onReady: async () => {
+      history.workReady = true;
+      schedule();
+      await readWork();
+    } });
+    // the helpers working, however long ago each agent last said so: its
+    // newest set (the live stream brings the next; a failure, until then)
+    if (!work || work.more) fragment.newest("work").then((page) => {
+      for (const record of page.records) if (record.body?.kind === "turn.helpers") onHelpers(record, record.body);
+    }, (err) => console.error("chat: helpers working", err));
+  };
+  const applyMe = (hello) => {
     state.me = hello;
-    // mine and theirs, and who may answer a card, are known now
-    nodes.clear();
-    if (atLeast(hello.role, "viewer")) {
-      fragment.subscribe("work", onWork, { last: WORK_LAST, onReady: async () => {
-        history.workReady = true;
-        schedule();
-        await readWork();
-      } });
-      // the helpers working, however long ago each agent last said so: its
-      // newest set (the live stream brings the next; a failure, until then)
-      fragment.newest("work").then((page) => {
-        for (const record of page.records) if (record.body?.kind === "turn.helpers") onHelpers(record, record.body);
-      }, (err) => console.error("chat: helpers working", err));
-    }
+    if (atLeast(hello.role, "viewer")) subscribeWork();
     // what they had typed here before the page last went (any reload), theirs alone; anyone else's goes
     restoreDraft(hello.principal);
     const note = $("note");
@@ -3611,10 +3749,69 @@ export function mount(root) {
     $("attach").disabled = !canAttach();
     $("record").hidden = !recordable();
     $("record").disabled = !canAttach();
-    readNotify();
+    shown.then(readNotify);
     arrive();
     composer.dataset.ready = "1";
-    render();
+  };
+  fragment.subscribe("chat", onChat, { ...from(chat, CHAT_LAST), onDraft, onReady: () => {
+    // the chat's first record shown: nothing older to read (a trimmed
+    // chat's oldest kept is found by one read that comes back with none)
+    if (!caughtUp && (history.first.chat === null || history.first.chat <= 1)) history.done = true;
+    caughtUp = true;
+    // connected again (a reconnect after a blip): older messages that failed
+    // are read again as the sentinel is next seen, or from the button; work
+    // that failed is read again now (its Try again said until it is in)
+    history.failed = false;
+    history.laterFailed = false;
+    if (history.workFailed && history.workReady) readWork();
+    historyStatus();
+    windowStatus();
+    history.watch = true;
+    arrive();
+    schedule();
+  } });
+  if (first?.me) {
+    membersAt = Date.now();
+    state.members = first.members;
+    for (const member of state.members) want(member.principal);
+    for (const record of chat.records) onChat(record);
+    history.done = !chat.more;
+    if (work) {
+      for (const record of work.records) onWork(record);
+      history.workDone = !work.more;
+    }
+    applyMe(first.me);
+  } else if (!first) {
+    readMembers();
+  }
+  fragment.presence.set({ ...shared });
+  fragment.presence.on((list) => {
+    state.here = list;
+    schedule();
+  });
+  fragment.me().then((hello) => {
+    // When the page already bootstrapped with the same identity and role,
+    // adopt the live hello without clearing rendered messages.
+    if (first?.me && state.me?.principal === hello.principal && state.me?.role === hello.role) {
+      state.me = hello;
+      return;
+    }
+    if (first && !first.me) {
+      membersAt = Date.now();
+      state.members = first.members;
+      for (const member of state.members) want(member.principal);
+      for (const record of chat.records) onChat(record);
+      history.done = !chat.more;
+      if (work) {
+        for (const record of work.records) onWork(record);
+        history.workDone = !work.more;
+      }
+    } else {
+      // Without a first page (or if identity/role changed), clear any prior nodes.
+      nodes.clear();
+    }
+    applyMe(hello);
+    render(!!first);
     grow();
   });
   fragment.closed(({ code }) => {
@@ -3626,5 +3823,6 @@ export function mount(root) {
     hideMicCard();
     $("record").disabled = true;
   });
-  render();
+  render(!!first?.me);
+  if (first?.me) grow();
 }

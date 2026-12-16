@@ -730,6 +730,18 @@ impl OpenBao {
         self.child.is_some()
     }
 
+    /// Its exit, once its process has exited by itself (reaped, and no
+    /// longer `running`); `None` while it runs, or once it is down.
+    pub fn exited(&mut self) -> Result<Option<std::process::ExitStatus>, OpenBaoError> {
+        let Some(child) = self.child.as_mut() else { return Ok(None) };
+        let status = child.try_wait().map_err(io_error("wait for OpenBao"))?;
+        if status.is_some() {
+            self.child = None;
+        }
+        Ok(status)
+    }
+
+
     /// Starts it again on the same state, after `down`: unsealed by its
     /// static seal, never initialised again.
     pub fn up(&mut self) -> Result<Duration, OpenBaoError> {

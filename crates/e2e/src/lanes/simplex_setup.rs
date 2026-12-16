@@ -254,7 +254,7 @@ fn home_in_its_door(s: &mut Suite, api: &Api, a: &Agent<'_>, b: &mut Browser, pa
     let scheduled = api.signed(a.owner, "POST", &format!("/api/f/{}/schedules", a.agent), Some(&json!({ "cron": "0 0 1 1 *", "channel": "tasks", "record": routine })))?;
     let fired = super::computers::cron_now(api, a.agent)?;
     let ran = s.eventually(a.wake + Duration::from_secs(60), || {
-        super::computers::agent_replies(&super::jobs::records(api, a.owner, door, "chat"), a.identity).iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine] say hi through the door")))
+        super::computers::agent_replies(&super::jobs::records(api, a.owner, door, "chat"), a.identity).iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("[your routine (#") && t.contains("] say hi through the door")))
     });
     s.ok(
         "its agent's \"Reaches you in\" offers SimpleX once its door is bound; picked, its bell is on the door's chat, and a routine that names no chat runs there",
@@ -400,7 +400,7 @@ impl Phone {
     pub(super) fn start(dir: &Path, name: &str) -> Result<Phone> {
         if docker(&["image", "inspect", "--format", "{{.Id}}", LAB_IMAGE]).is_err() {
             let context: PathBuf = fragment_devstack::repo_root().join("images/bridge/tests/simplex");
-            docker(&["build", "--platform", "linux/amd64", "-q", "-f", &context.join("lab.Dockerfile").to_string_lossy(), "-t", LAB_IMAGE, &context.to_string_lossy()])?;
+            docker(&["build", "--load", "--platform", "linux/amd64", "-q", "-f", &context.join("lab.Dockerfile").to_string_lossy(), "-t", LAB_IMAGE, &context.to_string_lossy()])?;
         }
         for sub in ["files", "tmp"] {
             std::fs::create_dir_all(dir.join(sub))?;

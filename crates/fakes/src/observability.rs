@@ -36,7 +36,7 @@ pub struct Observability {
 }
 
 /// A line's value at a dotted key (`phase.phase`), or at a key as it is
-/// (`$workers.entrypoint` is one key, as the real one names it).
+/// (`$workers.scriptName` is one key, as the real one names it).
 fn at<'a>(line: &'a Value, key: &str) -> Option<&'a Value> {
     if let Some(v) = line.get(key) {
         return Some(v);
@@ -184,15 +184,11 @@ mod tests {
             (T - 3_600_000, ours(json!({ "computer": "computer:b", "phase": { "phase": "awake" } }))),
             (T - 1_000, ours(json!({ "computer": "computer:c", "phase": { "phase": "failed" } }))),
             (T - 1_000, ours(json!({ "computer": "computer:d", "disk": { "total": 20, "free": 1_000_000_000_u64, "room": 1_000_000_000_u64 } }))),
-            (T - 1_000, ours(json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": "f1" }))),
-            (T - 2_000, ours(json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": "f1" }))),
-            (T - 3_000, ours(json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": "f2" }))),
             (T - 1_000, theirs(json!({ "computer": "computer:e", "phase": { "phase": "awake" } }))),
             (T - 1_000, theirs(json!({ "computer": "computer:a", "phase": { "phase": "failed" } }))),
             (T - 1_000, theirs(json!({ "computer": "computer:a", "event": { "event": "save_failed", "why": "theirs" } }))),
             (T - 9_000, ours(json!({ "computer": "computer:c", "event": { "event": "save_failed", "why": "its container is not running" } }))),
             (T - 4_000, ours(json!({ "computer": "computer:c", "event": { "event": "save_failed", "why": "backup '/data': No space left on device (os error 28)" } }))),
-            (T - 1_000, theirs(json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": "f9" }))),
         ]
     }
 
@@ -208,7 +204,6 @@ mod tests {
         assert_eq!(uniq_of(&ask(Question::AwakeNow)), Ok(1), "a, twice; b an hour ago");
         assert_eq!(uniq_of(&ask(Question::AwakeToday)), Ok(2));
         assert_eq!(by_computer_of(&ask(Question::AwakeWeek)), Ok(vec![("computer:a".into(), 2), ("computer:b".into(), 1)]));
-        assert_eq!(uniq_of(&ask(Question::FragmentsNow)), Ok(2));
         assert_eq!(by_computer_of(&ask(Question::WontWake)), Ok(vec![("computer:c".into(), 1)]));
         assert_eq!(by_computer_of(&ask(Question::DiskFilling)), Ok(vec![("computer:d".into(), 1)]));
         assert_eq!(by_computer_of(&ask(Question::SavesFailing)), Ok(vec![("computer:c".into(), 2)]), "the other deployment's failed save is none of ours");

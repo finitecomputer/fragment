@@ -101,9 +101,14 @@ one made earlier, it skips them, and you make your own.
   storage (step 3) even when an earlier import made it, in a notes
   folder of this import's own: what is kept there is never written over.
 - **Brains:** never copy into a brain an earlier import made by hand,
-  or make a second of one: keep a reference copy, and catch that brain
-  up from it (the profile's "Once you are in the real one"), which takes
-  only what changed since.
+  or make a second of one. Still extract a fresh reference copy and its
+  version record from this import's source for every brain in the
+  survey, replacing any older copy in `~/old-finite-brains/` (the
+  profile's "A brain you don't make"): an earlier copy may be older or
+  lack page versions, and once a move sends `done` its stage can't be
+  read again. Then catch any existing brain up from that fresh copy
+  (the profile's "Once you are in the real one"), which takes only what
+  changed since.
 - **Chats, memories, skills and routines** check themselves, below: the
   chats' import adds nothing twice, and you skip what you have.
 
@@ -236,6 +241,60 @@ jq '.manifest | {layout, zip_bytes, files, left_more, left: (.left // [] | group
 - **Another error:** wait a minute and run it again, up to five times.
   Still failing: tell your owner it's paused, as above, and stop.
 
+**Asked again after your upgrade finished.** Finite's team may start
+your upgrade again after it finished, to bring the files your owner and
+the old agent sent each other in their chats, which the first time
+couldn't. It may be that when an earlier import of this same old agent
+reached its report: a `~/home-import-<n>/` folder (step 0 set it aside)
+whose `progress.md` names a stage of this old agent and that holds its
+`report.md`. This lists them:
+
+```sh
+stage="<the stage>" && old="${stage%%.*}" && for p in $(grep -lE -- "(^|[^A-Za-z0-9_-])${old}\.p[0-9]" "$HOME"/home-import-*/progress.md 2>/dev/null); do [ -s "${p%/progress.md}/report.md" ] && echo "${p%/progress.md}"; done | grep .
+```
+
+If it lists one, write in `progress.md` which, and first bring the chats
+again, with their files. It replaces each chat the first time brought
+with the same chat and its files, and adds nothing twice. Run it in the
+background without `notify`, and wait for it as step 2 says:
+
+```sh
+stage="<the stage>" && fragment session import "stage:$stage" --layout "${HERMES_SKILL_DIR}/profiles/finite-computer.layout.json" --json > "$HOME/home-import/chats.json"
+```
+
+**Then check nothing was said since.** This says `true` when every chat
+it read was there already, as last said then:
+
+```sh
+jq -e '.said_since == 0' "$HOME/home-import/chats.json"
+```
+
+- **Not `true`:** the old agent said things since that import (it was
+  given back, and ran again). This is a new upgrade: go on with the whole
+  skill as usual, from step 1. Its chats are in already; step 2 adds
+  nothing twice.
+- **`true`:** everything else came over the first time and stays as it
+  is. Do only what follows, writing each step in `progress.md` as you
+  finish it, and skip the rest of this skill.
+
+**Check every file came:**
+
+```sh
+jq -e '.said_since == 0 and .set_aside == 0 and (.files | . != null and .unread == 0 and .kept == .store)' "$HOME/home-import/chats.json" && jq '.files' "$HOME/home-import/chats.json"
+```
+
+- **It says `true`:** write `report.md`, two sentences for your owner:
+  the files from your old chats are back in History, beside the chats
+  they came in (`beside_chats`), and the rest in "Files from your old
+  agent" (`in_folder`). Send `done` (ok), as below, then tell your owner
+  the same in plain words.
+- **Anything else:** some files didn't come, or weren't read. End with
+  `ok: false`, as below, its `why` `chat files: <kept> of <store> kept,
+  <unread> unread, <set_aside> set aside` (`chat files: not counted`
+  when its answer has no `files`: this computer's `fragment` is older),
+  and tell your owner only that some of their old chats' files are still
+  on their way, and Finite's team will finish it. Ask them to do nothing.
+
 The layout is the manifest's `layout`, its file
 `${HERMES_SKILL_DIR}/profiles/<layout>.layout.json`. The manifest's `left`
 is what the old platform kept back, by kind (each file is listed in
@@ -268,7 +327,9 @@ grouped by its `why`, in plain words, with how many files and how large:
 
 **End the import with `done`.** After it, the stage can't be read again,
 so send it only once nothing reads the stage any more: the chats' import has
-finished (step 2) and `report.md` is written (step 8). Send it within a
+finished (step 2), every brain in the survey has been made or has a fresh
+reference copy and version record from this stage, and `report.md` is
+written (step 8). Send it within a
 day of the message, or the move is paused for Finite's team. Write in
 `progress.md` that you sent it.
 
@@ -282,8 +343,11 @@ curl -fsS -X POST -H "x-fragment-agent: $FRAGMENT_AS_AGENT" -H "content-type: ap
   "http://api.fragment.internal/api/migrations/stages/$stage/done"
 ```
 
-It answers the move's state, `retiring`: finite.computer now switches the
-old agent off for good. Then tell your owner as step 8 says.
+It answers the move's state, `retiring`: the old agent stays stopped and
+kept on finite.computer until Finite's team retires it (it can still be
+started again if anything needs fixing). Never tell your owner it is
+being switched off for good or already gone. Then tell your owner as
+step 8 says.
 
 When the import can't be finished (the stage can't be read, there isn't
 room, or the survey fails), say so in one line:
@@ -597,6 +661,9 @@ in), then the rest:
 - **What to choose**, when you were someone already: each place the old
   agent and you differed, and which they want; whether to take its old
   name and picture. Change nothing until they answer.
+- **The old agent** (in a move): it is stopped and kept on
+  finite.computer until Finite's team retires it; never say it is
+  switched off for good or gone.
 
 Write the full detail to `~/home-import/report.md` too, and mark every
 step done in `progress.md`. In a move, write `report.md` before your

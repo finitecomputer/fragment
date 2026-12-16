@@ -12,15 +12,17 @@ The platform is **fragments and computers**, plus only what those two
 need: identity, sign-in, metering and credentials. It stays as thin and
 generic as it can.
 
-- We run **Hermes** on computers today, and chat with it through a
-  fragment. Hermes is not a platform concept: its image, the bridge in
-  that image, and the chat and agent templates are data the platform
-  runs. The platform contains no Hermes code.
+- **The platform has one runtime of its own, as it has one model
+  route. Images bring the others** (decision 15). We run **Hermes** on
+  computers today, and chat with it through a fragment. Hermes is not a
+  platform concept: its image, the bridge in that image, and the chat
+  and agent templates are data the platform runs. The platform contains
+  no Hermes code.
 - Anything not expressible as a fragment or a computer is listed, with
   its reason, in `SPECIAL-CASE-INVENTORY.md`. A thing is platform only
   when that is a security win, or it is the thin shell users can't
   break. Platform pages use the same public APIs as fragments.
-- A change that teaches the platform about one agent runtime, one
+- A change that teaches the platform about an image's runtime, one
   template or one vendor is a design bug. Move it into an image, a
   template or a skill.
 
@@ -72,6 +74,51 @@ computers) returns once this product works.
    allowed, at weaker isolation. fragment.club and fragment.boats stay
    celld's until cutover, and nothing on them migrates.
 
+### How an object leaves the cell's Wasm
+
+72. **An object only its own isolates use leaves as a Wasm module of its
+    own in the cell's Worker, not as a Worker of its own** (FIN-993,
+    2026-12-02; cell/src/lib.rs, "One Worker, several Wasm modules").
+    Its class, storage and bindings stay the cell's, and one upload
+    deploys both: a deploy stays atomic, every call is between objects
+    of one release, and a rollback is any earlier release, on Cloudflare
+    and on celld alike. entry.mjs imports the module at its object's
+    first start, so an isolate that hosts none never instantiates it.
+    A Worker of its own needs Cloudflare's class transfer, which is one
+    way (a rollback across it is refused), two deploys with a window
+    between them in which calls across them are refused as another
+    release's, and celld able to move a class with its storage. The
+    admin stays a Worker of its own (2): it holds no state, and nothing
+    in the system reads from it.
+    Measured on SearchIndex, the pilot (master ce387d099, CI's Rust):
+    the cell's Wasm went 7,926,204 → 7,804,240 bytes (−121,964), and the
+    module is 573,104 (810,181 while it read the cell's whole `Config`;
+    it reads `config::Release`). An isolate's start compiles every
+    module of the upload (workerd compiles a bundle's Wasm as it loads
+    the script, lazily, and V8 shares it between isolates): about 0.5 ms
+    more, 0.1 ms once V8 holds it, none seen at a local isolate's first
+    request. An index's first start in an isolate instantiates it
+    (0.2 ms) and warms its own copy of the code it shares with the cell:
+    a first search after a reload 21 → 25 ms locally (lower quartiles),
+    as with a Worker of its own (25 ms); warm searches unchanged.
+    On Cloudflare (a branch copy of preview) the Worker's startup time
+    went 15 → 16 ms, and its upload 3,162 → 3,363 KiB gzipped.
+    The Computer followed (FIN-986, master 80ffe8158): the cell's Wasm
+    went 7,826,545 → 6,939,382 bytes (−887,163), and its module is
+    1,806,747. The module reads `config::Computer`, the settings its
+    object reads, each built by the function `Config` uses; every call
+    out reads only `config::Release`. Its egress, which runs the
+    router, stays the cell's, and reaches the object only through its
+    calls (computer/calls.rs). Its class keeps its containers: the
+    JavaScript class entry.mjs exports is the one wrangler binds them
+    to.
+    The Registry followed (FIN-983, master 6283e97a4): the cell's Wasm
+    went 7,444,814 → 6,458,083 bytes (−986,731), and its module is
+    1,797,578. The module reads `config::Registry`, and `Config`'s
+    build takes the settings the two share from its build, so each is
+    parsed by one code. Its operators' handlers left with it, not for
+    the admin Worker.
+
 ### What a person sees
 
 6. **The shell is the platform's one page:** sign-in, a person's
@@ -108,12 +155,25 @@ computers) returns once this product works.
     runs. The default size is 2 vCPU and 6 GiB (`2vcpu-6gib`).
 14. **An agent is a fragment** (kind `agent`) with its own identity: its
     repo (`SOUL.md`, `memories/`, `skills/`, its avatar), SQLite, cron,
-    members, page and cap. The computer that runs it is its cell meta
-    (`MetaKey::Computer`), not its repo.
-15. **An agent runs on the runtime its `agent.json` names** (`runtime`,
-    `hermes` when it names none). Under Hermes it is a profile, checked
-    out from its fragment and committed back; one Hermes gateway serves
-    every profile (`gateway.multiplex_profiles`).
+    members, page and cap. Its host, one of its owner's computers or the
+    platform, is its cell meta (`MetaKey::Host`), not its repo.
+15. **The platform has one runtime of its own, as it has one model
+    route. Images bring the others** (Paul, 2026-12-09). An agent's
+    runtime is what thinks for it, and its host is where that runs: one
+    of its owner's computers, whose image brings the runtime its
+    `agent.json` names (`runtime`, `hermes` when it names none), or the
+    platform, which runs its own. A record for an agent goes to its
+    agent fragment, which hands the turn to its host, the one place the
+    two hosts differ (cell/src/runs_on.rs). On a computer under Hermes
+    an agent is a profile, checked out from its fragment and committed
+    back; one Hermes gateway serves every profile
+    (`gateway.multiplex_profiles`). On the platform it runs in its
+    runtime object, a `FiniteAgent` of its own for each agent life whose
+    code is a Wasm module of its own (72), keeping only what is derived
+    (its turns, a memory index), and acting as a member signed by its
+    agent fragment, its model calls on its agent's route (One Pipe). Only
+    an operator puts an agent there, while the deployment's switch is on
+    (`platform_agents`; cell/src/finite_agent.rs).
 16. **Making an agent** gives it a job (`SOUL.md`); it names itself and
     draws its picture, which its owner may change. Nothing technical asks
     the person: Hermes' approvals are off, and an agent asks its owner
@@ -161,7 +221,9 @@ computers) returns once this product works.
     family.
 24. **Every per-person cost is metered** in integer micro-dollars into the
     payer's ledger, at Cloudflare's cost plus the operator's margin
-    (`price::MARGIN_BP_DEFAULT`). No global object sits on a hot path.
+    (`price::MARGIN_BP_DEFAULT`); a self-hosted box's at its providers'
+    list prices, with no fee or margin (FIN-1238). No global object sits
+    on a hot path.
 25. **Plans.** A guest is free, uses what is shared, has no agents and
     creates nothing. `seat` ($100) includes $50 of credit a month and a
     computer that sleeps; `seat_always_on` ($200) includes $100, an
@@ -224,15 +286,17 @@ computers) returns once this product works.
 
 ### The generic pieces
 
-39. **A subscription wakes a computer.** A record on a channel its bridge
-    follows wakes it. It stays awake while the guest's keepalive socket
-    to the Computer DO is open, or a port tab's page speaks (container
-    traffic does not count; Paul, 2026-11-18: a tab merely open holds
-    nothing), then sleeps after `computer::IDLE_MS`. Its owner's shell
-    pre-wakes it as they pick a chat or open the launcher, held as any
-    wake is; a page opening, reconnecting, or anything its presence says
-    (a page sets its own) does not. An agent added to
-    a fragment wakes it with `{kind: "joined"}` on its `tasks`.
+39. **A record wakes its agent.** A record on a channel an agent follows
+    goes to the agent's own fragment, which wakes the computer it runs
+    on: no other fragment knows where an agent runs. A computer stays
+    awake while the guest's keepalive socket to the Computer DO is open,
+    or a port tab's page speaks (container traffic does not count; Paul,
+    2026-11-18: a tab merely open holds nothing), then sleeps after
+    `computer::IDLE_MS`. Its owner's shell pre-wakes it as they pick a
+    chat or open the launcher, held as any wake is; a page opening,
+    reconnecting, or anything its presence says (a page sets its own)
+    does not. An agent added to a fragment is told by its own fragment,
+    with `{kind: "joined"}` on its `tasks`, which wakes its computer.
 40. **Blessed templates run the platform's release.** A chat, agent, brain
     or skills fragment runs its template's code from the release, so one
     deploy updates them all. Forking makes the code your own.

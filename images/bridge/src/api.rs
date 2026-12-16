@@ -45,16 +45,6 @@ pub enum ApiError {
     TooLarge,
 }
 
-/// A call a platform from before has no route for (404) did nothing, and
-/// owes nothing: the turns it is told, which it does not take.
-fn unknown_ok(answered: Result<Value, ApiError>) -> Result<(), ApiError> {
-    match answered {
-        Ok(_) => Ok(()),
-        Err(e) if e.status() == Some(404) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 impl ApiError {
     /// The agent is not (or no longer) in that fragment, or it is gone.
     pub fn gone(&self) -> bool {
@@ -112,9 +102,9 @@ pub struct Computer {
     /// in, whether its agents hold it now or not.
     #[serde(default, rename = "credentialEnv")]
     pub credential_env: Vec<String>,
-    /// The model route's models' ids by its names, as the deployment names
-    /// them now (docs/computers.md, "A model by its id"); none from a
-    /// platform before them.
+    /// The deployment's model routes as it names them now
+    /// (docs/computers.md, "A model by its id"); none from a platform
+    /// before them.
     #[serde(default)]
     pub models: Option<ModelIds>,
     /// It stays awake whatever is open: its owner's always-on seat
@@ -143,6 +133,11 @@ pub struct Computer {
     /// it cannot take back): none of their cores starts here again.
     #[serde(default, rename = "simplexMoved")]
     pub simplex_moved: Vec<String>,
+    /// A part of it went unread at the platform (its owner's Vault, or
+    /// their connections' states): its credentials may be short, and it is
+    /// read again shortly (`driver::reread`). False from a platform before it.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 /// A computer's disk, as its view says it: the room it has left before its
@@ -188,50 +183,58 @@ impl Computer {
     }
 }
 
-/// The model route's models' ids, by its names: what a call may name each
-/// slot by besides its name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The deployment's model routes as the computer's view lists them (`GET
+/// /api/computer`'s `models`; docs/computers.md, Models): every route in
+/// its config's order and the default's name (FIN-1185), and the ids of
+/// the models that read images. The two fixed routes the view carries
+/// beside the list for images older than it (`cheap`, `medium`,
+/// `fallback`, `vision`, `routes`) are not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelIds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<String>>,
-    pub cheap: String,
-    pub medium: String,
-    pub fallback: String,
-    pub vision: String,
-    /// Each tier's route (2026-10-24; a platform before it names none):
-    /// its fallback's and vision model's ids, which a tier agent's stall
-    /// falls back to (Paul: "a fallback on private should fall back to
-    /// something private, a fallback on normal should fall back to
-    /// something normal").
-    /// Boxed: a computer's view is the bridge's largest message without it.
+    /// Empty from a cell older than the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<RouteChoice>,
+    /// The route an agent naming none, or one not listed, runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routes: Option<Box<TierRoutes>>,
+    pub default: Option<String>,
 }
 
-/// The two tiers' routes (`ModelIds::routes`).
+/// A route as the view lists it: its name (what `agent.json`'s `tier`
+/// stores and its calls say, `x-fragment-tier`), its model's id (its
+/// Fast), its fallback's id, which its agents' stalls fall back to (Paul,
+/// 2026-10-24: "a fallback on private should fall back to something
+/// private, a fallback on normal should fall back to something normal"),
+/// the effort its turns think at, and its Deep. Its label and its vision
+/// are Settings' and the route's own: the image names `vision` by that
+/// alias, its route said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierRoutes {
-    pub cheap: TierRoute,
-    pub medium: TierRoute,
-}
-
-/// A tier's route as the view names it: what Settings calls it, whether it
-/// is private, and its fallback's and vision model's ids.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TierRoute {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub private: bool,
+pub struct RouteChoice {
+    pub name: String,
+    pub id: String,
     pub fallback: String,
-    pub vision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep: Option<RouteMode>,
 }
 
-/// A tier's delegated-work route (decision 65). Absent on an older cell.
+/// A deployment's routes, at most (fragment_core::models::ROUTES_MAX).
+pub const ROUTES_MAX: usize = 8;
+/// A route's name's most bytes (fragment_core::models::SLOT_NAME_MAX_BYTES).
+pub const ROUTE_NAME_MAX_BYTES: usize = 24;
+
+/// Whether `name` may name a route: 1 to `ROUTE_NAME_MAX_BYTES` of
+/// lower-case letters, digits and `_`, a letter first, as the platform
+/// names one (fragment_core::models::valid_slot_name).
+pub fn route_name_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=ROUTE_NAME_MAX_BYTES).contains(&b.len()) && b[0].is_ascii_lowercase() && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// A route's delegated-work mode, its Deep (decision 65). Absent on an
+/// older cell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMode {
     pub id: String,
@@ -470,11 +473,16 @@ pub struct Posted {
     pub seq: Option<u64>,
 }
 
-/// A page of records: `{channel, records, next}`.
+/// A page of records: `{channel, records, next, more}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub records: Vec<Record>,
     pub next: u64,
+    /// Records remain past it: a page cut short by its bodies' bytes
+    /// (`limits::CHANNEL_PAGE_MAX_BYTES`) says so. False from a platform
+    /// before it, whose pages end at their count alone.
+    #[serde(default)]
+    pub more: bool,
 }
 
 /// One file of a fragment at main (`GET /api/f/{name}/files`).
@@ -524,6 +532,22 @@ fn encode(s: &str) -> String {
 }
 
 /// A refusal's answer: its status and `{error, message}`.
+/// A call the platform never answered: counted for its next read of the
+/// view (`reach::failed`), its words its error's and its sources'.
+fn unanswered(e: &(dyn std::error::Error + 'static)) -> ApiError {
+    let words = crate::reach::words(e);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
+/// A call that got no answer within its deadline: counted, as any
+/// unanswered call is (`reach::failed`).
+fn timed_out(path: &str) -> ApiError {
+    let words = format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
 fn refused(status: StatusCode, bytes: &[u8]) -> ApiError {
     let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
     ApiError::Refused {
@@ -573,7 +597,7 @@ impl Api {
         };
         let req = req.body(whole(body)).map_err(|e| ApiError::Transport(e.to_string()))?;
         let call = async {
-            let res = self.client.request(req).await.map_err(|e| ApiError::Transport(e.to_string()))?;
+            let res = self.client.request(req).await.map_err(|e| unanswered(&e))?;
             let status = res.status();
             let bytes = Limited::new(res.into_body(), max).collect().await.map_err(|e| {
                 if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
@@ -586,7 +610,7 @@ impl Api {
         };
         let (status, bytes) = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), call).await {
             Ok(r) => r?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Err(_) => return Err(timed_out(path)),
         };
         if status.is_success() {
             return Ok(bytes);
@@ -599,8 +623,8 @@ impl Api {
     /// `ANSWER_MAX_BYTES`) as `Refused`.
     async fn head_of(&self, req: Request<ReqBody>, path: &str) -> Result<Response<Incoming>, ApiError> {
         let res = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), self.client.request(req)).await {
-            Ok(r) => r.map_err(|e| ApiError::Transport(e.to_string()))?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Ok(r) => r.map_err(|e| unanswered(&e))?,
+            Err(_) => return Err(timed_out(path)),
         };
         if res.status().is_success() {
             return Ok(res);
@@ -630,12 +654,20 @@ impl Api {
     /// has (`disk::query`: the start line's numbers).
     pub async fn computer(&self, simplex: bool) -> Result<Computer, ApiError> {
         let disk = crate::disk::query();
-        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
+        let (reach, told) = crate::reach::query();
+        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str(), reach.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
         let path = if query.is_empty() { "/api/computer".to_string() } else { format!("/api/computer?{}", query.join("&")) };
-        let c: Computer = self.json(Method::GET, &path, None, None).await?;
+        let c: Computer = match self.json(Method::GET, &path, None, None).await {
+            Ok(c) => c,
+            Err(e) => {
+                crate::reach::unsaid(told);
+                return Err(e);
+            }
+        };
         if !disk.is_empty() {
             crate::disk::said();
         }
+        crate::reach::said(told);
         if c.agents.len() > limits::AGENTS_MAX {
             return Err(ApiError::Decode(format!("{} agents; a computer runs at most {}", c.agents.len(), limits::AGENTS_MAX)));
         }
@@ -643,11 +675,18 @@ impl Api {
             return Err(ApiError::Decode(format!("more credentials than a deployment offers (at most {})", crate::runtime::CREDENTIALS_MAX)));
         }
         if let Some(m) = &c.models {
-            let routes = m.routes.iter().flat_map(|r| [&r.cheap, &r.medium]);
-            let routed = routes.flat_map(|r| [&r.fallback, &r.vision].into_iter().chain(r.deep.iter().flat_map(|d| [&d.id].into_iter().chain(d.fallback.iter()))));
+            if m.choices.len() > ROUTES_MAX { return Err(ApiError::Decode(format!("models.choices lists at most {ROUTES_MAX} routes"))); }
             if m.images.as_ref().is_some_and(|ids| ids.len() > 8) { return Err(ApiError::Decode("models.images names at most 8 models".into())); }
-            if let Some(bad) = [&m.cheap, &m.medium, &m.fallback, &m.vision].into_iter().chain(routed).chain(m.images.iter().flatten()).find(|id| !model_id_ok(id)) {
+            let routed = m.choices.iter().flat_map(|r| [&r.id, &r.fallback].into_iter().chain(r.deep.iter().flat_map(|d| [&d.id].into_iter().chain(d.fallback.iter()))));
+            if let Some(bad) = routed.chain(m.images.iter().flatten()).find(|id| !model_id_ok(id)) {
                 return Err(ApiError::Decode(format!("models: {bad:?} is no model id")));
+            }
+            if let Some(bad) = m.choices.iter().map(|r| &r.name).chain(m.default.iter()).find(|n| !route_name_ok(n)) {
+                return Err(ApiError::Decode(format!("models: {bad:?} is no route's name")));
+            }
+            let listed = |name: &String| m.choices.iter().any(|r| &r.name == name);
+            if !m.choices.is_empty() && !m.default.as_ref().is_some_and(listed) {
+                return Err(ApiError::Decode("models.default names none of models.choices".into()));
             }
         }
         Ok(c)
@@ -662,27 +701,6 @@ impl Api {
         let why: String = why.chars().take(500).collect();
         let v: Value = self.json(Method::POST, "/unusable", None, Some(json!({ "why": why, "blank": blank, "unmountable": unmountable }))).await?;
         Ok(v["taken"] == true)
-    }
-
-    /// `PUT /api/computer/turns {life, generation, turn, place, asker?, mandate?}`, as the
-    /// agent (docs/computers.md, "The fragment API"): a turn its agent's
-    /// fragment is told it runs, so the agent's calls for its owner carry
-    /// whose ask they are. A platform from before has no such route (404:
-    /// as the agent, it goes on to the platform's API, which has none), and
-    /// is told nothing.
-    pub async fn turn_open(&self, agent: &str, (life, start): (&str, u64), turn: &str, told: &crate::engine::Told) -> Result<(), ApiError> {
-        let body = json!({ "life": life, "generation": start, "turn": turn, "place": told.place, "asker": told.asker, "mandate": told.mandate });
-        unknown_ok(self.json::<Value>(Method::PUT, "/api/computer/turns", Some(name(agent)?), Some(body)).await)
-    }
-
-    /// `DELETE /api/computer/turns {life, generation, turn?}`, as the
-    /// agent: a turn ended, or, with none named, its agent's turns taken by
-    /// this life (a bridge's start: every other life's forgotten). Each call
-    /// names the bridge life it is and its computer's start; one from a life
-    /// since retired is refused (409), and changes nothing.
-    pub async fn turn_close(&self, agent: &str, (life, start): (&str, u64), turn: Option<&str>) -> Result<(), ApiError> {
-        let body = json!({ "life": life, "generation": start, "turn": turn });
-        unknown_ok(self.json::<Value>(Method::DELETE, "/api/computer/turns", Some(name(agent)?), Some(body)).await)
     }
 
     /// `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
@@ -704,6 +722,13 @@ impl Api {
     /// `GET /api/computer/keepalive`, a WebSocket held while busy.
     pub async fn keepalive(&self) -> Result<ClientWs, String> {
         net::connect_ws(&self.base, "/api/computer/keepalive", &[]).await
+    }
+
+    /// `GET /api/computer/notices`, a WebSocket that says which chat has
+    /// news for which agent (`posted`), holding nothing awake; refused by a
+    /// platform before it (`WsError::Refused`).
+    pub async fn notices(&self) -> Result<ClientWs, net::WsError> {
+        net::open_ws(&self.base, "/api/computer/notices", &[]).await
     }
 
     // ---- as an agent ----
@@ -794,9 +819,12 @@ impl Api {
         self.json(Method::POST, &format!("/api/f/{}/subscriptions", name(fragment)?), Some(agent), Some(json!({ "channel": channel, "wake": true }))).await
     }
 
-    /// `GET /api/f/{name}/channels/{channel}?after=&limit=`.
+    /// `GET /api/f/{name}/channels/{channel}?after=&limit=`, read whole up
+    /// to a page's own bound (`PAGE_ANSWER_MAX_BYTES`).
     pub async fn records(&self, agent: &str, fragment: &str, channel: &str, after: u64, limit: u32) -> Result<Page, ApiError> {
-        self.json(Method::GET, &format!("/api/f/{}/channels/{}?after={after}&limit={limit}", name(fragment)?, encode(channel)), Some(agent), None).await
+        let path = format!("/api/f/{}/channels/{}?after={after}&limit={limit}", name(fragment)?, encode(channel));
+        let bytes = self.call(Method::GET, &path, Some(agent), None, limits::PAGE_ANSWER_MAX_BYTES).await?;
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(format!("{path}: {e}")))
     }
 
     /// A recovery page, capped by the lookup's remaining byte budget before
@@ -1030,12 +1058,6 @@ impl Api {
         let path = format!("/api/f/{}/{route}", name(fragment)?);
         let path = if itself { path } else { format!("{path}?for={}", encode(owner)) };
         self.json(method, &path, Some(agent), body).await
-    }
-
-    /// `GET /f/{name}/__live`, as the agent.
-    pub async fn live(&self, agent: &str, fragment: &str) -> Result<ClientWs, String> {
-        let fragment = name(fragment).map_err(|e| e.to_string())?;
-        net::connect_ws(&self.base, &format!("/f/{fragment}/__live"), &[(AGENT_HEADER, agent.to_string())]).await
     }
 }
 

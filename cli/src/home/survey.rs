@@ -87,6 +87,10 @@ pub struct Survey {
     pub routines: Option<Routines>,
     /// Each part the layout names: its folders.
     pub parts: BTreeMap<String, Vec<Part>>,
+    /// Restricted folders of organization Brains carried in a move's stage
+    /// (FIN-902): empty for folders/zips or stages with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted_folders: Vec<fragment_proto::migrations::RestrictedBrain>,
     pub files: Counted,
 }
 
@@ -251,6 +255,7 @@ pub fn survey(src: &Source, layout: &Layout, now_s: i64) -> Result<Survey> {
         skills: skills::skills(src, &layout.in_home("skills"), layout.managed_skills.as_deref(), &layout.attention)?,
         routines: routines.transpose()?,
         parts: parts(src, layout),
+        restricted_folders: src.restricted_folders.clone(),
         files: plan.counted(plan::FILES_MAX_BYTES, plan::FILES_MAX),
     })
 }
@@ -291,6 +296,16 @@ pub fn print(s: &Survey) {
     }
     for (name, list) in &s.parts {
         println!("{name}: {}", if list.is_empty() { "none".to_string() } else { list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ") });
+    }
+    if !s.restricted_folders.is_empty() {
+        println!("Restricted team Brain folders (narrower audience than the full team):");
+        for b in &s.restricted_folders {
+            println!("  brain {} ({} members):", b.brain, b.members);
+            for folder in &b.folders {
+                let who = if folder.readers.is_empty() { "none listed".to_string() } else { folder.readers.join(", ") };
+                println!("    - {} ({}; {} reader{}: {})", folder.path, folder.access, folder.readers.len(), if folder.readers.len() == 1 { "" } else { "s" }, who);
+            }
+        }
     }
     if s.source.skipped_count > 0 {
         println!("Left out unread, their names saying they may hold a password or key: {} ({})", s.source.skipped_count, s.source.skipped.iter().take(5).cloned().collect::<Vec<_>>().join(", "));
@@ -355,5 +370,31 @@ mod tests {
         // make a site of the whole folder
         assert_eq!(named("sites"), [("garden", 1)]);
         assert_eq!(named("brains"), [("b", 2)]);
+    }
+
+    #[test]
+    fn survey_includes_stage_restricted_folders_when_present() {
+        let t = crate::home::source::tests::Temp::new();
+        std::fs::write(t.0.join("notes.md"), "hi").unwrap();
+        let mut src = Source::open(&t.0).unwrap();
+        let plain = survey(&src, &Layout::hermes(), 0).unwrap();
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("restricted_folders").is_none(), "omitted when empty: {plain_json}");
+
+        src.restricted_folders = vec![fragment_proto::migrations::RestrictedBrain {
+            brain: "brain_org".into(),
+            members: 8,
+            folders: vec![fragment_proto::migrations::RestrictedFolder {
+                path: "Leadership".into(),
+                access: "restricted".into(),
+                readers: vec!["alice@org.test".into(), "bob@org.test".into()],
+            }],
+        }];
+        let with_rf = survey(&src, &Layout::hermes(), 0).unwrap();
+        let val = serde_json::to_value(&with_rf).unwrap();
+        assert_eq!(val["restricted_folders"][0]["brain"], "brain_org");
+        assert_eq!(val["restricted_folders"][0]["members"], 8);
+        assert_eq!(val["restricted_folders"][0]["folders"][0]["path"], "Leadership");
+        assert_eq!(val["restricted_folders"][0]["folders"][0]["readers"], serde_json::json!(["alice@org.test", "bob@org.test"]));
     }
 }

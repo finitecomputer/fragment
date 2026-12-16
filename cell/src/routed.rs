@@ -25,7 +25,7 @@
 
 use std::ops::Deref;
 
-use fragment_core::{npub, release};
+use fragment_core::{npub, permit, public_error, release};
 use fragment_proto::{routed, valid_fragment_name, ErrorBody, ErrorCode, Identity, IdentityKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -65,18 +65,39 @@ pub struct Signed {
     /// before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandate: Option<String>,
+    /// A fragment's site session's: the life it was signed in to (its
+    /// npub, registry/calls.rs `LiveSession::life`). The fragment takes it
+    /// only as its own life's (`fragment_core::site_signin::its_life`): a
+    /// name made again since knows no one. None for every other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<String>,
 }
 
 impl Signed {
     /// Who signed, acting as themselves.
     pub fn new(identity: Identity, key: Option<String>) -> Signed {
-        Signed { identity, key, acting_for: None, mandated: false, mandate: None }
+        Signed { identity, key, acting_for: None, mandated: false, mandate: None, life: None }
+    }
+
+    /// Who a fragment's site session names, signed in to the life it names.
+    pub fn of_site(live: calls::LiveSession) -> Signed {
+        Signed { life: live.life, ..Signed::new(live.identity, None) }
     }
 
     /// Whom an agent's request acts for when that is not its owner, proven
     /// by a mandate: another person, as themselves (FIN-720).
     pub fn other_asker(&self) -> Option<&str> {
-        self.acting_for.as_deref().filter(|a| self.owner.as_deref() != Some(*a))
+        self.acting_for.as_deref().filter(|a| !self.owner.as_deref().is_some_and(|o| permit::owner_is(a, o)))
+    }
+
+    /// A person signing as themselves (no `for`): never an agent.
+    pub fn in_person(&self) -> bool {
+        self.kind == IdentityKind::Person && self.acting_for.is_none()
+    }
+
+    /// `owner` (`permit::owner_is`), in person (`in_person`).
+    pub fn owner_in_person(&self, owner: &str) -> bool {
+        self.in_person() && permit::owner_is(&self.id, owner)
     }
 }
 
@@ -122,8 +143,8 @@ impl Credential {
                 let identity = crate::ask_registry(env, &calls::Resolve { key: key.clone() }).await?;
                 Ok(Some(Signed::new(identity, Some(key))))
             }
-            Credential::Session(token) => Ok(site_session(env, token, fragment, false).await?.map(|live| Signed::new(live.identity, None))),
-            Credential::Frame(token) => Ok(site_session(env, token, fragment, true).await?.map(|live| Signed::new(live.identity, None))),
+            Credential::Session(token) => Ok(site_session(env, token, fragment, false).await?.map(Signed::of_site)),
+            Credential::Frame(token) => Ok(site_session(env, token, fragment, true).await?.map(Signed::of_site)),
         }
     }
 }
@@ -216,6 +237,13 @@ impl Routed {
     /// as the fragment made it. The router's own forward (lib.rs) is not
     /// one: it passes a client's headers, and its body may stream through.
     pub(crate) async fn ask(&self, env: &Env, method: Method, inner: &str, body: Option<&str>, range: Option<&str>) -> CellResult<Response> {
+        self.ask_with(env, method, inner, body, range, &[]).await
+    }
+
+    /// [`Self::ask`] with internal platform headers (never forwarded from
+    /// external requests by the router), such as `x-fragment-hops` and
+    /// `x-fragment-expected-life` for `job.invoke`.
+    pub(crate) async fn ask_with(&self, env: &Env, method: Method, inner: &str, body: Option<&str>, range: Option<&str>, extra: &[(&str, &str)]) -> CellResult<Response> {
         let make = || {
             let headers = Headers::new();
             self.to_headers(&headers)?;
@@ -224,6 +252,9 @@ impl Routed {
             }
             if let Some(r) = range {
                 headers.set("range", r)?;
+            }
+            for (k, v) in extra {
+                headers.set(k, v)?;
             }
             let mut init = RequestInit::new();
             init.with_method(method.clone()).with_headers(headers);
@@ -249,11 +280,12 @@ fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
         Ok(Some((crate::wipe::WIPE_HEADER, "1")))
     } else if path.starts_with("vault/") {
         Ok(Some((crate::vault::VAULT_HEADER, "1")))
-    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") {
+    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") || path.starts_with("finite/") {
         // a search index is called by its fragment's supervisor alone:
         // the router never names one; the move's object is the router's
         // alone (its routes check who asks before they call it); a SimpleX
-        // door is called by the platform alone (cell/door.mjs)
+        // door is called by the platform alone (cell/door.mjs); an agent's
+        // runtime object by its agent fragment alone (runs_on.rs, ended.rs)
         Ok(None)
     } else {
         Err(CellError::host(format!("{path} is not an internal route")))
@@ -293,18 +325,12 @@ pub(crate) fn internal_stream(path: &str, method: Method, headers: &[(&str, &str
 }
 
 /// Stamps a call into a platform object with this release
-/// (`release::HEADER`), and when it was deployed (`release::DEPLOYED`),
-/// which no release reads now: an object of a release before this one read
-/// it to restart onto a newer caller's, so it stays on the wire until none
-/// can be live (docs/technical-debt-ledger.md).
+/// (`release::HEADER`).
 fn stamp(req: &Request, env: &Env) -> CellResult<()> {
-    let cfg = Config::from_env(env);
-    let headers = req.headers();
-    headers.set(release::HEADER, &cfg.deploy_id)?;
-    match cfg.deployed_at {
-        Some(at) => headers.set(release::DEPLOYED, &at.to_string())?,
-        None => headers.delete(release::DEPLOYED)?,
-    }
+    // its release alone (`config::Release`), not the cell's whole `Config`:
+    // an object's own module calls out too, and carries no `Config`
+    let ours = crate::config::Release::from_env(env);
+    req.headers().set(release::HEADER, &ours.deploy_id)?;
     Ok(())
 }
 
@@ -316,7 +342,11 @@ fn stamp(req: &Request, env: &Env) -> CellResult<()> {
 pub(crate) fn refused(req: &Request, own: &str) -> worker::Result<Option<Response>> {
     let caller = req.headers().get(release::HEADER)?;
     let Err(skew) = release::admit(caller.as_deref(), own) else { return Ok(None) };
-    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "path": req.path() }));
+    // its route's first segment, never its path (a site's file is a
+    // person's: FIN-1108)
+    let path = req.path();
+    let route = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "route": route }));
     let mut resp = CellError::new(ErrorCode::Deploying, skew.message()).response()?;
     resp.headers_mut().set(release::REFUSED, own)?;
     Ok(Some(resp))
@@ -342,7 +372,20 @@ fn namespace(env: &Env, binding: &str) -> CellResult<worker::ObjectNamespace> {
 /// `sent`, to the object `stub` is (`name` says which, in a refusal's words).
 async fn sent_to(env: &Env, binding: &str, name: &str, stub: worker::Stub, req: Request) -> CellResult<Sent> {
     stamp(&req, env)?;
-    let mut resp = stub.fetch_with_request(req).await?;
+    // a runtime that would not run the object now (Cloudflare's overload, a
+    // self-hosted box with no room left for it) ran nothing: its caller
+    // hears a busy server, to try again shortly, never a failure of ours
+    // (FIN-1237)
+    let mut resp = stub.fetch_with_request(req).await.map_err(|e| {
+        let thrown = e.to_string();
+        match public_error::thrown(&thrown) {
+            ErrorCode::NodeFull => {
+                console_log!("{}", serde_json::json!({ "event": "object.overloaded", "binding": binding, "thrown": thrown }));
+                CellError::new(ErrorCode::NodeFull, public_error::BUSY)
+            }
+            _ => CellError::host(thrown),
+        }
+    })?;
     // an app's answer passed through with the mark would only be its own
     // request's refusal, as `serve::REFUSAL`'s would
     let Some(theirs) = resp.headers().get(release::REFUSED)?.filter(|_| resp.status_code() == 503) else {
@@ -390,6 +433,107 @@ pub(crate) async fn send_again(env: &Env, binding: &str, name: &str, make: impl 
     unreachable!("the asks are bounded")
 }
 
+/// A call into a platform object from inside the platform, as a type:
+/// `PATH` names its route (as the object reads it: `/call/…`,
+/// `/computer/…`, `/index`), the implementing type is its body, and
+/// `Answer` is what a 200 carries. Each object's calls are defined once,
+/// beside it (fragment/calls.rs, principal/calls.rs): its callers ask
+/// with them (`call`, or `pass` for an answer passed on unread), and the
+/// object decodes the same body (`decode`) and answers the same type
+/// (`reply`), so the two ends agree at compile time. The Registry's and the
+/// ledger's calls are the same idea, each still a trait of its own.
+pub(crate) trait Call: Serialize {
+    const PATH: &'static str;
+    type Answer;
+}
+
+/// Whether `path` begins with `prefix`, at compile time: each object's
+/// asker holds its calls to that object's own routes (`fragment::call`
+/// to `/call/…`), so a call of another object's cannot compile against it.
+pub(crate) const fn routed_under(path: &str, prefix: &str) -> bool {
+    let (path, prefix) = (path.as_bytes(), prefix.as_bytes());
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Asks the object `name` of `binding` `call`: its answer, read as the
+/// call's type, or its refusal as it named it. Asked again while it refuses
+/// this release (`send_again`). Not an `async fn`: one future type
+/// (`answered`'s) is the round trip of every call, and only writing the
+/// body and reading the answer are the call's own, so a call type costs the
+/// Wasm its encoder and its answer's decoder, never a state machine of its
+/// own (an `async fn` per call type cost about 400 B each).
+pub(crate) fn call<'a, C: Call>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
+where
+    C::Answer: DeserializeOwned + 'a,
+{
+    call_as::<C, C::Answer>(env, binding, name, call)
+}
+
+/// `call`, its answer read as `A`: the few fields of it a caller reads
+/// (so no decoder of a whole answer it never reads, a computer's view,
+/// comes into the cell), or, as a `Value`, a whole answer kept as it came.
+pub(crate) fn call_as<'a, C: Call, A: DeserializeOwned + 'a>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
+    use futures_util::FutureExt;
+    let path = C::PATH;
+    answered(env, binding, name, path, call_body(call)).map(move |bytes| decoded(bytes, binding, name, path))
+}
+
+/// `call`'s answer as its bytes, unread: for a caller that passes it on
+/// as it came (a computer's view, to its guest), or reads nothing of it.
+pub(crate) fn call_bytes<'a, C: Call>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Vec<u8>>> + 'a {
+    answered(env, binding, name, C::PATH, call_body(call))
+}
+
+/// Every typed call's round trip: its 200's bytes, or its refusal.
+async fn answered(env: &Env, binding: &str, name: &str, path: &'static str, body: CellResult<String>) -> CellResult<Vec<u8>> {
+    object_answer(env, binding, name, path.trim_start_matches('/'), body?).await
+}
+
+/// An answer's bytes read as `A`: one that does not read is a host fault.
+fn decoded<A: DeserializeOwned>(bytes: CellResult<Vec<u8>>, binding: &str, name: &str, path: &str) -> CellResult<A> {
+    serde_json::from_slice(&bytes?).map_err(|e| CellError::host(format!("{binding} {name}'s answer to {path}: {e}")))
+}
+
+/// `call`, its answer passed on as the object made it, unread: its status,
+/// headers and body. Not an `async fn`: one future type (`passed`'s)
+/// serves every call.
+pub(crate) fn pass<'a, C: Call>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
+    passed(env, binding, name, C::PATH, call_body(call))
+}
+
+async fn passed(env: &Env, binding: &str, name: &str, path: &'static str, body: CellResult<String>) -> CellResult<Response> {
+    let body = body?;
+    send_again(env, binding, name, || internal_request(path.trim_start_matches('/'), &body)).await
+}
+
+fn call_body<C: Call>(call: &C) -> CellResult<String> {
+    serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
+}
+
+/// A call's body as the object decodes it: one it cannot is the caller's fault.
+pub(crate) fn decode<C: Call + DeserializeOwned>(body: &[u8]) -> CellResult<C> {
+    serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{}: {e}", C::PATH)))
+}
+
+/// A call's answer, as its type says: a route cannot answer what its
+/// callers do not decode.
+pub(crate) fn reply<C: Call>(answer: CellResult<C::Answer>) -> CellResult<Response>
+where
+    C::Answer: Serialize,
+{
+    crate::json_answer(&answer?)
+}
+
 /// The internal call `path` with a JSON `body` on the Durable Object
 /// `name` of `binding`: its answer, read from its bytes once as `T`, or its
 /// refusal as it named it (`refusal`).
@@ -415,7 +559,7 @@ pub(crate) async fn object_answer(env: &Env, binding: &str, name: &str, path: &s
     if status == 200 {
         return Ok(bytes);
     }
-    Err(refusal(&bytes, || format!("{binding} {name} answered {status}")))
+    Err(refusal(&bytes, || format!("{binding} {name} answered {status} to {path}")))
 }
 
 /// A refusal another object (or a fragment's handler) answered, read from
@@ -441,7 +585,7 @@ const PROBE_HEADER: &str = "x-fragment-probe";
 /// at a deploy), and an object of each other class named for the probe, a
 /// name no fragment, person or computer has (`__`). One that never existed
 /// is made by the probe, its schema's steps run and nothing more.
-const PROBED: [(&str, &str, &str); 9] = [
+const PROBED: [(&str, &str, &str); 10] = [
     ("Registry", "REGISTRY", crate::registry::NAME),
     ("Principal", "PRINCIPAL", "__probe"),
     ("Ledger", "LEDGER", "__probe"),
@@ -453,6 +597,8 @@ const PROBED: [(&str, &str, &str); 9] = [
     ("Migrations", "MIGRATIONS", crate::migrations::NAME),
     // a SimpleX door's (cell/door.mjs): JavaScript, its own release check
     ("SimplexDoor", "SIMPLEX_DOOR", "__probe"),
+    // an agent's runtime object on the platform (finite_agent.rs)
+    ("FiniteAgent", "FINITE_AGENT", "__probe"),
 ];
 
 /// An object's answer to a deploy's probe, the second thing its `fetch`
@@ -559,10 +705,10 @@ pub(crate) async fn objects(env: &Env, cfg: &Config) -> CellResult<Response> {
 /// exports classes by name and a free function only as a method of the
 /// Worker's entrypoint.
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
+#[cfg_attr(feature = "cell", wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct InternalRoute;
 
-#[cfg_attr(not(feature = "admin"), wasm_bindgen)]
+#[cfg_attr(feature = "cell", wasm_bindgen)]
 impl InternalRoute {
     pub fn request(env: JsValue, path: &str, body: &str) -> Result<worker::web_sys::Request, JsValue> {
         let env: Env = env.unchecked_into();
@@ -570,5 +716,16 @@ impl InternalRoute {
         stamp(&req, &env).map_err(|e| JsValue::from_str(&e.message))?;
         // the handle, not JavaScript's `Request.clone()` (which tees the body)
         Ok(Clone::clone(req.inner()))
+    }
+
+    /// What a refusal the fragment answered (`headers`, `body`) says to
+    /// the app's own code, for its `Files` and `Search` capabilities
+    /// (`error::app_said`): the platform's own failure as a fixed sentence
+    /// and a reference, else nothing, and the app reads its body's own.
+    /// The JavaScript names no header here either.
+    pub fn refused(headers: JsValue, body: &str) -> Option<String> {
+        let headers: worker::web_sys::Headers = headers.unchecked_into();
+        let mark = headers.get(crate::error::PLATFORM_REFUSAL).ok().flatten();
+        crate::error::app_said(mark.as_deref(), body)
     }
 }

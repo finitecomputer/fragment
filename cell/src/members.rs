@@ -53,8 +53,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
+/// What a request for access names (`POST /signin/ask`'s body): the life
+/// its page showed (`FragmentCell::ask_access`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AskedOf {
+    pub life: String,
+}
+
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{AgentMade, InviteAnswer};
+use crate::fragment::calls::{AgentMade, Claimed, InviteAnswer};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
 use crate::principal::calls::{Face, IndexChange, List};
@@ -79,14 +87,14 @@ pub(crate) const INDEX_FLUSH_MAX: i64 = 32;
 pub(crate) async fn agent_made(env: &Env, person: &str, agent: &str) {
     let theirs: Vec<String> = match crate::principal::ask(env, person, &List::default()).await {
         Ok(list) => list.fragments.into_iter().filter(|f| matches!(f.role, Role::Viewer | Role::Editor)).map(|f| f.name).collect(),
-        Err(e) => return console_error!("{}", json!({ "agent-made": agent, "list": person, "failed": e.message })),
+        Err(e) => return console_error!("{}", json!({ "agent-made": agent, "list": person, "failed": e.code })),
     };
     let made = AgentMade { person: person.to_string(), agent: agent.to_string() };
     for round in theirs.chunks(INDEX_FLUSH_MAX as usize) {
         let told = join_all(round.iter().map(|f| crate::fragment::call(env, f, &made))).await;
         for (f, told) in round.iter().zip(told) {
             if let Err(e) = told {
-                console_error!("{}", json!({ "agent-made": agent, "fragment": f, "failed": e.message, "code": e.code }));
+                console_error!("{}", json!({ "agent-made": agent, "fragment": f, "code": e.code }));
             }
         }
     }
@@ -137,8 +145,9 @@ fn opt(v: Option<&str>) -> SqlStorageValue {
 
 /// Who changes a fragment's sharing in one request, and with what role.
 struct Actor {
-    /// A person's own membership (anyone's own, leaving); an agent sharing
-    /// for its owner, its owner's role, lent (`permit::agent_shares`).
+    /// A person's `owner` role, as `permit::decide` gives it, or none (a
+    /// member leaving: their own membership); an agent sharing for its
+    /// owner, its owner's role, lent (`permit::agent_shares`).
     role: Option<Role>,
     /// Who made the change: members' `added_by`, invites' `created_by`,
     /// the events' `by`.
@@ -420,22 +429,22 @@ impl FragmentCell {
     pub(crate) async fn flush_index(&self) {
         let (Ok(name), Ok(Some(incarnation)), Ok(owner)) = (self.must(MetaKey::Name), self.meta(MetaKey::CreatedAt), self.must(MetaKey::Owner)) else { return };
         if let Err(e) = self.search_fence() {
-            console_error!("{name}: its search was not fenced to the channels searched now ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its search was not fenced to the channels searched now ({:?})", e.code);
         }
         let searched = match self.searched_channels() {
             Ok(searched) => searched,
-            Err(e) => return console_error!("{name}: its searched channels did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: its searched channels did not read ({:?})", e.code),
         };
         let agents = match self.listed_agents() {
             Ok(agents) => agents,
-            Err(e) => return console_error!("{name}: its agents did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: its agents did not read ({:?})", e.code),
         };
         if let Err(e) = self.listed_fence() {
-            console_error!("{name}: its listed records were not fenced to what its channels list now ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its listed records were not fenced to what its channels list now ({:?})", e.code);
         }
         let listed = match self.listed_records() {
             Ok(listed) => listed,
-            Err(e) => return console_error!("{name}: its listed records did not read ({:?}): {}", e.code, e.message),
+            Err(e) => return console_error!("{name}: its listed records did not read ({:?})", e.code),
         };
         let due = self
             .rows(
@@ -479,14 +488,18 @@ impl FragmentCell {
                         shown.agents = agents.clone();
                         change.face = Some(shown);
                     }
-                    Err(e) => console_error!("{name}: its face did not read ({:?}): {}", e.code, e.message),
+                    Err(e) => console_error!("{name}: its face did not read ({:?})", e.code),
                 }
                 // the owner's row: the sharing now, which no later change
-                // undoes (a later one sends a newer version, made after it)
-                if principal == owner {
-                    match self.sharing_counts() {
+                // undoes (a later one sends a newer version, made after it),
+                // its visibility as its owner set it, which the list serves
+                // as the deployment does (principal.rs `listed`): a row sent
+                // while a home's FRAGMENT_SHARING held stays right once it is
+                // unset
+                if permit::owner_is(&principal, &owner) {
+                    match self.sharing_counts().and_then(|s| self.visibility_as_set().map(|visibility| Sharing { visibility, ..s })) {
                         Ok(sharing) => change.sharing = Some(sharing),
-                        Err(e) => console_error!("{name}: its sharing did not read ({:?}): {}", e.code, e.message),
+                        Err(e) => console_error!("{name}: its sharing did not read ({:?})", e.code),
                     }
                 }
             }
@@ -524,13 +537,13 @@ impl FragmentCell {
         let left = self.rows("SELECT 1 FROM index_outbox LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
         if left || self.search_due_at().ok().flatten().is_some_and(|at| at <= js::now_ms()) {
             if let Err(e) = self.schedule().await {
-                console_error!("{name}: the alarm was not armed for its index or search outbox ({:?}): {}", e.code, e.message);
+                console_error!("{name}: the alarm was not armed for its index or search outbox ({:?})", e.code);
             }
         }
     }
 
-    /// Who shares in this request (Paul, 2026-10-04): a person, with their
-    /// own membership; an agent, with its owner's role when
+    /// Who shares in this request (Paul, 2026-10-04): a person, with the
+    /// role `permit::decide` gives them; an agent, with its owner's role when
     /// `permit::agent_shares` lends it, and refused with why (403) when it
     /// does not, and on a connector always (`agents_share`). An agent's own
     /// membership never shares (it is at most `AGENT_ROLE_MAX`). The router refused what it could tell from who
@@ -544,7 +557,9 @@ impl FragmentCell {
         match signed.kind {
             IdentityKind::Person => {
                 assert!(signed.acting_for.is_none(), "a person acts as themselves (the router refuses `for` from one)");
-                Ok(Actor { role: self.member_role(&signed.id)?, by: signed.id.clone(), for_owner: None })
+                // the owner's role, as `decide` gives it: only an owner shares
+                let owns = crate::fragment::decide(self.visibility()?, self.standing(caller, false)?, permit::Action::Act(Role::Owner)).ok();
+                Ok(Actor { role: owns, by: signed.id.clone(), for_owner: None })
             }
             IdentityKind::Agent => {
                 self.agents_share()?;
@@ -656,7 +671,7 @@ impl FragmentCell {
         }
         // each agent's lend here, to its owner alone (the lend card)
         if let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person) {
-            for m in list.members.iter_mut().filter(|m| m.owner.as_deref() == Some(me.id.as_str())) {
+            for m in list.members.iter_mut().filter(|m| m.owner.as_deref().is_some_and(|o| permit::owner_is(&me.id, o))) {
                 m.lend = Some(self.lend_of(&m.principal)?);
             }
         }
@@ -690,7 +705,7 @@ impl FragmentCell {
     /// grants are its owner's). Answers the lend, as kept.
     pub(crate) async fn set_lend(&self, caller: &Caller, agent: &str, lend: Lend) -> CellResult<Response> {
         self.require(caller, false, Role::Viewer)?;
-        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+        let Some(me) = caller.signed.as_ref().filter(|s| s.in_person()) else {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend is its owner's to set, in person"));
         };
         let agent = npub::parse(agent).map(|k| npub::identity_of(&k)).ok_or_else(|| CellError::invalid(format!("{agent:?} names no agent (an npub)")))?;
@@ -703,7 +718,7 @@ impl FragmentCell {
         let Some(row) = rows.into_iter().next().filter(|r| r.kind.as_deref() == Some(IdentityKind::Agent.as_str())) else {
             return Err(CellError::new(ErrorCode::NotFound, "that agent is not in here"));
         };
-        if row.owner.as_deref() != Some(me.id.as_str()) {
+        if !row.owner.as_deref().is_some_and(|o| permit::owner_is(&me.id, o)) {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend is its owner's to set"));
         }
         self.writable().await?;
@@ -785,7 +800,7 @@ impl FragmentCell {
     /// `create`), as `put_member` would refuse anyone else's.
     pub(crate) async fn own_agent(&self, who: &str, owner: &str) -> CellResult<Identity> {
         let target = self.named(who).await?;
-        if target.kind != IdentityKind::Agent || target.owner.as_deref() != Some(owner) {
+        if target.kind != IdentityKind::Agent || !target.owner.as_deref().is_some_and(|o| permit::owner_is(owner, o)) {
             return Err(CellError::new(ErrorCode::Forbidden, "a fragment's agent at its making is one of its maker's own: anyone else's joins with its owner, invited once it is made"));
         }
         Ok(target)
@@ -838,7 +853,8 @@ impl FragmentCell {
         if let Some(why) = permit::refuse_set_role(actor.role, current, body.role) {
             return Err(refusal(true, why));
         }
-        let theirs = target.owner.as_deref() == Some(self.must(MetaKey::Owner)?.as_str());
+        let owner = self.must(MetaKey::Owner)?;
+        let theirs = target.owner.as_deref().is_some_and(|o| permit::owner_is(o, &owner));
         // on an agent's own, no one but its owner's agents comes in or is
         // raised (alone.rs)
         if !theirs && current.is_none_or(|was| body.role > was) {
@@ -925,7 +941,8 @@ impl FragmentCell {
         if is_self && caller.signed.as_ref().is_some_and(|s| s.other_asker().is_some()) {
             return Err(CellError::new(ErrorCode::Forbidden, "an agent leaves only on its owner's word, never on someone else's ask"));
         }
-        // leaving is any member's own; removing anyone else is sharing
+        // leaving is any member's own (a membership, not a role `decide`
+        // gives); removing anyone else is sharing
         let actor = match is_self {
             true => Actor { role: self.member_role(&me)?, by: me.clone(), for_owner: None },
             false => self.sharer(caller)?,
@@ -1009,6 +1026,77 @@ impl FragmentCell {
     /// When the next invite waiting runs out, if one waits (for the alarm).
     pub(crate) fn invites_due_at(&self) -> CellResult<Option<i64>> {
         Ok(self.rows("SELECT MIN(expires_at) AS at FROM invites", vec![])?.first().and_then(|r| r["at"].as_i64()))
+    }
+
+    /// Whether someone signed in may ask for access to it: not in it, nor
+    /// is an agent of theirs (they read what it reads), which is 409,
+    /// saying so. Their identity.
+    fn may_ask(&self, caller: &Caller) -> CellResult<String> {
+        self.name()?;
+        let Some(principal) = caller.principal() else {
+            return Err(CellError::new(ErrorCode::Unauthenticated, "sign in to ask for access"));
+        };
+        let standing = self.standing(caller, false)?;
+        if let Some(role) = standing.member {
+            let what = match role {
+                Role::Owner => "its owner",
+                Role::Editor => "an editor",
+                Role::Viewer | Role::Public => "a viewer",
+            };
+            return Err(CellError::new(ErrorCode::Conflict, format!("you are in it already, as {what}")));
+        }
+        if standing.owns_member_agent {
+            return Err(CellError::new(ErrorCode::Conflict, "an agent of yours is in it: you read what it reads"));
+        }
+        Ok(principal.to_string())
+    }
+
+    /// `GET /signin/asking` (the router's alone: auth/ask.rs, FIN-502):
+    /// whether the caller may ask for access to it (`may_ask`), and its
+    /// life (its npub), which their request names (`ask_access`).
+    pub(crate) fn may_ask_route(&self, caller: &Caller) -> CellResult<Response> {
+        self.may_ask(caller)?;
+        self.created().map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
+        json_response(&json!({ "may": true, "life": self.must(MetaKey::Npub)? }))
+    }
+
+    /// `POST /signin/ask` (the router's alone: auth/ask.rs, FIN-502): the
+    /// caller's request for access, sent to the registry from here, while
+    /// this life is the fragment's own (its npub, its owner and its title:
+    /// registry/asks.rs), so no request names a life that ended before it
+    /// went. The registry's answer, as it was. The requester never sees the
+    /// owner's identity.
+    /// `asked.life` is the life their page showed them (`may_ask_route`): a
+    /// name made again since is another fragment, maybe another person's,
+    /// and is asked nothing (404), so no one is told their email but the
+    /// owner of the life they asked.
+    ///
+    /// It holds the plane's lock until the registry answers, as a step of
+    /// its plane does: a delete waits for it, so a request is kept while
+    /// its life is the name's, before that life's end forgets its requests
+    /// and before any later life's request (registry/asks.rs, `EARLIER`
+    /// and `ENDED`: Codex on #1287), however long the registry takes.
+    pub(crate) async fn ask_access(&self, caller: &Caller, asked: AskedOf) -> CellResult<Response> {
+        let _held = self.plane.lock().await;
+        let requester = self.may_ask(caller)?;
+        self.created().map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
+        let [name, life, owner] = self.metas([MetaKey::Name, MetaKey::Npub, MetaKey::Owner])?;
+        let (name, life, owner) = match (name, life, owner) {
+            (Some(name), Some(life), Some(owner)) => (name, life, owner),
+            _ => return Err(CellError::host("a fragment's life names no name, npub or owner")),
+        };
+        if asked.life != life {
+            return Err(CellError::new(ErrorCode::NotFound, format!("{name} was deleted and made again since you opened this page: nothing was asked. Open it again to ask its owner now")).because(fragment_proto::Reason::Gone));
+        }
+        let title = self.title()?.unwrap_or_else(|| crate::share::label(&name).to_string());
+        let ask = crate::registry::asks::AskAccess {
+            by: crate::registry::calls::By::Identity(requester),
+            fragment: name,
+            life,
+            owner: fragment_core::npub::display(&owner),
+            title,
+        };
+        json_response(&crate::ask_registry(&self.env, &ask).await?)
     }
 
     /// Its title as its members' lists show it, if it has one.
@@ -1130,21 +1218,24 @@ impl FragmentCell {
         // and its person sees it no more: a registry that does not hear it
         // keeps showing it to them until it runs out, or they answer it
         // (their yes then finds none waiting here, and says it is gone)
-        let forget = ForgetInvite { email: Some(email.clone()), fragment: self.name()? };
+        let forget = ForgetInvite { email: Some(email.clone()), fragment: self.name()?, life: None };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
-            console_error!("{}: its revoked invite was not forgotten by the registry ({:?}): {}", forget.fragment, e.code, e.message);
+            console_error!("{}: its revoked invite was not forgotten by the registry ({:?})", forget.fragment, e.code);
         }
         json_response(&json!({ "ok": true, "revoked": email }))
     }
 
     /// An ended life's invites waiting go from their people's sidebars with
-    /// it (the registry's, told at its end: delete or wipe). Best effort: a
-    /// registry that does not hear it shows them until they run out or are
-    /// answered (a yes then finds no fragment, says it is gone, and forgets it).
-    pub(crate) async fn forget_invites(&self, name: &str) {
-        let forget = ForgetInvite { email: None, fragment: name.to_string() };
+    /// it (the registry's, told at its end: delete or wipe), and the
+    /// requests for access to that life (`life`, its npub), never a newer
+    /// one's. Best effort: a registry that does not hear it shows them
+    /// until they run out or are answered (a yes then finds no fragment,
+    /// says it is gone, and forgets it), and its requests until they run
+    /// out, or the name's next life is asked (registry/asks.rs).
+    pub(crate) async fn forget_invites(&self, name: &str, life: &str) {
+        let forget = ForgetInvite { email: None, fragment: name.to_string(), life: Some(life.to_string()) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
-            console_error!("{name}: its ended life's invites were not forgotten by the registry ({:?}): {}", e.code, e.message);
+            console_error!("{name}: its ended life's invites were not forgotten by the registry ({:?})", e.code);
         }
     }
 
@@ -1167,15 +1258,16 @@ impl FragmentCell {
     }
 
     /// The invite waiting on `email`, met by `identity`, a person who signs
-    /// in as it and accepted it (the registry's `AnswerInvite`, a yes; or, for an
-    /// invite from before invites waited for a yes, just signed in as it):
+    /// in as it and accepted it (the registry's `AnswerInvite`, a yes):
     /// a member at the role it said, added by its maker, and a stronger
     /// role they hold kept; either way it is spent, and its owner's list
     /// counts it no more. 404 when none waits (revoked, expired, or met
     /// already), and the registry forgets it. A full fragment keeps it.
     /// Their agents (`claim.agents`, the registry's) come in with them
-    /// (decision 64: `agents_join`), or the claim is refused whole.
-    pub(crate) async fn claim_invite(&self, claim: &InviteAnswer) -> CellResult<Role> {
+    /// (decision 64: `agents_join`), or the claim is refused whole. Answers
+    /// the role it left them with, and the life (its key) whose member it
+    /// made them, read in the turn that writes it.
+    pub(crate) async fn claim_invite(&self, claim: &InviteAnswer) -> CellResult<Claimed> {
         self.name()?;
         assert!(npub::is_identity(&claim.identity), "the registry names a person by their npub");
         self.drop_spent_invites().await?;
@@ -1200,6 +1292,7 @@ impl FragmentCell {
         // met, whatever it grants: the owner's list counts it no more
         self.sharing_changed()?;
         let now = if kept { current.expect("kept is a role held") } else { role };
+        let life = self.life_key()?;
         if !kept {
             self.exec(
                 "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, ?, ?, ?, 'person')
@@ -1217,7 +1310,7 @@ impl FragmentCell {
         }
         self.flush_index().await;
         self.flush_joined().await;
-        Ok(now)
+        Ok(Claimed { role: now, life })
     }
 
     /// How many of `ids` are no members here.
@@ -1353,7 +1446,7 @@ impl FragmentCell {
         // members only narrows it; its link or public, only while they may
         // open it (reach.rs `link_shut`)
         if body.visibility != Visibility::Members {
-            self.link_refused()?;
+            self.link_refused(body.visibility)?;
         }
         let before = self.visibility()?;
         self.set_meta(MetaKey::Visibility, body.visibility.as_str())?;

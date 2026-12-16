@@ -7,9 +7,11 @@
 //!   `<state>/state.log` and synced before the step's effects, and written
 //!   whole to `<state>/state.json` as the bridge starts, as the log fills,
 //!   and while the platform holds the computer;
-//! - followers: for each agent and each fragment it follows (its chats'
-//!   `chat`, its own `tasks`), a wake subscription, a catch-up from the
-//!   cursor over `GET …/channels/{c}?after=`, then `__live`, reconnecting
+//! - following (`Router`): for each agent and each channel it follows (its
+//!   chats' `chat`, its own `tasks`), a wake subscription and a reader
+//!   that reads from the cursor over `GET …/channels/{c}?after=` whenever
+//!   the platform's notices name it (`GET /api/computer/notices`), and
+//!   every one once each time that socket opens, failed reads tried again
 //!   with jitter (lesson 5);
 //! - lanes: each fragment's posts, claims and drafts in order, retried by
 //!   id; a claim is sent only while the computer is not held
@@ -68,14 +70,21 @@ pub struct Config {
     /// `RESTORE_PENDING=1`: wait for `restored` before reading `/data`.
     pub restore_pending: bool,
     pub restored: PathBuf,
-    /// `BRIDGE_HOLD`: while this file exists the platform holds the
-    /// computer (a save, a sleep's included), and the bridge claims nothing.
+    /// `BRIDGE_HOLD`: while this file stands (the lifetime it holds, from
+    /// its write: marker.rs, `held`) the platform holds the computer (a save, a
+    /// sleep's included), and the bridge claims nothing.
     pub hold: PathBuf,
     /// `BRIDGE_HELD`: the bridge's answer to a hold, which it writes once the
     /// hold exists and no claim of its is in flight, and removes otherwise
     /// (docs/computers.md, "The hold"). An image with more to quiet than the
     /// bridge names another file, and answers the platform itself.
     pub held: PathBuf,
+    /// `BRIDGE_SAVING`: the platform's save marker, which holds how long its
+    /// save runs (docs/computers.md, "The hold"): that long the load watcher
+    /// takes the computer's CPU and network for the save's own, through
+    /// `/data/work` and the disk read after the hold is let go (load.rs,
+    /// `save_marked`).
+    pub saving: PathBuf,
     /// `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out, written into
     /// the answer one per line (gitignore patterns relative to `/data`):
     /// files the image keeps another way. None by default.
@@ -87,12 +96,14 @@ pub struct Config {
     /// `BRIDGE_SCREEN_LISTEN` and the rest: the screen of each agent it runs
     /// (screen.rs); none, no screen.
     pub screen: Option<ScreenConfig>,
-    /// `BRIDGE_KEEPALIVE_PING_MS`: how often the keepalive pings; silent
-    /// twice that, it is opened again (`limits::KEEPALIVE_PING_MS`).
+    /// `BRIDGE_KEEPALIVE_PING_MS`: how often the keepalive and the notices
+    /// socket ping; one silent twice that is opened again
+    /// (`limits::KEEPALIVE_PING_MS`).
     pub keepalive_ping: Duration,
-    /// `BRIDGE_COMPUTER_EVERY_MS`: how often the computer's view is read
-    /// again while awake (`limits::COMPUTER_EVERY_MS`).
-    pub computer_every: Duration,
+    /// `BRIDGE_LIST_EVERY_MS`: how often each agent's fragments are listed
+    /// again while awake, finding a chat whose join was missed, one it left
+    /// or one that gained a chat (`limits::DISCOVER_EVERY_MS`).
+    pub list_every: Duration,
     /// `BRIDGE_SIMPLEX_BIN` and the rest: each linked agent's SimpleX core
     /// (simplex/run.rs); none, no SimpleX, and nothing of it runs.
     pub simplex: Option<crate::simplex::run::Config>,
@@ -180,17 +191,13 @@ enum Msg {
     Computer(api::Computer),
 }
 
-/// What followers read of the engine without asking it: the cursors, as of
-/// the last step that was persisted; and when an agent of this computer
-/// last joined each fragment, which makes every view of it read before
-/// stale (a follower of another agent there would miss the new one, and
-/// its lead answer an `@mention` of it).
+/// What readers read of the engine without asking it: the cursors, as of
+/// the last step that was persisted.
 #[derive(Default)]
 struct Shared {
     cursors: Mutex<BTreeMap<String, u64>>,
     /// The prompts this life's running turns hold open (`Engine::held`).
     held: Mutex<BTreeSet<(String, String, String)>>,
-    joins: Mutex<HashMap<String, Instant>>,
     /// Each linked agent's SimpleX chat, as the engine is told it
     /// (`Input::Relaying`): the one a routine at home runs in.
     mirrors: Mutex<BTreeMap<String, Option<String>>>,
@@ -206,22 +213,6 @@ impl Shared {
 
     fn holds(&self, agent: &str, fragment: &str, prompt: &str) -> bool {
         self.held.lock().expect("held").contains(&(agent.to_string(), fragment.to_string(), prompt.to_string()))
-    }
-
-    /// An agent of this computer joined `fragment` now.
-    fn joined(&self, fragment: &str) {
-        let mut joins = self.joins.lock().expect("joins");
-        // a join older than a view's life makes no view stale that is not already
-        joins.retain(|_, at| at.elapsed() < Duration::from_millis(limits::VIEW_TTL_MS));
-        if joins.len() >= limits::JOINS_HELD_MAX {
-            crate::ev!("joins.bounded", { "max": limits::JOINS_HELD_MAX });
-            joins.clear();
-        }
-        joins.insert(fragment.to_string(), Instant::now());
-    }
-
-    fn joined_at(&self, fragment: &str) -> Option<Instant> {
-        self.joins.lock().expect("joins").get(fragment).copied()
     }
 }
 
@@ -362,20 +353,23 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     }
     crate::ev!("bridge.start", { "computer": computer.computer, "agents": computer.agents.len(), "listed": listed, "gated": ready.is_some(), "runtimes": runs, "boot": engine.state().boot + 1, "life": life });
 
-    // what the last life told its agents' fragments ran, forgotten: its
-    // turns ended with it (a restart ends a turn). Its agent's fragment
-    // forgets them at this life's first word, this or a turn's
-    let turns = Turns::new(&life, computer.generation);
-    for a in &computer.agents {
-        if let Err(e) = turns.take(&api, &a.fragment).await {
-            crate::ev!("turns.untaken", { "agent": a.fragment, "error": e.to_string() });
-        }
-    }
-    let lanes = Lanes::new(api.clone(), stop.clone(), Claims { inbox: inbox_tx.clone(), hold: cfg.hold.clone(), in_flight: claims_in_flight, simplex: simplex.clone(), turns: turns.clone() });
-    let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves.clone(), RuntimeLane::spawn(&serves, api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone(), turns.clone(), inbox_tx.clone()))).collect();
+    let lanes = Lanes::new(api.clone(), stop.clone(), Claims { inbox: inbox_tx.clone(), hold: cfg.hold.clone(), in_flight: claims_in_flight, simplex: simplex.clone() });
+    let held = Held::default();
+    let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves.clone(), RuntimeLane::spawn(&serves, api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone(), held.clone(), inbox_tx.clone()))).collect();
     tokio::spawn(keepalive(api.clone(), keep_rx, cfg.keepalive_ping, stop.clone()));
-    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), held_rx.clone(), stop.clone()));
-    let follows = Follows { api: api.clone(), inbox: inbox_tx.clone(), shared: shared.clone(), stop: stop.clone(), running: Arc::new(Mutex::new(HashMap::new())), discovering: Mutex::new(HashMap::new()), last: Mutex::new(HashMap::new()) };
+    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), held_rx.clone(), cfg.saving.clone(), crate::load::counters, stop.clone()));
+    // what follows the agents' chats: one task, told by one channel (`Router`)
+    let (follow_tx, follow_rx) = mpsc::channel::<Follow>(limits::INBOX_MAX);
+    let readers = Readers { api: api.clone(), inbox: inbox_tx.clone(), router: follow_tx.clone(), shared: shared.clone(), stop: stop.clone(), reads: Arc::new(tokio::sync::Semaphore::new(limits::SWEEP_READS_AT_ONCE)), looks: Arc::new(tokio::sync::Semaphore::new(limits::LOOKS_AT_ONCE)) };
+    tokio::spawn(Router::new(readers, cfg.list_every).run(follow_rx));
+    // the router never waits on what tells it, so it is full only past a
+    // burst no platform sends; what is lost then is found again by the
+    // next read of the computer, or listing (`DISCOVER_EVERY_MS`)
+    let tell = |f: Follow| {
+        if let Err(mpsc::error::TrySendError::Full(_)) = follow_tx.try_send(f) {
+            crate::ev!("follow.full", { "max": limits::INBOX_MAX });
+        }
+    };
 
     // what each agent linked to SimpleX works on in its SimpleX chat, as its
     // link was told last: told again whenever it changes, so its owner's app
@@ -396,21 +390,8 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                 }
             }
         }
-        // a turn held open that the engine runs no more is told ended, each
-        // in a task of its own (no lane waits on it), and one refused is
-        // told again at a step after (a tick's too)
         if step.dirty {
-            turns.ended(|t| engine.state().turns.get(t).is_none_or(|t| t.phase == engine::Phase::Ended));
-        }
-        for (agent, turn) in turns.due() {
-            let (api, turns) = (api.clone(), turns.clone());
-            tokio::spawn(async move {
-                if let Err(e) = turns.close(&api, &agent, &turn).await {
-                    crate::ev!("turn.unended", { "turn": turn, "agent": agent, "error": e.to_string() });
-                }
-            });
-        }
-        if step.dirty {
+            held.ended(|t| engine.state().turns.get(t).is_none_or(|t| t.phase == engine::Phase::Ended));
             store.lock().expect("store").write(engine.state())?;
             // a turn over lets its files go (bounded: the turns open)
             turn_files.lock().expect("turn files").retain(|t, _| engine.state().turns.get(t).is_some_and(|t| t.phase != engine::Phase::Ended));
@@ -428,11 +409,11 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     let answers = !files.is_empty() && body["turn"].as_str().and_then(|t| engine.state().turns.get(t)).is_some_and(|t| t.ret.is_some());
                     lanes.push(&fragment, Job::Post { agent, channel, id, body, files, relay, answers })
                 }
-                Effect::Claim { agent, fragment, turn, id, body, told } => {
+                Effect::Claim { agent, fragment, turn, id, body } => {
                     // held from its claim, in the step that makes it: let go
-                    // only as the engine lets it go (`Turns::ended`)
-                    turns.claimed(&agent, &turn);
-                    lanes.push(&fragment, Job::Claim { agent, turn, id, body, told })
+                    // only as the engine lets it go (`Held::ended`)
+                    held.claimed(&turn);
+                    lanes.push(&fragment, Job::Claim { agent, turn, id, body })
                 }
                 Effect::Fence { agent, fragment, turn, prompt, id, body } => lanes.push(&fragment, Job::Fence { agent, turn, prompt, id, body }),
                 Effect::Owed { agent, fragment, channel, turn, id, body } => match engine.state().turns.get(&turn).map(|t| t.fragment.clone()) {
@@ -463,15 +444,7 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                         let _ = inbox.send(Msg::Input(Input::CutRead { turn, waited })).await;
                     });
                 }
-                Effect::Discover { agent, joined } => {
-                    if let Some(fragment) = joined {
-                        shared.joined(&fragment);
-                    }
-                    // the agent as the engine runs it: a read of the computer
-                    // first would be one more call whose failure loses the join
-                    let a = engine.agents().iter().find(|a| a.fragment == agent).expect("the engine asks to list only an agent it runs");
-                    follows.discover(a.clone());
-                }
+                Effect::Joined { agent, fragment } => tell(Follow::Joined { agent, fragment }),
             }
         }
         Ok(())
@@ -505,17 +478,24 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     }
     let s = engine.recover(crate::log::now_ms());
     act(&engine, s)?;
-    for a in &computer.agents {
-        follows.discover(a.clone());
-    }
+    // the agents' chats, read once the notices socket opens (or fails first)
+    tell(Follow::Agents(computer.agents.clone()));
+    // what the platform says of the computer's view: read again as it changes
+    let view_told = Arc::new(Notify::new());
+    tokio::spawn(notices(api.clone(), follow_tx.clone(), view_told.clone(), cfg.keepalive_ping, stop.clone()));
 
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut computer_read = Instant::now();
     // one read of the computer at a time, and one asked for while it runs
     // starts once it ends (`OneRead`)
     let one_read = OneRead::default();
     let mut read_due = false;
+    let begin_read = |read_due: &mut bool| {
+        if let Some(reading) = read_due.then(|| one_read.begin()).flatten() {
+            *read_due = false;
+            reread(&api, cfg.simplex.is_some(), &runtime_names, &inbox_tx, reading, stop.clone());
+        }
+    };
     let mut stop_rx = stop.clone();
     // the hold as the runtimes see it: as it comes, the state's log is
     // written into its snapshot, which its answer waits for
@@ -560,9 +540,8 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                             break Err(e);
                         }
                         let s = engine.step(Input::Unready(unready(&agents, &ready)), crate::log::now_ms());
-                        // An agent that left this computer (or is not ready) is followed no more.
-                        follows.keep_only(&agents);
-                        follows.rediscover_due(&agents);
+                        // one that left this computer (or is not ready) is followed no more
+                        tell(Follow::Agents(agents));
                         s
                     }
                 };
@@ -596,17 +575,17 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                 if let Err(e) = store.lock().expect("store").settle() {
                     break Err(e);
                 }
-                // The computer's agents are read again this often: one assigned
-                // to it while it is awake is followed from then. A ready file
-                // that changed is read at once: an agent the image just made
-                // ready is followed within a tick.
+                // The computer's view is read when the platform says it
+                // changed (`view_told`), when the guest has its reach to say
+                // (`reach::due`), and when a ready file changed: an agent the
+                // image just made ready is followed within a tick.
                 let ready_changed = ready.as_mut().is_some_and(Ready::refresh);
-                read_due |= ready_changed || computer_read.elapsed() >= cfg.computer_every;
-                if let Some(reading) = read_due.then(|| one_read.begin()).flatten() {
-                    read_due = false;
-                    computer_read = Instant::now();
-                    reread(&api, cfg.simplex.is_some(), &runtime_names, &inbox_tx, reading);
-                }
+                read_due |= ready_changed || crate::reach::due();
+                begin_read(&mut read_due);
+            }
+            _ = view_told.notified() => {
+                read_due = true;
+                begin_read(&mut read_due);
             }
             ((name, r), _, _) = &mut runtime_ended => break runtime_result(r, name),
         }
@@ -625,13 +604,29 @@ fn runtime_result(r: Result<Result<(), crate::runtime::RuntimeError>, tokio::tas
 
 /// Reads `GET /api/computer` in a task of its own (a slow platform never
 /// holds the engine), into the inbox, `reading` held until its view is in
-/// the inbox.
-fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>, reading: Reading) {
+/// the inbox. A read short of something is asked again on a backoff,
+/// since nothing else asks it again until the view changes once more:
+/// one that fails, an agent's `agent.json` that did not read (each view
+/// read goes to the inbox meanwhile, its agents read so far), and a view
+/// the platform served short of its credentials (`partial`).
+fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>, reading: Reading, stop: watch::Receiver<bool>) {
     let (api, names, inbox) = (api.clone(), names.clone(), inbox.clone());
     tokio::spawn(async move {
-        if let Some(mut c) = ask_once(&api, simplex).await {
-            (c.agents, _) = with_runtimes(&api, c.agents, &names, true).await;
-            let _ = inbox.send(Msg::Computer(c)).await;
+        let mut backoff = Backoff::default();
+        // bounded by the platform's answer, or `stop`
+        loop {
+            if let Some(mut c) = ask_once(&api, simplex).await {
+                let unread;
+                (c.agents, unread) = with_runtimes(&api, c.agents, &names, true).await;
+                let whole = unread == 0 && !c.partial;
+                let _ = inbox.send(Msg::Computer(c)).await;
+                if whole {
+                    break;
+                }
+            }
+            if !backoff.wait(stop.clone()).await {
+                break;
+            }
         }
         drop(reading);
     });
@@ -639,7 +634,7 @@ fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<M
 
 /// The computer's reads (`reread`), one at a time: a read can take seconds
 /// (each agent's `agent.json` read again), so with reads seconds apart (the
-/// stub's `BRIDGE_COMPUTER_EVERY_MS`) two overlapped, and the older, its
+/// stub's view read every few seconds) two overlapped, and the older, its
 /// roster from before an agent was assigned, could land last and drop that
 /// agent's turn. A read begins only once the one before it is in the inbox.
 #[derive(Debug, Default)]
@@ -670,23 +665,26 @@ pub type RuntimeNames = Arc<Mutex<HashMap<String, (Option<String>, crate::runtim
 /// The computer's agents, each with the runtime its `agent.json` names
 /// (`runtime::named`; no file names none): every agent's file read again
 /// when `again`, else only one never read. The bridge reads them as it
-/// reads the computer (at start, every minute, and as the ready file
-/// changes), and a Hermes image's boot as it reads its agents, which runs
-/// a Hermes profile only for an agent of Hermes'. One whose file does not
-/// read keeps what it named last; one never read is left out (counted in
-/// the second value), as an agent not ready is, so no turn of it goes to a
-/// runtime it does not name. An agent's runtime changes within a minute.
+/// reads the computer (at start, as the platform says its view or an
+/// agent's file changed, and as the ready file changes), and a Hermes
+/// image's boot as it reads its agents, which runs a Hermes profile only
+/// for an agent of Hermes'. One whose file does not read keeps what it
+/// named last, and one never read is left out, as an agent not ready is,
+/// so no turn of it goes to a runtime it does not name; either is counted
+/// in the second value, for its reader to read again.
 pub async fn with_runtimes(api: &Api, mut agents: Vec<Agent>, names: &RuntimeNames, again: bool) -> (Vec<Agent>, usize) {
     let known: Vec<String> = if again { Vec::new() } else { names.lock().expect("runtime names").keys().cloned().collect() };
     let reads = agents.iter().filter(|a| !known.contains(&a.fragment)).map(|a| async move { (a.fragment.clone(), api.file(&a.fragment, &a.fragment, "agent.json", api::AGENT_JSON_MAX_BYTES).await) });
     let read = futures_util::future::join_all(reads).await;
     let mut named = names.lock().expect("runtime names");
+    let mut unread = 0;
     for (agent, r) in read {
         let now = match r {
             Ok(b) => (crate::runtime::named(Some(&b)), crate::runtime::ClaudeSettings::of(Some(&b))),
             Err(e) if e.status() == Some(404) => (None, Default::default()),
             Err(e) => {
                 crate::ev!("runtime.unread", { "agent": agent, "error": e.to_string() });
+                unread += 1;
                 continue;
             }
         };
@@ -700,12 +698,10 @@ pub async fn with_runtimes(api: &Api, mut agents: Vec<Agent>, names: &RuntimeNam
         named.insert(agent, now);
     }
     named.retain(|agent, _| agents.iter().any(|a| &a.fragment == agent));
-    let listed = agents.len();
     agents.retain(|a| named.contains_key(&a.fragment));
     for a in &mut agents {
         (a.runtime, a.claude) = named[&a.fragment].clone();
     }
-    let unread = listed - agents.len();
     (agents, unread)
 }
 
@@ -739,97 +735,271 @@ async fn ask_until(api: &Api, simplex: bool, names: &RuntimeNames, stop: watch::
     }
 }
 
-// ---- followers ----
+// ---- following: told which chat has news ----
 
+/// A channel an agent follows: its agent's fragment, the fragment, and the
+/// channel (a chat's `chat`, or the agent's own `tasks`).
 type FollowKey = (String, String, String);
 
-/// The fragments each agent follows: one task per `(agent, fragment,
-/// channel)`, and at most one discovery per agent under way.
-struct Follows {
-    api: Api,
-    inbox: mpsc::Sender<Msg>,
-    shared: Arc<Shared>,
-    stop: watch::Receiver<bool>,
-    running: Arc<Mutex<HashMap<FollowKey, tokio::task::JoinHandle<()>>>>,
-    discovering: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
-    last: Mutex<HashMap<String, Instant>>,
+/// Whether `agent` follows `channel` of `fragment`: another fragment's
+/// `chat`, or its own `tasks`.
+fn followed(agent: &Agent, fragment: &str, channel: &str) -> bool {
+    match channel {
+        records::CHAT => fragment != agent.fragment,
+        records::TASKS => fragment == agent.fragment,
+        _ => false,
+    }
 }
 
-impl Follows {
-    /// Stops following for agents no longer on this computer, and listing
-    /// their fragments.
-    fn keep_only(&self, agents: &[Agent]) {
-        let mut running = self.running.lock().expect("followers");
-        running.retain(|(agent, fragment, channel), h| {
-            let keep = agents.iter().any(|a| &a.fragment == agent);
-            if !keep {
-                crate::ev!("follow.dropped", { "agent": agent, "fragment": fragment, "channel": channel, "why": "the agent left this computer" });
-                h.abort();
-            }
-            keep
-        });
-        self.discovering.lock().expect("discoveries").retain(|agent, h| {
-            let keep = agents.iter().any(|a| &a.fragment == agent);
-            if !keep {
-                h.abort();
-            }
-            keep
-        });
-        self.last.lock().expect("last").retain(|agent, _| agents.iter().any(|a| &a.fragment == agent));
+/// What the router is told, in the order it comes (`Router::run`).
+enum Follow {
+    /// The computer's agents, as the engine runs them: one new is read and
+    /// listed (once the first sweep has begun), one gone followed no more.
+    Agents(Vec<Agent>),
+    /// Read every channel known once: the notices socket opened (at a
+    /// start, or again, when a notice may have been missed while it was
+    /// not), or it is refused (`notices`).
+    Sweep,
+    /// A chat has news for an agent of this computer, by its identity
+    /// (the platform's `posted`).
+    Notice { identity: String, fragment: String, channel: String },
+    /// An agent of this computer joined `fragment` (`Effect::Joined`); none
+    /// named, its fragments are listed again.
+    Joined { agent: String, fragment: Option<String> },
+    /// An agent's fragments, as listed; None, its listing gave up (an
+    /// answer asking again changes nothing).
+    Listed { agent: String, names: Option<Vec<String>> },
+    /// A reader ended for good: its agent is no longer in the fragment, or
+    /// it has no chat the agent may post in. The channel is known no more:
+    /// a join, a notice or the next listing finds it again (so one that
+    /// gains a chat is followed from that listing).
+    Forget(FollowKey),
+}
+
+/// What every reader is given.
+#[derive(Clone)]
+struct Readers {
+    api: Api,
+    inbox: mpsc::Sender<Msg>,
+    /// The router, for listings and the channels its readers let go.
+    router: mpsc::Sender<Follow>,
+    shared: Arc<Shared>,
+    stop: watch::Receiver<bool>,
+    /// Reads under way at once (`SWEEP_READS_AT_ONCE`), granted in the
+    /// order asked: a sweep reads in the order it pokes.
+    reads: Arc<tokio::sync::Semaphore>,
+    /// First looks under way at once (`LOOKS_AT_ONCE`): apart from
+    /// `reads`, so a listing's looks at many fragments never hold up a
+    /// read of a chat followed.
+    looks: Arc<tokio::sync::Semaphore>,
+}
+
+/// A channel known, and its reader's slot while one runs.
+struct Known {
+    /// A full slot is a read owed: its reader reads again once its read
+    /// ends. None, or closed (its reader ended): the next poke starts one.
+    slot: Option<mpsc::Sender<()>>,
+    /// When it was last poked (`Router::pokes`): a sweep reads the latest
+    /// first.
+    poked: u64,
+    /// Changed when the agent's standing in its fragment may have changed:
+    /// an agent of this computer joined it, or the agent's listing no
+    /// longer names it. Its reader looks again (`Reader::look_again`).
+    again: watch::Sender<u64>,
+}
+
+/// The one task that follows the agents' chats (FIN-1133). It
+/// owns every channel known and a reader for each (`read_chat`), and is
+/// told by one channel what changed: notices, sweeps, joins, listings, the
+/// agents and the channels their readers let go. Nothing it holds is
+/// shared, nor locked.
+struct Router {
+    cx: Readers,
+    agents: Vec<Agent>,
+    known: HashMap<FollowKey, Known>,
+    pokes: u64,
+    /// A sweep has begun this life: no agent is listed before, so no chat
+    /// is read before the notices that come after its read can reach here.
+    swept: bool,
+    /// The agents whose listing is under way: one at a time each.
+    listing: HashSet<String>,
+    /// How often each agent's fragments are listed again
+    /// (`Config::list_every`).
+    list_every: Duration,
+}
+
+impl Router {
+    fn new(cx: Readers, list_every: Duration) -> Router {
+        Router { cx, agents: Vec::new(), known: HashMap::new(), pokes: 0, swept: false, listing: HashSet::new(), list_every }
     }
 
-    fn rediscover_due(&self, agents: &[Agent]) {
-        let every = Duration::from_millis(limits::DISCOVER_EVERY_MS);
-        let due: Vec<Agent> = {
-            let last = self.last.lock().expect("last");
-            agents.iter().filter(|a| last.get(&a.fragment).is_none_or(|t| t.elapsed() >= every)).cloned().collect()
-        };
-        for a in due {
-            self.discover(a);
+    async fn run(mut self, mut rx: mpsc::Receiver<Follow>) {
+        let mut relist = tokio::time::interval(self.list_every);
+        relist.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        relist.tick().await;
+        let mut stop = self.cx.stop.clone();
+        // bounded by the bridge's life: one message a pass, none awaited on
+        loop {
+            tokio::select! {
+                _ = crate::net::stopped(&mut stop) => return,
+                // a chat whose `joined` was missed, one its agent left, or
+                // one that gained a chat, is found within this
+                _ = relist.tick() => {
+                    if self.swept {
+                        for a in self.agents.clone() {
+                            self.list(a);
+                        }
+                    }
+                }
+                m = rx.recv() => match m {
+                    Some(m) => self.take(m),
+                    None => return,
+                },
+            }
         }
     }
 
-    /// Lists the agent's fragments, and follows each chat and its tasks it
-    /// does not follow yet (in a task of its own: a slow listing never
-    /// holds the engine). What a read failed in a way asking again may pass
-    /// (no answer, 429, 5xx) is asked again after a jittered backoff until
-    /// it answers: the list, or only the fragments whose channels did not
-    /// read, what was found meanwhile followed. Never left to the next
-    /// cadence (`DISCOVER_EVERY_MS`): until a start's first listing its
-    /// agent follows nothing, its own `tasks` (and so a `joined`) included.
-    /// One discovery an agent at a time: a newer one (a join's, the
-    /// cadence's) lists after whatever asked for it, and takes the place of
-    /// one still under way.
-    fn discover(&self, agent: Agent) {
-        self.last.lock().expect("last").insert(agent.fragment.clone(), Instant::now());
-        let (api, inbox, shared, stop, running) = (self.api.clone(), self.inbox.clone(), self.shared.clone(), self.stop.clone(), self.running.clone());
-        let name = agent.fragment.clone();
-        let task = tokio::spawn(async move {
+    fn take(&mut self, m: Follow) {
+        match m {
+            Follow::Agents(agents) => {
+                // one gone is followed no more: each reader ends as its slot drops
+                self.known.retain(|(agent, ..), _| agents.iter().any(|a| &a.fragment == agent));
+                let new: Vec<Agent> = agents.iter().filter(|a| !self.agents.iter().any(|b| b.fragment == a.fragment)).cloned().collect();
+                self.agents = agents;
+                if self.swept {
+                    for a in new {
+                        self.start(a);
+                    }
+                }
+            }
+            Follow::Sweep => {
+                // each agent's own `tasks` first, then the latest poked
+                let mut keys: Vec<(bool, std::cmp::Reverse<u64>, FollowKey)> = self.known.iter().map(|(k, v)| (k.2 != records::TASKS, std::cmp::Reverse(v.poked), k.clone())).collect();
+                keys.sort();
+                crate::ev!("follow.sweep", { "channels": keys.len(), "first": !self.swept });
+                for (.., key) in keys {
+                    self.poke(key);
+                }
+                if !self.swept {
+                    self.swept = true;
+                    for a in self.agents.clone() {
+                        self.start(a);
+                    }
+                }
+            }
+            Follow::Notice { identity, fragment, channel } => {
+                let Some(a) = self.agents.iter().find(|a| a.identity == identity) else { return };
+                if followed(a, &fragment, &channel) {
+                    let key = (a.fragment.clone(), fragment, channel);
+                    self.poke(key);
+                }
+            }
+            Follow::Joined { agent, fragment } => {
+                let Some(a) = self.agents.iter().find(|a| a.fragment == agent).cloned() else { return };
+                match fragment {
+                    Some(f) => {
+                        // its members changed: every view of it read before
+                        // is stale, so each of its readers reads its view
+                        // again before its next record, and looks at the
+                        // chat again at its next read; none is let go, so no
+                        // read owed is lost (and the new member is followed)
+                        for (key, known) in &self.known {
+                            if key.1 == f {
+                                known.again.send_modify(|n| *n += 1);
+                            }
+                        }
+                        if followed(&a, &f, records::CHAT) {
+                            self.poke((a.fragment.clone(), f, records::CHAT.to_string()));
+                        }
+                    }
+                    None => self.list(a),
+                }
+            }
+            Follow::Listed { agent, names } => {
+                self.listing.remove(&agent);
+                let (Some(a), Some(names)) = (self.agents.iter().find(|a| a.fragment == agent).cloned(), names) else { return };
+                let listed: HashSet<FollowKey> = names
+                    .into_iter()
+                    .map(|name| {
+                        let channel = if name == a.fragment { records::TASKS } else { records::CHAT };
+                        (a.fragment.clone(), name, channel.to_string())
+                    })
+                    .collect();
+                // one known and no longer listed is looked at again: its
+                // reader finds its agent gone from it (the engine lets its
+                // turns there go; a public chat still reads, but takes no
+                // wake subscription from a non-member), and it is forgotten
+                let unlisted: Vec<FollowKey> = self.known.iter().filter(|(k, _)| k.0 == a.fragment && k.1 != a.fragment && !listed.contains(*k)).map(|(k, known)| {
+                    known.again.send_modify(|n| *n += 1);
+                    k.clone()
+                }).collect();
+                // one new is read; one known is read at its notices
+                let new: Vec<FollowKey> = listed.into_iter().filter(|k| !self.known.contains_key(k)).collect();
+                for key in new.into_iter().chain(unlisted) {
+                    self.poke(key);
+                }
+            }
+            Follow::Forget(key) => {
+                // unless a reader started since (a join, or a notice)
+                if self.known.get(&key).is_some_and(|k| k.slot.as_ref().is_none_or(|s| s.is_closed())) {
+                    self.known.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// An agent's own `tasks` read, and its fragments listed.
+    fn start(&mut self, a: Agent) {
+        self.poke((a.fragment.clone(), a.fragment.clone(), records::TASKS.to_string()));
+        self.list(a);
+    }
+
+    /// The channel read (again): its reader takes the poke, or holds one
+    /// already (it reads again once its read ends), or one is started.
+    fn poke(&mut self, key: FollowKey) {
+        self.pokes += 1;
+        let known = self.known.entry(key.clone()).or_insert_with(|| Known { slot: None, poked: 0, again: watch::channel(0).0 });
+        known.poked = self.pokes;
+        if let Some(slot) = &known.slot {
+            match slot.try_send(()) {
+                Ok(()) | Err(mpsc::error::TrySendError::Full(())) => return,
+                Err(mpsc::error::TrySendError::Closed(())) => {}
+            }
+        }
+        let Some(agent) = self.agents.iter().find(|a| a.fragment == key.0).cloned() else { return };
+        let (slot, pokes) = mpsc::channel(1);
+        slot.try_send(()).expect("a new slot is empty");
+        known.slot = Some(slot);
+        let again = known.again.subscribe();
+        let (_, fragment, channel) = key;
+        tokio::spawn(read_chat(self.cx.clone(), agent, fragment, channel, pokes, again));
+    }
+
+    /// Lists the agent's fragments in a task of its own (a slow listing
+    /// never holds the router), one listing at a time each, asked again
+    /// after a jittered backoff until it answers in a way asking again may
+    /// pass. Every fragment listed is followed: bounded by the listing's
+    /// answer (`ANSWER_MAX_BYTES`).
+    fn list(&mut self, agent: Agent) {
+        if !self.listing.insert(agent.fragment.clone()) {
+            return;
+        }
+        let (api, tx, stop) = (self.cx.api.clone(), self.cx.router.clone(), self.cx.stop.clone());
+        tokio::spawn(async move {
             let mut backoff = Backoff::default();
-            let mut missed: Option<Vec<String>> = None;
             // bounded by the platform's answers, or `stop`: one listing a pass
             loop {
-                match list_follows(&api, &agent, missed.take()).await {
+                match api.fragments(&agent.fragment).await {
                     Ok(listed) => {
-                        crate::ev!("discover", { "agent": agent.fragment, "follows": listed.follows.len(), "missed": listed.missed.len() });
-                        let mut running = running.lock().expect("followers");
-                        running.retain(|_, h| !h.is_finished());
-                        for (fragment, channel) in listed.follows {
-                            let key = (agent.fragment.clone(), fragment.clone(), channel.clone());
-                            if running.contains_key(&key) {
-                                continue;
-                            }
-                            let h = tokio::spawn(follow(api.clone(), agent.clone(), fragment, channel, inbox.clone(), shared.clone(), stop.clone()));
-                            running.insert(key, h);
-                        }
-                        if listed.missed.is_empty() {
-                            return;
-                        }
-                        missed = Some(listed.missed);
+                        crate::ev!("discover", { "agent": agent.fragment, "fragments": listed.len() });
+                        let names = Some(listed.into_iter().map(|f| f.name).collect());
+                        let _ = tx.send(Follow::Listed { agent: agent.fragment, names }).await;
+                        return;
                     }
                     Err(e) => {
                         crate::ev!("discover.failed", { "agent": agent.fragment, "error": e.to_string(), "again": e.retryable() });
                         if !e.retryable() {
+                            let _ = tx.send(Follow::Listed { agent: agent.fragment, names: None }).await;
                             return;
                         }
                     }
@@ -839,66 +1009,125 @@ impl Follows {
                 }
             }
         });
-        if let Some(before) = self.discovering.lock().expect("discoveries").insert(name, task) {
-            before.abort();
-        }
     }
 }
 
-/// What one listing found for an agent to follow, and the fragments whose
-/// channels did not read in a way asking again may pass.
-struct Listed {
-    follows: Vec<(String, String)>,
-    missed: Vec<String>,
-}
-
-/// What an agent follows: `chat` of every fragment it is in that has a
-/// postable `chat` channel, and `tasks` of its own fragment if it has one;
-/// of `only` those fragments, when named (a listing's misses, asked again).
-/// A fragment whose channels do not read is passed over (the agent left it,
-/// or asking again changes nothing) or missed, and keeps the agent from no
-/// other.
-async fn list_follows(api: &Api, agent: &Agent, only: Option<Vec<String>>) -> Result<Listed, ApiError> {
-    let names = match only {
-        Some(names) => names,
-        None => {
-            let mut names: Vec<String> = api.fragments(&agent.fragment).await?.into_iter().map(|f| f.name).collect();
-            names.truncate(limits::DISCOVER_FRAGMENTS_MAX);
-            if !names.contains(&agent.fragment) {
-                names.push(agent.fragment.clone());
+/// Holds `GET /api/computer/notices` for the bridge's life: the router is
+/// told each `posted`, and to sweep each time it opens (a notice may have
+/// been missed while it was not) and at its first failure (a start's
+/// chats are not left waiting for it); `view` each `computer` (its view
+/// changed: the platform's socket opens saying so too). It pings every
+/// `every`, as the keepalive does, and is opened again after twice that
+/// with nothing heard. A platform that refuses it (one before it: a
+/// rolled-back cell) has every chat and its view read every
+/// `NOTICES_REFUSED_SWEEP_MS` instead, and one whose socket says nothing
+/// of its view has its view read so (docs/technical-debt-ledger.md).
+async fn notices(api: Api, router: mpsc::Sender<Follow>, view: Arc<Notify>, every: Duration, stop: watch::Receiver<bool>) {
+    assert!(!every.is_zero(), "the notices socket pings at an interval");
+    let mut backoff = Backoff::default();
+    let mut swept = false;
+    // bounded by the bridge's life: one connection per pass
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let ws = match api.notices().await {
+            Ok(ws) => ws,
+            Err(crate::net::WsError::Refused { status, .. }) => {
+                crate::ev!("notices.refused", { "status": status });
+                swept = true;
+                view.notify_one();
+                if router.send(Follow::Sweep).await.is_err() {
+                    return;
+                }
+                let mut stop = stop.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(limits::NOTICES_REFUSED_SWEEP_MS)) => {}
+                    _ = crate::net::stopped(&mut stop) => return,
+                }
+                continue;
             }
-            names
-        }
-    };
-    assert!(names.len() <= limits::DISCOVER_FRAGMENTS_MAX + 1, "a listing reads a bounded set of fragments");
-    let mut out = Listed { follows: Vec::new(), missed: Vec::new() };
-    for name in names {
-        // a miss holds a follow's place: one asked again stays within the bound
-        if out.follows.len() + out.missed.len() >= limits::FOLLOWS_PER_AGENT_MAX {
-            crate::ev!("discover.bounded", { "agent": agent.fragment, "max": limits::FOLLOWS_PER_AGENT_MAX });
-            break;
-        }
-        let channels = match api.channels(&agent.fragment, &name).await {
-            Ok(c) => c,
-            Err(e) if e.gone() => continue,
-            Err(e) => {
-                crate::ev!("discover.unread", { "agent": agent.fragment, "fragment": name, "error": e.to_string(), "again": e.retryable() });
-                if e.retryable() {
-                    out.missed.push(name);
+            Err(crate::net::WsError::Failed(e)) => {
+                crate::ev!("notices.failed", { "error": e });
+                if !swept {
+                    swept = true;
+                    if router.send(Follow::Sweep).await.is_err() {
+                        return;
+                    }
+                }
+                if !backoff.wait(stop.clone()).await {
+                    return;
                 }
                 continue;
             }
         };
-        let own = name == agent.fragment;
-        for c in channels {
-            let chat = c.name == records::CHAT && c.post.is_some() && !own;
-            let tasks = c.name == records::TASKS && own;
-            if chat || tasks {
-                out.follows.push((name.clone(), c.name.clone()));
+        crate::ev!("notices.open");
+        let opened = Instant::now();
+        let mut heard_one = false;
+        swept = true;
+        if router.send(Follow::Sweep).await.is_err() {
+            return;
+        }
+        let (mut sink, mut stream) = ws.split();
+        let mut ping = tokio::time::interval(every);
+        ping.tick().await;
+        let mut heard = Instant::now();
+        // The platform's socket opens saying the view changed, and says it
+        // at each change: the view is read at that. One that says nothing of
+        // it within a ping's interval is a cell before such notices (a
+        // rollback), and its view is read then and at each sweep's beat.
+        let mut says_view = false;
+        let mut older = tokio::time::interval_at(tokio::time::Instant::now() + every, Duration::from_millis(limits::NOTICES_REFUSED_SWEEP_MS));
+        let mut stop2 = stop.clone();
+        // bounded by the socket, its silence, or `stop`
+        let why = loop {
+            tokio::select! {
+                _ = crate::net::stopped(&mut stop2) => {
+                    let _ = sink.close().await;
+                    return;
+                }
+                _ = older.tick(), if !says_view => view.notify_one(),
+                _ = ping.tick() => {
+                    // dropped, not closed: its far side may hear nothing
+                    if heard.elapsed() > 2 * every {
+                        break "quiet";
+                    }
+                    if sink.send(Message::text(json!({ "type": "ping" }).to_string())).await.is_err() {
+                        break "lost";
+                    }
+                }
+                m = stream.next() => match m {
+                    Some(Ok(Message::Text(t))) => {
+                        heard = Instant::now();
+                        backoff.reset();
+                        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                        if v["type"] == "computer" {
+                            says_view = true;
+                            view.notify_one();
+                            continue;
+                        }
+                        let (Some("posted"), Some(identity), Some(fragment), Some(channel)) = (v["type"].as_str(), v["agent"].as_str(), v["fragment"].as_str(), v["channel"].as_str()) else { continue };
+                        // how soon its first notice came: at once, a wake's
+                        // the platform held while it was not open
+                        if !heard_one {
+                            heard_one = true;
+                            crate::ev!("notices.first", { "ms": opened.elapsed().as_millis() as u64 });
+                        }
+                        let notice = Follow::Notice { identity: identity.to_string(), fragment: fragment.to_string(), channel: channel.to_string() };
+                        if router.send(notice).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break "lost",
+                    Some(Ok(_)) => heard = Instant::now(),
+                },
             }
+        };
+        crate::ev!("notices.lost", { "why": why });
+        if !backoff.wait(stop.clone()).await {
+            return;
         }
     }
-    Ok(out)
 }
 
 /// A chat's members and names, read again after `VIEW_TTL_MS`, or for its
@@ -907,15 +1136,22 @@ struct ViewCache {
     view: ChatView,
     since: i64,
     read_at: Option<Instant>,
+    /// Made stale by a join (`Reader::look_again`): until read again, a
+    /// failed read of it ends the read, which starts again from the cursor,
+    /// so no record is fed with the members from before.
+    told: bool,
 }
 
 impl ViewCache {
-    /// Read within its life, and after the last join of an agent of this
-    /// computer to the chat (`Shared::joined`).
-    fn fresh(&self, joined: Option<Instant>) -> bool {
-        self.read_at.is_some_and(|t| t.elapsed() < Duration::from_millis(limits::VIEW_TTL_MS) && joined.is_none_or(|j| j < t))
+    fn new() -> ViewCache {
+        ViewCache { view: ChatView::default(), since: 0, read_at: None, told: false }
     }
 
+    /// Read within its life (a join of an agent of this computer to the
+    /// chat makes it stale: `Reader::look_again`).
+    fn fresh(&self) -> bool {
+        self.read_at.is_some_and(|t| t.elapsed() < Duration::from_millis(limits::VIEW_TTL_MS))
+    }
 
     /// Reads the chat's agents (in the order they were added), its writers'
     /// names, and when this agent joined: records from before are history.
@@ -956,49 +1192,19 @@ impl ViewCache {
             self.view.names.entry(id).or_insert_with(|| "someone".into());
         }
         self.read_at = Some(Instant::now());
+        self.told = false;
         Ok(())
     }
 }
 
-/// Why a follower stopped following.
+/// Why a read stopped short.
 enum Ended {
     /// The agent is no longer in the fragment.
     Gone,
     /// The bridge is stopping.
     Stopped,
-    /// The connection ended: follow again after a wait.
+    /// A read failed: read again after a wait, from the engine's cursor.
     Again(String),
-}
-
-/// Follows one channel of one fragment as one agent until the bridge stops
-/// or the agent leaves it.
-async fn follow(api: Api, agent: Agent, fragment: String, channel: String, inbox: mpsc::Sender<Msg>, shared: Arc<Shared>, stop: watch::Receiver<bool>) {
-    let mut backoff = Backoff::default();
-    let mut view = ViewCache { view: ChatView::default(), since: 0, read_at: None };
-    let tasks = channel == records::TASKS;
-    let mut subscribed = false;
-    // bounded by the bridge's life (or the agent's membership): one
-    // connection per pass, each pass waiting a jittered backoff
-    loop {
-        if *stop.borrow() {
-            return;
-        }
-        let ended = follow_once(&api, &agent, &fragment, &channel, &inbox, &shared, &stop, &mut view, &mut subscribed, tasks, &mut backoff).await;
-        match ended {
-            Ended::Stopped => return,
-            Ended::Gone => {
-                crate::ev!("follow.gone", { "agent": agent.fragment, "fragment": fragment, "channel": channel });
-                let _ = inbox.send(Msg::Input(Input::Gone { agent: agent.fragment.clone(), fragment: fragment.clone() })).await;
-                return;
-            }
-            Ended::Again(why) => {
-                crate::ev!("follow.reconnect", { "agent": agent.fragment, "fragment": fragment, "channel": channel, "why": why });
-                if !backoff.wait(stop.clone()).await {
-                    return;
-                }
-            }
-        }
-    }
 }
 
 fn ended_by(e: ApiError) -> Ended {
@@ -1009,119 +1215,175 @@ fn ended_by(e: ApiError) -> Ended {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn follow_once(
-    api: &Api,
-    agent: &Agent,
-    fragment: &str,
-    channel: &str,
-    inbox: &mpsc::Sender<Msg>,
-    shared: &Shared,
-    stop: &watch::Receiver<bool>,
-    view: &mut ViewCache,
-    subscribed: &mut bool,
-    tasks: bool,
-    backoff: &mut Backoff,
-) -> Ended {
-    // A record on the channel wakes this computer from now on.
-    if !*subscribed {
-        match ensure_wake(api, agent, fragment, channel).await {
-            Ok(()) => *subscribed = true,
-            Err(e) => return ended_by(e),
-        }
-    }
-    if !tasks && !view.fresh(shared.joined_at(fragment)) {
-        if let Err(e) = view.read(api, agent, fragment, None).await {
-            return ended_by(e);
-        }
-    }
-    // Catch up from the cursor, then follow live from where that left off.
-    let mut last = shared.cursor(&agent.fragment, fragment, channel);
-    for _ in 0..limits::CATCHUP_PAGES_MAX {
-        let page = match api.records(&agent.fragment, fragment, channel, last, limits::CATCHUP_PAGE_RECORDS).await {
-            Ok(p) => p,
-            Err(e) => return ended_by(e),
-        };
-        let full = page.records.len() as u32 >= limits::CATCHUP_PAGE_RECORDS;
-        for r in page.records {
-            last = last.max(r.seq);
-            if let Some(ended) = feed(api, agent, fragment, r, inbox, shared, view, tasks).await {
-                return ended;
-            }
-        }
-        if !full {
-            break;
-        }
-    }
-    let ws = match api.live(&agent.fragment, fragment).await {
-        Ok(ws) => ws,
-        Err(e) => return Ended::Again(e),
-    };
-    let (mut sink, mut stream) = ws.split();
-    let subscribe = |after: u64| Message::text(json!({ "type": "subscribe", "channel": channel, "after": after }).to_string());
-    if sink.send(subscribe(last)).await.is_err() {
-        return Ended::Again("the live socket closed".into());
-    }
-    crate::ev!("follow.live", { "agent": agent.fragment, "fragment": fragment, "channel": channel, "after": last });
-    let mut ping = tokio::time::interval(Duration::from_millis(limits::LIVE_PING_MS));
-    ping.tick().await;
-    let mut heard = Instant::now();
-    let mut stop = stop.clone();
-    // bounded by the socket: ends when it closes, goes quiet, or `stop`
+/// What one read of a channel came to.
+enum Read {
+    /// Read to its end; `more`: past `CATCHUP_PAGES_MAX` pages, read again
+    /// at once.
+    Done { more: bool },
+    /// Not a channel the agent follows (no chat it may post in): nothing is
+    /// read, and the router forgets it until its next listing.
+    Passed,
+    Ended(Ended),
+}
+
+/// One channel one agent follows, as its reader holds it between reads.
+struct Reader {
+    view: ViewCache,
+    /// Seen as followed, its wake subscription made (`Reader::look`): once
+    /// a reader's life, and again when told to look again.
+    seen: bool,
+    /// The last record fed this reader's life: the engine's cursor lags
+    /// what its inbox holds, so a read starts past both. Forgotten when a
+    /// read ends short, which starts the next from the cursor.
+    last: Option<u64>,
+    /// Told to look again (`Known::again`).
+    again: watch::Receiver<u64>,
+}
+
+/// Reads one channel an agent follows each time the router pokes it (its
+/// first poke comes with it), from the engine's cursor, one read at a time:
+/// a poke during a read is one more read after it, however many come. A
+/// read that failed in a way asking again may pass is tried again after a
+/// jittered backoff. Ends as the router drops its slot (its agent is no
+/// longer the computer's), the agent leaves the fragment (the engine told),
+/// it has no chat the agent may post in, or the bridge stops.
+async fn read_chat(cx: Readers, agent: Agent, fragment: String, channel: String, mut pokes: mpsc::Receiver<()>, again: watch::Receiver<u64>) {
+    let mut reader = Reader { view: ViewCache::new(), seen: false, last: None, again };
+    let mut backoff = Backoff::default();
+    let mut stop = cx.stop.clone();
+    // bounded by its slot, or `stop`: one poke a pass
     loop {
         tokio::select! {
-            _ = crate::net::stopped(&mut stop) => {
-                let _ = sink.close().await;
-                return Ended::Stopped;
+            p = pokes.recv() => if p.is_none() { return },
+            _ = crate::net::stopped(&mut stop) => return,
+        }
+        // bounded by the platform's answers: one read a pass, a backoff between
+        loop {
+            // the router let this chat go: its agent is no longer the computer's
+            if pokes.is_closed() {
+                return;
             }
-            _ = ping.tick() => {
-                if heard.elapsed() > Duration::from_millis(2 * limits::LIVE_PING_MS) {
-                    return Ended::Again("the live socket went quiet".into());
+            // a first look (or one again), then the read, each under its own permits
+            reader.look_again();
+            let looked = if reader.seen {
+                None
+            } else {
+                let Some(_look) = permit(&cx.looks, &mut stop).await else { return };
+                reader.look(&cx, &agent, &fragment, &channel).await
+            };
+            let read = match looked {
+                Some(ended) => ended,
+                None => {
+                    let Some(_turn) = permit(&cx.reads, &mut stop).await else { return };
+                    reader.read(&cx, &agent, &fragment, &channel).await
                 }
-                if sink.send(Message::text(json!({ "type": "ping" }).to_string())).await.is_err() {
-                    return Ended::Again("the live socket closed".into());
+            };
+            match read {
+                Read::Done { more } => {
+                    backoff.reset();
+                    if !more {
+                        break;
+                    }
                 }
-            }
-            m = stream.next() => {
-                heard = Instant::now();
-                let text = match m {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Close(frame))) => {
-                        let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(1005);
-                        // 4003: access revoked; 4004: the fragment was deleted.
-                        if matches!(code, 4003 | 4004) {
-                            return Ended::Gone;
-                        }
-                        return Ended::Again(format!("closed {code}"));
+                Read::Ended(Ended::Stopped) => return,
+                Read::Passed | Read::Ended(Ended::Gone) => {
+                    if matches!(read, Read::Ended(Ended::Gone)) {
+                        crate::ev!("follow.gone", { "agent": agent.fragment, "fragment": fragment, "channel": channel });
+                        let _ = cx.inbox.send(Msg::Input(Input::Gone { agent: agent.fragment.clone(), fragment: fragment.clone() })).await;
                     }
-                    Some(Ok(_)) => continue,
-                    Some(Err(e)) => return Ended::Again(e.to_string()),
-                    None => return Ended::Again("the live socket ended".into()),
-                };
-                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                match v["type"].as_str() {
-                    Some("hello") => backoff.reset(),
-                    Some("record") if v["channel"] == channel => {
-                        let Ok(r) = serde_json::from_value::<Record>(v.clone()) else { continue };
-                        if r.seq <= last {
-                            continue;
-                        }
-                        last = r.seq;
-                        if let Some(ended) = feed(api, agent, fragment, r, inbox, shared, view, tasks).await {
-                            return ended;
-                        }
+                    // its slot closed first: the router keeps a reader started since
+                    drop(pokes);
+                    let _ = cx.router.send(Follow::Forget((agent.fragment, fragment, channel))).await;
+                    return;
+                }
+                Read::Ended(Ended::Again(why)) => {
+                    crate::ev!("follow.again", { "agent": agent.fragment, "fragment": fragment, "channel": channel, "why": why });
+                    reader.last = None;
+                    if !backoff.wait(cx.stop.clone()).await {
+                        return;
                     }
-                    Some("subscribed") if v["more"] == json!(true) => {
-                        let next = v["next"].as_u64().unwrap_or(last);
-                        if sink.send(subscribe(next.max(last))).await.is_err() {
-                            return Ended::Again("the live socket closed".into());
-                        }
-                    }
-                    Some("error") => crate::ev!("follow.refused_frame", { "fragment": fragment, "message": v["message"].as_str().unwrap_or("") }),
-                    _ => {}
                 }
             }
         }
+    }
+}
+
+/// A permit of `pool`, or None once the bridge stops.
+async fn permit<'a>(pool: &'a tokio::sync::Semaphore, stop: &mut watch::Receiver<bool>) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    tokio::select! {
+        p = pool.acquire() => p.ok(),
+        _ = crate::net::stopped(stop) => None,
+    }
+}
+
+impl Reader {
+    /// Whether it was told to look again since it last looked: its view is
+    /// stale from then (read again before its next record, and a failed
+    /// read of it is read again, never passed over), and its channel looked
+    /// at again before its next read.
+    fn look_again(&mut self) -> bool {
+        if !self.again.has_changed().unwrap_or(false) {
+            return false;
+        }
+        self.again.mark_unchanged();
+        self.view.read_at = None;
+        self.view.told = true;
+        self.seen = false;
+        true
+    }
+
+    /// A first look at its channel: a chat the agent may post in (its own
+    /// `tasks` always is followed), its wake subscription made from now on.
+    /// None: followed, to be read.
+    async fn look(&mut self, cx: &Readers, agent: &Agent, fragment: &str, channel: &str) -> Option<Read> {
+        if channel != records::TASKS {
+            match cx.api.channels(&agent.fragment, fragment).await {
+                Ok(c) if c.iter().any(|c| c.name == records::CHAT && c.post.is_some()) => {}
+                Ok(_) => return Some(Read::Passed),
+                Err(e) if e.gone() => return Some(Read::Ended(Ended::Gone)),
+                Err(e) if e.retryable() => return Some(Read::Ended(Ended::Again(e.to_string()))),
+                Err(e) => {
+                    crate::ev!("follow.unread", { "agent": agent.fragment, "fragment": fragment, "error": e.to_string() });
+                    return Some(Read::Passed);
+                }
+            }
+        }
+        if let Err(e) = ensure_wake(&cx.api, agent, fragment, channel).await {
+            return Some(Read::Ended(ended_by(e)));
+        }
+        self.seen = true;
+        None
+    }
+
+    async fn read(&mut self, cx: &Readers, agent: &Agent, fragment: &str, channel: &str) -> Read {
+        let tasks = channel == records::TASKS;
+        if !tasks && !self.view.fresh() {
+            if let Err(e) = self.view.read(&cx.api, agent, fragment, None).await {
+                return Read::Ended(ended_by(e));
+            }
+        }
+        let mut last = self.last.unwrap_or(0).max(cx.shared.cursor(&agent.fragment, fragment, channel));
+        for _ in 0..limits::CATCHUP_PAGES_MAX {
+            let page = match cx.api.records(&agent.fragment, fragment, channel, last, limits::CATCHUP_PAGE_RECORDS).await {
+                Ok(p) => p,
+                Err(e) => return Read::Ended(ended_by(e)),
+            };
+            // cut short by its bytes, or full (a platform before `more`)
+            let more = page.more || page.records.len() as u32 >= limits::CATCHUP_PAGE_RECORDS;
+            for r in page.records {
+                last = last.max(r.seq);
+                self.last = Some(last);
+                // a join seen before each record, as views were before
+                self.look_again();
+                if let Some(ended) = feed(&cx.api, agent, fragment, r, &cx.inbox, &cx.shared, &mut self.view, tasks).await {
+                    return Read::Ended(ended);
+                }
+            }
+            if !more {
+                return Read::Done { more: false };
+            }
+        }
+        Read::Done { more: true }
     }
 }
 
@@ -1161,9 +1423,10 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         // a writer the view has no name for (a person or another agent past
         // the last read's bound, or new): read again, with it first
         let unknown = records::is_identity(&record.principal) && record.principal != agent.identity && !view.view.names.contains_key(&record.principal);
-        // its owner's words carried by another key: whether this chat is a
-        // door of the agent's, as its row says now (the engine takes them
-        // as its owner's only through that door: `relayed_for`), read again
+        // its owner's words carried by another key, or someone's its door
+        // heard in a room: whether this chat is a door of the agent's, as
+        // its row says now (the engine takes them as its owner's, or as
+        // their speaker's, only through that door: `whose`), read again
         // whenever its view names none, so a door bound since it was read
         // (an unlink and a link again, its agent a member throughout, which
         // no join announces) is seen at its first record. One read a
@@ -1171,12 +1434,13 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         // failing in a way asking again may pass ends the follow, which
         // reads the record again from the cursor, so an owner's message is
         // never taken for its carrier's for a blip.
-        let relays = record.at >= view.since && record.principal != agent.identity && records::relayed(&record.body).is_some_and(|r| r.for_ == agent.owner && r.agent == agent.fragment);
+        let relays = record.at >= view.since && record.principal != agent.identity && (records::relayed(&record.body).is_some_and(|r| r.for_ == agent.owner && r.agent == agent.fragment) || records::heard(&record.body).is_some());
         let door = relays && view.view.door.is_none();
-        if !view.fresh(shared.joined_at(fragment)) || unknown || door {
+        if !view.fresh() || unknown || door {
             match view.read(api, agent, fragment, Some(&record.principal)).await {
                 Ok(()) => {}
                 Err(e) if door && e.retryable() => return Some(Ended::Again(format!("its members did not read for its door (seq {}): {e}", record.seq))),
+                Err(e) if view.told && e.retryable() => return Some(Ended::Again(format!("its members did not read after a join (seq {}): {e}", record.seq))),
                 Err(e) => crate::ev!("view.unread", { "fragment": fragment, "error": e.to_string() }),
             }
         }
@@ -1332,9 +1596,8 @@ enum Job {
     /// `answers`: its turn answers an ask, and its files go with that
     /// answer (`Answer`).
     Post { agent: String, channel: &'static str, id: String, body: Value, files: Vec<LocalFile>, relay: Option<String>, answers: bool },
-    /// A turn's `turn.start` on `work`, whose answer the engine waits for;
-    /// told to its agent's fragment (`told`) before that answer.
-    Claim { agent: String, turn: String, id: String, body: Value, told: engine::Told },
+    /// A turn's `turn.start` on `work`, whose answer the engine waits for.
+    Claim { agent: String, turn: String, id: String, body: Value },
     /// A live card answer's closure on `work`, whose answer the engine
     /// waits for before the runtime has the answer.
     Fence { agent: String, turn: String, prompt: String, id: String, body: Value },
@@ -1375,171 +1638,6 @@ struct Claims {
     in_flight: Arc<AtomicUsize>,
     /// Where a SimpleX turn's posted reply goes (none without SimpleX).
     simplex: Option<crate::simplex::run::Handle>,
-    /// What its agents' fragments were told of their turns.
-    turns: Turns,
-}
-
-/// What this life told its agents' fragments of their turns (docs/bridge.md,
-/// "A turn is told before it runs"). A turn's mandate signs its agent's
-/// calls for its owner while its fragment holds it open, so a turn is
-/// held from its claim (`claimed`), told open only while it is still held
-/// (an answer lost, it is still told ended), each ended one is told ended
-/// until that lands (`due`, at each step), and no turn reaches its runtime
-/// while one its agent ended may still be held open (`settle`), nor once
-/// its own is let go (`send_held`): one lock decides each. Each call names this life and
-/// its computer's start, so the fragment forgets every other life's turns,
-/// and refuses a late call from one before (its turn not run).
-#[derive(Clone)]
-struct Turns {
-    life: String,
-    /// Its computer's start, as the platform said it when this life began.
-    start: u64,
-    /// Held from its claim, told open, or being told: turn → agent.
-    open: Arc<Mutex<HashMap<String, String>>>,
-    /// Ended by the engine, and not yet told so: (agent, turn) → a close
-    /// in flight.
-    ending: Arc<Mutex<BTreeMap<(String, String), bool>>>,
-    /// Being told open: no close of one is sent until its open's answer is
-    /// back, so a close never lands before the open it ends.
-    opening: Arc<Mutex<HashSet<String>>>,
-}
-
-/// The tries `Turns::settle` gives an agent's ended turns' closes before
-/// its next turn is ended unrun (`UNSETTLED`), and the first wait between
-/// them, doubled each time.
-const SETTLE_TRIES: u32 = 5;
-/// Why a turn did not run: its agent's last turn was not told ended.
-const UNSETTLED: &str = "I couldn't start: the platform didn't take that my last turn ended. Ask me again in a moment.";
-const SETTLE_WAIT: Duration = Duration::from_millis(250);
-
-impl Turns {
-    fn new(life: &str, start: u64) -> Turns {
-        Turns { life: life.to_string(), start, open: Arc::default(), ending: Arc::default(), opening: Arc::default() }
-    }
-
-    /// `agent`'s turns taken by this life (a bridge's start).
-    async fn take(&self, api: &Api, agent: &str) -> Result<(), ApiError> {
-        api.turn_close(agent, (&self.life, self.start), None).await
-    }
-
-    /// `turn` of `agent` held, as its claim is made: from here it is told
-    /// ended once the engine runs it no more (`ended`), whether or not it
-    /// was told open.
-    fn claimed(&self, agent: &str, turn: &str) {
-        self.open.lock().expect("turns").entry(turn.to_string()).or_insert_with(|| agent.to_string());
-    }
-
-    /// `turn` of `agent` told open while this life still holds it, under
-    /// the hold `ended` takes, so a turn let go while its claim was in
-    /// flight (stopped, its agent gone) is never told open: false, nothing
-    /// told. Closed only once this answer is back.
-    async fn open(&self, api: &Api, agent: &str, turn: &str, told: &engine::Told) -> Result<bool, ApiError> {
-        {
-            let open = self.open.lock().expect("turns");
-            if !open.contains_key(turn) {
-                return Ok(false);
-            }
-            self.opening.lock().expect("opening").insert(turn.to_string());
-        }
-        let opened = api.turn_open(agent, (&self.life, self.start), turn, told).await;
-        self.opening.lock().expect("opening").remove(turn);
-        opened.map(|()| true)
-    }
-
-    /// The turns held open that `gone` says the engine runs no more, moved
-    /// to ending (bounded: the turns held open).
-    fn ended(&self, gone: impl Fn(&str) -> bool) {
-        let mut open = self.open.lock().expect("turns");
-        let ended: Vec<String> = open.keys().filter(|t| gone(t)).cloned().collect();
-        let mut ending = self.ending.lock().expect("ending");
-        for turn in ended {
-            let agent = open.remove(&turn).expect("listed");
-            ending.entry((agent, turn)).or_insert(false);
-        }
-    }
-
-    /// The ending turns with no close in flight, nor an open, each now in
-    /// flight.
-    fn due(&self) -> Vec<(String, String)> {
-        let opening = self.opening.lock().expect("opening");
-        let mut ending = self.ending.lock().expect("ending");
-        ending.iter_mut().filter(|((_, t), flying)| !**flying && !opening.contains(t)).map(|(k, flying)| {
-            *flying = true;
-            k.clone()
-        }).collect()
-    }
-
-    /// `turn` of `agent` told ended: no longer ending, or, refused, due again.
-    async fn close(&self, api: &Api, agent: &str, turn: &str) -> Result<(), ApiError> {
-        let told = api.turn_close(agent, (&self.life, self.start), Some(turn)).await;
-        let mut ending = self.ending.lock().expect("ending");
-        let key = (agent.to_string(), turn.to_string());
-        match &told {
-            Ok(()) => {
-                ending.remove(&key);
-            }
-            Err(_) => {
-                if let Some(flying) = ending.get_mut(&key) {
-                    *flying = false;
-                }
-            }
-        }
-        told
-    }
-
-    /// `send`, while this life holds `turn` open (told open, or being
-    /// told): under the hold `ended` takes, so it is not let go between the
-    /// look and the send. False, nothing sent, once it is not: a turn's
-    /// proof is its own, and a turn let go runs on no one's.
-    fn send_held(&self, turn: &str, send: impl FnOnce()) -> bool {
-        let open = self.open.lock().expect("turns");
-        if !open.contains_key(turn) {
-            return false;
-        }
-        send();
-        true
-    }
-
-    /// Before a turn of `agent` reaches its runtime: each of its ended turns
-    /// told ended (a close slow or refused, told again now), tried
-    /// `SETTLE_TRIES` times. Past them it is not settled, and the turn does
-    /// not run: an ended turn still held would sign its calls as that
-    /// turn's asker.
-    async fn settle(&self, api: &Api, agent: &str) -> bool {
-        let mut wait = SETTLE_WAIT;
-        for attempt in 1..=SETTLE_TRIES {
-            let due: Vec<String> = self.ending.lock().expect("ending").keys().filter(|(a, _)| a == agent).map(|(_, t)| t.clone()).collect();
-            // one still being told open is closed once that answer is back
-            let opening = due.iter().filter(|t| self.opening.lock().expect("opening").contains(*t)).count();
-            let mut held = opening;
-            for turn in due.iter().filter(|t| !self.opening.lock().expect("opening").contains(*t)) {
-                if let Err(e) = self.close(api, agent, turn).await {
-                    held += 1;
-                    crate::ev!("turn.unended", { "turn": turn, "agent": agent, "attempt": attempt, "error": e.to_string() });
-                }
-            }
-            if held == 0 {
-                return true;
-            }
-            if attempt < SETTLE_TRIES {
-                tokio::time::sleep(wait).await;
-                wait *= 2;
-            }
-        }
-        crate::ev!("turns.unsettled", { "agent": agent, "why": "its ended turns' closes were refused: its next turn does not run" });
-        false
-    }
-}
-
-/// A turn's `Told` with its proof: someone else's ask heard live carries
-/// none (the platform gives a mandate only beside a record its agent reads
-/// over the API), so its record is read once for it. One the platform
-/// gives none (past a mandate's life) is told unproven: held to less.
-async fn proven(api: &Api, agent: &str, mut told: engine::Told) -> Result<engine::Told, ApiError> {
-    let Some(cause) = told.unproven.take() else { return Ok(told) };
-    let page = api.records(agent, &cause.fragment, &cause.channel, cause.seq.saturating_sub(1), 1).await?;
-    told.mandate = page.records.into_iter().find(|r| r.seq == cause.seq).and_then(|r| r.mandate);
-    Ok(told)
 }
 
 /// One claim's try in flight, counted while it lives.
@@ -1706,27 +1804,8 @@ async fn work(lanes: Lanes, fragment: String, lane: Arc<Lane>) {
                     let _ = claims.inbox.send(Msg::Input(Input::Posted { turn, id, kept: sent == Sent::Posted })).await;
                 }
             }
-            Job::Claim { agent, turn, id, body, told } => {
-                let mut answer = claim(&api, &fragment, &agent, &id, &body, Some(&claims), stop.clone()).await;
-                // the turn told to its agent's fragment before its runtime has
-                // it: its calls for its owner then carry whose ask it is. Not
-                // told, it is not this life's yet: its claim is asked again
-                if matches!(answer, ClaimAnswer::Ours { .. }) {
-                    let told = proven(&api, &agent, told).await;
-                    match async { claims.turns.open(&api, &agent, &turn, &told?).await }.await {
-                        Ok(true) => {}
-                        // let go while its claim was in flight: its proof
-                        // never told, its answer stale to the engine
-                        Ok(false) => {
-                            crate::ev!("turn.untold", { "turn": turn, "agent": agent, "why": "let go while its claim was in flight" });
-                            answer = ClaimAnswer::Unanswered;
-                        }
-                        Err(e) => {
-                            crate::ev!("turn.untold", { "turn": turn, "agent": agent, "error": e.to_string() });
-                            answer = ClaimAnswer::Unanswered;
-                        }
-                    }
-                }
+            Job::Claim { agent, turn, id, body } => {
+                let answer = claim(&api, &fragment, &agent, &id, &body, Some(&claims), stop.clone()).await;
                 // A closed inbox is an engine that has stopped.
                 let _ = claims.inbox.send(Msg::Input(Input::Claimed { turn, answer })).await;
             }
@@ -1752,7 +1831,7 @@ async fn claim(api: &Api, fragment: &str, agent: &str, id: &str, body: &Value, c
     for attempt in 1..=limits::POST_TRIES_MAX {
         let answered = {
             let _flight = claims.map(|c| Flight::new(&c.in_flight));
-            if let Some(claims) = claims.filter(|c| c.hold.exists()) {
+            if let Some(claims) = claims.filter(|c| crate::marker::held(&c.hold)) {
                 crate::ev!("claim.held", { "fragment": fragment, "id": id, "hold": claims.hold.display().to_string() });
                 return ClaimAnswer::Unanswered;
             }
@@ -1981,6 +2060,40 @@ async fn upload(api: &Api, fragment: &str, agent: &str, files: &[LocalFile]) -> 
 
 // ---- the runtime's commands ----
 
+/// The turns this life holds, from their claim (`claimed`) until the
+/// engine runs them no more (`ended`): one let go while it was made ready
+/// (its agent gone from its chat, whose place closed its ask, so its calls
+/// would be held to nothing) never reaches its runtime (`send_held`), one
+/// lock deciding each.
+#[derive(Clone, Default)]
+struct Held {
+    open: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Held {
+    fn claimed(&self, turn: &str) {
+        self.open.lock().expect("held").insert(turn.to_string());
+    }
+
+    /// Those `gone` says the engine runs no more, let go (bounded: the
+    /// turns open).
+    fn ended(&self, gone: impl Fn(&str) -> bool) {
+        self.open.lock().expect("held").retain(|t| !gone(t));
+    }
+
+    /// `send`, while `turn` is held: under the lock `ended` takes, so it is
+    /// not let go between the look and the send. False, nothing sent, once
+    /// it is not.
+    fn send_held(&self, turn: &str, send: impl FnOnce()) -> bool {
+        let open = self.open.lock().expect("held");
+        if !open.contains(turn) {
+            return false;
+        }
+        send();
+        true
+    }
+}
+
 /// Commands to the runtime in order; a turn's attachments are downloaded,
 /// and its note read from its chat's journal, before it is handed (so a Stop
 /// never overtakes its Start), as an answer's are before it is. A turn
@@ -1994,7 +2107,7 @@ impl RuntimeLane {
     /// keep the engine's order, and a runtime slow to read its commands
     /// holds no other's.
     #[allow(clippy::too_many_arguments)]
-    fn spawn(serves: &str, api: Api, to_runtime: mpsc::Sender<Command>, memory: Option<Memory>, marks: Marks, scratch: Arc<Scratch>, turn_files: TurnFiles, turns: Turns, inbox: mpsc::Sender<Msg>) -> RuntimeLane {
+    fn spawn(serves: &str, api: Api, to_runtime: mpsc::Sender<Command>, memory: Option<Memory>, marks: Marks, scratch: Arc<Scratch>, turn_files: TurnFiles, held: Held, inbox: mpsc::Sender<Msg>) -> RuntimeLane {
         let serves = serves.to_string();
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
         tokio::spawn(async move {
@@ -2050,32 +2163,26 @@ impl RuntimeLane {
                     ts.files = files;
                     // its disk first (filling: make room), its age (a late
                     // message's), then a late card answer's turn's own note
-                    // (engine.rs `hand`)
-                    let notes: Vec<String> = [ts.disk.take(), ts.age.take(), ts.note.take(), note].into_iter().flatten().collect();
+                    // (engine.rs `hand`), then its room (where, and what was
+                    // said there just before), then the journal's
+                    let notes: Vec<String> = [ts.disk.take(), ts.age.take(), ts.note.take(), ts.place.take(), note].into_iter().flatten().collect();
                     ts.note = (!notes.is_empty()).then(|| notes.join("\n\n"));
-                    // (its own, a card's turn, in the cut note's place: `note_for`)
-                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::DISK_NOTE_MAX_BYTES + limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 6), "a turn's notes are bounded");
+                    // (its own, a card's turn, in the cut note's place; a
+                    // room's in a history's or a recap's: `note_for`)
+                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::DISK_NOTE_MAX_BYTES + limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 8), "a turn's notes are bounded");
                     ts.quote = quote;
                 }
-                // room for it first, then no turn its agent ended still held
-                // open (whose mandate would sign this one's calls), then at
-                // once to its runtime, while its own is held open: nothing
-                // waits between the two
+                // room for it first, then at once to its runtime while its
+                // engine still holds it: nothing waits between the two
                 let Ok(room) = to_runtime.reserve().await else { return };
                 let Command::Start(ts) = &c else {
                     room.send(c);
                     continue;
                 };
                 let turn = ts.turn.clone();
-                if !turns.settle(&api, &ts.agent.fragment).await {
-                    // not run: ended as its runtime would end it, saying why
-                    let end = Event::End { turn, outcome: records::Outcome::Error(UNSETTLED.into()) };
-                    let _ = inbox.send(Msg::Input(Input::Runtime { runtime: serves.clone(), event: end })).await;
-                    continue;
-                }
-                if !turns.send_held(&turn, move || room.send(c)) {
+                if !held.send_held(&turn, move || room.send(c)) {
                     // let go while it was made ready (its agent gone from
-                    // its chat): its proof closed or closing, it never runs
+                    // its chat, whose place closed its ask): it never runs
                     // (FIN-720). Its end is stale to the engine, which let it go.
                     crate::ev!("turn.discarded", { "turn": turn, "why": "let go before it reached its runtime" });
                     let end = Event::End { turn, outcome: records::Outcome::Stopped };
@@ -2216,8 +2323,29 @@ async fn quote_of(api: &Api, ts: &TurnStart, seq: u64) -> Option<Quote> {
         crate::ev!("quote.none", { "turn": ts.turn, "seq": seq, "why": "it quotes no message" });
         return None;
     }
+    // a room's words are told only in it, and the chat's only outside any
+    // room: what the record itself says, so nothing else need be read
+    if room_of(&r, &ts.agent) != ts.room {
+        crate::ev!("quote.none", { "turn": ts.turn, "seq": seq, "why": "it quotes another room's words" });
+        return None;
+    }
     let id = records::turn_id(&ts.agent.fragment, &ts.fragment, records::CHAT, seq);
     Some(Quote { id, text: records::cut_bytes(&text, limits::QUOTE_TEXT_MAX_BYTES), own: own_words(&r.principal, &r.body, &ts.agent) })
+}
+
+/// The room of the agent's door a `chat` record was said in, as the record
+/// itself says (docs/chat-records.md, "A message heard in a room"): the
+/// agent's own reply names its turn's (`room`), and a record the platform
+/// stamped a door's names its `room`. Any other record is the chat's own,
+/// in no room, whatever it claims.
+fn room_of(r: &Record, agent: &crate::runtime::Agent) -> Option<String> {
+    if r.by(&agent.identity) {
+        return r.body.get("room").and_then(Value::as_str).filter(|id| records::valid_token(id, 64)).map(str::to_string);
+    }
+    match records::said(&r.body) {
+        records::Said::Message(m) if r.by_door() => m.room.map(|room| room.id),
+        _ => None,
+    }
 }
 
 /// Whether a record `principal` posted is `agent`'s own words (a quote of
@@ -2346,6 +2474,18 @@ async fn card_history(api: &Api, agent: &Agent, fragment: &str, record: &Record)
 /// far enough to say, or what it missed did not read: its marker stays, and
 /// the next turn is asked again.
 async fn note_for(api: &Api, ts: &TurnStart, seen: Option<Option<String>>) -> (Option<String>, Option<bool>) {
+    // a turn in a room (`TurnStart::room`) is told its room alone (`place`):
+    // never the chat's history or recap, nor another turn's cut, which may
+    // be another room's talk; only, continuing its own cut turn, that turn.
+    // Its marker (the chat's own conversation's) stays as it is: a room's
+    // turn says nothing of what that conversation holds
+    if ts.room.is_some() {
+        let cut = match ts.continues {
+            Some(_) => cut_note(api, ts, None).await,
+            None => None,
+        };
+        return (cut, None);
+    }
     let (before, history) = tokio::join!(before(api, ts, seen.as_ref().map(Option::as_deref)), history_note(api, ts));
     let (before, behind) = before.map_or((None, None), |(b, behind)| (Some(b), behind));
     if behind == Some(true) {
@@ -2541,7 +2681,8 @@ async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> O
 // ---- the hold ----
 
 /// The bridge's answer to the platform's hold (docs/computers.md, "The
-/// hold"): `held` exists while `hold` does, no claim is in flight (a claim
+/// hold"): `held` exists while `hold` stands (its lifetime from its write:
+/// marker.rs, `held`), no claim is in flight (a claim
 /// looks at the hold before each try, so none starts once it holds), and no
 /// SimpleX core runs (`cores_quiet`: SimpleX stops them all as it sees the
 /// hold, and starts none while it lasts; always true with no SimpleX), and
@@ -2559,7 +2700,8 @@ async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: A
     assert!(answer.len() <= limits::HELD_ANSWER_MAX_BYTES, "an answer the platform reads whole");
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
-        let holding = hold.exists();
+        // its lifetime (marker.rs): one whose removal was lost holds no longer
+        let holding = crate::marker::held(&hold);
         // stored before the log is looked at (store.rs, `Gate`)
         gate.holding.store(holding, Ordering::SeqCst);
         runtimes_held.send_if_modified(|was| std::mem::replace(was, holding) != holding);

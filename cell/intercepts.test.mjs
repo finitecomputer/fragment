@@ -2,12 +2,13 @@
 // its guest first, all at once, and only then starts it, so the guest's
 // first call, made at once as it boots, is answered and never tried again.
 // Valid (that first call answered; every intercept in place at the start,
-// asked at once, the swap's hosts on both schemes), invalid (a registration
+// asked at once, the swap's hosts on HTTPS alone), invalid (a registration
 // that fails starts nothing, and fails only once its siblings have landed),
 // the fence (a start overtaken while it registered starts nothing), the
 // settle (a registration a snapshot's start finds "temporarily
 // unavailable" is asked again), and a running container's Vault hosts
-// (those alone, never the platform's again).
+// (those alone, never the platform's again). Its budget: what a start
+// registers is what fragment_core::computer::egress counts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { intercept, interceptSwap, startIntercepted } from "./intercepts.mjs";
@@ -81,9 +82,7 @@ test("every intercept is in place at the start itself, all asked at once", async
     `http://${API} → api`,
     `http://${MODEL} → model`,
     "http://codestorage.fragment.internal → codestorage",
-    "http://api.example.com → swap",
     "https://api.example.com → swap",
-    "http://*.example.net → swap",
     "https://*.example.net → swap",
   ];
   assert.deepEqual([...seen.asked].sort(), [...every].sort());
@@ -111,6 +110,28 @@ test("a start on a disk also routes its daemon's host, the disk in its props; a 
   assert.ok(!plain.seen.asked.some((a) => a.includes("fpac")), "no disk, no route");
 });
 
+// The egress budget a deployment's catalog is held to
+// (fragment_core::computer::egress), which `cargo xtask check` hands this
+// file: what a start registers is what it counts.
+test("a start registers what the egress budget counts: the platform's own on HTTP alone, each swap host on its schemes, all within what a container takes with room for what it gains running", async () => {
+  const budget = JSON.parse(process.env.FRAGMENT_EGRESS_BUDGET ?? "null");
+  assert.ok(budget, "run by cargo xtask check, which hands this file the egress budget (FRAGMENT_EGRESS_BUDGET)");
+  const disk = { prefix: "disks/17c33cdf88c6d1d8f58b7a0f/", name: "17c33cdf88c6d1d8f58b7a0f", epoch: 7, volume: 20971520000, head: null };
+  // a full catalog's and a full Vault's
+  const swap = Array.from({ length: budget.catalogHostsMax + budget.vaultHostsMax }, (_, i) => `h${i}.example.com`);
+  const { c, seen } = container();
+  assert.equal(await startIntercepted(c, {}, () => intercept(c, egress, swap, true, disk), () => false), true);
+  const platform = seen.asked.filter((a) => !a.endsWith(" → swap"));
+  assert.equal(platform.length, budget.startHosts);
+  assert.ok(platform.every((a) => a.startsWith("http://")), "each on HTTP alone");
+  assert.equal(seen.asked.length - platform.length, swap.length * budget.swapSchemes);
+  // and the backups' gateway a save registers beside them, and the hosts a
+  // running container may gain (a Vault host moved, a takeover's new ones),
+  // each a swap host's
+  const entries = (seen.asked.length + budget.backupsHosts) * budget.schemeCost + budget.runningGainHosts * budget.swapSchemes * budget.schemeCost;
+  assert.ok(entries <= budget.interceptsMax, `${entries} entries, past ${budget.interceptsMax}`);
+});
+
 test("without a code.storage of its own or a swap host, the platform's two; never the backups' host, whose saves and restores grant their own", async () => {
   const { c, seen } = container();
   await startIntercepted(c, {}, () => intercept(c, egress, [], false), () => false);
@@ -124,7 +145,7 @@ test("a registration the runtime refuses starts nothing, and fails only once the
   assert.equal(seen.started, 0);
   // none of the failed start's still on its way, to land after a later start's
   assert.equal(seen.inFlight, 0);
-  assert.equal(seen.caught.size, 6);
+  assert.equal(seen.caught.size, 4);
 });
 
 test("a start overtaken while it registered (a wipe's destroy, a later start) starts nothing", async () => {
@@ -134,7 +155,7 @@ test("a start overtaken while it registered (a wipe's destroy, a later start) st
   destroyed = true;
   assert.equal(await registering, false);
   assert.equal(seen.started, 0);
-  assert.equal(seen.caught.size, 7, "what it registered stays: the next start registers the same again");
+  assert.equal(seen.caught.size, 5, "what it registered stays: the next start registers the same again");
 });
 
 test("a start overtaken while it registered answers overtaken, not the failure of a registration refused meanwhile", async () => {
@@ -162,6 +183,6 @@ test("a Vault host its guest's view names, running, is registered alone: never t
   await start(c);
   seen.asked.length = 0;
   await interceptSwap(c, egress, ["api.vault.test"]);
-  assert.deepEqual(seen.asked, ["http://api.vault.test → swap", "https://api.vault.test → swap"]);
+  assert.deepEqual(seen.asked, ["https://api.vault.test → swap"]);
   assert.equal(seen.started, 1, "it starts nothing");
 });

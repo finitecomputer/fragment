@@ -40,14 +40,18 @@ Their shapes are docs/api.md's; `api.rs` has one method per route. Each
 acts as one of the computer's agents (`x-fragment-agent`), but the
 computer's own:
 
-- the computer's: `GET /api/computer` (`?simplex=1` from an image that
+- the computer's: `GET /api/computer`, read at its start, at each
+  `computer` notice (its notices socket opens with one:
+  docs/computers.md), when its reach has news, and again on a backoff
+  when a read fails or comes short (an `agent.json` unread, a view
+  `partial`) (`?simplex=1` from an image that
   names a SimpleX core; on a disk, what its mount did, until a read has
   said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
-  `GET /api/computer/keepalive` and `GET /api/computer/relay`;
+  `GET /api/computer/keepalive`, `GET /api/computer/notices` and
+  `GET /api/computer/relay`;
 - what an agent follows: `GET /api/fragments`, and on each fragment
   `GET …/channels`, `…/channels/{c}`, `…/members` and `…/subscriptions`
-  (`POST` one when it has none), `GET /f/{f}/__people`, and the
-  `/f/{f}/__live` socket;
+  (`POST` one when it has none), and `GET /f/{f}/__people`;
 - what it writes: `POST …/channels/chat`, `…/channels/work` and its own
   `…/channels/tasks` (an ask's answer), `PUT …/channels/chat/draft`,
   `PUT` and `GET …/blobs/{sha256}` (an upload refused, as a viewer's in
@@ -61,6 +65,31 @@ The script runtime also calls its own fragment's `…/schedules?for=`, and
 a connector's `…/door?for=` (the lanes' refused bind). `hermes-boot`
 calls its own fragment's `…/files`, `…/file` and `POST …/files`, and its
 owner's skills' `…/files?for=` and `…/file?for=`.
+
+## What it follows
+
+Each agent follows its own `tasks` and the `chat` of every other
+fragment it is in and may post in: a wake subscription made at first
+sight (`LOOKS_AT_ONCE` such looks at a time, apart from reads), and the
+channel read from the engine's cursor. The notices socket
+(docs/computers.md) says which chat has news for which agent, and the
+bridge reads that chat; each time the socket opens (a start, or again
+after a deploy cut it), it reads every chat once, each agent's `tasks`
+first, then the latest, `SWEEP_READS_AT_ONCE` at a time. A wake's notice
+comes as it opens (the platform held it), so the chat that woke the
+computer is read at once, not at its turn in that read; the log's
+`notices.first` says how soon a socket's first notice came. A `joined` on
+`tasks` names the chat to follow, and makes every view of that chat
+stale before its next record. An agent's fragments are listed at a start
+and every `DISCOVER_EVERY_MS`, one listing at a time: a chat never seen
+is read, and one no longer listed is looked at again, where the bridge
+finds its agent gone (a public chat still reads, but refuses a
+non-member's subscription) and lets its turns there go. A fragment with no
+chat the agent may post in is looked at again at each listing. Nothing
+caps the chats followed but the listing's own answer: one idle costs a
+subscription and a task that waits. A platform that refuses the socket
+has every chat read every `NOTICES_REFUSED_SWEEP_MS` instead
+(docs/technical-debt-ledger.md).
 
 ## Settings
 
@@ -76,12 +105,23 @@ with its default. What an image sets:
   docs/computers.md, "A disk"); a head that will not open it
   says on its disk's route (`POST /unusable`). An image whose boot mounts it
   (our Hermes image's) leaves it unset.
-- `BRIDGE_HOLD` and `BRIDGE_HELD`, the platform's hold before a save
-  (docs/computers.md, "The hold"). The bridge claims no turn while the
-  hold exists, and answers it only while no claim is in flight, so a save
-  never misses a claim that lands after it. `BRIDGE_HELD_LEAVE_OUT`: what
-  the save may leave out. An image with more to quiet names another file
-  and answers the platform itself.
+- `BRIDGE_HOLD`, `BRIDGE_HELD`, and `BRIDGE_SAVING`, the platform's hold
+  and save markers (docs/computers.md, "The hold"). The bridge claims no
+  turn while the hold stands, and answers it only while no claim is in
+  flight, so a save never misses a claim that lands after it.
+  `BRIDGE_SAVING` stays past the hold while `/data/work` and the disk
+  read after it run: the load watcher alone reads it, while new turns
+  claim as ever (below, "Work left running"). Each marker holds how long
+  it lasts, and is believed that long from its last write (its mtime),
+  on the guest's own clock, its one expiry (`marker.rs`): one the
+  platform failed to remove holds and says nothing past it (FIN-1176),
+  and one touched again lasts that long from the touch. One whose end is
+  further ahead than `MARKER_AHEAD_MAX_MS` (30 minutes) is no hold's. A
+  marker with no lifetime, from a platform before it was written, is
+  read as before: the hold while it exists, the save's for 15 minutes
+  from its mtime (the debt ledger).
+  `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out. An image with
+  more to quiet names another file and answers the platform itself.
 - `BRIDGE_RUNTIME`: `relay` (with `BRIDGE_RELAY_SECRET_FILE`, the secret
   Hermes is given too, and `BRIDGE_RELAY_HOME`, Hermes' home, whose
   profiles hold each agent's memory) or `script` (`BRIDGE_SCRIPT_MEMORY`
@@ -140,9 +180,9 @@ mid-append leaves a torn last line, and the log is read up to it.
   record, before the bridge has it, and the bridge's claim and end there
   open and close it. Its claim of someone else's ask is answered only
   once the agent's fragment holds it (a 502 is no answer: the turn is
-  claimed again). The bridge still tells its turns (`engine::Told`,
-  `driver::Turns`), which the platform answers and does not read; that
-  goes with the route (the debt ledger). A turn the bridge gives up on
+  claimed again). The bridge tells the platform nothing of its turns.
+  Its runtimes still name their owner (`FRAGMENT_FOR`) on what is their
+  owner's work; the egress says whose a call may be. A turn the bridge gives up on
   (gone quiet, or its agent gone from its chat) is interrupted at its
   runtime as it is forgotten (`Forget`: Claude Code's session and Hermes'
   relay alike, the relay's again at Hermes' next dial should it be
@@ -289,6 +329,14 @@ sleep before anyone writes in a chat loses nothing, and a profile lost
 alone is noticed. In the end state the agent fragment compares, and the
 marker stays where it is.
 
+- **A turn in a room** of the agent's door is told no recap: a recap
+  is the whole chat's, every room's. Its marker, the chat's own
+  conversation's, stays where it is, so that conversation's next turn
+  is still told what it missed; and that conversation's own reads (what
+  it missed, its recap, a turn cut before it) pass over every room's
+  turns and words. What was said in the room just before
+  is held in memory, never in the state: a turn queued across a
+  restart is told its room and who asks, not that.
 - **A read that failed** (the journal, or the recap, answered too
   slowly or not at all), or one that does not reach back far enough to
   say, leaves the marker as it was, so the next turn asks again.
@@ -483,10 +531,17 @@ own work. An idle server, an idle runtime and its desktop never do
   the computer is working while one of its last `LOAD_SLICES` (2
   minutes) was, counting only slices that began after its agents' work
   stopped holding it: a turn's own work (its last tool, the runtime's
-  reply) never holds the computer on. A slice the platform's hold
-  overlapped says nothing: the save's own work would hold the computer it
-  saves, and its end save it again; a hold stays as it was through a
-  save, so a long one never ends it while work runs. Disk writes are no measure: idle
+  reply) never holds the computer on. A slice a platform save overlapped
+  says nothing: the save's own work would hold the computer it saves, and
+  its end save it again (FIN-1134). One did when the hold was up at any
+  moment of it, or the save's marker (`BRIDGE_SAVING`) was believed at
+  its start or its end: the marker is written with the hold and stands
+  until the save is over, and the guest is held before a save's first
+  work, so one look at each slice's ends sees it (the marker, then the
+  counters, then the hold), each believed its lifetime (above). A hold
+  stays as it was through a save, so a long one never ends it while
+  work runs.
+  Disk writes are no measure: idle
   write-back alone passes any useful floor. The measurements behind the
   floors are beside them.
 - **The bound is this life's**, never saved: a new life (a restart, a
@@ -505,7 +560,10 @@ own work. An idle server, an idle runtime and its desktop never do
 A person's agents hand work to each other in a chat they share. One
 agent names another with an `@name` in a reply (the bridge stamps its
 `to`), or posts a message naming the other in `to` (`fragment ask`; our
-image's `fragment_ask`). The bridge that answers decides whether this is
+image's `fragment_ask`). In a room of an agent's door (docs/chat-records.md,
+"A message heard in a room") a reply hands off to no one, since the other
+agent is in no room, and `fragment_ask` refuses, saying it asks from a
+chat of the agent's own. The bridge that answers decides whether this is
 a turn:
 
 - **It counts the hop** (`engine.rs`, `hop_of`). A record by an agent of
@@ -567,9 +625,14 @@ never reaches another agent's core.
 
 - **Only where the image names the core** (`BRIDGE_SIMPLEX_BIN`). The
   bridge's reads of its computer say so (`?simplex=1`), so its owner's
-  Settings offer SimpleX. And **only while the computer is always on**
+  Settings show its links. And **only while the computer is always on**
   (its view's `alwaysOn`: docs/billing.md): a computer that sleeps would
   hear nothing, so it runs no core.
+- **No new link is made here** (FIN-947): a new SimpleX link is a door
+  (templates/simplex, on every seat). Settings open this link page only
+  for an agent with a link made here before, as its SimpleX chat in their
+  list says (below), until it moves to a door: whom it is linked to,
+  Unlink, and Link again to reconnect.
 - **SimpleX is a chat of its own**: the agent's chat with its owner,
   labelled `<label>-simplex` and titled SimpleX (docs/api.md, "An
   agent's home"). Its name is chosen once and written to `link.json`
@@ -754,9 +817,12 @@ reaches it (`withheld`).
   `SOUL.md`. Claude's auto memory is on, kept per agent under the
   person's `.claude`. The boot syncs `SOUL.md`, `CLAUDE.md` and that
   memory with its agent fragment (docs/computers.md, "Claude Code").
-- **A session per agent and chat**, its id derived from the two and the
-  chat's `/new` count, so every life names the same one. It resumes when
-  its transcript is on disk, and its process stops once idle.
+- **A session per agent and chat**, and per room of a chat, its id
+  derived from the two and the chat's `/new` count, so every life names
+  the same one. It resumes when its transcript is on disk, and its
+  process stops once idle. At most `SESSIONS_MAX` run at once; past it,
+  the least lately used idle one stops for the next turn (a door's rooms
+  are many), and a turn is refused only when none is idle.
 - **A turn** is one user message: its note, quote, asker and files in
   words. Text deltas are the draft, each text block a reply part, each
   `tool_use` its call's intent (`turn.call`: its assistant message the
@@ -871,7 +937,12 @@ How the bridge uses it is `runtime/relay/mod.rs`'s header. Its choices:
 the bridge serves `/relay`, `/relay/media` and `/relay/activity` on
 `BRIDGE_RELAY_LISTEN`. A turn is an `inbound` group message, its chat id
 `<chat fragment>/<agent fragment>`, so two agents in one chat are two
-chats to Hermes. Its message id is the turn's id. A message's files are
+chats to Hermes, and `/<room>` after it for a turn said in a room of the
+agent's door (docs/chat-records.md, "A message heard in a room"): a
+session of its own each. A `/steer` goes into its running turn's,
+a room's too: the owner steers what runs, wherever it runs. What Hermes
+sends from a room's session with no turn running (a background file) is
+a reply in that room. Its message id is the turn's id. A message's files are
 downloaded first to `<BRIDGE_MEDIA_DIR>/<sha256>`, a scratch no save
 keeps, and named after its words (name, type, path); no name from a
 record becomes a path. Only those within Hermes' 25 MiB are also hosted

@@ -371,23 +371,36 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
         s.ok("in the shell's frame, the chat's mic asks its person in the shell, and once they allow it, records at once", false, json!({ "framed": false, "allow": allow }));
         return chrome.close(shell);
     }
-    let origin_allow = json!(format!("clipboard-write; microphone {}", api.site_origin(chat)));
-    let unlent_allow = json!("clipboard-write");
+    let origin_allow = json!(format!("clipboard-write {o}; microphone {o}", o = api.site_origin(chat)));
+    // its clipboard lent at its own origin, the page it lands on (FIN-508)
+    let unlent_allow = json!(format!("clipboard-write {}", api.site_origin(chat)));
     // its origin is the shell page's to know (its `fragment-origin` meta):
     // the frame names it in its policy and navigates, no status read first
-    let asked: Vec<String> = chrome
+    let chat_origin = api.site_origin(chat);
+    let src = chrome.eval(&shell, &format!("document.querySelector({frame_of})?.src ?? null"))?;
+    let asked: Vec<(String, String)> = chrome
         .watched(&shell)?
         .events
         .iter()
         .filter(|e| e["method"] == "Network.requestWillBeSent")
-        .filter_map(|e| e["params"]["request"]["url"].as_str().map(str::to_string))
+        .filter_map(|e| {
+            let url = e["params"]["request"]["url"].as_str()?.to_string();
+            let kind = e["params"]["type"].as_str().unwrap_or("").to_string();
+            Some((url, kind))
+        })
         .collect();
-    let navigated = asked.iter().position(|u| u.contains(&format!("/auth/frame?name={chat}")));
-    let read_first = navigated.is_some_and(|i| asked[..i].iter().any(|u| u.contains(&format!("/api/f/{chat}/status"))));
+    let navigated = asked.iter().position(|(u, kind)| {
+        u.contains(&format!("/auth/frame?name={chat}")) || (kind == "Document" && u.starts_with(&format!("{chat_origin}/")))
+    });
+    let direct_nav = src.as_str().is_some_and(|u| u.starts_with(&format!("{chat_origin}/")));
+    let read_first = match navigated {
+        Some(i) => asked[..i].iter().any(|(u, _)| u.contains(&format!("/api/f/{chat}/status"))),
+        None => asked.iter().any(|(u, _)| u.contains(&format!("/api/f/{chat}/status"))),
+    };
     s.ok(
         "before its person's yes, the shell's frame of a chat names no microphone in its policy, and navigates at once: no read of the chat's status first",
-        allow == unlent_allow && lent(chat) == Some(false) && navigated.is_some() && !read_first,
-        json!({ "allow": allow, "navigated": navigated, "read_first": read_first }),
+        allow == unlent_allow && lent(chat) == Some(false) && (navigated.is_some() || direct_nav) && !read_first,
+        json!({ "allow": allow, "src": src, "navigated": navigated, "read_first": read_first }),
     );
     // what the shell answers its asks (for a failure's account)
     chrome.eval_in_frame(&shell, chat, "(addEventListener('message', (e) => { if (e.data?.fragment === 'microphone') document.body.dataset.micAnswer = JSON.stringify(e.data); }), true)")?;
@@ -456,7 +469,7 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
     // menu gone and do nothing (#1580's CI, twice)
     let pressed = chrome.eval(&shell, &format!("(() => {{ let i = {item}; if (!i || i.closest('[inert]')) {{ {more}?.click(); i = {item}; }} i?.click(); return !!i; }})()"))? == json!(true);
     let neither = s.eventually(wait, || lent(chat) == Some(false) && lent(&other) == Some(false));
-    let unlent = chrome.until(&shell, &format!("document.querySelector({frame_of})?.allow === 'clipboard-write'"), wait);
+    let unlent = chrome.until(&shell, &format!("document.querySelector({frame_of})?.allow === {}", unlent_allow), wait);
     let ready_again = unlent && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, ready).ok() == Some(Value::Bool(true)));
     press_mic(chrome)?;
     let asks_again = chrome.until(&shell, &asking, wait);
@@ -648,6 +661,7 @@ pub fn chat_history(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok("Chrome is installed for the chat-history section (set CHROME_BIN)", false, "no Chrome found");
         return Ok(());
     };
+    polish::first_page(s, api, &owner, &session, &mut chrome)?;
     polish::history_overlaps(s, api, &owner, &session, &mut chrome)?;
     polish::history_cursor(s, api, &owner, &session, &mut chrome)
 }
@@ -1435,6 +1449,12 @@ fn made_with_agent(s: &mut Suite, api: &Api, owner: &Keys, agent: &str, identity
         }
         return Ok(());
     }
+    if !s.store_levers() {
+        for label in MADE_WITH_AGENT_CHECKS {
+            s.skip_lever(label, "commit outage");
+        }
+        return Ok(());
+    }
     let events = |name: &str, kind: &str| -> Vec<i64> {
         let r = api.signed(owner, "GET", &format!("/api/f/{name}/events?tail=200"), None);
         r.map(|r| r.body["events"].as_array().into_iter().flatten().filter(|e| e["kind"] == kind).filter_map(|e| e["id"].as_i64()).collect()).unwrap_or_default()
@@ -1554,8 +1574,7 @@ fn claude_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, 
     chrome.press(&page, "Enter", false)?;
     let install = ".prompt:not(.closed) button[data-option=\"install\"]";
     // its first turn waits for the bridge to see a new agent's runtime (its
-    // read of the computer: every few seconds in the stub, images/stub
-    // BRIDGE_COMPUTER_EVERY_MS)
+    // read of the computer, at the notice its agent.json's commit sends)
     let asked = chrome.until(&page, &format!("!!document.querySelector({}) && document.querySelector('.prompt:not(.closed) .prompt-text')?.textContent === {}", js(install), js(CLAUDE_INSTALL_ASK)), Duration::from_secs(150));
     // its chat's row in the shell's list, as its listed records say (each
     // after the list's gap, `LISTED_MIN_GAP_MS`)

@@ -14,18 +14,24 @@
 //! checks that itself, as every route of its own did in the cell.
 
 use fragment_core::mail::PRODUCT;
-use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind};
+use fragment_proto::org::{AllowlistAdd, CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind, SetTrialEnd};
 use fragment_proto::{limits, ErrorCode};
 use worker::{console_error, Env, Method, Request, Response};
 
+use crate::computer::calls as computer_calls;
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
 use crate::registry::admin;
+use crate::registry::allowlist::{AllowlistAddCall, AllowlistListCall, AllowlistRemoveCall};
+use crate::registry::announcements::{AnnouncementListCall, AnnouncementNew, AnnouncementRetract};
+use crate::registry::billing::TrialEnd;
 use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmin};
 use crate::registry::orgs::{CompKind, CompSeatCall, EndComp, OrgOf};
 use crate::registry::trials::{TrialChange, TrialGet, TrialList, TrialNew};
 use crate::{ask_registry, json_answer, read_body};
+
+pub(crate) mod reads;
 
 /// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
 const BINDING: &str = "ADMIN";
@@ -68,7 +74,8 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     let by = crate::orgs::operator(env, cfg, &req, &url, &bytes).await?;
     let url = &url;
     match (req.method(), rest) {
-        (Method::Get, ["health"]) => json_answer(&ask_registry(env, &admin::Health {}).await?),
+        (Method::Get, ["health"]) => json_answer(&reads::health(env).await?),
+        (Method::Post, ["private-agent"]) => json_answer(&private_agent(env, cfg, &req, url, &bytes, by).await?),
         (Method::Get, ["glance"]) => json_answer(&crate::glance::glance(env, cfg, url).await?),
         (Method::Post, ["seats"]) => {
             let comp: CompSeat = body(&bytes)?;
@@ -83,9 +90,9 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
             json_answer(&ask_registry(env, &CompKind { by, seat: seat.to_string(), kind: set.kind }).await?)
         }
         (Method::Delete, ["seats", seat]) => json_answer(&ask_registry(env, &EndComp { by, seat: seat.to_string() }).await?),
-        (Method::Get, ["orgs"]) => json_answer(&ask_registry(env, &admin::Orgs { after: param(url, "after") }).await?),
+        (Method::Get, ["orgs"]) => json_answer(&reads::orgs(env, param(url, "after")).await?),
         (Method::Get, ["orgs", org]) => json_answer(&ask_registry(env, &OrgOf { by: None, org: Some(org.to_string()) }).await?),
-        (Method::Get, ["people"]) => json_answer(&ask_registry(env, &admin::People { q: param(url, "q"), after: param(url, "after") }).await?),
+        (Method::Get, ["people"]) => json_answer(&reads::people(env, param(url, "q"), param(url, "after")).await?),
         (Method::Get, ["people", person]) => json_answer(&person_page(env, person).await?),
         // FIN-352's census: reach open by link or public, counted (reach.rs)
         (Method::Get, ["people", person, "reach"]) => json_answer(&crate::reach::census(env, person).await?),
@@ -97,10 +104,22 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         (Method::Post, ["objects", class, "wake"]) => json_answer(&crate::routed::wake(env, class, body(&bytes)?).await?),
         (Method::Get, ["log"]) => {
             let before = param(url, "before").map(|b| b.parse::<u64>().map_err(|_| CellError::invalid("`before` is an entry's number"))).transpose()?;
-            json_answer(&ask_registry(env, &admin::Log { before }).await?)
+            json_answer(&reads::log(env, before).await?)
         }
         (Method::Post, ["trials"]) => json_answer(&ask_registry(env, &TrialNew { by, code: body(&bytes)? }).await?),
         (Method::Get, ["trials"]) => json_answer(&ask_registry(env, &TrialList {}).await?),
+        (Method::Get, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementListCall {}).await?),
+        (Method::Post, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementNew { by, announcement: body(&bytes)? }).await?),
+        (Method::Delete, ["notifications", id]) => json_answer(&ask_registry(env, &AnnouncementRetract { by, id: id.to_string() }).await?),
+        (Method::Get, ["allowlist"]) => json_answer(&ask_registry(env, &AllowlistListCall {}).await?),
+        (Method::Post, ["allowlist"]) => {
+            let add: AllowlistAdd = body(&bytes)?;
+            json_answer(&ask_registry(env, &AllowlistAddCall { by, email: add.email, note: add.note }).await?)
+        }
+        (Method::Delete, ["allowlist"]) => {
+            let email = param(url, "email").ok_or_else(|| CellError::invalid("`email` query parameter is required"))?;
+            json_answer(&ask_registry(env, &AllowlistRemoveCall { by, email }).await?)
+        }
         (Method::Get, ["trials", id]) => json_answer(&ask_registry(env, &TrialGet { id: id.to_string() }).await?),
         (Method::Patch, ["trials", id]) => json_answer(&ask_registry(env, &TrialChange { by, id: id.to_string(), change: body(&bytes)? }).await?),
         (Method::Post, ["trials", id, "send"]) => {
@@ -124,7 +143,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
                 code.code
             );
             let mail = crate::mail::Mail { to: send.email.trim().to_ascii_lowercase(), subject: format!("Try {PRODUCT}"), text };
-            crate::mail::send(env, cfg, &mail).await?;
+            crate::mail::send(env, cfg.mailing(), &mail).await?;
             ask_registry(env, &admin::Note { by, action: "trial-send".into(), target: code.id.clone(), detail: format!("to {}", mail.to), request: None }).await?;
             json_answer(&serde_json::json!({ "sent": true, "to": mail.to }))
         }
@@ -154,8 +173,34 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
             let set: SetInvoiced = body(&bytes)?;
             json_answer(&ask_registry(env, &MarkInvoiced { operator: by, org: org.to_string(), set }).await?)
         }
+        // when an org's running trial ends, moved on its Stripe subscription
+        // (FIN-898; docs/billing.md, "Trials"), in the operators' log
+        (Method::Put, ["orgs", org, "trial"]) => {
+            let set: SetTrialEnd = body(&bytes)?;
+            json_answer(&ask_registry(env, &TrialEnd { operator: by, org: org.to_string(), set }).await?)
+        }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/admin/{}", m.as_ref(), rest.join("/")))),
     }
+}
+
+/// `POST /api/admin/private-agent` (docs/api.md, "A private agent"): the
+/// operator's own new account at their private home (`orgs::private_home`:
+/// the one the deployment lists for them), by a one-time invite its door
+/// makes when asked (signed with the key every home's door trusts:
+/// keys.rs `private_home_ask`); for an email that has an account there,
+/// the home to sign in at, so this deployment never gets into an account
+/// at a home. The email is the operator's own, verified at their sign-in
+/// here, never the request's (it reads no body). Noted in the operators'
+/// log.
+async fn private_agent(env: &Env, cfg: &Config, req: &Request, url: &url::Url, bytes: &[u8], by: String) -> CellResult<fragment_proto::PrivateAgent> {
+    let view = ask_registry(env, &crate::registry::calls::View { identity: None, by: crate::orgs::signed_by(env, req, url, bytes)? }).await?;
+    let home = crate::orgs::private_home(cfg, &view).ok_or_else(|| CellError::new(ErrorCode::NotFound, "this deployment lists no private home of yours"))?;
+    let email = view.email.as_deref().ok_or_else(|| CellError::invalid("a private agent is a signed-in person's, by their email: you signed in with none"))?;
+    let (status, answer) = crate::keys::private_home_ask(env, &home.door, email).await?;
+    let agent = fragment_core::private_home::answered(&home.door, status, &answer).map_err(|why| CellError::new(ErrorCode::UpstreamFailed, why))?;
+    let detail = if agent.invited { "invited to a new account at their private home" } else { "has an account at their private home: to sign in" };
+    ask_registry(env, &admin::Note { by, action: "private-agent".into(), target: view.id, detail: detail.into(), request: None }).await?;
+    Ok(agent)
 }
 
 /// A person's page for operators: as the list shows them, their ledger,
@@ -165,12 +210,12 @@ async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
     if !fragment_core::npub::is_identity(person) {
         return Err(CellError::new(ErrorCode::NotFound, format!("no person {person}")));
     }
-    let row = ask_registry(env, &admin::Person { person: person.to_string() }).await?;
+    let row = reads::person(env, person).await?;
     let ledger = crate::ledger::ask(env, person, &crate::ledger::Status {}).await.map_err(|e| CellError::new(e.code, e.message))?;
     let id = fragment_core::computer::default_computer_of(person);
-    let (computer, references) = match crate::computer::ask(env, &id, "computer/view", &serde_json::json!({})).await {
-        Ok(v) => (for_operators(v), crate::computer::ask(env, &id, "computer/references", &serde_json::json!({})).await?),
-        Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, serde_json::Value::Null),
+    let (computer, references) = match crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::View {}).await {
+        Ok(v) => (for_operators(v), Some(crate::computer::call(env, &id, &computer_calls::References {}).await?)),
+        Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, None),
         Err(e) => return Err(e),
     };
     Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references }))
@@ -186,7 +231,7 @@ async fn pin(env: &Env, by: &str, person: &str, bytes: &[u8]) -> CellResult<serd
     }
     let image = crate::computer::image_named(bytes)?;
     let id = fragment_core::computer::default_computer_of(person);
-    let view = crate::computer::ask(env, &id, "computer/pin", &serde_json::json!({ "image": image })).await.map_err(|e| match e.code {
+    let view = crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::Pin { image: image.clone() }).await.map_err(|e| match e.code {
         ErrorCode::NotFound => CellError::new(ErrorCode::NotFound, format!("{person} has no computer yet")),
         _ => e,
     })?;
@@ -206,7 +251,7 @@ async fn start_from(env: &Env, by: &str, person: &str, bytes: &[u8]) -> CellResu
     }
     let save = crate::computer::save_named(bytes)?;
     let id = fragment_core::computer::default_computer_of(person);
-    let view = crate::computer::ask(env, &id, "computer/start-from", &serde_json::json!({ "save": save })).await.map_err(|e| match e.code {
+    let view = crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::StartFrom { save }).await.map_err(|e| match e.code {
         ErrorCode::NotFound => CellError::new(ErrorCode::NotFound, format!("{person} has no computer yet")),
         _ => e,
     })?;
@@ -243,10 +288,10 @@ async fn mail_comp(env: &Env, cfg: &Config, comped: &Comped) -> bool {
     };
     let text = format!("You have {kind} on {PRODUCT}, in {}.\n\n{held}: {}/\n", comped.org.name, cfg.platform());
     let mail = crate::mail::Mail { to: comped.seat.email.clone(), subject: format!("You have a seat on {PRODUCT}"), text };
-    match crate::mail::send(env, cfg, &mail).await {
+    match crate::mail::send(env, cfg.mailing(), &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "comp-mail": comped.seat.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "comp-mail": comped.seat.id, "failed": e.code }));
             false
         }
     }

@@ -17,12 +17,12 @@ use serde_json::Value;
 
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
-use crate::notice::NoticeList;
-use crate::vault::{LendSecret, PutSecret, Secret, SecretList, SecretRemoved};
+use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
+use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
-    Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, PostsHeld, PostsHeldAsk, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen,
-    SetArchived,
-    SetDock, SetMicrophone, Microphone, SetPinned,
+    AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
+    Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
+    SetDock, SetMicrophone, SetPinned, PairPlace, PlacePaired, WatchTicket,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -62,6 +62,9 @@ pub enum Auth {
     Frame,
     /// Its share link's token (`?view=`).
     Link,
+    /// A one-use ticket a person's place's key asked for (`?ticket=`,
+    /// docs/api.md, Places), from that place's page alone.
+    Ticket,
     /// None: whoever the fragment's visibility lets in (an anonymous
     /// visitor of a public fragment).
     Anyone,
@@ -165,15 +168,17 @@ pub struct Route {
 pub const ANY_ROUTE: [ErrorCode; 2] = [ErrorCode::Deploying, ErrorCode::SchemaRefused];
 
 /// Each group's tag: its name and what its routes are about.
-pub const TAGS: [(&str, &str); 8] = [
+pub const TAGS: [(&str, &str); 10] = [
     ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
     ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
     ("search", "A signer's search over their own list."),
     ("members", "Who is in a fragment."),
+    ("schedules", "A fragment's scheduled records, with optional pre-fire guards and manual triggers."),
     ("channels", "A fragment's channels: its records, read, posted and drafted."),
     ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
     ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
     ("vault", "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered."),
+    ("places", "A person's other places (their private home): its key paired with them, signed by that key."),
 ];
 
 // Each route's credentials are what its dispatch takes (cell/src/lib.rs):
@@ -187,6 +192,8 @@ const SIGNED: &[Auth] = &[Auth::Nip98, Auth::Session];
 // (its npub the deployment's `migrations.mover`) or a new agent's; but a
 // person's answers to its offer (`/api/migrations/offers/…`), signed.
 const SIGNATURE: &[Auth] = &[Auth::Nip98];
+// The live list's: signed, or a place's ticket.
+const WATCHER: &[Auth] = &[Auth::Nip98, Auth::Session, Auth::Ticket];
 const VISITOR: &[Auth] = &[Auth::Nip98, Auth::Site, Auth::Frame, Auth::Link, Auth::Anyone];
 
 const NAME: Param = Param { name: "name", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The fragment's name, in full." };
@@ -194,6 +201,7 @@ const OLD: Param = Param { name: "old", at: ParamAt::Path, required: true, schem
 const STAGE: Param = Param { name: "stage", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The stage's id, `<old>.<phase>.<attempt>`, as its command and its routine name it." };
 const PART: Param = Param { name: "n", at: ParamAt::Path, required: true, schema: shape::<u32>, doc: "The part's number, 1 to `PARTS_MAX`." };
 const SECRET: Param = Param { name: "secret", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The secret's name: 1 to 32 of a-z, 0-9 and -." };
+const ASK: Param = Param { name: "ask", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The ask's id: 32 lower-case hex." };
 const CHANNEL: Param = Param { name: "channel", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The channel's name." };
 const APP: Param = Param { name: "app", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The app's fragment name, in full." };
 
@@ -220,11 +228,39 @@ pub const ROUTES: &[Route] = &[
         method: Method::Get,
         path: "/api/fragments/watch",
         summary: "A socket that says when the signer's list, or what they are told, changes.",
-        auth: SIGNED,
-        params: &[],
+        auth: WATCHER,
+        params: &[Param {
+            name: "ticket",
+            at: ParamAt::Query,
+            required: false,
+            schema: shape::<String>,
+            doc: "A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).",
+        }],
         request: None,
         answer: Answer::Socket { sends: None, receives: ty::<ListWatchFrame>() },
         errors: &[Unauthenticated, InvalidRequest, RateLimited],
+    },
+    Route {
+        operation: "fragments.watchTicket",
+        method: Method::Post,
+        path: "/api/fragments/watch/ticket",
+        summary: "A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.",
+        auth: SIGNATURE,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<WatchTicket>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "places.pair",
+        method: Method::Post,
+        path: "/api/places/pair",
+        summary: "A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.",
+        auth: SIGNATURE,
+        params: &[],
+        request: Some(Body::Json(ty::<PairPlace>())),
+        answer: Answer::Json(ty::<PlacePaired>()),
+        errors: &[Unauthenticated, InvalidRequest, Conflict, RegistryUnavailable],
     },
     Route {
         operation: "notices.list",
@@ -232,10 +268,40 @@ pub const ROUTES: &[Route] = &[
         path: "/api/notices",
         summary: "What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions.",
         auth: SIGNED,
-        params: &[],
+        params: &[
+            Param {
+                name: "field",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
+            },
+        ],
         request: None,
         answer: Answer::Json(ty::<NoticeList>()),
         errors: &[Unauthenticated, Forbidden],
+    },
+    Route {
+        operation: "notices.read",
+        method: Method::Post,
+        path: "/api/notices/read",
+        summary: "Mark one or more notice IDs as read for the signed-in person.",
+        auth: SIGNED,
+        params: &[],
+        request: Some(Body::Json(ty::<MarkNoticesRead>())),
+        answer: Answer::Json(ty::<Done>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest],
+    },
+    Route {
+        operation: "notices.dismiss",
+        method: Method::Post,
+        path: "/api/notices/dismiss",
+        summary: "Dismiss a dismissible notice for the signed-in person.",
+        auth: SIGNED,
+        params: &[],
+        request: Some(Body::Json(ty::<DismissNotice>())),
+        answer: Answer::Json(ty::<Done>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest],
     },
     Route {
         operation: "fragments.archive",
@@ -319,6 +385,93 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<FragmentStatus>()),
         errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.grants",
+        method: Method::Get,
+        path: "/api/f/{name}/grants",
+        summary: "The cross-fragment operation calls (`job.invoke`) granted to this fragment.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<CallGrantList>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "fragments.grant",
+        method: Method::Put,
+        path: "/api/f/{name}/grants",
+        summary: "Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<PutCallGrant>())),
+        answer: Answer::Json(ty::<CallGrant>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
+    },
+    Route {
+        operation: "fragments.ungrant",
+        method: Method::Delete,
+        path: "/api/f/{name}/grants/{target}/{op}",
+        summary: "Revoke a cross-fragment operation grant; owner in person only.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "target", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The target fragment's name, in full." },
+            Param { name: "op", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The target operation's name." },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<CallGrantRemoved>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "schedules.list",
+        method: Method::Get,
+        path: "/api/f/{name}/schedules",
+        summary: "A fragment's scheduled records whose channels the caller may read, oldest first.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: None,
+        answer: Answer::Json(ty::<ScheduleList>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "schedules.add",
+        method: Method::Post,
+        path: "/api/f/{name}/schedules",
+        summary: "Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<AddSchedule>())),
+        answer: Answer::Json(ty::<ScheduleAdded>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, TooLarge, BudgetUsedUp],
+    },
+    Route {
+        operation: "schedules.remove",
+        method: Method::Delete,
+        path: "/api/f/{name}/schedules/{id}",
+        summary: "Remove a scheduled record.",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "id", at: ParamAt::Path, required: true, schema: shape::<i64>, doc: "The schedule's numeric id." },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<ScheduleRemoved>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
+        operation: "schedules.fire",
+        method: Method::Post,
+        path: "/api/f/{name}/schedules/{id}/fire",
+        summary: "Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).",
+        auth: SIGNED,
+        params: &[
+            NAME,
+            Param { name: "id", at: ParamAt::Path, required: true, schema: shape::<i64>, doc: "The schedule's numeric id." },
+        ],
+        request: Some(Body::Json(ty::<FireSchedule>())),
+        answer: Answer::Json(ty::<ScheduleFired>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp],
     },
     Route {
         operation: "members.list",
@@ -630,7 +783,7 @@ pub const ROUTES: &[Route] = &[
         params: &[SECRET],
         request: Some(Body::Json(ty::<PutSecret>())),
         answer: Answer::Json(ty::<Secret>()),
-        errors: &[Unauthenticated, Forbidden, InvalidRequest],
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict],
     },
     Route {
         operation: "vault.lend",
@@ -649,10 +802,63 @@ pub const ROUTES: &[Route] = &[
         path: "/api/vault/{secret}",
         summary: "Removes a secret: its agents' next use of it is refused.",
         auth: SIGNED,
-        params: &[SECRET],
+        params: &[
+            SECRET,
+            Param {
+                name: "held",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
+            },
+        ],
         request: None,
         answer: Answer::Json(ty::<SecretRemoved>()),
-        errors: &[Unauthenticated, Forbidden],
+        errors: &[Unauthenticated, Forbidden, Conflict],
+    },
+    Route {
+        operation: "vault.ask",
+        method: Method::Post,
+        path: "/api/vault/asks",
+        summary: "An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.",
+        auth: SIGNED,
+        params: &[],
+        request: Some(Body::Json(ty::<AskSecret>())),
+        answer: Answer::Json(ty::<SecretAsk>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict, RateLimited],
+    },
+    Route {
+        operation: "vault.asked",
+        method: Method::Get,
+        path: "/api/vault/asks/{ask}",
+        summary: "How the signing agent's own ask stands: waiting, saved, declined or expired.",
+        auth: SIGNED,
+        params: &[ASK],
+        request: None,
+        answer: Answer::Json(ty::<SecretAsk>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
+    },
+    Route {
+        operation: "vault.answer",
+        method: Method::Post,
+        path: "/api/vault/asks/{ask}",
+        summary: "The person's answer to an ask, from the platform's own page: what they pasted, sealed in their Vault as a new secret for the agent toward the hosts asked; never one that replaces a secret they keep.",
+        auth: SIGNED,
+        params: &[ASK],
+        request: Some(Body::Json(ty::<AnswerAsk>())),
+        answer: Answer::Json(ty::<SecretAsk>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict],
+    },
+    Route {
+        operation: "vault.decline",
+        method: Method::Post,
+        path: "/api/vault/asks/{ask}/decline",
+        summary: "The person's Decline of an ask; again, it answers as the ask stands.",
+        auth: SIGNED,
+        params: &[ASK],
+        request: None,
+        answer: Answer::Json(ty::<SecretAsk>()),
+        errors: &[Unauthenticated, Forbidden, NotFound],
     },
 ];
 
@@ -697,12 +903,17 @@ mod tests {
 
     /// Goal: each route's credentials are what its dispatch takes. Method:
     /// an `/api/…` route is a signer's alone (`signer`, `signer_for`), the
-    /// move's a signature alone (cell/src/migrations.rs), and a fragment's
-    /// page's (`/f/{name}/…`) a visitor's (`site_credential`).
+    /// move's a signature alone (cell/src/migrations.rs), a place's a
+    /// signature alone and the live list a place's ticket too
+    /// (cell/src/places.rs, lib.rs `watch_list`), and a fragment's page's
+    /// (`/f/{name}/…`) a visitor's (`site_credential`).
     #[test]
     fn credentials_are_the_dispatchs() {
         for r in ROUTES {
             match r.path {
+                "/api/fragments/watch" => assert_eq!(r.auth, WATCHER, "{}", r.operation),
+                "/api/fragments/watch/ticket" => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
+                p if p.starts_with("/api/places/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/migrations/offers") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
                 p if p.starts_with("/api/migrations/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/") => assert_eq!(r.auth, SIGNED, "{}", r.operation),

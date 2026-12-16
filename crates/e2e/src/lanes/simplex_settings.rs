@@ -15,7 +15,10 @@
 //!   (FIN-463), is offered first: Keep my SimpleX chat, or a new chat;
 //!   while the computer sleeps, why it waits; kept, by an adoption's ticket
 //!   the platform signs through Settings, redeemed on the computer with a
-//!   door key, and its owner's words relay.
+//!   door key, and its owner's words relay;
+//! - a new SimpleX link is a door (FIN-947): its door closed and its
+//!   SimpleX chat gone, on that always-on computer that does SimpleX, its
+//!   row is its connector's Set up alone, and on a computer let sleep too.
 //!
 //! The page is the stub's own (images/bridge `simplex/page.html`), as is
 //! every ticket (the platform's, asked through Settings). The stub runs no
@@ -315,13 +318,51 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>, fetched: &dyn Fn(&
     shoot_both(&mut b, &page, &shots, "a7-moved-row", Some("#settings-simplex"))?;
     let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{connector}"), None)?;
     anyhow::ensure!(gone.status == 200, "that connector deleted: {gone}");
-    b.close(page)?;
 
-    // as the lane goes on: its door closed, no SimpleX chat, no SimpleX, its computer let sleep
+    // FIN-947: a new SimpleX link is a door, whatever its computer's Sleep
+    // setting. Its link's row its computer's again (the shell's view says
+    // its computer does SimpleX and stays on); then its door closed and its
+    // SimpleX chat gone, so no link made on its computer: its row is its
+    // connector's Set up alone, and stays so; let sleep, the same
+    let rows = |a: &str| format!("(() => {{ const go = document.querySelector('#settings-simplex:not([hidden]) [data-simplex-for={a}]'); const l = go?.closest('.settings-line'); return go && l && {{ computer: 'simplexComputer' in go.dataset, buttons: [...l.querySelectorAll('button')].map((x) => x.textContent) }}; }})()", a = json!(a));
+    let line = rows(c.agent);
+    let computer_row = json!({ "computer": true, "buttons": ["Open", "Set up"] });
+    let door_row = json!({ "computer": false, "buttons": ["Set up"] });
+    let mut was = Value::Null;
+    s.eventually(WAIT, || {
+        was = b.eval(&page, &line).unwrap_or(Value::Null);
+        was == computer_row
+    });
     let r = ticket("unlink")?;
     anyhow::ensure!(r.status == 200, "its door closed: {r}");
     let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{sx}"), None)?;
     anyhow::ensure!(matches!(gone.status, 200 | 204), "its SimpleX chat deleted: {gone}");
+    let mut seen = Value::Null;
+    s.eventually(WAIT, || {
+        seen = b.eval(&page, &line).unwrap_or(Value::Null);
+        seen == door_row
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    let still = b.eval(&page, &line)?;
+    s.ok(
+        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's link page",
+        was == computer_row && seen == door_row && still == door_row,
+        json!({ "was": was, "seen": seen, "still": still }),
+    );
+    shoot_both(&mut b, &page, &shots, "a8-always-on-new-link", Some("#settings-simplex"))?;
+    let r = lever_with(api, c.computer, json!({ "op": "always-on", "on": false }))?;
+    anyhow::ensure!(r.status == 200, "the always-on lever: {r}");
+    b.eval(&page, &format!("(location.assign({:?}), true)", format!("{}/settings", api.base)))?;
+    let mut asleep = Value::Null;
+    s.eventually(WAIT, || {
+        asleep = b.eval(&page, &line).unwrap_or(Value::Null);
+        asleep == door_row
+    });
+    s.ok("and on a computer let sleep, its connector's Set up alone too", asleep == door_row, &asleep);
+    shoot_both(&mut b, &page, &shots, "a9-sleeping-new-link", Some("#settings-simplex"))?;
+    b.close(page)?;
+
+    // as the lane goes on: its door closed, no SimpleX chat, no SimpleX, its computer let sleep
     for op in ["simplex", "always-on"] {
         let r = lever_with(api, c.computer, json!({ "op": op, "on": false }))?;
         anyhow::ensure!(r.status == 200, "the {op} lever: {r}");

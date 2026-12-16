@@ -195,6 +195,7 @@ impl Mover {
             left: vec![LeftBehind { path: "agent/hermes-home/.env".into(), bytes: 120, why: "secret".into() }],
             left_more: None,
             simplex: *self.simplex.lock().expect("the mover's SimpleX"),
+            restricted_folders: Vec::new(),
         })
     }
 

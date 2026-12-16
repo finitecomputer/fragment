@@ -3,7 +3,8 @@
 //! `fragment_core::secrets_store`'s): the host secret that seals values at
 //! rest, the code.storage org key, WorkOS's client id and API key, Stripe's,
 //! the keys of the models the route runs on OpenAI-compatible APIs (Finite
-//! Private's), and the operator's keys a computer's swap sends; and what is
+//! Private's), the operator's keys a computer's swap sends, and the key the
+//! admin asks private homes with; and what is
 //! derived from the
 //! host secret: the key placeholders' tags are made with (`tag_keys`).
 //! This file is the one place the cell reads them (`secret`), through a
@@ -20,6 +21,7 @@
 use std::cell::RefCell;
 
 use fragment_core::codestorage::{Claims, OrgKey};
+#[cfg(feature = "registry")]
 use fragment_core::connection_accounts::{imported, Import, Imported};
 use fragment_core::seal::{self, SealError};
 use fragment_core::secrets_store::{self as store, Cache};
@@ -36,7 +38,7 @@ const JWT_TTL_MAX_S: i64 = 900;
 const CODESTORAGE_SCOPES: [&str; 4] = ["git:read", "git:write", "repo:write", "org:read"];
 /// A WorkOS call's deadline, its answer read whole, and how much of it is
 /// read (its answers are a user, a token, or a link: a few KiB).
-const VENDOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const VENDOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const VENDOR_ANSWER_MAX_BYTES: usize = 64 * 1024;
 /// A glance's query to Workers Observability: its deadline (the queries run
 /// together, so the page waits about this at most), and its answer read
@@ -148,12 +150,14 @@ fn new_nostr_keys() -> fragment_nip98::Keys {
 
 /// What a person's own key is sealed for: that person alone, so a sealed
 /// key moved to another person's row does not open.
+#[cfg(feature = "registry")]
 pub fn person_scope(identity: &str) -> String {
     format!("person:{identity}")
 }
 
 /// A new person's own key (docs/cloudflare-v1.md, decisions 45 and 46):
 /// (its public key hex, its secret sealed for the person it makes).
+#[cfg(feature = "registry")]
 pub async fn person_keypair(env: &Env) -> CellResult<(String, String)> {
     let keys = new_nostr_keys();
     let pubkey = keys.pubkey_hex().to_string();
@@ -238,7 +242,7 @@ pub async fn stripe_webhook_secret(env: &Env) -> CellResult<String> {
 }
 
 /// The fleet's WorkOS environment, when sign-in is configured (`cfg.workos`).
-pub async fn workos<'a>(env: &Env, cfg: &'a Config) -> CellResult<WorkOs<'a>> {
+pub async fn workos<'a>(env: &Env, cfg: &'a impl crate::config::Connecting) -> CellResult<WorkOs<'a>> {
     let api = &cfg.workos()?.api;
     let client_id = required(env, store::WORKOS_CLIENT).await?;
     Ok(WorkOs { client_id, api })
@@ -280,6 +284,7 @@ pub async fn own_key_exchange(url: &str, body: &Value, host: &str) -> CellResult
 /// WorkOS's code exchange with the API key added: (status, WorkOS's
 /// answer's bytes, which its caller reads as the fields it keeps: never
 /// the refresh token, as the platform keeps its own session).
+#[cfg(feature = "registry")]
 pub async fn workos_authenticate(env: &Env, api: &str, client_id: &str, code: &str) -> CellResult<(u16, Vec<u8>)> {
     let key = required(env, store::WORKOS_KEY).await?;
     let payload = json!({ "client_id": client_id, "client_secret": key, "grant_type": "authorization_code", "code": code });
@@ -303,6 +308,7 @@ pub async fn pipes_token(env: &Env, api: &str, provider: &str, user: &str, accou
 /// {value, metadata, …}}`, or `{active: false, error}`. A connection with an
 /// account host asks it, to learn its account's host (`metadata`). As
 /// `pipes_token`, `account` names one of several.
+#[cfg(feature = "computer")]
 pub async fn pipes_credential(env: &Env, api: &str, provider: &str, user: &str, account: Option<&str>) -> CellResult<(u16, Value)> {
     pipes_vend(env, api, provider, user, account, "credentials").await
 }
@@ -334,8 +340,15 @@ pub async fn pipes_accounts(env: &Env, api: &str, user: &str) -> CellResult<Valu
     }
     let key = required(env, store::WORKOS_KEY).await?;
     let (status, answer) = post_json(&format!("{api}/user_management/users/{user}/data_providers?supports_multiple_connections=true"), Method::Get, Some(&key), None, "WorkOS").await?;
+    // a user WorkOS no longer knows (deleted there) holds no account: so a
+    // wipe of their person finishes (`connections::wipe`), and their
+    // connections read as none
+    if status == 404 {
+        return Ok(json!({ "object": "list", "data": [] }));
+    }
     if status != 200 {
-        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not list the connected accounts ({status}): {}", answer["message"].as_str().unwrap_or("no reason given"))));
+        crate::error::vendor_said("WorkOS", "list connected accounts", status, answer["message"].as_str().unwrap_or_default());
+        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not list the connected accounts ({status})")));
     }
     Ok(answer)
 }
@@ -355,7 +368,10 @@ pub async fn pipes_state(env: &Env, api: &str, provider: &str, user: &str) -> Ce
     match status {
         200 => Ok(fragment_core::connection_accounts::described(&answer)),
         404 => Ok(PipesAccount::none()),
-        s => Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not say whether {provider} is connected ({s}): {}", answer["message"].as_str().unwrap_or("no reason given")))),
+        s => {
+            crate::error::vendor_said("WorkOS", "connected account", s, answer["message"].as_str().unwrap_or_default());
+            Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not say whether {provider} is connected ({s})")))
+        }
     }
 }
 
@@ -364,12 +380,26 @@ pub async fn pipes_state(env: &Env, api: &str, provider: &str, user: &str) -> Ce
 /// response-body diagnostics: these messages carry credentials. Its client
 /// authenticates as its row says (`client_auth`): its secret in the form,
 /// or in an HTTP Basic header.
-pub(super) async fn connection_exchange(env: &Env, provider: &str, o: &fragment_core::catalog::ConnectionOAuth, callback: &str, code: &str, verifier: &str) -> CellResult<(u16, Value)> {
-    let cfg = Config::from_env(env);
+#[cfg(feature = "registry")]
+pub(super) async fn connection_exchange(env: &Env, cfg: &crate::config::Registry, provider: &str, o: &fragment_core::catalog::ConnectionOAuth, callback: &str, code: &str, verifier: &str) -> CellResult<(u16, Value)> {
     if !o.exchange.starts_with("https://") && !cfg.egress_local { return Err(CellError::host("a local OAuth endpoint is disabled on this fleet")); }
     let secret = required(env, &store::connection_secret(provider)).await?;
     let auth = cfg.providers.get(provider).map(|p| p.client_auth).unwrap_or_default();
     let (authorization, form) = fragment_core::connection_signin::exchange(o, auth, callback, code, verifier, &secret);
+    confidential_request(&o.exchange, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), &form).await
+}
+
+/// A held connection's refresh (RFC 6749 §6; a self-hosted box's custody,
+/// `held_connections`): its refresh token sent to its row's token
+/// endpoint, as its client authenticates at the code's exchange. As that
+/// exchange, no redirects, retries or diagnostics: both directions carry
+/// credentials.
+pub(super) async fn connection_refresh(env: &Env, provider: &str, o: &fragment_core::catalog::ConnectionOAuth, refresh: &str) -> CellResult<(u16, Value)> {
+    let cfg = Config::from_env(env);
+    if !o.exchange.starts_with("https://") && !cfg.egress_local { return Err(CellError::host("a local OAuth endpoint is disabled on this fleet")); }
+    let secret = required(env, &store::connection_secret(provider)).await?;
+    let auth = cfg.providers.get(provider).map(|p| p.client_auth).unwrap_or_default();
+    let (authorization, form) = fragment_core::held_connections::refresh_request(o, auth, refresh, &secret);
     confidential_request(&o.exchange, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), &form).await
 }
 
@@ -406,6 +436,7 @@ async fn confidential_request(url: &str, method: Method, content_type: &str, aut
 /// account host's) goes with an import that makes an account, never an
 /// update (WorkOS takes it on create alone; Pipes keeps it from the
 /// provider's refreshes after).
+#[cfg(feature = "registry")]
 pub(super) async fn pipes_import(env: &Env, api: &str, provider: &str, user: &str, tokens: fragment_core::connection_signin::Tokens, account: Option<&str>, several: Option<(&Import, Option<&str>)>) -> CellResult<Imported> {
     assert!(fragment_core::catalog::valid_name(provider));
     if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return Err(CellError::host("invalid WorkOS user id")); }
@@ -476,7 +507,10 @@ pub async fn pipes_delete(env: &Env, api: &str, provider: &str, user: &str, acco
     let (status, answer) = post_json(&format!("{api}/user_management/users/{user}/connected_accounts/{provider}{one}"), Method::Delete, Some(&key), None, "WorkOS").await?;
     match status {
         200 | 204 | 404 => Ok(()),
-        s => Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not disconnect {provider} ({s}): {}", answer["message"].as_str().unwrap_or("no reason given")))),
+        s => {
+            crate::error::vendor_said("WorkOS", "disconnect", s, answer["message"].as_str().unwrap_or_default());
+            Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not disconnect {provider} ({s})")))
+        }
     }
 }
 
@@ -489,23 +523,57 @@ pub async fn pipes_delete(env: &Env, api: &str, provider: &str, user: &str, acco
 /// other sends the token alone, as before. No redirects or retries, and
 /// nothing of its answer is kept: the request carries a credential.
 pub async fn connection_revoke(env: &Env, provider: &str, revoke: &str, form: &str) -> CellResult<bool> {
+    Ok(connection_revoke_answer(env, provider, revoke, form).await?.0 == 200)
+}
+
+/// `connection_revoke`'s request, answered whole: (status, the provider's
+/// answer as JSON, none when it is not), for a wipe, which reads it
+/// (`fragment_core::wipe_connections::revoked`). Nothing of it is logged.
+pub async fn connection_revoke_answer(env: &Env, provider: &str, revoke: &str, form: &str) -> CellResult<(u16, Value)> {
     use fragment_core::catalog::ClientAuth;
     let client = Config::from_env(env).providers.get(provider).filter(|p| p.client_auth == ClientAuth::Basic).and_then(|p| p.connection_oauth.as_ref());
     let authorization = match client {
         Some(o) => fragment_core::connection_signin::client_authorization(ClientAuth::Basic, &o.client_id, &required(env, &store::connection_secret(provider)).await?),
         None => None,
     };
-    Ok(confidential_request(revoke, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), form).await?.0 == 200)
+    confidential_request(revoke, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), form).await
+}
+
+/// A private home's door at `door` asked, by the admin, for an invite
+/// for `email` (fragment_core::private_home; docs/api.md, "A private
+/// agent"): signed by NIP-98 with the nostr key bound as
+/// `PRIVATE_HOME_KEY` (the admin Worker's alone), whose npub every home's
+/// door trusts; each ask its own (a nonce in its body), so the door's
+/// replay check refuses none of ours. Its answer's status and body, read
+/// whole (`ANSWER_BYTES_MAX`; one longer, none), for
+/// `private_home::answered`; nothing of it is logged.
+pub async fn private_home_ask(env: &Env, door: &str, email: &str) -> CellResult<(u16, Vec<u8>)> {
+    use fragment_core::private_home::{ask_body, ask_url, ANSWER_BYTES_MAX};
+    let key = required(env, store::PRIVATE_HOME_KEY).await?;
+    let keys = fragment_nip98::Keys::from_secret_hex(key.trim()).ok_or_else(|| CellError::host(format!("{} is no nostr key (64 hex)", store::PRIVATE_HOME_KEY)))?;
+    let (url, body) = (ask_url(door), ask_body(email, &js::random_hex::<16>()));
+    let headers = Headers::new();
+    headers.set("content-type", "application/json")?;
+    headers.set("accept", "application/json")?;
+    headers.set("authorization", &keys.header("POST", &url, body.as_bytes(), js::now_ms() / 1000))?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_headers(headers).with_redirect(worker::RequestRedirect::Manual).with_body(Some(body.into()));
+    let a = crate::cs::fetch_all(Request::new_with_init(&url, &init)?, VENDOR_TIMEOUT, ANSWER_BYTES_MAX)
+        .await
+        .map_err(|_| CellError::new(ErrorCode::UpstreamFailed, "your private home did not answer: try again"))?;
+    Ok((a.status, if a.cut { Vec::new() } else { a.body }))
 }
 
 /// Whether the deployment binds the operator's key `name`
 /// (`secrets_store::operator_key`), without reading it.
+#[cfg(feature = "computer")]
 pub fn holds_operator_key(env: &Env, name: &str) -> bool {
     bound(env, &store::operator_key(name))
 }
 
 /// The operator's key `name` (`secrets_store::operator_key`), which the
-/// deployment must bind.
+/// deployment must bind: a computer's to swap in, and the platform's for
+/// its own agents (`egress_vendor`).
 pub async fn operator_key(env: &Env, name: &str) -> CellResult<String> {
     required(env, &store::operator_key(name)).await
 }
@@ -522,6 +590,7 @@ pub async fn model_key(env: &Env, slot: &str) -> CellResult<String> {
 /// from the host secret: the current one's first, then the previous one's
 /// while a rotation is under way (a guest reads its placeholders again
 /// within seconds). Only the platform holds them.
+#[cfg(feature = "computer")]
 pub async fn tag_keys(env: &Env) -> CellResult<Vec<fragment_core::swap::TagKey>> {
     derived(env, fragment_core::swap::TagKey::derive).await
 }

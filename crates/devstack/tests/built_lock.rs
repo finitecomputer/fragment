@@ -56,18 +56,18 @@ fn a_build_and_its_readers_wait_for_each_other() {
             let dev = building(&dir, "devstack").unwrap();
             started.send(()).unwrap();
             fs::write(dir.join(WASM), b"\0asm dev's, over the release's budget").unwrap();
-            dev.finish().unwrap();
+            dev.finish(None).unwrap();
         }
     });
     assert!(dev_started.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "dev's rebuild waits for the release's");
     assert!(would_wait(&dir, Hold::Shared), "as a reader does");
     assert!(matches!(release(&dir), Err(BuiltError::Unmarked { .. })));
-    release_build.finish().unwrap();
+    release_build.finish(Some(&"a".repeat(40))).unwrap();
     dev.join().unwrap();
     // dev's bytes under dev's mark, never the release's
     assert!(matches!(release(&dir), Err(BuiltError::NotRelease { .. })));
 
-    building(&dir, RELEASE).unwrap().finish().unwrap();
+    building(&dir, RELEASE).unwrap().finish(None).unwrap();
     let deploy = reading(&dir).unwrap();
     release(&dir).unwrap();
     let staging = reading(&dir).unwrap();

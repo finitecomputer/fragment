@@ -56,13 +56,13 @@ These hold in the platform's code, not in the model's judgment.
 - **Connection scopes are the person's.** Before Google's consent
   screen, they pick read only or read and write, and Finite asks Google
   for that tier's scopes alone; on Google's screen they may untick more.
-  The grant holds what Google returns, which can include scopes granted
-  before (`include_granted_scopes`), so a reconnect as read only keeps
-  earlier write scopes; going back to read only is a disconnect, then a
-  connect (docs/pipes-browser-binding.md, "Access";
-  `crates/core/src/connection_signin.rs`, `tokens`). Settings shows the
-  access the grant holds. A grant that holds only read-only scopes
-  cannot send mail or change files, whatever the agent is told.
+  The grant holds what Google returns; Google's row omits
+  `include_granted_scopes=true` (FIN-1236) so a read-only connect never
+  inherits earlier unrevoked write scopes, and going back to read only
+  is a disconnect, then a connect (docs/pipes-browser-binding.md,
+  "Access"; `crates/core/src/connection_signin.rs`, `tokens`). Settings
+  shows the access the grant holds. A grant that holds only read-only
+  scopes cannot send mail or change files, whatever the agent is told.
 - **The owner may narrow an agent's connections** to a list (decision 44;
   `fragment_core::grants`). This is specialization, not a security
   boundary: a person's agents are not fenced from each other.
@@ -120,7 +120,10 @@ Stated plainly, so the lab reads it here first:
   or operator keys, but it can carry the real credentials the guest
   does hold (above). And data the agent has read (an email's text, a file) can be sent by
   an injected agent to any host. There is no egress allowlist for
-  computers.
+  computers. Tunnels (cloudflared, ngrok), which would let anyone reach
+  an app beside the agent, are refused only by the image's stand-ins
+  and the apps skill's rule (docs/computers.md, "Skills and the CLI in
+  our Hermes image"): root can still install one.
 - **No technical approvals.** Hermes' own approvals are off
   (`approvals.mode: off`, decision 16): commands, files and code run
   without asking. Hermes' user has passwordless `sudo` on its computer

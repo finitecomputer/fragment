@@ -391,74 +391,87 @@ pub fn faces(s: &mut Suite, api: &Api) -> Result<()> {
     // is looked for at main, and goes on; asked again after a lost answer
     // (its `was` no longer its title, and its title the one asked) it is
     // done, its role left as it is
-    let repo = api.status(&paul, &agent)?.body["repo"].as_str().unwrap_or("").to_string();
-    let rename = |title: &str, was: &str| api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": title, "was": was })));
-    let job_at = |s: &Suite| s.fake.file_at(&repo, "main", "SOUL.md").map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
-    let wrote = api.signed(&paul, "POST", &format!("/api/f/{agent}/files"), Some(&json!({ "message": "its job", "files": [{ "path": "SOUL.md", "text": "Frank helps with research.\n" }] })))?.status == 200;
-    s.fake.fail_commit_packs(true);
-    let refused = rename("Gus", "Frank");
-    s.fake.fail_commit_packs(false);
-    let refused = refused?;
-    let after_refused = (row(api, &paul, &agent)["title"].clone(), job_at(s));
-    let retried = rename("Gus", "Frank")?;
-    let after_retry = (row(api, &paul, &agent)["title"].clone(), job_at(s));
-    s.ok(
+    // each is made through code.storage's refused and lost commits: the fake's
+    const LEVER_RENAMES: [&str; 4] = [
         "a rename whose job commit is refused fails (5xx), its face and its job as they were; asked again, both say the new name",
-        wrote && refused.status >= 500 && after_refused == (json!("Frank"), "Frank helps with research.\n".to_string()) && retried.status == 200 && after_retry == (json!("Gus"), "Gus helps with research.\n".to_string()),
-        json!({ "refused": refused.to_string(), "after": after_refused, "retried": retried.to_string(), "then": after_retry }),
-    );
-    s.fake.drop_commit_answers(&repo, 1);
-    let lost = rename("Hal", "Gus")?;
-    let served = api.signed(&paul, "GET", &format!("/api/f/{agent}/file?path=SOUL.md"), None)?.text;
-    let tip = s.fake.branch(&repo, "main");
-    let replay = api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": "Hal", "role": "scribe", "was": "Gus" })))?;
-    let stale = rename("Ivy", "Gus")?;
-    let after = (row(api, &paul, &agent)["title"].clone(), job_at(s), s.fake.branch(&repo, "main"));
-    s.ok(
         "a rename whose job commit landed and lost its answer is found at main and done: its name and job say it, its job served so; asked again with that `was` (and a role), done with nothing committed and its role as it was; another name with that `was` is 409",
-        lost.status == 200 && served == "Hal helps with research.\n" && replay.status == 200 && stale.status == 409
-            && after == (json!("Hal"), "Hal helps with research.\n".to_string(), tip.clone()) && tip.is_some() && row(api, &paul, &agent).get("agentRole").is_none(),
-        json!({ "lost": lost.to_string(), "served": served, "replay": replay.to_string(), "stale": stale.to_string(), "after": after }),
-    );
-    let back = api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": "Frank" })))?;
-    anyhow::ensure!(back.status == 200 && job_at(s) == "Frank helps with research.\n", "renamed Frank again: {back}");
-    // its commit landed, its answer lost, and its job unread after: the
-    // rename fails, its job renamed and its face not; the next rename, to
-    // another name, finds the name that commit wrote and renames it whole
-    s.fake.drop_commit_answers(&repo, 1);
-    s.fake.fail_read_after_lost_answer("SOUL.md");
-    let lost = rename("Frank Prime", "Frank");
-    s.fake.fail_file_read(None);
-    let lost = lost?;
-    let between = (row(api, &paul, &agent)["title"].clone(), job_at(s));
-    let other = rename("Rover", "Frank")?;
-    s.ok(
         "a rename whose commit landed while its answer and the read after it were lost fails, its job renamed and its name not; the next rename, to another name, says it in its job whole (never \"Rover Prime\")",
-        lost.status >= 500 && between == (json!("Frank"), "Frank Prime helps with research.\n".to_string()) && other.status == 200 && job_at(s) == "Rover helps with research.\n" && row(api, &paul, &agent)["title"] == "Rover",
-        json!({ "lost": lost.to_string(), "between": between, "other": other.to_string(), "job": job_at(s) }),
-    );
-    let back = api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": "Frank" })))?;
-    anyhow::ensure!(back.status == 200 && job_at(s) == "Frank helps with research.\n", "renamed Frank once more: {back}");
-    // a lost rename to a name its old title holds ("Dr. Scout" to "Scout"),
-    // its read lost too: asked again, it is done, its job written once
-    // (never "Use Scout's card")
-    let dr = reface(&agent, "Dr. Scout")?;
-    let first_job = "You are Nova, paul@example.com's default agent: research.\nUse Dr. Nova's card.\n";
-    let wrote = api.signed(&paul, "POST", &format!("/api/f/{agent}/files"), Some(&json!({ "message": "its job", "files": [{ "path": "SOUL.md", "text": first_job }] })))?.status == 200;
-    s.fake.drop_commit_answers(&repo, 1);
-    s.fake.fail_read_after_lost_answer("SOUL.md");
-    let lost = rename("Scout", "Dr. Scout");
-    s.fake.fail_file_read(None);
-    let lost = lost?;
-    let between = job_at(s);
-    let again = rename("Scout", "Dr. Scout")?;
-    let renamed_once = "You are Scout, paul@example.com's default agent: research.\nUse Dr. Scout's card.\n";
-    s.ok(
         "a rename to a name its old title holds (\"Dr. Scout\" to \"Scout\"), its commit landed and its answer and the read after it lost: asked again, it is done, its job written once",
-        dr && wrote && lost.status >= 500 && between == renamed_once && again.status == 200 && job_at(s) == renamed_once && title_of(&agent) == "Scout",
-        json!({ "lost": lost.to_string(), "between": between, "again": again.to_string(), "job": job_at(s) }),
-    );
-    anyhow::ensure!(reface(&agent, "Frank")?, "renamed Frank after the overlapping rename");
+    ];
+    if !s.store_levers() {
+        for label in LEVER_RENAMES {
+            s.skip_lever(label, "refused commits, lost answers and the reads after them");
+        }
+    } else {
+        let repo = api.status(&paul, &agent)?.body["repo"].as_str().unwrap_or("").to_string();
+        let rename = |title: &str, was: &str| api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": title, "was": was })));
+        let job_at = |s: &Suite| s.fake.file_at(&repo, "main", "SOUL.md").map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+        let wrote = api.signed(&paul, "POST", &format!("/api/f/{agent}/files"), Some(&json!({ "message": "its job", "files": [{ "path": "SOUL.md", "text": "Frank helps with research.\n" }] })))?.status == 200;
+        s.fake.fail_commit_packs(true);
+        let refused = rename("Gus", "Frank");
+        s.fake.fail_commit_packs(false);
+        let refused = refused?;
+        let after_refused = (row(api, &paul, &agent)["title"].clone(), job_at(s));
+        let retried = rename("Gus", "Frank")?;
+        let after_retry = (row(api, &paul, &agent)["title"].clone(), job_at(s));
+        s.ok(
+            LEVER_RENAMES[0],
+            wrote && refused.status >= 500 && after_refused == (json!("Frank"), "Frank helps with research.\n".to_string()) && retried.status == 200 && after_retry == (json!("Gus"), "Gus helps with research.\n".to_string()),
+            json!({ "refused": refused.to_string(), "after": after_refused, "retried": retried.to_string(), "then": after_retry }),
+        );
+        s.fake.drop_commit_answers(&repo, 1);
+        let lost = rename("Hal", "Gus")?;
+        let served = api.signed(&paul, "GET", &format!("/api/f/{agent}/file?path=SOUL.md"), None)?.text;
+        let tip = s.fake.branch(&repo, "main");
+        let replay = api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": "Hal", "role": "scribe", "was": "Gus" })))?;
+        let stale = rename("Ivy", "Gus")?;
+        let after = (row(api, &paul, &agent)["title"].clone(), job_at(s), s.fake.branch(&repo, "main"));
+        s.ok(
+            LEVER_RENAMES[1],
+            lost.status == 200 && served == "Hal helps with research.\n" && replay.status == 200 && stale.status == 409
+                && after == (json!("Hal"), "Hal helps with research.\n".to_string(), tip.clone()) && tip.is_some() && row(api, &paul, &agent).get("agentRole").is_none(),
+            json!({ "lost": lost.to_string(), "served": served, "replay": replay.to_string(), "stale": stale.to_string(), "after": after }),
+        );
+        let back = api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": "Frank" })))?;
+        anyhow::ensure!(back.status == 200 && job_at(s) == "Frank helps with research.\n", "renamed Frank again: {back}");
+        // its commit landed, its answer lost, and its job unread after: the
+        // rename fails, its job renamed and its face not; the next rename, to
+        // another name, finds the name that commit wrote and renames it whole
+        s.fake.drop_commit_answers(&repo, 1);
+        s.fake.fail_read_after_lost_answer("SOUL.md");
+        let lost = rename("Frank Prime", "Frank");
+        s.fake.fail_file_read(None);
+        let lost = lost?;
+        let between = (row(api, &paul, &agent)["title"].clone(), job_at(s));
+        let other = rename("Rover", "Frank")?;
+        s.ok(
+            LEVER_RENAMES[2],
+            lost.status >= 500 && between == (json!("Frank"), "Frank Prime helps with research.\n".to_string()) && other.status == 200 && job_at(s) == "Rover helps with research.\n" && row(api, &paul, &agent)["title"] == "Rover",
+            json!({ "lost": lost.to_string(), "between": between, "other": other.to_string(), "job": job_at(s) }),
+        );
+        let back = api.signed(&paul, "PUT", &format!("/api/f/{agent}/face"), Some(&json!({ "title": "Frank" })))?;
+        anyhow::ensure!(back.status == 200 && job_at(s) == "Frank helps with research.\n", "renamed Frank once more: {back}");
+        // a lost rename to a name its old title holds ("Dr. Scout" to "Scout"),
+        // its read lost too: asked again, it is done, its job written once
+        // (never "Use Scout's card")
+        let dr = reface(&agent, "Dr. Scout")?;
+        let first_job = "You are Nova, paul@example.com's default agent: research.\nUse Dr. Nova's card.\n";
+        let wrote = api.signed(&paul, "POST", &format!("/api/f/{agent}/files"), Some(&json!({ "message": "its job", "files": [{ "path": "SOUL.md", "text": first_job }] })))?.status == 200;
+        s.fake.drop_commit_answers(&repo, 1);
+        s.fake.fail_read_after_lost_answer("SOUL.md");
+        let lost = rename("Scout", "Dr. Scout");
+        s.fake.fail_file_read(None);
+        let lost = lost?;
+        let between = job_at(s);
+        let again = rename("Scout", "Dr. Scout")?;
+        let renamed_once = "You are Scout, paul@example.com's default agent: research.\nUse Dr. Scout's card.\n";
+        s.ok(
+            LEVER_RENAMES[3],
+            dr && wrote && lost.status >= 500 && between == renamed_once && again.status == 200 && job_at(s) == renamed_once && title_of(&agent) == "Scout",
+            json!({ "lost": lost.to_string(), "between": between, "again": again.to_string(), "job": job_at(s) }),
+        );
+        anyhow::ensure!(reface(&agent, "Frank")?, "renamed Frank after the overlapping rename");
+    }
 
     // the CLI, as its person uses it (cli/GUIDE.md): `fragment agent
     // --name` renames it and says its new name; every reader follows, its

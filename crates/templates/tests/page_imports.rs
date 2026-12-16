@@ -101,7 +101,7 @@ fn unhashed_takes_out_a_hash_of_any_length_the_bundler_names() {
 fn a_built_page_names_its_hashed_files() {
     let root = PathBuf::from("../..");
     let pages: Vec<(&str, &str)> = fragment_templates::BUILT.iter().copied().filter(|(_, p)| p.ends_with("index.html")).collect();
-    assert_eq!(pages.len(), 5, "the shell's page and the chat's four: {pages:?}");
+    assert_eq!(pages.len(), 6, "the shell's page and the chat's five: {pages:?}");
     for (at, _) in pages {
         // its release's files beside it, by name
         let (files, prefix, link, dir) = if at == "shell" {
@@ -114,7 +114,7 @@ fn a_built_page_names_its_hashed_files() {
         let open = format!("\"{link}");
         let named: Vec<&str> = page.match_indices(&open).map(|(i, _)| &page[i + open.len()..]).map(|r| &r[..r.find('"').unwrap()]).collect();
         let mut own: Vec<&str> = Vec::new();
-        for n in named.iter().copied().filter(|n| !n.starts_with("__") && (n.ends_with(".js") || n.ends_with(".css"))) {
+        for n in named.iter().copied().filter(|n| !n.starts_with("__") && (n.ends_with(".js") || n.ends_with(".css") || (at != "shell" && n.ends_with(".png")))) {
             if !own.contains(&n) {
                 own.push(n);
             }
@@ -143,8 +143,63 @@ fn a_built_page_names_its_hashed_files() {
         for name in &own {
             written = written.replace(&format!("{open}{name}\""), &format!("{open}{}\"", unhashed(name)));
         }
+        // Strip `?v=<20-hex>` added to `./__fonts/<font>` links for immutable caching.
+        for font in named.iter().copied().filter(|n| n.starts_with("__fonts/") && n.contains("?v=")) {
+            let (base, ver) = font.split_once("?v=").unwrap();
+            let font_name = base.strip_prefix("__fonts/").unwrap();
+            let expected = &fragment_templates::shell(font_name).unwrap_or_else(|| panic!("{at}: unknown font {font_name}")).sha256[..20];
+            assert_eq!(ver, expected, "{at}: {font} version matches release");
+            written = written.replace(&format!("{open}{font}\""), &format!("{open}{base}\""));
+        }
         let source = std::fs::read_to_string(root.join(&dir).join("index.html")).unwrap();
         assert_eq!(written, source, "{at}: its built page is its page, but for its hashes and preloads");
+    }
+}
+
+/// Chat's fonts and avatar should only load when the stylesheet uses them.
+/// Check every page sharing chat.css, including the archive, against the
+/// release's bytes and the original CSS so no URL can escape rewriting.
+#[cfg(feature = "embed")]
+#[test]
+fn chat_stylesheets_name_immutable_assets_without_preloading_them() {
+    for at in ["chat", "telegram", "simplex", "slack", "sessions"] {
+        let template = fragment_templates::blessed::template(at).unwrap();
+        let page = std::str::from_utf8(template.file("site/index.html").unwrap().bytes).unwrap();
+        assert!(!page.contains(r#"rel="preload""#), "{at}: only preload modules");
+
+        let built = |source: &str| {
+            let f = template.files.iter()
+                .find(|f| fragment_core::site::hashed(f.path) && unhashed(f.path) == source)
+                .unwrap_or_else(|| panic!("{at}: missing hashed {source}"));
+            let name = f.path.strip_prefix("site/").unwrap();
+            assert!(f.sha256.starts_with(name.split('.').nth(1).unwrap()), "{at}: {name} names its bytes");
+            (name, f.bytes)
+        };
+        let (sheet, css) = built("site/chat.css");
+        assert!(page.contains(&format!(r#"href="./{sheet}""#)), "{at}: links {sheet}");
+        let (image, bytes) = built("site/agent.png");
+        assert!(bytes == template.file("site/agent.png").unwrap().bytes, "{at}: the hashed avatar is the original");
+        let source = std::str::from_utf8(template.file("site/chat.css").unwrap().bytes).unwrap();
+        let mut expected = source.replace(r#"url("agent.png")"#, &format!(r#"url("{image}")"#));
+        assert!(expected != source, "{at}: the avatar is used");
+        for url in source.split(r#"url("./__fonts/"#).skip(1) {
+            let (font, _) = url.split_once('"').unwrap();
+            let ver = &fragment_templates::shell(font).unwrap_or_else(|| panic!("{at}: unknown font {font}")).sha256[..20];
+            expected = expected.replace(&format!("./__fonts/{font}"), &format!("./__fonts/{font}?v={ver}"));
+        }
+        assert!(expected.contains("?v="), "{at}: the stylesheet uses versioned fonts");
+        assert!(css == expected.as_bytes(), "{at}: only image and font URLs change");
+    }
+}
+
+/// The document and a subscription without it start with the same windows.
+#[test]
+fn chat_initial_pages_match_its_subscriptions() {
+    let first = fragment_templates::blessed::first_page("chat", "site/index.html").unwrap();
+    let source = std::fs::read_to_string("../../templates/chat/site/chat.js").unwrap();
+    assert!(source.contains(&format!(r#"getElementById("{}")"#, first.id)));
+    for (channel, count) in first.channels {
+        assert!(source.contains(&format!("const {}_LAST = {count};", channel.to_uppercase())));
     }
 }
 

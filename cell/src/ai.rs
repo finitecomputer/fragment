@@ -47,7 +47,7 @@ use fragment_core::media;
 use fragment_core::models::{self as bounds, Answer, Bounded, Stream};
 use fragment_core::price::Usage;
 use fragment_core::steps::{AiText, AiVideo, Step};
-use fragment_core::{blob, npub};
+use fragment_core::{blob, npub, permit};
 use fragment_proto::limits;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -85,7 +85,7 @@ fn ledger_fail(e: LedgerError) -> StepFail {
 }
 
 fn retry(e: CellError) -> StepFail {
-    StepFail::Retry(e.message)
+    StepFail::Retry(e.public_message())
 }
 
 /// A paid step's place on its payer's ledger.
@@ -136,7 +136,7 @@ impl FragmentCell {
         }
         let agents: Vec<Agent> =
             self.typed("SELECT owner FROM members WHERE principal = ? AND kind = 'agent'", vec![run.principal.as_str().into()]).map_err(retry)?;
-        let by_owner = run.asker.is_none() && (run.principal == owner || agents.first().is_some_and(|a| a.owner.as_deref() == Some(owner.as_str())));
+        let by_owner = run.asker.is_none() && (permit::owner_is(&run.principal, &owner) || agents.first().and_then(|a| a.owner.as_deref()).is_some_and(|o| permit::owner_is(o, &owner)));
         let key = self.step_ref(run, index)?;
         debug_assert!(key.starts_with(&format!("{fragment}@{created}/")), "a step's key is its fragment's life's");
         Ok(Paying {
@@ -200,7 +200,7 @@ impl FragmentCell {
         // the outbox goes at the alarm's next pass
         if charged {
             if let Err(e) = self.schedule().await {
-                console_error!("{}", json!({ "event": "meter.arm-failed", "message": e.message }));
+                console_error!("{}", json!({ "event": "meter.arm-failed", "error": e.code }));
             }
         }
         Ok(())

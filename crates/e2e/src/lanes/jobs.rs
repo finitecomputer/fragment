@@ -414,6 +414,20 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
         careful["output"]["caught"] == true && careful["output"]["message"].as_str().is_some_and(|m| m.contains("503")) && upstream.hits("/down").len() == 5,
         &careful,
     );
+    // a step the platform keeps failing (a fragment whose facts lost its
+    // repository): once its retries run out, the job reads a sentence and
+    // a reference, never its storage's words (`CellError::public_message`)
+    let (leery, _) = jobs_fragment(s, api, &owner, "jobsleery", |_| {})?;
+    let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": leery, "op": "forget-repo" })))?;
+    s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, &r);
+    // (a file it has: a path with none is answered before its repository is asked)
+    let r = api.op(&owner, &leery, "leery", "l1", json!({ "path": "app.mjs" }))?;
+    let caught = settle(api, &owner, &leery, started(&r), &["succeeded", "held"], Duration::from_secs(90));
+    s.ok(
+        "a step the platform keeps failing runs out of retries, and the job reads a sentence and a reference, not its storage's words",
+        caught["output"]["caught"] == true && caught["output"]["message"].as_str().is_some_and(|m| m.contains("(reference ") && !m.contains("has no repo")),
+        &caught,
+    );
     // a step runs at least once: each try of a POST names the step, the same key every time
     let keys: Vec<String> = upstream.hits("/down").into_iter().map(|h| h.idempotency).collect();
     s.ok(
@@ -538,7 +552,8 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
     launched_across_lives(s, api, &owner)?;
     queued_before_a_card(s, api, &owner)?;
     channel_run_inputs(s, api, &owner)?;
-    reads_as_owner(s, api)
+    reads_as_owner(s, api)?;
+    invokes_with_grants(s, api)
 }
 
 /// Goal (FIN-615, PR 16b): an app reads another fragment's query as its
@@ -551,8 +566,10 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
 /// notes is refused (queries alone), and Carl's app (hers to read nowhere)
 /// refuses her; while Ben is in her dashboard, her agent's run for her, and
 /// after Carl edited its code and left, it reads none of her apps, saying
-/// why in plain words; and asked by Carl, who can't see her notes, the
-/// route tells a mutation from a missing operation by nothing.
+/// why in plain words; shared by link, none either, saying so as a lent
+/// key does (`permit::may_use`, FIN-1277); and asked by Carl, who can't
+/// see her notes, the route tells a mutation from a missing operation by
+/// nothing.
 fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     let long = Duration::from_secs(40);
     let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?);
@@ -590,6 +607,16 @@ fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(left.status == 200, "Ben removed: {left}");
     let again = read("r5", &notes, "items")?;
     s.ok("Ben gone (a viewer, who wrote none of its code), it reads her notes again", again["status"] == "succeeded" && again["output"] == hers["output"], &again);
+    // shared by link, it reads none of hers, as a lent key goes nowhere a link opens
+    let visibility = |v: &str| api.signed(&ana, "PUT", &format!("/api/f/{dash}/visibility"), Some(&json!({ "visibility": v })));
+    anyhow::ensure!(visibility("link")?.status == 200, "her dashboard by link");
+    let linked = read("r5l", &notes, "items")?;
+    anyhow::ensure!(visibility("members")?.status == 200, "her dashboard members only again");
+    s.ok(
+        "shared by link, it reads none of her apps, saying so as a lent key does",
+        linked["status"] == "held" && linked["error"].as_str().is_some_and(|e| e.contains("shared by link or public")),
+        &linked,
+    );
     // her own agent's run for her: capped where it reads, so as itself
     let (agent, _) = api.own_agent(&ana)?;
     let ana_id = api.identity(&ana)?;
@@ -634,6 +661,138 @@ fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
         "asked by Carl, who can't see her notes, a mutation and a missing operation answer alike",
         mutation.status == missing.status && mutation.status >= 400 && !mutation.message().contains("is no query"),
         json!({ "mutation": [mutation.status, mutation.message()], "missing": [missing.status, missing.message()] }),
+    );
+    Ok(())
+}
+
+/// Goal (FIN-1121; FIN-1277): generic cross-fragment `job.invoke` (with
+/// explicit per-target grants, target-life binding, and
+/// `job.files.writeBatch`) works across arbitrary fragments, for everyone
+/// its owner shares the app with (its owner's agents too, held or not), and
+/// fails closed on a link, recreation or missing grant.
+fn invokes_with_grants(s: &mut Suite, api: &Api) -> Result<()> {
+    let long = Duration::from_secs(40);
+    let (ana, carl) = (api.person()?, api.person()?);
+    let ((src, _), (dst, _), (carls, _)) = (
+        jobs_fragment(s, api, &ana, "invsrc", |_| {})?,
+        jobs_fragment(s, api, &ana, "invdst", |_| {})?,
+        jobs_fragment(s, api, &carl, "invcarl", |_| {})?,
+    );
+    for (keys, name) in [(&ana, &src), (&ana, &dst), (&carl, &carls)] {
+        let r = api.signed(keys, "PUT", &format!("/api/f/{name}/visibility"), Some(&json!({ "visibility": "members" })))?;
+        anyhow::ensure!(r.status == 200, "{name} members only: {r}");
+    }
+    // Granting a private fragment Ana cannot access and a nonexistent fragment return the same 403 (no existence oracle).
+    let bad_private = api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": carls, "op": "save" })))?;
+    let bad_missing = api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": "no-such--aaaa", "op": "save" })))?;
+    s.ok(
+        "granting an inaccessible or nonexistent target fails uniformly (no existence oracle)",
+        bad_private.status == 403 && bad_missing.status == 403,
+        json!({ "private": bad_private.status, "missing": bad_missing.status }),
+    );
+
+    // Grant src -> dst/save (mutation) and src -> dst/put_batch (job with wait: true).
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": dst, "op": "save" })))?.status == 200, "grant save");
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": dst, "op": "put_batch" })))?.status == 200, "grant put_batch");
+    let invoke = |id: &str, op: &str, input: Value, wait: bool| -> Result<Value> {
+        let r = api.op(&ana, &src, "invokes", id, json!({ "fragment": dst, "op": op, "input": input, "wait": wait }))?;
+        anyhow::ensure!(r.status == 200, "start invoke {id}: {r}");
+        Ok(settle(api, &ana, &src, started(&r), &["succeeded", "held", "blocked"], long))
+    };
+    let mut_run = invoke("inv-mut", "save", json!({ "texts": ["via-invoke"], "source": "chute" }), false)?;
+    let batch_run = invoke(
+        "inv-batch",
+        "put_batch",
+        json!({ "writes": [
+            { "path": "batch/a.txt", "content": "alpha\n", "expect": null },
+            { "path": "batch/b.txt", "content": "beta\n", "expect": null }
+        ] }),
+        true,
+    )?;
+    // Re-running put_batch with expect: null on existing files fails cleanly with conflict.
+    let conflict_run = invoke(
+        "inv-batch-conflict",
+        "put_batch",
+        json!({ "writes": [
+            { "path": "batch/a.txt", "content": "overwrite\n", "expect": null }
+        ] }),
+        true,
+    )?;
+    let a_file = api.signed(&ana, "GET", &format!("/api/f/{dst}/file?path=batch/a.txt"), None)?;
+    let b_file = api.signed(&ana, "GET", &format!("/api/f/{dst}/file?path=batch/b.txt"), None)?;
+    let dst_batch_runs = runs(api, &ana, &dst, "&op=put_batch");
+    s.ok(
+        "job.invoke runs granted mutations and waits on granted batch file-write jobs (without re-invoking while polling), enforcing expect: null",
+        mut_run["status"] == "succeeded"
+            && mut_run["output"]["saved"] == 1
+            && batch_run["status"] == "succeeded"
+            && batch_run["output"]["commit"].as_str().is_some_and(|c| !c.is_empty())
+            && conflict_run["status"] == "held"
+            && conflict_run["error"].as_str().is_some_and(|e| e.contains("conflict:"))
+            && dst_batch_runs.len() == 2
+            && a_file.text == "alpha\n"
+            && b_file.text == "beta\n",
+        json!({ "mut": mut_run, "batch": batch_run, "conflict": conflict_run, "dstRuns": dst_batch_runs.len(), "a": a_file.text, "b": b_file.text }),
+    );
+
+    // What Ana lent `src` works for the people she shares it with (FIN-1277,
+    // `permit::may_use`): Carl, an editor, invokes through it; once removed,
+    // he starts nothing there.
+    anyhow::ensure!(api.share(&src, carl.pubkey_hex(), "editor")?.status == 200, "share src with carl");
+    let carl_start = api.op(&carl, &src, "invokes", "inv-carl", json!({ "fragment": dst, "op": "save", "input": { "texts": ["by-carl"], "source": "carl" }, "wait": false }))?;
+    anyhow::ensure!(carl_start.status == 200, "carl starts invoke: {carl_start}");
+    let carls = settle(api, &ana, &src, started(&carl_start), &["succeeded", "held", "blocked"], long);
+    anyhow::ensure!(api.signed(&ana, "DELETE", &format!("/api/f/{src}/members/{}", carl.pubkey_hex()), None)?.status == 200, "remove carl");
+    let gone = api.op(&carl, &src, "invokes", "inv-carl-gone", json!({ "fragment": dst, "op": "save", "input": { "texts": ["after-removal"], "source": "carl" }, "wait": false }))?;
+    let dst_items = api.op(&ana, &dst, "items", "q-after-carl", json!({}))?;
+    s.ok(
+        "an app's grant works for the people its owner shares it with, and someone removed starts nothing there",
+        carls["status"] == "succeeded" && dst_items.text.contains("by-carl") && (400..500).contains(&gone.status) && !dst_items.text.contains("after-removal"),
+        json!({ "carl": carls, "removed": gone.status, "dstItems": dst_items.body }),
+    );
+
+    // Her agent, held or not, uses the app's grant, which it holds none of
+    // itself: the app holds what she lent it.
+    let (agent, agent_id) = api.own_agent(&ana)?;
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/members/{agent_id}"), Some(&json!({ "role": "editor" })))?.status == 200, "add ana agent to src");
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/identities/{agent_id}/held"), Some(&json!({ "held": "editor" })))?.status == 200, "hold ana agent");
+    let held_start = api.op(&agent, &src, "invokes", "inv-agent-held", json!({ "fragment": dst, "op": "save", "input": { "texts": ["held-agent"], "source": "agent" }, "wait": false }))?;
+    anyhow::ensure!(held_start.status == 200, "held agent starts invoke: {held_start}");
+    let held_run = settle(api, &ana, &src, started(&held_start), &["succeeded", "held", "blocked"], long);
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/identities/{agent_id}/held"), Some(&json!({ "held": null })))?.status == 200, "unhold ana agent");
+    let dst_items_agent = api.op(&ana, &dst, "items", "q-after-agent", json!({}))?;
+    s.ok(
+        "her agent uses the app's grant through the app, held or not",
+        held_run["status"] == "succeeded" && dst_items_agent.text.contains("held-agent"),
+        json!({ "held": held_run, "dstItems": dst_items_agent.body }),
+    );
+
+    // Shared by link, it holds no lend: its grants stop, saying why, and
+    // none is given; members only again, they go on.
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/visibility"), Some(&json!({ "visibility": "link" })))?.status == 200, "src by link");
+    let linked = invoke("inv-linked", "save", json!({ "texts": ["by-link"], "source": "chute" }), false)?;
+    let regrant = api.signed(&ana, "PUT", &format!("/api/f/{src}/grants"), Some(&json!({ "target": dst, "op": "items" })))?;
+    anyhow::ensure!(api.signed(&ana, "PUT", &format!("/api/f/{src}/visibility"), Some(&json!({ "visibility": "members" })))?.status == 200, "src members only again");
+    let again = invoke("inv-members-again", "save", json!({ "texts": ["members-again"], "source": "chute" }), false)?;
+    s.ok(
+        "shared by link, an app's grants stop and none is given, each saying why; members only again, they go on",
+        linked["status"] == "held"
+            && linked["error"].as_str().is_some_and(|e| e.contains("shared by link or public"))
+            && regrant.status == 403
+            && regrant.message().contains("shared by link or public")
+            && again["status"] == "succeeded",
+        json!({ "linked": linked, "regrant": [regrant.status, regrant.message()], "again": again }),
+    );
+
+    // Target recreation invalidates the grant (bound to target_life, not name).
+    anyhow::ensure!(api.signed(&ana, "DELETE", &format!("/api/f/{dst}"), None)?.status == 200, "delete dst");
+    let recreated = s.create(api, &ana, &dst)?;
+    ship(s, &recreated, JOBS_APP, JOBS_JSON);
+    let after_recreate = invoke("inv-recreated", "save", json!({ "texts": ["stale"], "source": "chute" }), false)?;
+    s.ok(
+        "deleting and recreating a target fragment invalidates existing cross-fragment grants",
+        after_recreate["status"] == "held" && after_recreate["error"].as_str().is_some_and(|e| e.contains("recreated")),
+        &after_recreate,
     );
     Ok(())
 }
@@ -956,8 +1115,90 @@ fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
         unmade["status"] == "held" && unmade["error"].as_str().is_some_and(|e| e.contains("was a connector")) && upstream.hits(&format!("/spell/{tg_value}")).is_empty(),
         &unmade,
     );
+    // a grant is its life's (FIN-678): the app deleted and made again under
+    // its name is lent nothing its owner lent the one before, until she
+    // sets the secret again, for this one
+    let (again, first) = jobs_fragment(s, api, &ada, "lent-again", |_| {})?;
+    private(&ada, &again)?;
+    let again_value = format!("sk-again-{}", &Keys::generate().pubkey_hex()[..20]);
+    let lent_again = vault(&ada, "again-key", json!({ "value": again_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&again) }))?;
+    let before_delete = spell(&ada, &again, "again-first", "127.0.0.1")?;
+    let deleted = api.signed(&ada, "DELETE", &format!("/api/f/{again}"), None)?;
+    let remade = s.create(api, &ada, &again)?;
+    ship(s, &remade, JOBS_APP, JOBS_JSON);
+    private(&ada, &again)?;
+    let after = spell(&ada, &again, "again-remade", "127.0.0.1")?;
+    let hits = upstream.hits(&format!("/spell/{again_value}")).len();
+    s.ok(
+        "an app deleted and made again under its name is lent nothing its owner lent the one before (the grant names the life it was set for)",
+        lent_again.status == 200
+            && lent_again.body["lives"]["apps"][&again] == first["npub"]
+            && before_delete["status"] == "succeeded"
+            && deleted.status == 200
+            && remade["npub"] != first["npub"]
+            && needs(&after)
+            && hits == 1,
+        json!({ "lent": lent_again.body, "before": before_delete, "deleted": deleted.status, "after": after, "hits": hits }),
+    );
+    let set_again = vault(&ada, "again-key", json!({ "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&again) }))?;
+    let now_its = spell(&ada, &again, "again-set", "127.0.0.1")?;
+    s.ok(
+        "set again by its owner, with no value, the secret is the new life's, and its fetch is filled",
+        set_again.status == 200 && set_again.body["lives"]["apps"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
+        json!({ "set": set_again.body, "run": now_its }),
+    );
+    // a grant from before lives were kept (a lever leaves every grant of
+    // her Vault so) is bound to the life holding its name by the
+    // registry's sweep of every person's Vault, as its first use would
+    // have bound it, so no use binds one after (FIN-1176)
+    let (kept, kept_info) = jobs_fragment(s, api, &ada, "lent-kept", |_| {})?;
+    private(&ada, &kept)?;
+    let kept_value = format!("sk-kept-{}", &Keys::generate().pubkey_hex()[..20]);
+    let lent_kept = vault(&ada, "kept-key", json!({ "value": kept_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&kept) }))?;
+    let ada_id = api.identity(&ada)?;
+    let lever = |op: &str| api.unsigned("POST", "/api/test/vault", Some(&json!({ "person": ada_id, "op": op })));
+    let sweep = |after: Option<&str>| api.unsigned("POST", "/api/test/registry", Some(&json!({ "vaultBinds": after })));
+    let lives_of = |secret: &str| -> Value {
+        let listed = api.signed(&ada, "GET", "/api/vault", None).map(|r| r.body).unwrap_or(Value::Null);
+        listed["secrets"].as_array().and_then(|all| all.iter().find(|x| x["name"] == secret)).map(|x| x["lives"].clone()).unwrap_or(Value::Null)
+    };
+    let stripped = lever("as-before-lives")?;
+    let before = lives_of("kept-key");
+    // past every person: the next run asks no one, and the sweep is done
+    let past = sweep(Some(&format!("npub1{}", "z".repeat(58))))?;
+    let done = s.eventually(Duration::from_secs(30), || sweep(None).is_ok_and(|r| r.body["sweeping"] == false));
+    // from just before her: her Vault is asked on the next run
+    let from_her = sweep(Some(&ada_id[..ada_id.len() - 1]))?;
+    let mut after = Value::Null;
+    let bound = s.eventually(Duration::from_secs(30), || {
+        after = lives_of("kept-key");
+        after["apps"][&kept] == kept_info["npub"]
+    });
+    let again = lever("bind")?;
+    let ran = spell(&ada, &kept, "kept-bound", "127.0.0.1")?;
+    s.ok(
+        "a grant from before lives were kept is bound to the life holding its name by the registry's sweep of every person's Vault (which ends once past everyone), its app lent it as before; asked again, nothing changes",
+        lent_kept.status == 200
+            && stripped.status == 200
+            && stripped.body["changed"].as_u64() >= Some(1)
+            && before == json!({})
+            && past.status == 200
+            && done
+            && from_her.status == 200
+            && bound
+            && again.status == 200
+            && again.body["changed"] == 0
+            && ran["status"] == "succeeded"
+            && upstream.hits(&format!("/spell/{kept_value}")).len() == 1,
+        json!({ "stripped": stripped.body, "before": before, "done": done, "after": after, "again": again.body, "run": ran }),
+    );
+
     let logs = super::vault::logs(s);
-    s.ok("no lent value is in any node log", !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value), format!("{} bytes of logs", logs.len()));
+    s.ok(
+        "no lent value is in any node log",
+        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value) && !logs.contains(&kept_value),
+        format!("{} bytes of logs", logs.len()),
+    );
     Ok(())
 }
 
@@ -1125,20 +1366,27 @@ fn installed_trigger(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
 
     // an install cut short (code.storage down after live moved) starts
     // nothing; the next refresh installs it whole, and runs it once
-    s.fake.fail_file_reads(true);
-    s.commit(&c, &[("README.md", Some(b"v2"))]);
-    let during = s.deploy(&c);
-    let cut = (installs().len(), api.status(&owner, &name)?.body["code"]["sha"].clone());
-    s.fake.fail_file_reads(false);
-    refresh()?;
-    refresh()?;
-    let after = installs();
-    let newest = run(api, &owner, &name, after[0]["id"].as_i64().unwrap_or(0))?;
-    s.ok(
-        "an install cut short starts nothing; done once reads come back, it runs once",
-        cut == (1, code["sha"].clone()) && after.len() == 2 && newest.body["input"]["commit"] == during.as_str(),
-        format!("cut short: {cut:?}; after: {} {newest}", json!(after)),
-    );
+    let cut_short = "an install cut short starts nothing; done once reads come back, it runs once";
+    let during = if s.store_levers() {
+        s.fake.fail_file_reads(true);
+        s.commit(&c, &[("README.md", Some(b"v2"))]);
+        let during = s.deploy(&c);
+        let cut = (installs().len(), api.status(&owner, &name)?.body["code"]["sha"].clone());
+        s.fake.fail_file_reads(false);
+        refresh()?;
+        refresh()?;
+        let after = installs();
+        let newest = run(api, &owner, &name, after[0]["id"].as_i64().unwrap_or(0))?;
+        s.ok(cut_short, cut == (1, code["sha"].clone()) && after.len() == 2 && newest.body["input"]["commit"] == during.as_str(), format!("cut short: {cut:?}; after: {} {newest}", json!(after)));
+        during
+    } else {
+        s.skip_lever(cut_short, "file-read outage");
+        s.commit(&c, &[("README.md", Some(b"v2"))]);
+        let during = s.deploy(&c);
+        let installed = s.eventually(Duration::from_secs(20), || installs().len() == 2);
+        s.ok("(with no outage, the deploy installs it and runs it once)", installed, json!(installs()));
+        during
+    };
 
     // a bad shape is refused at deploy: the last good code stays, nothing runs
     let mut bad: Value = serde_json::from_slice(JOBS_JSON)?;
@@ -1432,8 +1680,10 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let ran = s.eventually(long, || runs(api, &owner, &name, "&op=ingest").iter().any(|r| r["via"] == "channel" && r["trigger"] == "pings" && r["status"] == "succeeded"));
     let recs = pinged();
     s.ok(
-        "due, it appends its record on its channel, once, as the fragment itself",
-        lever.body["records"] == 1 && recs.len() == before + 1 && recs.last().is_some_and(|x| x["principal"] == own.as_str() && x["body"] == water),
+        "due, it appends its record on its channel, once, as the fragment itself, stamping its schedule id",
+        lever.body["records"] == 1
+            && recs.len() == before + 1
+            && recs.last().is_some_and(|x| x["principal"] == own.as_str() && x["body"] == water && x["schedule"] == json!(id)),
         json!({ "lever": lever.body, "records": recs }),
     );
     let items = api.op(&owner, &name, "items", "q", json!({}))?;
@@ -1460,6 +1710,31 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let lever = cron_now(api, &name)?;
     let fired = s.eventually(long, || pinged().len() == before + 1);
     s.ok("resumed, it fires again", resumed.body["schedule"]["paused"] == false && lever.body["records"] == 1 && fired, json!({ "resumed": resumed.body, "lever": lever.body }));
+
+    // FIN-1081: edit a schedule's cron and record in place; subsequent fire appends the updated body under the same id
+    let edited_water = json!({ "source": "schedule", "payload": "water the herbs" });
+    let empty_edit = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({})))?;
+    let viewer_edit = api.signed(&viewer, "PUT", &format!("{path}/{id}"), Some(&json!({ "record": edited_water })))?;
+    let bad_cron_edit = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({ "cron": "*/5 * * * *" })))?;
+    let edited = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({ "cron": "0 12 1 1 *", "record": edited_water })))?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let after_edit = pinged();
+    s.ok(
+        "an editor edits a schedule in place (empty/bad-cron 400, viewer 403), and its next fire appends the updated record with the same schedule id",
+        empty_edit.status == 400
+            && viewer_edit.status == 403
+            && bad_cron_edit.status == 400
+            && edited.status == 200
+            && edited.body["schedule"]["id"] == id
+            && edited.body["schedule"]["cron"] == "0 12 1 1 *"
+            && edited.body["schedule"]["record"] == edited_water
+            && lever.body["records"] == 1
+            && fired
+            && after_edit.last().is_some_and(|x| x["body"] == edited_water && x["schedule"] == json!(id)),
+        json!({ "empty": empty_edit.status, "viewer": viewer_edit.status, "bad_cron": bad_cron_edit.status, "edited": edited.body, "last": after_edit.last() }),
+    );
     let (by_viewer, rm, gone) = (api.signed(&viewer, "DELETE", &format!("{path}/{id}"), None)?, api.signed(&editor, "DELETE", &format!("{path}/{id}"), None)?, api.signed(&editor, "DELETE", &format!("{path}/{id}"), None)?);
     let before = pinged().len();
     let lever = cron_now(api, &name)?;
@@ -1482,6 +1757,28 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
         "a schedule is its maker's ask: due, its record is the fragment's, written for them (its asker)",
         r.status == 200 && fired && rec["principal"] == own.as_str() && rec["author"] == "platform" && rec["asker"] == editor_id.as_str() && rec["body"] == theirs,
         &rec,
+    );
+    // early, only on its asker's word: a fire appends it as theirs, so no
+    // one else fires it, not even the owner and not even forced
+    let fire = |who: &Keys| api.signed(who, "POST", &format!("{path}/{sid}/fire"), Some(&json!({ "force": true })));
+    let before = pinged().len();
+    let (by_owner, by_viewer) = (fire(&owner)?, fire(&viewer)?);
+    let unasked = pinged().len();
+    let by_asker = fire(&editor)?;
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "a schedule fires early only for its asker: the owner, who did not ask for it, is refused even forced (403), a viewer too, and nothing is appended; its asker fires it, written for them",
+        by_owner.status == 403
+            && by_owner.message().contains("only for whoever asked for it")
+            && by_viewer.status == 403
+            && unasked == before
+            && by_asker.status == 200
+            && by_asker.body["fired"] == true
+            && pinged().len() == before + 1
+            && rec["asker"] == editor_id.as_str()
+            && rec["schedule"] == json!(sid)
+            && rec["body"] == theirs,
+        json!({ "owner": by_owner.body, "viewer": by_viewer.body, "asker": by_asker.body, "record": rec }),
     );
     // one kept from before askers (its asker unset) is its maker's all the same
     let legacy = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "legacy-schedule", "schedule": sid })))?;
@@ -1520,6 +1817,46 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let back = s.eventually(long, || pinged().len() == before + 3);
     let gone = [sid, oid].map(|id| api.signed(&owner, "DELETE", &format!("{path}/{id}"), None).map(|r| r.status).unwrap_or(0));
     s.ok("back in, the maker's fires for them again, beside the owner's; its owner removes both", back && gone == [200, 200] && list().is_empty(), json!({ "removed": gone }));
+
+    // FIN-1277: its asker's role is `permit::decide`'s, as if they asked
+    // now: a person's agent, an editor here on its own, then beside its
+    // person (in after it), asks for one as itself; held below the
+    // channel's post role, it fires no more for it, saying why; let go, it
+    // fires again
+    let dana = api.person()?;
+    let (helper, helper_id) = api.own_agent(&dana)?;
+    let r = api.share(&name, &helper_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "the agent an editor here: {r}");
+    let r = api.share(&name, dana.pubkey_hex(), "editor")?;
+    anyhow::ensure!(r.status == 200, "its person an editor beside it: {r}");
+    let hold = |held: Value| api.signed(&dana, "PUT", &format!("/api/identities/{helper_id}/held"), Some(&json!({ "held": held })));
+    let its = json!({ "source": "schedule", "payload": "the agent's" });
+    let made = add(&helper, "0 0 1 1 *", "pings", its.clone())?;
+    let aid = made.body["schedule"]["id"].as_i64().unwrap_or(0);
+    let before = pinged().len();
+    cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "an agent's schedule, asked as itself beside its person, fires written for it",
+        made.status == 200 && fired && rec["asker"] == helper_id.as_str() && rec["schedule"] == json!(aid),
+        json!({ "added": made.body, "record": rec }),
+    );
+    let held = hold(json!("viewer"))?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    std::thread::sleep(Duration::from_secs(3));
+    let unfired = events(api, &owner, &name).into_iter().rev().find(|e| e["kind"] == "schedule.unfired" && e["data"]["schedule"] == aid).unwrap_or_default();
+    s.ok(
+        "held at viewer by its person, below the channel's post role, it fires no more for it, saying why, as its own request would be refused",
+        held.status == 200 && lever.body["records"] == 1 && pinged().len() == before && unfired.to_string().contains("needs the editor role"),
+        json!({ "held": held.body, "lever": lever.body, "pinged": pinged().len() - before, "event": unfired }),
+    );
+    let freed = hold(Value::Null)?;
+    cron_now(api, &name)?;
+    let again = s.eventually(long, || pinged().len() == before + 1);
+    let gone = api.signed(&owner, "DELETE", &format!("{path}/{aid}"), None)?;
+    s.ok("let go, it fires again; its owner removes it", freed.status == 200 && again && gone.status == 200 && list().is_empty(), json!({ "freed": freed.body, "removed": gone.status }));
 
     // at most 32 a fragment; the same one again at the bound is still that one
     let filled: Vec<i64> = (1..=limits::RECORD_SCHEDULES_MAX).filter_map(|n| add(&editor, "0 0 1 1 *", "pings", json!({ "n": n })).ok().and_then(|r| r.body["schedule"]["id"].as_i64())).collect();

@@ -217,7 +217,7 @@ pub struct BrowserContext(String);
 /// A cookie as a response from `url` sets it: over https (a preview), one
 /// of the cell's host cookies under its `__Host-` name, Secure at the
 /// host's root, as the cell itself names it there (api.rs `https_cookies`).
-fn cookie(url: &str, name: &str, value: &str) -> Value {
+pub(crate) fn cookie(url: &str, name: &str, value: &str) -> Value {
     let https = url.starts_with("https://");
     match https && crate::api::HOST_COOKIES.contains(&name) {
         true => json!({ "name": format!("{}{name}", crate::api::HOST_PREFIX), "value": value, "url": url, "path": "/", "secure": true, "httpOnly": true, "sameSite": "Lax" }),
@@ -430,8 +430,12 @@ impl Browser {
     /// A Chrome of a lane's own: `args` added to its command line, and
     /// `preferences` (Chrome's own settings file) in its profile first.
     pub fn launch_with(scratch: &Path, args: &[&str], preferences: Option<&Value>) -> Result<Option<Browser>> {
+        Self::launch_mode(scratch, args, preferences, true)
+    }
+
+    pub(crate) fn launch_mode(scratch: &Path, args: &[&str], preferences: Option<&Value>, headless: bool) -> Result<Option<Browser>> {
         let Some(bin) = chrome() else { return Ok(None) };
-        let (child, url, profile) = Browser::start(&bin, scratch, args, preferences)?;
+        let (child, url, profile) = Browser::start(&bin, scratch, args, preferences, headless)?;
         let (ws, _) = tungstenite::connect(url.as_str())?;
         if let MaybeTlsStream::Plain(s) = ws.get_ref() {
             s.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -442,7 +446,7 @@ impl Browser {
     /// One Chrome, up: its process, its DevTools socket's URL, and its
     /// profile, whose `chrome.log` keeps what it said (a start that fails
     /// says why).
-    fn start(bin: &Path, scratch: &Path, args: &[&str], preferences: Option<&Value>) -> Result<(Child, String, PathBuf)> {
+    fn start(bin: &Path, scratch: &Path, args: &[&str], preferences: Option<&Value>, headless: bool) -> Result<(Child, String, PathBuf)> {
         let profile = scratch.join(format!("chrome-{}", fragment_devstack::random_hex(4)));
         std::fs::create_dir_all(profile.join("Default"))?;
         if let Some(p) = preferences {
@@ -451,8 +455,8 @@ impl Browser {
         let log = std::fs::File::create(profile.join("chrome.log"))?;
         let mut child = Command::new(bin)
             .args(args)
+            .args(headless.then_some("--headless=new"))
             .args([
-                "--headless=new",
                 // a port of its own picking, which it writes in its profile
                 // (`DevToolsActivePort`): one picked for it and let go
                 // before it bound could be another socket's by then
@@ -1000,11 +1004,63 @@ impl Browser {
         Ok(self.send("Storage.getCookies", params, None)?["cookies"].as_array().cloned().unwrap_or_default())
     }
 
+    /// Every cookie of this browser's context gone (a person signed out of
+    /// everything, their passkeys kept).
+    pub fn clear_cookies(&mut self) -> Result<()> {
+        let mut params = json!({});
+        if let Some(context) = &self.context {
+            params["browserContextId"] = json!(context);
+        }
+        self.send("Storage.clearCookies", params, None)?;
+        Ok(())
+    }
+
     /// A touch screen's pointer (`on`): coarse, five touch points, as a
     /// phone's; off, the page's own again (headless: none at all).
     pub fn touch(&mut self, page: &Page, on: bool) -> Result<()> {
         let params = if on { json!({ "enabled": true, "maxTouchPoints": 5 }) } else { json!({ "enabled": false }) };
         self.send("Emulation.setTouchEmulationEnabled", params, Some(&page.session))?;
+        Ok(())
+    }
+
+    /// The browser `page` says it is (its user agent), from its next document.
+    pub fn user_agent(&mut self, page: &Page, agent: &str) -> Result<()> {
+        self.send("Emulation.setUserAgentOverride", json!({ "userAgent": agent }), Some(&page.session))?;
+        Ok(())
+    }
+
+    /// A passkey device for `page`'s browser (CDP's WebAuthn domain): a
+    /// platform authenticator that verifies its user by itself, its id
+    /// back. Its passkeys live as long as it does.
+    pub fn authenticator(&mut self, page: &Page) -> Result<String> {
+        self.send("WebAuthn.enable", json!({}), Some(&page.session))?;
+        let options = json!({ "protocol": "ctap2", "transport": "internal", "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true, "automaticPresenceSimulation": true });
+        let r = self.send("WebAuthn.addVirtualAuthenticator", json!({ "options": options }), Some(&page.session))?;
+        r["authenticatorId"].as_str().map(str::to_string).context("WebAuthn.addVirtualAuthenticator named no authenticator")
+    }
+
+    /// The device gone, its passkeys with it (a lost phone).
+    pub fn lose_authenticator(&mut self, page: &Page, id: &str) -> Result<()> {
+        self.send("WebAuthn.removeVirtualAuthenticator", json!({ "authenticatorId": id }), Some(&page.session))?;
+        Ok(())
+    }
+
+    /// How many passkeys the device holds.
+    pub fn passkeys_on(&mut self, page: &Page, id: &str) -> Result<usize> {
+        Ok(self.passkey_ids(page, id)?.len())
+    }
+
+    /// The ids of the passkeys the device holds, sorted.
+    pub fn passkey_ids(&mut self, page: &Page, id: &str) -> Result<Vec<String>> {
+        let r = self.send("WebAuthn.getCredentials", json!({ "authenticatorId": id }), Some(&page.session))?;
+        let mut ids: Vec<String> = r["credentials"].as_array().into_iter().flatten().filter_map(|c| c["credentialId"].as_str().map(str::to_string)).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// A script run in each of `page`'s next documents, before their own.
+    pub fn before(&mut self, page: &Page, script: &str) -> Result<()> {
+        self.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }), Some(&page.session))?;
         Ok(())
     }
 

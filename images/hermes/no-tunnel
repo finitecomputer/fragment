@@ -1,0 +1,11 @@
+#!/bin/sh
+# cloudflared and ngrok on a Fragment computer (images/hermes/Dockerfile):
+# tunnels are not allowed here, so each name says so and what does the job
+# instead, and exits 1. A nudge, not a wall: an agent with sudo can still
+# install a real one (FIN-980).
+cat >&2 <<EOF
+${0##*/} is not available on this computer: tunnels and port forwarding are not allowed here.
+A tunnel puts this computer on the internet, and exposes your owner's accounts and credit to anyone who finds it.
+To share an app or a site, publish it with \`fragment deploy\`: a real app at its own address, with sign-in, storage and sharing, that keeps working while this computer sleeps. Load the apps-finite skill first.
+EOF
+exit 1

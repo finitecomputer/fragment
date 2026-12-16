@@ -10,6 +10,7 @@
 // and sees only that. Every value reaches the page as text, never as
 // markup.
 
+import { allowlistModeText, allowlistRows } from "./admin-allowlist.js";
 import { ago, troubleWhat } from "./admin-glance.js";
 
 const $ = (id) => document.getElementById(id);
@@ -50,7 +51,9 @@ function el(tag, text, cls) {
 }
 
 function when(ms) {
-  return ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "";
+  if (!Number.isFinite(ms) || !ms) return "";
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? String(ms) : d.toISOString().slice(0, 16).replace("T", " ");
 }
 
 // A seat's kind, shortly: the one sold, or a comp's seat that sleeps.
@@ -161,6 +164,8 @@ async function orgs(more = false) {
   say(`${rows.children.length} orgs`);
 }
 
+/** What the trial form offers first: a month more than the trial has. */
+const TRIAL_MORE_MS = 30 * 24 * 3600 * 1000;
 const dollars = (micros) => `$${(micros / 1e6).toFixed(2)}`;
 const fresh = () => `admin-${crypto.randomUUID()}`;
 
@@ -260,6 +265,7 @@ async function openOrg(id) {
   fact("id", v.id);
   fact("paid by invoice", v.invoiced ? (v.invoiced.seats != null ? `yes: ${seats} of ${v.invoiced.seats} prepaid seats taken` : `yes, no seat cap: ${seats} seats`) : "no");
   fact("credit", ledger.unread ? `unread: ${ledger.unread}` : `${dollars(ledger.balanceMicros)} left, ${dollars(ledger.spentMicros)} of its ${dollars(ledger.budgetMicros)} budget spent this month`);
+  if (v.trialEnd) fact("trial ends", new Date(v.trialEnd * 1000).toLocaleString());
   const again = async (said) => {
     await openOrg(id);
     await orgs();
@@ -282,6 +288,10 @@ async function openOrg(id) {
     }));
     mark.append(clear);
   }
+  // a running trial's end, moved on its Stripe subscription (FIN-898): a
+  // later day gives more time, an earlier one undoes a slip; the time of
+  // day stays the trial's own
+  const trial = v.trialEnd ? trialForm(v, again) : el("span");
   // a seat comped into this org: theirs at once, or offered (someone in another org moves by their own yes)
   const email = input("email", { type: "email" });
   const kind = el("select");
@@ -320,9 +330,22 @@ async function openOrg(id) {
   const more = el("button", "More");
   more.type = "button";
   more.hidden = true;
-  box.replaceChildren(el("h2", v.name), facts, table, mark, comp, credit, setBudget, payer, el("h3", "Seat history, newest first"), history, more);
+  box.replaceChildren(el("h2", v.name), facts, table, trial, mark, comp, credit, setBudget, payer, el("h3", "Seat history, newest first"), history, more);
   box.hidden = false;
   await seatHistory(org, v.members, historyRows, more);
+}
+
+/** The form that moves `v`'s running trial's end to another day, a month on at first. */
+function trialForm(v, again) {
+  const ends = new Date(v.trialEnd * 1000);
+  const day = input("the trial's new last day", { type: "date" });
+  day.value = new Date(ends.getTime() + TRIAL_MORE_MS).toLocaleDateString("en-CA");
+  return form("Move the trial's end", [day], async () => {
+    const [y, m, d] = day.value.split("-").map(Number);
+    const at = new Date(y, m - 1, d, ends.getHours(), ends.getMinutes(), ends.getSeconds());
+    const o = await api("PUT", `/api/admin/orgs/${encodeURIComponent(v.id)}/trial`, { trialEnd: Math.floor(at.getTime() / 1000) });
+    await again(`${o.name}'s trial now ends ${new Date(o.trialEnd * 1000).toLocaleString()}`);
+  });
 }
 
 // ---- trials
@@ -400,13 +423,12 @@ async function glance() {
   $("tiles").replaceChildren(
     tile("Signups today", v.signups.today, `${v.signups.hour} in the last hour · ${v.signups.week} this week · ${v.signups.total} in all`),
     tile("Computers awake now", read ? logs.computersAwakeNow : "–", read ? `${logs.computersAwakeToday} today · ${logs.computersAwakeWeek} this week` : "from the logs"),
-    tile("Fragments awake now", read ? logs.fragmentsAwakeNow : "–", read ? `${logs.fragmentsAwakeToday} today` : "from the logs"),
     tile("Seats paid", h.seatsPaid, `${h.seatsComped} comped · ${h.orgsPaying} orgs paying`),
     tile("Signed in, last 24 hours", v.signedIn.day, `${v.signedIn.week} in the last 7 days`),
   );
   $("glance-logs").textContent =
     logs.state === "notConfigured"
-      ? "Computers and fragments come from the deployment's logs, which aren't configured here (observability_read)."
+      ? "Computers come from the deployment's logs, which aren't configured here (observability_read)."
       : logs.state === "failed"
         ? `The logs couldn't be read: ${logs.why}`
         : [logs.whyKept && `Newer numbers couldn't be read: ${logs.whyKept}`, logs.whyUnread && `Why saves failed couldn't be read: ${logs.whyUnread}`].filter(Boolean).join(" ");
@@ -451,8 +473,156 @@ async function log(more = false) {
   $("log-more").hidden = !v.next;
 }
 
+// ---- notifications (operator broadcasts)
+let adminChangelogUrl = null;
+
+async function notifications() {
+  const [v, noticesRes] = await Promise.all([
+    api("GET", "/api/admin/notifications"),
+    api("GET", "/api/notices").catch(() => null),
+  ]);
+  adminChangelogUrl = noticesRes?.changelog ?? null;
+  updateNotifyPreview();
+  const rows = $("notify-rows");
+  rows.replaceChildren();
+  const now = Date.now();
+  for (const a of v.announcements ?? []) {
+    const actions = el("span");
+    if (!a.retractedAt) {
+      const retract = el("button", "Retract");
+      retract.addEventListener("click", guard(async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Retract "${a.title}"? People will no longer see it.`)) return;
+        await api("DELETE", `/api/admin/notifications/${encodeURIComponent(a.id)}`);
+        await notifications();
+        say(`retracted ${a.id}`);
+      }));
+      actions.append(retract);
+    }
+    const actionText = a.actionLabel && a.actionOpen ? `${a.actionLabel} → ${a.actionOpen}` : "–";
+    const statusText = a.retractedAt
+      ? `retracted ${when(a.retractedAt)}`
+      : a.expiresAt && a.expiresAt <= now
+        ? `expired ${when(a.expiresAt)}`
+        : a.expiresAt
+          ? `live (until ${when(a.expiresAt)})`
+          : "live";
+    rows.append(row([a.title, a.audience, a.quiet ? "inbox" : "banner + inbox", actionText, when(a.createdAt), statusText, actions]));
+  }
+  say(`${(v.announcements ?? []).length} notifications`);
+}
+
+function readNotifyForm() {
+  const f = $("notify-new").elements;
+  const title = f.title.value.trim();
+  const text = f.text.value.trim();
+  const audience = f.audience.value;
+  const level = f.level.value;
+  const quiet = f.placement.value !== "banner";
+  const expiresDays = Number(f.expires.value) || 0;
+  const preset = f.preset.value;
+  let actionLabel = "";
+  let actionOpen = "";
+  if (preset === "changelog") {
+    const anchor = f.anchor.value.trim().replace(/^#/, "");
+    actionLabel = "What's new";
+    actionOpen = anchor ? `changelog#${anchor}` : "changelog";
+  } else if (preset === "connections") {
+    actionLabel = "Connections";
+    actionOpen = "/settings#settings-connections";
+  } else if (preset === "billing") {
+    actionLabel = "Billing";
+    actionOpen = "/settings#settings-billing";
+  } else if (preset === "custom") {
+    actionLabel = f.actionLabel.value.trim();
+    actionOpen = f.actionOpen.value.trim();
+  }
+  return { title, text, audience, level, quiet, expiresDays, preset, actionLabel, actionOpen };
+}
+
+function updateNotifyPreview() {
+  const formEl = $("notify-new");
+  if (!formEl) return;
+  const d = readNotifyForm();
+  $("notify-anchor-wrap").hidden = d.preset !== "changelog";
+  $("notify-label-wrap").hidden = d.preset !== "custom";
+  $("notify-open-wrap").hidden = d.preset !== "custom";
+
+  const note = $("notify-changelog-note");
+  if (d.preset === "changelog") {
+    if (adminChangelogUrl) {
+      const target = d.actionOpen.includes("#") ? `${adminChangelogUrl}#${d.actionOpen.split("#")[1]}` : adminChangelogUrl;
+      note.textContent = `Button links to ${target}`;
+      note.classList.remove("warn");
+    } else {
+      note.textContent = "Note: changelog_fragment is not configured on this deployment — the action button will stay hidden until it is configured.";
+      note.classList.add("warn");
+    }
+    note.hidden = false;
+  } else {
+    note.hidden = true;
+  }
+
+  const title = d.title || "Notification title";
+  const banner = $("notify-preview-banner");
+  if (!d.quiet) {
+    banner.className = `notify-prev-banner${d.level === "warn" ? " warn" : ""}`;
+    const copy = el("div");
+    copy.append(el("div", title, "notify-prev-title"));
+    if (d.text) copy.append(el("p", d.text, "notify-prev-desc"));
+    banner.replaceChildren(copy);
+    if (d.actionLabel && d.actionOpen && (d.preset !== "changelog" || adminChangelogUrl)) {
+      banner.append(el("span", d.actionLabel, "notify-prev-btn"));
+    }
+    banner.hidden = false;
+  } else {
+    banner.hidden = true;
+  }
+
+  const inbox = $("notify-preview-inbox");
+  const dot = el("span", "", `notify-prev-dot${d.level === "warn" ? " warn" : ""}`);
+  const body = el("div", "", "notify-prev-body");
+  const top = el("div", "", "notify-prev-top");
+  top.append(el("span", title, "notify-prev-title"));
+  body.append(top);
+  if (d.text) body.append(el("p", d.text, "notify-prev-desc"));
+  if (d.actionLabel && d.actionOpen && (d.preset !== "changelog" || adminChangelogUrl)) {
+    body.append(el("span", d.actionLabel, "notify-prev-btn"));
+  }
+  inbox.replaceChildren(dot, body);
+}
+
+// ---- access (sign-in allowlist)
+async function access() {
+  const v = await api("GET", "/api/admin/allowlist");
+  $("access-mode").textContent = allowlistModeText(v);
+  const rows = $("access-rows");
+  rows.replaceChildren();
+  for (const item of allowlistRows(v)) {
+    let action = "";
+    if (item.removable) {
+      const rm = el("button", "Remove");
+      rm.addEventListener("click", guard(async () => {
+        if (!confirm(`Remove ${item.email} from this preview's allowlist? Any active sessions for this email will be signed out.`)) return;
+        const res = await api("DELETE", `/api/admin/allowlist?email=${encodeURIComponent(item.email)}`);
+        await access();
+        say(res.sessionsRevoked > 0 ? `removed ${res.email} (signed out ${res.sessionsRevoked} session${res.sessionsRevoked === 1 ? "" : "s"})` : `removed ${res.email}`);
+      }));
+      action = rm;
+    }
+    rows.append(row([
+      item.email,
+      item.source === "operator" ? "Operator guest" : "Deploy config",
+      item.note,
+      item.addedAt ? when(item.addedAt) : "",
+      action,
+    ]));
+  }
+  say(`${rows.children.length} allowlist ${rows.children.length === 1 ? "entry" : "entries"}`);
+}
+
 // ---- tabs
-const load = { glance, people: () => people(), orgs: () => orgs(), trials, health, log: () => log() };
+const load = { glance, people: () => people(), orgs: () => orgs(), trials, notifications, access, health, log: () => log() };
 
 function show(tab) {
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
@@ -491,6 +661,60 @@ document.addEventListener("DOMContentLoaded", guard(async () => {
     e.target.reset();
     await trials();
     say(`made ${t.code}`);
+  }));
+  const notifyForm = $("notify-new");
+  // Default banner placement to a 7-day expiry so operators don't inadvertently
+  // ship a permanent banner to older clients / iOS (operators can still pick Never).
+  notifyForm.elements.placement.addEventListener("change", () => {
+    if (notifyForm.elements.placement.value === "banner" && notifyForm.elements.expires.value === "0") {
+      notifyForm.elements.expires.value = "7";
+    }
+  });
+  notifyForm.addEventListener("input", updateNotifyPreview);
+  notifyForm.addEventListener("change", updateNotifyPreview);
+  updateNotifyPreview();
+  notifyForm.addEventListener("submit", guard(async (e) => {
+    e.preventDefault();
+    const d = readNotifyForm();
+    if (!d.title) {
+      say("Title is required.", true);
+      return;
+    }
+    if (Boolean(d.actionLabel) !== Boolean(d.actionOpen)) {
+      say("Custom action needs both a button label and a target URL or path.", true);
+      return;
+    }
+    if (!d.quiet) {
+      const who = d.audience === "all" ? "everyone" : d.audience === "seats" ? "seated users" : "guests";
+      if (!confirm(`Publish "${d.title}" as a top banner above chat for ${who}?`)) return;
+    }
+    const body = {
+      title: d.title,
+      audience: d.audience,
+      level: d.level,
+      quiet: d.quiet,
+    };
+    if (d.text) body.text = d.text;
+    if (d.expiresDays > 0) body.expiresAt = Date.now() + d.expiresDays * 24 * 3600 * 1000;
+    if (d.actionLabel && d.actionOpen) {
+      body.actionLabel = d.actionLabel;
+      body.actionOpen = d.actionOpen;
+    }
+    const a = await api("POST", "/api/admin/notifications", body);
+    e.target.reset();
+    updateNotifyPreview();
+    await notifications();
+    say(`published ${a.id}`);
+  }));
+  $("access-add").addEventListener("submit", guard(async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const body = { email: f.email.value.trim() };
+    if (f.note.value.trim()) body.note = f.note.value.trim();
+    const added = await api("POST", "/api/admin/allowlist", body);
+    e.target.reset();
+    await access();
+    say(`allowed ${added.email}`);
   }));
   $("people-more").addEventListener("click", guard(() => people(true)));
   $("orgs-more").addEventListener("click", guard(() => orgs(true)));

@@ -40,7 +40,7 @@ mod bundle;
 /// shell's (`shell`, cell/shell/), or a blessed template's site/, and how
 /// it names a file beside it.
 #[cfg(feature = "bundle")]
-const PAGES: &[(&str, &str)] = &[("chat", "./"), ("sessions", "./"), ("shell", "/__shell/"), ("telegram", "./"), ("simplex", "./")];
+const PAGES: &[(&str, &str)] = &[("chat", "./"), ("sessions", "./"), ("shell", "/__shell/"), ("telegram", "./"), ("simplex", "./"), ("slack", "./")];
 
 fn collect(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -94,6 +94,8 @@ fn main() {
         ("FILES_JS", "files.mjs"),
         ("FILES_CSS", "files.css"),
         ("MARKDOWN_JS", "markdown.mjs"),
+        ("ADD_JS", "add.mjs"),
+        ("ADD_CSS", "add.css"),
         ("SW_JS", "sw.js"),
     ];
     let names_file = Path::new(&manifest).join("src/blessed_names.rs");
@@ -117,6 +119,8 @@ fn main() {
     // does not (none without `bundle`, which builds no page)
     #[allow(unused_mut)]
     let mut built: Vec<(String, String)> = Vec::new();
+    // each blessed skill's declared tools: its `tools.json`, by path
+    let mut declared: Vec<(String, PathBuf)> = Vec::new();
     #[allow(unused_mut)]
     let mut shell_bundled: Vec<String> = Vec::new();
     #[cfg(feature = "bundle")]
@@ -137,6 +141,12 @@ fn main() {
                 built.push((name.clone(), format!("site/{}", b.rel)));
                 files.push((format!("site/{}", b.rel), b.path));
             }
+        }
+        // the tools its skills declare (fragment_core::tools::declared),
+        // each skill's `tools.json`, for `TOOLS_INDEX` below
+        if name == "skills" {
+            declared = files.iter().filter(|(rel, _)| rel.starts_with("skills/") && rel.ends_with("/tools.json")).cloned().collect();
+            declared.sort();
         }
         files.sort();
         let mut release = Sha256::new();
@@ -174,7 +184,7 @@ fn main() {
                 entry(file, &bytes, statics.id(path), embed)
             ));
         }
-        src.push_str("pub static BROWSER: &[&File] = &[&CLIENT_JS, &CLIENT_CSS, &FILES_JS, &FILES_CSS, &MARKDOWN_JS, &SW_JS];\n");
+        src.push_str("pub static BROWSER: &[&File] = &[&CLIENT_JS, &CLIENT_CSS, &FILES_JS, &FILES_CSS, &MARKDOWN_JS, &ADD_JS, &ADD_CSS, &SW_JS];\n");
         let mut files = Vec::new();
         assert!(shell.is_dir(), "cell/shell/: the platform's files hold the shell's");
         collect(&shell, &shell, &mut files);
@@ -198,6 +208,17 @@ fn main() {
                 files.push((b.rel, b.path));
             }
         }
+        // its TypeScript is source alone, as its config is (`cargo xtask
+        // check` type-checks it: xtask typescript_checks): what the bundle
+        // holds is above, and what is types alone (wire.ts, read with
+        // `import type`) is no file of the release either
+        files.retain(|(rel, _)| {
+            let source = rel.ends_with(".ts") || rel == "tsconfig.json";
+            if source {
+                shell_bundled.push(rel.clone());
+            }
+            !source
+        });
         files.sort();
         src.push_str("pub static SHELL: &[File] = &[\n");
         for (rel, path) in files {
@@ -216,7 +237,7 @@ fn main() {
         src.push_str(&format!("    ({at:?}, {rel:?}),\n"));
     }
     src.push_str("];\n");
-    src.push_str("/// The files of cell/shell/ its page's bundle holds, which the release does not.\n");
+    src.push_str("/// The files of cell/shell/ the release does not hold: those its page's bundle holds, and its TypeScript's types and config.\n");
     src.push_str("pub static SHELL_BUNDLED: &[&str] = &[\n");
     for rel in &shell_bundled {
         src.push_str(&format!("    {rel:?},\n"));
@@ -226,6 +247,25 @@ fn main() {
         let bytes = fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let file = path.file_name().expect("a doc is a file").to_string_lossy().to_string();
         src.push_str(&format!("pub static {name}: File = {};\n", entry(&file, &bytes, statics.id(path.clone()), embed)));
+    }
+    // every blessed skill's `tools.json`, joined as it is into one index the
+    // platform reads for its agent (cell/src/finite_agent.rs
+    // `declared_tools`): a file of the release, none of the skills
+    // template's own (tests/declared_tools.rs checks each and the join)
+    if platform {
+        let skills: Vec<String> = declared
+            .iter()
+            .map(|(rel, path)| {
+                let tools = fs::read_to_string(path).unwrap_or_else(|e| panic!("templates/skills/{rel}: {e}"));
+                let skill = rel.strip_suffix("/tools.json").expect("filtered so");
+                format!("{{\"skill\":{skill:?},\"tools\":{}}}", tools.trim())
+            })
+            .collect();
+        let bytes = format!("{{\"skills\":[{}]}}\n", skills.join(","));
+        let index = out_dir.join("tools-index.json");
+        fs::write(&index, &bytes).expect("write tools-index.json");
+        src.push_str("/// Every blessed skill's declared tools, by its directory (fragment_core::tools::declared::Index).\n");
+        src.push_str(&format!("pub static TOOLS_INDEX: File = {};\n", entry("tools-index.json", bytes.as_bytes(), statics.id(index), embed)));
     }
     if embed {
         for (real, id) in &statics.ids {

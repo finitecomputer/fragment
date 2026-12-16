@@ -2,11 +2,12 @@ name: release
 # Binary releases: ci.yml calls this before production deploys new CLI
 # inputs, with the next version's tag and commit, or push
 # a v* tag by hand. CI builds the tarballs, attaches them, and publishes
-# the release as the latest. Each tarball is
-# fragment-<uname -s>-<uname -m>.tar.gz holding one binary, `fragment`, so
-# the one-line install (cli/SKILL.md) fetches
-# releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz;
-# `cargo xtask check` holds the matrix and that command to each other.
+# the release. Each tarball is fragment-<uname -s>-<uname -m>.tar.gz
+# holding one binary, `fragment`, so the one-line install (cli/SKILL.md)
+# fetches <platform>/cli/fragment-$(uname -s)-$(uname -m).tar.gz, which
+# each platform answers with this file of the exact release it names
+# (production: this workflow's `version`); `cargo xtask check` holds the
+# matrix and that command to each other, and refuses GitHub's latest.
 # Hand-written release notes can live in a draft release created before
 # tagging; if none exists the workflow falls back to --generate-notes.
 on:
@@ -130,7 +131,8 @@ jobs:
             gh release create "$TAG" "${assets[@]}" "${repo[@]}" "${target[@]}" \
               --title "fragment $TAG" --generate-notes
           fi
-          # published, and the latest: the install command fetches from releases/latest
+          # published, and the repository's latest for people browsing it:
+          # no install follows that flag (`cargo xtask check`)
           gh release edit "$TAG" "${repo[@]}" "${target[@]}" --draft=false --latest
       # The marker is written only after all four builds and the publish
       # succeed. List the uploaded assets, re-upload missing/empty ones

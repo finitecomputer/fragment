@@ -108,9 +108,14 @@ fn text<'v>(v: &'v Value, k: &str) -> &'v str {
 }
 
 impl Move<'_> {
+    /// Its computer's call on its record (`computer::calls::SimplexMoves`).
+    fn moves(&self, op: &str, from: Option<&str>, claim: Option<&str>, record: Option<Value>) -> crate::computer::calls::SimplexMoves {
+        crate::computer::calls::SimplexMoves { op: op.to_string(), agent: self.agent.clone(), from: from.map(str::to_string), claim: claim.map(str::to_string), record }
+    }
+
     /// Its record and its computer's word on its link (`computer/simplex-moves`).
     async fn read(&self) -> CellResult<Value> {
-        crate::computer::ask(self.env, &self.computer, "computer/simplex-moves", &json!({ "op": "read", "agent": self.agent })).await
+        crate::computer::call(self.env, &self.computer, &self.moves("read", None, None, None)).await
     }
 
     /// One of its person's fragments archived (`on`) or not, as Settings does.
@@ -123,7 +128,7 @@ impl Move<'_> {
     /// another `go` moved it on first, or, naming `claim`, when it is no
     /// longer this `go`'s claim.
     async fn set(&self, from: &str, claim: Option<&str>, record: Value) -> CellResult<Value> {
-        crate::computer::ask(self.env, &self.computer, "computer/simplex-moves", &json!({ "op": "set", "agent": self.agent, "from": from, "claim": claim, "record": record })).await
+        crate::computer::call(self.env, &self.computer, &self.moves("set", Some(from), claim, Some(record))).await
     }
 
     async fn note(&self, detail: String) -> CellResult<()> {
@@ -344,7 +349,8 @@ impl Move<'_> {
     /// way back with its door's save (`save`, `behind`).
     async fn hand(&self, act: &str, save: Option<worker::wasm_bindgen::JsValue>, behind: bool, sha: &str) -> CellResult<Response> {
         let headers = [("x-door-act", act), ("x-door-agent", self.agent.as_str()), ("x-door-behind", if behind { "1" } else { "0" }), ("x-door-sha256", sha)];
-        let mut r = crate::routed::send(self.env, "COMPUTER", &self.computer, crate::routed::internal_stream("computer/simplex-hand", Method::Post, &headers, save)?).await?;
+        let hand = crate::computer::calls::SIMPLEX_HAND.trim_start_matches('/');
+        let mut r = crate::routed::send(self.env, "COMPUTER", &self.computer, crate::routed::internal_stream(hand, Method::Post, &headers, save)?).await?;
         if r.status_code() != 200 {
             answer(&mut r, act).await?;
         }
@@ -352,7 +358,7 @@ impl Move<'_> {
     }
 
     async fn forget(&self) -> CellResult<Value> {
-        crate::computer::ask(self.env, &self.computer, "computer/simplex-moves", &json!({ "op": "forget", "agent": self.agent })).await
+        crate::computer::call(self.env, &self.computer, &self.moves("forget", None, None, None)).await
     }
 
     async fn back(&self) -> CellResult<Value> {

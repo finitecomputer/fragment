@@ -79,7 +79,9 @@ pub fn wipe(c: &api::Client, person: &str, mut said: impl FnMut(u32, &WipeReport
     let mut last = first;
     // bounded: WIPE_CALLS_MAX calls
     for call in 1..=WIPE_CALLS_MAX {
-        let report: WipeReport = c.call_as(c.post_json_by_id(&path, &ask)?)?;
+        // a call answers within its budget and one unit, which may be slow
+        let within = Duration::from_millis(fragment_core::wipe::CALL_ANSWER_MS as u64);
+        let report: WipeReport = c.call_as(c.post_json_by_id_within(&path, &ask, within)?)?;
         said(call, &report);
         if report.done {
             return Ok((report, call));

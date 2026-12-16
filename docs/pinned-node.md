@@ -1,8 +1,9 @@
 # The pinned Node and pnpm
 
 The JavaScript the platform needs (wrangler, the Sandbox SDK it
-bundles, and esbuild, which bundles the shell's and the chat's pages;
-`package.json`) runs on one Node release, pinned in
+bundles, esbuild, which bundles the shell's and the chat's pages, and
+TypeScript, whose `tsc` type-checks the shell's `*.ts`; `package.json`)
+runs on one Node release, pinned in
 `crates/devstack/src/node_release.rs` with the SHA-256 of each
 platform's official tarball. It is installed into node_modules by one
 pnpm release, pinned in `crates/devstack/src/pnpm_release.rs` with the
@@ -15,11 +16,12 @@ first use (refusing a download whose hash differs), run the pinned pnpm's
 `pnpm install --frozen-lockfile` when node_modules is missing or stale,
 and start every JavaScript process on the pinned Node, first on PATH,
 with its caches under `target/cache/` (Browser Rendering's Chrome
-included). `check` fetches the Node too, and runs `node --check` on it
-(no install). The build of the platform's files (crates/templates, its
-`platform` feature: the cell, xtask, the e2e) does the same from its
-build script, as it bundles the shell's and the chat's pages with esbuild
-(crates/templates/bundle.rs): it fetches the pinned Node and pnpm and
+included). `check` fetches them too, runs `node --check` on the Node,
+and installs node_modules when it is stale, for `tsc`
+(`typescript_checks`). The build of the platform's files
+(crates/templates, its `platform` feature: the cell, xtask, the e2e)
+does the same from its build script, as it bundles the shell's and the
+chat's pages with esbuild (crates/templates/bundle.rs): it fetches the pinned Node and pnpm and
 installs node_modules when it is missing or stale, so a fresh clone
 builds with no step first. It runs esbuild's native binary from
 node_modules, checking its version against `package.json`'s exact pin.
@@ -34,7 +36,9 @@ another, as CI does). Each checkout's node_modules links into it, so a
 new worktree's install fetches and copies nothing the machine already
 holds (FIN-924). A package's install script runs only when
 `pnpm-workspace.yaml`'s `allowBuilds` names it; a new one fails the
-install until it is named there or refused.
+install until it is named there or refused. An override of a version a
+package asks for is `pnpm-workspace.yaml`'s `overrides` too: pnpm
+ignores npm's `overrides` in `package.json`.
 
 To move the Node pin:
 

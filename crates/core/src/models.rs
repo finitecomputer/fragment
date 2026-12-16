@@ -387,12 +387,13 @@ impl Upstream {
     /// (docs/ledger.md, OpenRouter's price): every input token, cached and
     /// written ones too (no endpoint's cache price is bounded by it), at
     /// `prompt`, and output at `completion`, each grossed up for
-    /// OpenRouter's fee (`price::openrouter`). Whatever model a slot runs
+    /// OpenRouter's fee against the book's credits fee, `credits_fee_bp`
+    /// (`price::openrouter`). Whatever model a slot runs
     /// there is priced so, by the config alone (Paul, 2026-10-22). None
     /// without a ceiling; refused, saying why: a slot on OpenRouter's own
     /// API (`OPENROUTER_HOST`) without one, and a ceiling that is not two
     /// numbers from 0 to `CEILING_MAX_USD`.
-    pub fn ceiling(&self) -> Result<Option<TokenPrices>, String> {
+    pub fn ceiling(&self, credits_fee_bp: u32) -> Result<Option<TokenPrices>, String> {
         let Upstream::Openai { base_url, body, .. } = self else { return Ok(None) };
         let Some(max) = body.as_ref().and_then(|b| b.get("provider")).and_then(|p| p.get("max_price")) else {
             if on_openrouter(base_url) {
@@ -402,7 +403,7 @@ impl Upstream {
         };
         let usd = |field: &str| match max.get(field).and_then(Value::as_f64).and_then(usd_a_million) {
             // never below the ceiling, with OpenRouter's fee
-            Some(micros) => Ok(crate::price::openrouter(micros)),
+            Some(micros) => Ok(crate::price::openrouter(micros, credits_fee_bp)),
             None => Err(format!("body.provider.max_price.{field} is the dollars a million tokens its calls are priced at, from 0 to {CEILING_MAX_USD}, not {}", max.get(field).map_or("nothing".into(), Value::to_string))),
         };
         let (prompt, completion) = (usd("prompt")?, usd("completion")?);
@@ -416,12 +417,12 @@ impl Upstream {
     /// bills each call its provider's price, up to the ceiling: the ceiling
     /// is the price), a `price` beside a ceiling, and a `price` that is not
     /// dollars from 0 to `CEILING_MAX_USD`.
-    pub fn own_price(&self) -> Result<Option<TokenPrices>, String> {
-        let Upstream::Openai { base_url, price: Some(p), .. } = self else { return self.ceiling() };
+    pub fn own_price(&self, credits_fee_bp: u32) -> Result<Option<TokenPrices>, String> {
+        let Upstream::Openai { base_url, price: Some(p), .. } = self else { return self.ceiling(credits_fee_bp) };
         if on_openrouter(base_url) {
             return Err("a model on OpenRouter is priced at its ceiling (body.provider.max_price), not a price of its own: OpenRouter bills each call its provider's price, up to the ceiling".into());
         }
-        if self.ceiling()?.is_some() {
+        if self.ceiling(credits_fee_bp)?.is_some() {
             return Err("name its price, or a ceiling (body.provider.max_price), not both".into());
         }
         if let Some(other) = p.keys().find(|k| !PRICE_FIELDS.contains(&k.as_str())) {
@@ -700,6 +701,9 @@ fn private_closed(models: &Models) -> Result<(), String> {
     if models.embeddings.private && open(&models.embeddings.upstream) {
         return Err("models.embeddings: Workers AI and OpenRouter are not private: only a confidential API (Finite Private's, Tinfoil's) is marked private".into());
     }
+    if models.transcription.as_ref().is_some_and(|t| t.private && open(&t.upstream)) {
+        return Err("models.transcription: Workers AI and OpenRouter are not private: only a confidential API (Finite Private's, Tinfoil's) is marked private".into());
+    }
     for (at, route) in models.routes.iter().enumerate() {
         if !models.slots[route.slot].private {
             continue;
@@ -713,10 +717,12 @@ fn private_closed(models: &Models) -> Result<(), String> {
 
 /// The names of the two routes the computer's view carried before it
 /// carried the list (`ModelIds::cheap`, `medium` and `routes`): an image
-/// older than the list decodes them and nothing else, so each is the route
-/// of that name, else the default (`Models::ids_by_name`). Debt
-/// (docs/technical-debt-ledger.md): gone once every deployment's pinned
-/// image reads the list.
+/// older than the list (`ModelIds::choices`) decodes them and nothing
+/// else, so each is the route of that name, else the default
+/// (`Models::ids_by_name`). Debt (docs/technical-debt-ledger.md): gone
+/// once every deployment's pinned image reads the list, by 2027-01-31.
+/// The old configs' tiers (`legacy`) are named by it too, a debt of their
+/// own.
 pub const VIEW_ROUTES: [&str; 2] = ["cheap", "medium"];
 
 /// A deployment's `models` as configs named them before 2026-11-17 (four
@@ -843,7 +849,7 @@ impl Models {
             if let Some(first) = models.slots[..i].iter().find(|f| f.upstream.model() == id && !same_place(&f.upstream, upstream)) {
                 return Err(format!("models.slots.{}: {id:?} is models.slots.{}'s model too, where it runs elsewhere: a call names a model by its id, so name it where models.slots.{} does, or name another", s.name, first.name, first.name));
             }
-            if let Some(first) = models.slots[..i].iter().find(|f| f.upstream.model() == id && f.upstream.own_price() != upstream.own_price()) {
+            if let Some(first) = models.slots[..i].iter().find(|f| f.upstream.model() == id && f.upstream.own_price(book.credits_fee_bp) != upstream.own_price(book.credits_fee_bp)) {
                 return Err(format!("models.slots.{}: {id:?} is models.slots.{}'s model too, at another price: a model is one row of the price book, so name the price (or max_price) models.slots.{} does", s.name, first.name, first.name));
             }
         }
@@ -865,8 +871,24 @@ impl Models {
     /// sent to one to be embedded either). Its deploy is not refused: its
     /// search answers by words alone.
     pub fn embeddings_refused(&self) -> Option<String> {
-        let private_route = self.routes.iter().any(|r| self.slots[r.slot].private);
-        (private_route && !self.embeddings.private).then(|| "a route of this deployment's is private and its embeddings slot is not: nothing is embedded rather than sent to a model that is not private (name a private embeddings slot)".to_string())
+        (self.private_route() && !self.embeddings.private).then(|| "a route of this deployment's is private and its embeddings slot is not: nothing is embedded rather than sent to a model that is not private (name a private embeddings slot)".to_string())
+    }
+
+    /// Why this deployment transcribes no memo on its slot, if it does not:
+    /// a route is private and its transcription slot is not (Paul's rule,
+    /// as for embeddings: a memo is never sent to a model that is not
+    /// private, nor falls back to one). The whole deployment's, as its
+    /// embeddings': an agent's speech client says no route (Hermes' `stt`
+    /// names a base URL, a key and a model alone), so no memo is known to
+    /// be a Standard agent's.
+    pub fn transcription_refused(&self) -> Option<String> {
+        let open = self.transcription.as_ref().is_some_and(|t| !t.private);
+        (self.private_route() && open).then(|| "a route of this deployment's is private and its transcription slot is not: no memo is transcribed rather than sent to a model that is not private (name a private transcription slot)".to_string())
+    }
+
+    /// Whether a route of this deployment's is private (its slot is).
+    fn private_route(&self) -> bool {
+        self.routes.iter().any(|r| self.slots[r.slot].private)
     }
 
     /// `book` with each slot's own price (`Upstream::own_price`: its list
@@ -875,7 +897,7 @@ impl Models {
     /// re-prices its calls with the deploy.
     pub fn priced(&self, mut book: PriceBook) -> PriceBook {
         for upstream in self.slots.iter().map(|s| &s.upstream).chain([&self.embeddings.upstream]) {
-            if let Some(price) = upstream.own_price().expect("a slot's price is checked as it is parsed") {
+            if let Some(price) = upstream.own_price(book.credits_fee_bp).expect("a slot's price is checked as it is parsed") {
                 book.models.retain(|m| m.model != upstream.model());
                 book.models.push(ModelPrice { model: upstream.model().to_string(), price });
             }
@@ -978,25 +1000,33 @@ impl Models {
         self.slots[d.slot].fallback.unwrap_or(d.slot)
     }
 
-    /// Each route's model ids as a computer's guest and its owner's
+    /// The deployment's routes as a computer's guest and its owner's
     /// Settings read them in its view (`GET /api/computer`'s and `GET
-    /// /api/computers`' `models`): the two routes it carried before the
-    /// list (`VIEW_ROUTES`), each its label, whether it is private, its
-    /// fallback's and vision model's ids, the effort its turns think at,
-    /// and its Deep (its id, effort and fallback's id); the default route's
-    /// fallback and vision ids as the deployment's; and the ids of the
-    /// models that read images.
+    /// /api/computers`' `models`): every route in the config's order
+    /// (`choices`), each its name, label, whether it is private, its
+    /// model's, fallback's and vision model's ids, the effort its turns
+    /// think at, and its Deep (its id, effort and fallback's id); the
+    /// default route's name; and the ids of the models that read images.
+    /// Beside them, for an image older than the list, the two routes it
+    /// reads (`VIEW_ROUTES`, each the route of that name, else the
+    /// default) and the default route's fallback and vision ids as the
+    /// deployment's: debt (docs/technical-debt-ledger.md, "The computer's
+    /// view carries two fixed routes beside the list").
     pub fn ids_by_name(&self) -> fragment_proto::computer::ModelIds {
-        use fragment_proto::computer::{ModelIds, RouteMode, TierRoute, TierRoutes};
+        use fragment_proto::computer::{ModelIds, RouteChoice, RouteMode, TierRoute, TierRoutes};
         let id = |at: usize| self.slots[at].upstream.model().to_string();
         let reasoning = |at: usize| self.slots[at].opts.reasoning.map(str::to_string);
-        let route = |at: usize| {
-            let r = &self.routes[at];
-            let s = &self.slots[r.slot];
-            let deep = r.deep.map(|d| RouteMode { id: id(d), reasoning: reasoning(d), fallback: self.slots[d].fallback.map(id) });
-            TierRoute { label: r.label.clone(), private: s.private, fallback: id(s.fallback.unwrap_or(r.slot)), vision: id(r.vision), reasoning: reasoning(r.slot), deep }
-        };
-        let [cheap, medium] = VIEW_ROUTES.map(|name| self.route_named(name).unwrap_or(self.default));
+        let choices: Vec<RouteChoice> = self
+            .routes
+            .iter()
+            .map(|r| {
+                let s = &self.slots[r.slot];
+                let deep = r.deep.map(|d| RouteMode { id: id(d), reasoning: reasoning(d), fallback: self.slots[d].fallback.map(id) });
+                RouteChoice { name: r.name.clone(), label: r.label.clone(), private: s.private, id: id(r.slot), fallback: id(s.fallback.unwrap_or(r.slot)), vision: id(r.vision), reasoning: reasoning(r.slot), deep }
+            })
+            .collect();
+        let [cheap, medium] = VIEW_ROUTES.map(|name| &choices[self.route_named(name).unwrap_or(self.default)]);
+        let older = |c: &RouteChoice| TierRoute { label: c.label.clone(), private: c.private, fallback: c.fallback.clone(), vision: c.vision.clone(), reasoning: c.reasoning.clone(), deep: c.deep.clone() };
         let mut images: Vec<String> = Vec::new();
         for s in self.slots.iter().filter(|s| s.images) {
             if !images.iter().any(|id| id == s.upstream.model()) {
@@ -1004,12 +1034,14 @@ impl Models {
             }
         }
         ModelIds {
-            cheap: id(self.routes[cheap].slot),
-            medium: id(self.routes[medium].slot),
+            cheap: cheap.id.clone(),
+            medium: medium.id.clone(),
             fallback: id(self.view_fallback()),
             vision: id(self.routes[self.default].vision),
-            routes: Some(TierRoutes { cheap: route(cheap), medium: route(medium) }),
+            routes: Some(TierRoutes { cheap: older(cheap), medium: older(medium) }),
             images: Some(images),
+            default: Some(self.routes[self.default].name.clone()),
+            choices,
         }
     }
 
@@ -1243,7 +1275,7 @@ fn check(upstream: &Upstream, book: &PriceBook, loopback: bool) -> Result<(), St
         }
     }
     let model = upstream.model();
-    if upstream.own_price()?.is_none() && !book.models.iter().any(|m| m.model == model) {
+    if upstream.own_price(book.credits_fee_bp)?.is_none() && !book.models.iter().any(|m| m.model == model) {
         let priced: Vec<&str> = book.models.iter().map(|m| m.model.as_str()).collect();
         return Err(format!(
             "the model {model:?} is not in the price book, which prices {}: name its list price at its API (price: {{\"input\": <$>, \"cached_input\"?: <$>, \"output\": <$>}} a million tokens), or, on OpenRouter, the ceiling it is priced at (body.provider.max_price), or name one of those",
@@ -1924,6 +1956,15 @@ mod tests {
         DEFAULTS.capped(n)
     }
 
+    /// The view as an image older than its list reads it (`ids_by_name`):
+    /// without `choices` and `default`.
+    fn older(models: &Models) -> Value {
+        let mut view = serde_json::to_value(models.ids_by_name()).unwrap();
+        let o = view.as_object_mut().unwrap();
+        assert!(o.remove("choices").is_some() && o.remove("default").is_some(), "the view lists its routes");
+        view
+    }
+
     /// A config of the shape before routes were a list, read as xtask
     /// reads it (`legacy`).
     fn old_parse(text: &str, book: &PriceBook, loopback: bool) -> Result<Models, String> {
@@ -2095,11 +2136,11 @@ mod tests {
         assert!(["openrouter.ai", "zdr", "cheap", "fallback", "vision", "workers_ai"].iter().all(|w| !text.contains(w)), "ids alone: {text}");
         let route = |fallback: &str, vision: &str| json!({ "private": false, "fallback": fallback, "vision": vision });
         assert_eq!(
-            serde_json::to_value(routed.ids_by_name()).unwrap(),
+            older(&routed),
             json!({ "cheap": OPENROUTER_FLASH, "medium": OPENROUTER_FLASH, "fallback": DEEPSEEK_FLASH, "vision": DEEPSEEK_FLASH, "images": [], "routes": { "cheap": route(DEEPSEEK_FLASH, DEEPSEEK_FLASH), "medium": route(DEEPSEEK_FLASH, DEEPSEEK_FLASH) } })
         );
         assert_eq!(
-            serde_json::to_value(d.ids_by_name()).unwrap(),
+            older(d),
             json!({ "cheap": DEEPSEEK_FLASH, "medium": MEDIUM_MODEL, "fallback": INKLING_SMALL, "vision": DEEPSEEK_FLASH, "images": [], "routes": { "cheap": route(INKLING_SMALL, DEEPSEEK_FLASH), "medium": route(INKLING_SMALL, DEEPSEEK_FLASH) } })
         );
         // a reader of the view before its routes (a pinned image's) reads it still
@@ -2271,6 +2312,30 @@ mod tests {
         assert_eq!(workers.cost_keys(), models.cost_keys(), "the row whatever the slots: a row queued before a slot moved is priced");
     }
 
+    /// Goal (FIN-1238): on a self-hosted box, whose book has no credits fee
+    /// and no margin (`Prices::List`), an OpenRouter slot's ceiling row
+    /// carries OpenRouter's whole 5.5%, so a quote, or a call whose answer
+    /// names no cost, is charged no less than OpenRouter could bill the
+    /// client; hosted, the row is the one it was. Method: a ceiling of $0.15
+    /// in and $0.50 out a million, and 10,000 tokens in and 100 out: 1,550
+    /// µ$ at the ceiling, 1,635.25 with OpenRouter's fee.
+    #[test]
+    fn a_boxs_openrouter_ceiling_carries_openrouters_whole_fee() {
+        use crate::price::Prices;
+        let defaults = PriceBook::defaults();
+        let model = "deepseek/deepseek-v4.1-flash";
+        let tier = json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "model": model, "body": { "provider": { "zdr": true, "max_price": { "prompt": 0.15, "completion": 0.5 } } } });
+        let models = old_parse(&json!({ "cheap": tier, "medium": tier }).to_string(), &defaults, false).unwrap();
+        let row = |book: &PriceBook| book.models.iter().find(|m| m.model == model).map(|m| m.price);
+        let call = Usage::Tokens { model: model.into(), input: 10_000, cached_input: 0, cache_write: 0, output: 100 };
+        let at_box = models.priced(Prices::List.book(defaults.clone()));
+        assert_eq!(row(&at_box), Some(TokenPrices { input: 158_250, cached_input: 158_250, cache_write: 158_250, output: 527_500 }), "the ceiling with OpenRouter's 5.5%");
+        assert_eq!(at_box.price(&call).unwrap().charge, 1_636);
+        let hosted = models.priced(defaults);
+        assert_eq!(row(&hosted), Some(TokenPrices { input: 150_715, cached_input: 150_715, cache_write: 150_715, output: 502_381 }), "hosted, the row it was");
+        assert_eq!(hosted.price(&call).unwrap().cost, 1_636, "a box charges what the hosted platform counts as its cost");
+    }
+
     #[test]
     fn an_openrouter_slot_is_priced_at_its_ceiling() {
         use crate::price::{Priced, BP, OPENROUTER_FEE_BP};
@@ -2308,11 +2373,11 @@ mod tests {
         assert_eq!(deepseek.models.len(), defaults.models.len() + 1);
         assert_eq!(deepseek.price(&tokens(OPENROUTER_FLASH, 26_000, 0, 0, 200)).unwrap(), glm.price(&tokens(OPENROUTER_FLASH, 26_000, 0, 0, 200)).unwrap());
         // a ceiling's cents, rounded up to a micro-dollar a million, never down
-        let odd = up(&at("deepseek/deepseek-v4.1-flash", json!({ "prompt": 0.1234567, "completion": 0 })).unwrap(), "cheap").ceiling().unwrap().unwrap();
-        assert_eq!((odd.input, odd.output), (crate::price::openrouter(123_457), 0));
+        let odd = up(&at("deepseek/deepseek-v4.1-flash", json!({ "prompt": 0.1234567, "completion": 0 })).unwrap(), "cheap").ceiling(crate::price::CREDITS_FEE_BP_DEFAULT).unwrap().unwrap();
+        assert_eq!((odd.input, odd.output), (crate::price::openrouter(123_457, crate::price::CREDITS_FEE_BP_DEFAULT), 0));
         // a ceiling over the book's own row of that id
         let opus = at("anthropic/claude-opus-5.5", json!({ "prompt": 5, "completion": 25 })).unwrap().priced(defaults.clone());
-        assert_eq!(row(&opus, "anthropic/claude-opus-5.5").map(|p| (p.input, p.cached_input, p.output)), Some((crate::price::openrouter(5_000_000), crate::price::openrouter(5_000_000), crate::price::openrouter(25_000_000))));
+        assert_eq!(row(&opus, "anthropic/claude-opus-5.5").map(|p| (p.input, p.cached_input, p.output)), Some((crate::price::openrouter(5_000_000, crate::price::CREDITS_FEE_BP_DEFAULT), crate::price::openrouter(5_000_000, crate::price::CREDITS_FEE_BP_DEFAULT), crate::price::openrouter(25_000_000, crate::price::CREDITS_FEE_BP_DEFAULT))));
         assert_eq!(opus.models.len(), defaults.models.len());
         // on another API (the e2e's fake), a ceiling prices it too; without one, the book must
         let fake = |body: Value| json!({ "medium": { "provider": "openai", "base_url": "http://127.0.0.1:4810/v1", "model": "deepseek/deepseek-v4.1-flash", "body": body } }).to_string();
@@ -2996,9 +3061,10 @@ mod tests {
     /// in its order, with its own fallback, vision and Deep; an agent on it
     /// runs its model, its calls priced as that model's row (Inkling's on
     /// Workers AI, its fallback's at its ceiling); a call saying it falls
-    /// back within it. The view's two routes stay what an older image
-    /// reads. Method: `three_routes`, and the route named by its name, by
-    /// its model's id with it said, and the aliases.
+    /// back within it. The view lists every route and names the default
+    /// (FIN-1185), and its two routes beside the list stay what an older
+    /// image reads. Method: `three_routes`, and the route named by its
+    /// name, by its model's id with it said, and the aliases.
     #[test]
     fn a_deployment_lists_its_routes() {
         let book = PriceBook::defaults();
@@ -3025,7 +3091,8 @@ mod tests {
         let priced = m.priced(book.clone());
         let row = |id: &str| priced.models.iter().find(|r| r.model == id).map(|r| r.price);
         assert_eq!(row(INKLING_SMALL), Some(TokenPrices { input: 300_000, cached_input: 100_000, cache_write: 300_000, output: 1_000_000 }), "the book's row: Workers AI's list");
-        let ceiling = Some(TokenPrices { input: crate::price::openrouter(300_000), cached_input: crate::price::openrouter(300_000), cache_write: crate::price::openrouter(300_000), output: crate::price::openrouter(1_000_000) });
+        let or = |list| crate::price::openrouter(list, crate::price::CREDITS_FEE_BP_DEFAULT);
+        let ceiling = Some(TokenPrices { input: or(300_000), cached_input: or(300_000), cache_write: or(300_000), output: or(1_000_000) });
         assert_eq!(row("thinkingmachines/inkling-2-small"), ceiling, "cached input at the ceiling's prompt price on a fallback");
         // the American route promises no privacy and reaches only its own models
         let reached: Vec<&str> = m.reached(american).into_iter().map(|(s, _)| s).collect();
@@ -3033,10 +3100,28 @@ mod tests {
         assert_eq!(reached, ["inkling", "inkling_or", "inkling_deep", "private_deep", "cheap"], "Inkling, its fallback, its Deep; and an older image's stall, which names the view's fallback (Private's) and falls back as it does");
         // an id two routes run is the caller's route's; a caller on another route runs the first that does
         assert_eq!(m.named(Some(INKLING_SMALL), Some(0)), Ok(Named::Route(2)));
-        // the view: the two routes an older image reads, as they were
+        // the view lists every route in the config's order, each as itself, and names the default
         let view = serde_json::to_value(m.ids_by_name()).unwrap();
+        let deep = |id: &str, fallback: &str| json!({ "id": id, "reasoning": "max", "fallback": fallback });
+        assert_eq!(
+            (view["default"].clone(), view["choices"].clone()),
+            (
+                json!("cheap"),
+                json!([
+                    { "name": "cheap", "label": "Private (recommended)", "private": true, "id": FINITE_PRIVATE_FLASH, "fallback": "deepseek-v4-1-flash", "vision": FINITE_PRIVATE_FLASH, "reasoning": "high", "deep": deep("deepseek-v4-1-flash", FINITE_PRIVATE_FLASH) },
+                    { "name": "medium", "label": "Standard", "private": false, "id": OPENROUTER_FLASH, "fallback": DEEPSEEK_FLASH, "vision": DEEPSEEK_FLASH, "reasoning": "high", "deep": deep("deepseek/deepseek-v4.1-flash", DEEPSEEK_FLASH) },
+                    { "name": "american", "label": "American", "private": false, "id": INKLING_SMALL, "fallback": "thinkingmachines/inkling-2-small", "vision": INKLING_SMALL, "reasoning": "high", "deep": deep(INKLING_SMALL, "thinkingmachines/inkling-2-small") },
+                ])
+            )
+        );
+        // beside it, the two routes an older image reads, as they were: each the list's route of that name
         assert_eq!((view["cheap"].clone(), view["medium"].clone()), (json!(FINITE_PRIVATE_FLASH), json!(OPENROUTER_FLASH)));
-        assert!(view["routes"].get("american").is_none(), "the list is the next PR's: the view is unchanged");
+        for (at, name) in [(0, "cheap"), (1, "medium")] {
+            let mut listed = view["choices"][at].clone();
+            listed.as_object_mut().unwrap().retain(|k, _| k != "name" && k != "id");
+            assert_eq!(view["routes"][name], listed, "{name}");
+        }
+        assert!(view["routes"].get("american").is_none(), "an older image reads no third route");
         // a list of routes passes `legacy` as it is
         assert_eq!(legacy(&three_routes()), Ok(three_routes()));
     }
@@ -3842,6 +3927,8 @@ mod tests {
         assert_eq!((t.upstream.model(), t.price), ("@cf/openai/whisper-large-v3-turbo", crate::transcribe::Price::Neurons { milli_a_minute: 46_630 }));
         assert!(m.slots.iter().all(|s| s.name != crate::transcribe::TRANSCRIPTION), "no chat slot");
         assert_eq!(m.cost_keys(), Models::defaults().cost_keys(), "the same rows whatever the slots");
+        // a catalog leaves room for these and the platform's own (Codex on PR 4)
+        assert_eq!(m.cost_keys().len() + crate::price::platform_keys().len(), crate::price::KEYS_RESERVED);
         let listed = legacy(&json!({ "transcription": whisper })).unwrap();
         assert_eq!(listed["transcription"], whisper, "the old shape's lifted, as embeddings'");
         let local = json!({ "transcription": { "provider": "openai", "base_url": "http://127.0.0.1:18092/v1", "model": "whisper-large-v3", "price": { "audio_minute": 0.006 } } });
@@ -3851,7 +3938,7 @@ mod tests {
         let mut priced = m.priced(book.clone());
         priced.keys.extend(keys);
         assert_eq!(priced.validate(), Ok(()));
-        let minute = crate::transcribe::usage_of(m.transcription.as_ref().unwrap(), &json!({ "duration": 60.0 })).unwrap();
+        let minute = crate::transcribe::usage_of(m.transcription.as_ref().unwrap(), &json!({ "text": "hi", "duration": 60.0 })).unwrap();
         assert_eq!(priced.price(&minute).unwrap().list, 6_000, "a minute at $0.006");
         let openai = |extra: Value| {
             let mut v = local.clone();
@@ -3891,6 +3978,35 @@ mod tests {
         v["embeddings"] = json!({ "provider": "openai", "base_url": "https://embed.example/v1", "model": "BAAI/bge-m3", "dimensions": 1024, "private": true, "price": { "input": 0, "output": 0 } });
         let private = old_parse(&v.to_string(), &book, false).unwrap();
         assert_eq!(private.embeddings_refused(), None);
+    }
+
+    /// Goal: a deployment with a private route sends no memo to a model
+    /// that is not private, and never falls back to one (Paul, 2026-11-25:
+    /// "use tinfoil for transcription"); one without a private route takes
+    /// any slot. Method: Private and Standard's config with Workers AI's
+    /// Whisper, then with Tinfoil's marked private; the default config;
+    /// and a slot on Workers AI or OpenRouter marked private, refused.
+    #[test]
+    fn a_private_deployment_transcribes_privately_or_not_at_all() {
+        let book = PriceBook::defaults();
+        let whisper = json!({ "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 } });
+        let tinfoil = json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "whisper-large-v3-turbo", "price": { "request": 0.01 }, "private": true });
+        let mut v = per_route();
+        v["transcription"] = whisper.clone();
+        let finite = old_parse(&v.to_string(), &book, false).unwrap();
+        assert!(finite.transcription_refused().is_some_and(|why| why.contains("not private")), "Private's tier is private, Workers AI is not");
+        v["transcription"] = tinfoil.clone();
+        let private = old_parse(&v.to_string(), &book, false).unwrap();
+        assert_eq!(private.transcription_refused(), None, "every memo on Tinfoil");
+        let mut plain = json!({});
+        plain["transcription"] = whisper.clone();
+        assert_eq!(old_parse(&plain.to_string(), &book, false).unwrap().transcription_refused(), None, "no private route: any slot");
+        assert_eq!(Models::defaults().transcription_refused(), None, "no slot: nothing to refuse (the route answers 404)");
+        for open in [json!({ "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "private": true }), json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "openai/whisper-1", "price": { "audio_minute": 0.006 }, "private": true })] {
+            plain["transcription"] = open;
+            let err = old_parse(&plain.to_string(), &book, false).unwrap_err();
+            assert!(err.contains("models.transcription: Workers AI and OpenRouter are not private"), "{err}");
+        }
     }
 }
 
@@ -3950,7 +4066,10 @@ mod golden {
             };
             steps.insert(step.unwrap_or("(none)").into(), ran);
         }
+        // the view as an image older than its list reads it: the list is
+        // added (`a_deployment_lists_its_routes`), the rest as it was
         let mut view = serde_json::to_value(models.ids_by_name()).unwrap();
+        view.as_object_mut().unwrap().retain(|k, _| k != "choices" && k != "default");
         if let Some(images) = view["images"].as_array_mut() {
             images.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         }

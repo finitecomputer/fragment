@@ -227,6 +227,114 @@ pub fn sessions_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let listed = api.signed(&keys, "GET", "/api/fragments", None)?;
     let beans = listed.body["fragments"].as_array().into_iter().flatten().filter(|f| f["kind"] == "chat" && f["title"] == "Beans").count();
     s.ok("Continue asked again offers the chat it made with that agent, and opens it, making none other", open && reopened && beans == 1, beans);
+    moved_home_files(s, api, &mut b, &page, &home, &name, &shots)
+}
+
+/// A moved agent's home (layout `finite-computer`) whose chats name their
+/// files (FIN-789, FIN-790): a picture the person sent (Hermes' note names
+/// its place in the chat client's store), a report the agent sent (its
+/// `MEDIA:` tag), a sheet that never came over, and a voice note no chat
+/// names. Its state.db holds only the columns an older Hermes wrote.
+fn moved_home(root: &Path) -> Result<()> {
+    let sum = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+    let put = |path: &str, bytes: &[u8]| -> Result<()> {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().context("a parent")?)?;
+        Ok(std::fs::write(p, bytes)?)
+    };
+    let report = b"PK report as sent".to_vec();
+    put(&format!("agent/attachments/{}/plot.png", sum(&DOT_PNG())), &DOT_PNG())?;
+    put(&format!("agent/attachments/{}/report.docx", sum(&report)), &report)?;
+    put(&format!("agent/attachments/{}/voice.ogg", sum(b"OggS voice")), b"OggS voice")?;
+    put("workspace/out/report.docx", &report)?;
+    std::fs::create_dir_all(root.join("agent/hermes-home"))?;
+    let db = rusqlite::Connection::open(root.join("agent/hermes-home/state.db"))?;
+    let plot = format!("/data/agent/attachments/{}/plot.png", sum(&DOT_PNG()));
+    db.execute_batch(&format!(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, title TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+         INSERT INTO sessions VALUES ('e2e_moved', 'finitechat', 1790000000, 'Garden plan');
+         INSERT INTO messages VALUES (1, 'e2e_moved', 'user', 'here is my plot
+
+[If you need a closer look, use vision_analyze with image_url: {plot} ~]', 1790000000);
+         INSERT INTO messages VALUES (2, 'e2e_moved', 'assistant', 'Here is the plan.
+
+MEDIA:/data/workspace/out/report.docx', 1790000060);
+         INSERT INTO messages VALUES (3, 'e2e_moved', 'assistant', 'And the budget: MEDIA:/data/workspace/budget.xlsx', 1790000090);"
+    ))?;
+    Ok(())
+}
+
+/// Goal (FIN-789, FIN-790): a moved home's chat opens its files in the
+/// archive, beside the messages that sent them, and says which never came
+/// over, by name, never its old path; the files no chat names are a folder
+/// of their own in the archive's list, offering no Continue. Method: the
+/// home imported with the real CLI and the move's layout, then the archive
+/// in the shell, at 1280 and 390 px, light and dark.
+fn moved_home_files(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, home: &Path, name: &str, shots: &Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(90);
+    let root = s.dir("sessions-ui-moved");
+    moved_home(&root)?;
+    // the move's own layout, as the import skill names it
+    let layout = crate::devstack::repo_root().join("templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json");
+    let imported = s.cli_json(api, home, &["session", "import", root.to_str().expect("utf-8 path"), "--layout", layout.to_str().expect("utf-8 path"), "--json"])?;
+    let counted = json!({ "store": 3, "unread": 0, "kept": 3, "beside_chats": 2, "in_folder": 1, "left": 0, "not_imported": 0, "own_copies": 0, "not_moved": 1 });
+    s.ok("a moved home's import says where its chat files went, by count: each of the store's kept, the one never moved said", imported["files"] == counted && imported["archive"] == name, &imported);
+
+    // its chat, from History, as a person opens it
+    b.reload(page)?;
+    b.until(page, "!document.getElementById('layout').hidden && !!document.getElementById('history-link')?.offsetParent", wait);
+    b.click(page, "#history-link")?;
+    let row = ".history-row[data-key=\"imported:hermes-e2e_moved\"] .history-open";
+    let listed = b.until(page, &format!("!!document.querySelector('{row}')"), wait);
+    b.click(page, row)?;
+    let frame = "?s=hermes-e2e_moved";
+    let drawn = s.eventually(wait, || b.eval_in_frame(page, frame, "document.querySelectorAll('.msg').length === 3 && document.querySelector('.msg.user img.archive-file')?.naturalWidth === 1").is_ok_and(|v| v == true));
+    let read = b.eval_in_frame(
+        page,
+        frame,
+        "({ sent: [...document.querySelectorAll('.msg.agent a.archive-file')].map((a) => [a.textContent, a.getAttribute('download')]), left: [...document.querySelectorAll('.archive-left')].map((e) => e.textContent), \
+           agent: [...document.querySelectorAll('.msg.agent .md')].map((e) => e.textContent.trim()), paths: document.body.innerText.includes('MEDIA:') || document.body.innerText.includes('/data/workspace') })",
+    )?;
+    s.ok(
+        "its chat opens each file beside the message that sent it, and says the one that never came over by name",
+        listed && drawn && read == json!({ "sent": [["report.docx", "report.docx"]], "left": ["budget.xlsx · wasn't moved"], "agent": ["Here is the plan.", "And the budget:"], "paths": false }),
+        &read,
+    );
+    let fetched = b.eval_in_frame(page, frame, "fetch(document.querySelector('.msg.agent a.archive-file').href).then((r) => r.text())")?;
+    s.ok("the sent file opens as the bytes it was sent as", fetched == "PK report as sent", &fetched);
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(page, width, height, mobile)?;
+            let _ = b.screenshot(page, &shots.join(format!("moved-chat-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1400, 900, false)?;
+
+    // the archive's list: the folder under the chats; it opens, offering no Continue
+    b.eval_in_frame(page, frame, "(location.href = './', true)")?;
+    let foldered = s.eventually(wait, || {
+        b.eval_in_frame(page, name, "[...document.querySelectorAll('ul.sessions a')].some((a) => a.querySelector('strong')?.textContent === 'Files from your old agent' && a.querySelector('small')?.textContent.endsWith('1 file'))").is_ok_and(|v| v == true)
+    });
+    s.ok("the archive's list shows the files no chat names, a folder of their own", foldered, b.eval_in_frame(page, name, "document.body.innerText.slice(0, 400)").unwrap_or_default());
+    // the folder is named for its home: its first conversation's id
+    let folder = format!("?s=hermes-files-{}", &hex::encode(sha2::Sha256::digest(b"e2e_moved"))[..12]);
+    b.eval_in_frame(page, name, &format!("(location.href = './{folder}', true)"))?;
+    let folder = folder.as_str();
+    let opened = s.eventually(wait, || b.eval_in_frame(page, folder, "[...document.querySelectorAll('a.archive-file')].map((a) => a.textContent).join() === 'voice.ogg'").is_ok_and(|v| v == true));
+    let shown = b.eval_in_frame(page, folder, "({ title: document.querySelector('.archive-head h1')?.textContent, continues: !!document.querySelector('.archive-continue') })")?;
+    s.ok("the folder opens its file, and offers no Continue", opened && shown == json!({ "title": "Files from your old agent", "continues": false }), &shown);
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(page, width, height, mobile)?;
+            let _ = b.screenshot(page, &shots.join(format!("moved-folder-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1400, 900, false)?;
     Ok(())
 }
 
@@ -295,7 +403,7 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     let refused: Vec<&str> = first["refused"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()).collect();
     s.ok(
         "an export's chats are imported into an archive made for its person, the one past the limit refused alone",
-        first["made"] == true && first["added"] == 3 && refused == ["e2e_huge"] && first["holds"] == json!({ "chat": 2, "cron": 1, "subagent": 0 }),
+        first["made"] == true && first["added"] == 3 && refused == ["e2e_huge"] && first["holds"] == json!({ "chat": 2, "cron": 1, "subagent": 0, "files": 0 }),
         &first,
     );
     // every fragment has its search (the search section checks what it holds)
@@ -330,11 +438,11 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
 
     // replay: the same import again adds nothing and commits nothing
     let repo = status.body["repo"].as_str().unwrap_or("").to_string();
-    let packs = s.fake.requests(&repo, "POST commit-pack");
+    let packs = s.mark(&repo);
     let again = s.cli_json(api, &home, &["session", "import", &path(&root.join("chats")), "--json"])?;
     s.ok(
         "the same import again adds nothing twice and commits nothing",
-        again["archive"] == name.as_str() && again["made"] == false && again["added"] == 0 && again["unchanged"] == 3 && s.fake.requests(&repo, "POST commit-pack") == packs,
+        again["archive"] == name.as_str() && again["made"] == false && again["added"] == 0 && again["unchanged"] == 3 && s.commits_since(&repo, &packs) == 0,
         &again,
     );
 
@@ -361,7 +469,7 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     let reset = serde_json::from_slice::<Session>(&file(&keys, "sessions/hermes-20261002_090000_reset1.json")?.bytes).ok();
     s.ok(
         "Hermes' own database is imported as Hermes joins its conversations, by its better read",
-        from_hermes["added"] == 6 && reset.is_some_and(|r| r.parts.len() == 2 && r.reader == 20),
+        from_hermes["added"] == 6 && reset.is_some_and(|r| r.parts.len() == 2 && r.reader == 21),
         &from_hermes,
     );
 
@@ -424,9 +532,13 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     // deployment's (this fleet's own, on a hosted run its zone's)
     let owners = api.signed(&keys, "GET", "/api/fragments", None)?.body["limits"].clone();
     let blob = fragment_proto::limits::BLOB_MAX_BYTES;
+    let want_store_part = owners["uploadMaxBytes"].as_u64().map(|o| o.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT));
     s.ok(
-        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound",
-        theirs.body["limits"] == json!({ "uploadMaxBytes": blob, "filesPerMessage": fragment_proto::limits::FILES_PER_MESSAGE })
+        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound, with the same store part size",
+        theirs.body["limits"]["uploadMaxBytes"] == blob
+            && theirs.body["limits"]["filesPerMessage"] == fragment_proto::limits::FILES_PER_MESSAGE
+            && theirs.body["limits"]["storePartBytes"].as_u64() == want_store_part
+            && owners["storePartBytes"].as_u64() == want_store_part
             && (s.hosted() || owners["uploadMaxBytes"] == crate::UPLOAD_MAX_BYTES)
             && owners["uploadMaxBytes"].as_u64().is_some_and(|o| o < blob),
         json!({ "agent": theirs.body["limits"], "owner": owners }),

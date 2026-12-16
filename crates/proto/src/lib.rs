@@ -75,6 +75,8 @@ pub mod limits {
     pub const APP_DB_MAX_BYTES: u64 = 16 * 1024 * 1024;
     /// Secrets per fragment.
     pub const SECRETS_MAX: usize = 100;
+    /// Per-target cross-fragment call grants (`job.invoke`) per fragment.
+    pub const CALL_GRANTS_MAX: usize = 32;
     /// Hosts one secret may go to (`fragment_core::secrets::may_fill`).
     pub const SECRET_HOSTS_MAX: usize = 8;
     /// A host a secret names: a DNS name's most.
@@ -89,6 +91,22 @@ pub mod limits {
     pub const INVITE_MAILS_DAILY_MAX: u32 = 50;
     /// Invites waiting on one email, across the fleet's fragments.
     pub const INVITES_PER_EMAIL_MAX: usize = 100;
+    /// How long a request for access to a fragment waits on its owner
+    /// (FIN-502): as long as an invite waits on its person.
+    pub const ACCESS_ASK_TTL_S: i64 = INVITE_TTL_S;
+    /// How long after its owner dismissed it a request asked again tells
+    /// them nothing (no notice, no mail).
+    pub const ACCESS_ASK_QUIET_S: i64 = 7 * 24 * 3600;
+    /// Requests for access one person may make in a day, across fragments.
+    pub const ACCESS_ASKS_DAILY_MAX: u32 = 20;
+    /// Requests waiting on one fragment's owner (dismissed ones counted
+    /// while they keep a request asked again quiet).
+    pub const ACCESS_ASKS_PER_FRAGMENT_MAX: usize = 50;
+    /// Mails about requests one owner is sent in a day; past it, the
+    /// request is their notice alone.
+    pub const ACCESS_ASK_MAILS_DAILY_MAX: u32 = 20;
+    /// Requests an owner's notices show, the newest first.
+    pub const ACCESS_ASKS_NOTICED_MAX: usize = 20;
     /// A storage token's lifetime.
     pub const STORAGE_TOKEN_TTL_S: i64 = 900;
     /// A file path in the repo.
@@ -303,6 +321,12 @@ pub mod limits {
     /// a channel record's `RECORD_BODY_MAX_BYTES`, and every fire stores
     /// it again.
     pub const RECORD_SCHEDULE_BODY_MAX_BYTES: usize = 4 * 1024;
+    /// A scheduled record's optional pre-fire `when` guard (`ScheduleWhen`):
+    /// dotted field path length, maximum path segments, and canonical JSON
+    /// input size.
+    pub const SCHEDULE_WHEN_FIELD_MAX_BYTES: usize = 128;
+    pub const SCHEDULE_WHEN_FIELD_SEGMENTS_MAX: usize = 8;
+    pub const SCHEDULE_WHEN_INPUT_MAX_BYTES: usize = 1024;
     /// Sign-ins begun and not yet finished that the platform keeps when the
     /// fleet does not say (`FRAGMENT_SIGNINS_PENDING_MAX`): each is good for
     /// ten minutes, so the oldest is let go only past about 166 starts a
@@ -695,8 +719,11 @@ pub enum ErrorCode {
     /// 507: the app's database is at its cap (`limits::APP_DB_MAX_BYTES`);
     /// the mutation was rolled back.
     StorageFull,
-    /// 503: the app is answering as many calls at once as the runtime lets
-    /// it (a dynamic worker's concurrency limit); try again shortly.
+    /// 503: the runtime takes on no more work just now: the app is
+    /// answering as many calls at once as the runtime lets it (a dynamic
+    /// worker's concurrency limit), or the server has no room to run one
+    /// of the platform's objects (an overloaded Durable Object, a
+    /// self-hosted box out of memory). Nothing ran; try again shortly.
     NodeFull,
     /// 503: the computer won't wake (its starts kept failing); its owner
     /// can wake it to try again.
@@ -843,10 +870,14 @@ pub enum Reason {
     /// The org pays by invoice, and its prepaid seats are all held or
     /// offered: an operator raises them.
     PrepaidSeatsTaken,
+    /// The deployment shares nothing beyond its members (a private home,
+    /// `FRAGMENT_SHARING=members`; FragmentStatus `membersOnlyHere`): no
+    /// fragment here is given its link or made public.
+    MembersOnlyHere,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 29] = [
+    pub const ALL: [Reason; 30] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -876,6 +907,7 @@ impl Reason {
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
+        Reason::MembersOnlyHere,
     ];
 
     /// Its name on the wire.
@@ -910,6 +942,7 @@ impl Reason {
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
+            Reason::MembersOnlyHere => "members_only_here",
         }
     }
 
@@ -935,7 +968,7 @@ impl schemars::JsonSchema for Reason {
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.",
+            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
             "type": "string",
             "enum": Reason::ALL.map(Reason::as_str),
             "x-fragment-open": true,
@@ -1078,7 +1111,7 @@ impl Visibility {
     /// keys: FIN-352); anything else anyone with its share link (decision 48).
     pub fn made_from(template: Option<&str>) -> Visibility {
         match template {
-            Some("chat" | "agent" | "sessions" | "telegram" | "simplex") => Visibility::Members,
+            Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack") => Visibility::Members,
             _ => Visibility::Link,
         }
     }
@@ -1183,6 +1216,12 @@ pub struct Urls {
     /// API at an internal host, so a link for a person names this one.
     #[serde(default)]
     pub platform: String,
+    /// Where outside senders send its inbox's webhooks instead, when that
+    /// is not the platform's origin: a self-hosted box's public inbox
+    /// (add-only; absent, `platform`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub inbox: Option<String>,
 }
 
 /// `GET /api/f/<name>/status` (viewer and up).
@@ -1231,6 +1270,14 @@ pub struct FragmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub link_shut: Option<LinkShut>,
+    /// This deployment shares nothing beyond its members
+    /// (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its
+    /// `visibility` is `members` whatever its owner set before, and link
+    /// and public are refused (`Reason::MembersOnlyHere`), so a client
+    /// offers neither. Add-only: left out when false.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub members_only_here: bool,
     /// Editors and up see the inbox token.
     pub inbox_token: Option<String>,
     pub urls: Urls,
@@ -1698,6 +1745,15 @@ pub struct UploadLimits {
     pub upload_max_bytes: u64,
     /// `limits::FILES_PER_MESSAGE`.
     pub files_per_message: u32,
+    /// One part's bytes for `fragment home files --store`, the same for
+    /// every caller (person and agent alike) so a run resumed by someone
+    /// else writes the same part paths (FIN-758): the deployment's person
+    /// upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`.
+    /// Add-only: absent from an older platform, where `--store` refuses
+    /// before writing rather than risking mismatched part paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub store_part_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1894,6 +1950,11 @@ pub struct KeyView {
     pub added_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
+    /// The place whose key it is (docs/api.md, "Places"), by its origin:
+    /// a private home of its person's, paired with no page between. A
+    /// CLI's, an app's or an agent's names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 
 /// An identity as it, or its owner, sees it.
@@ -1922,6 +1983,83 @@ pub struct IdentityView {
     /// Whether this answer made it (a registration's replay answers false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// `true` on a person's own `GET /api/identities/me` when they may put
+    /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+    /// the deployment's operators, while it runs agents there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_agents: Option<bool>,
+    /// On a person's own `GET /api/identities/me`, their private home,
+    /// when the deployment lists one for them (docs/api.md, "A private
+    /// agent"): where the shell frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_home: Option<PrivateHome>,
+    /// On a person's own `GET /api/identities/me`, their other places
+    /// (docs/api.md, "Places"): each private home the deployment lists for
+    /// them, and whether its key is paired. None listed, none named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceView>,
+}
+
+/// One of a person's other places, as their own view names it: its
+/// origin, and the key it acts here with once paired (an npub: revoking
+/// it unpairs the place), none until then.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceView {
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket
+/// this deployment sent the place's page, redeemed signed by the key it
+/// names.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairPlace {
+    pub ticket: String,
+}
+
+/// `POST /api/places/pair`'s answer: whose the key is now, as which
+/// place's.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacePaired {
+    pub identity: String,
+    pub origin: String,
+}
+
+/// `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that
+/// opens the signer's live list (`GET /api/fragments/watch?ticket=`)
+/// from their place's page, which a browser's socket cannot sign.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchTicket {
+    pub ticket: String,
+    pub expires_at: i64,
+}
+
+/// A person's private home, as their own view names it: its origin, which
+/// the shell frames (and its page lets frame it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateHome {
+    pub origin: String,
+}
+
+/// `POST /api/admin/private-agent`'s answer (docs/api.md, "A private
+/// agent"): where the browser goes, the person's own invite at their home
+/// (`invited`), or, for an email with an account there, the home itself,
+/// to sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateAgent {
+    pub url: String,
+    pub invited: bool,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)
@@ -2043,6 +2181,45 @@ pub struct SecretInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecretList {
     pub secrets: Vec<SecretInfo>,
+}
+
+/// `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs
+/// permission to invoke `op` on `target` as this fragment's owner, while this
+/// fragment remains theirs alone (`only_you`, never written by others, not
+/// unmade). Checked live at use time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PutCallGrant {
+    pub target: String,
+    pub op: String,
+}
+
+/// One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CallGrant {
+    pub target: String,
+    pub op: String,
+    pub granted_by: String,
+    pub granted_at: i64,
+}
+
+/// `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallGrantList {
+    pub grants: Vec<CallGrant>,
+}
+
+/// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CallGrantRemoved {
+    pub ok: bool,
+    pub target: String,
+    pub op: String,
 }
 
 /// `PUT /api/f/<name>/visibility` (owner)
@@ -2337,6 +2514,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub schedule: Option<i64>,
     /// Proof that its asker asked the agent reading it (docs/api.md, "Who
     /// asked: mandates"): on a channel read by an agent member as itself,
     /// a record a person wrote to it (or a door relayed for them, or a
@@ -2669,27 +2851,87 @@ pub struct SetPaused {
     pub paused: bool,
 }
 
+/// Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`,
+/// `Schedule.when`): before a tick appends its record, the platform runs
+/// read-only query `op` on `fragment` (or this fragment when omitted) as the
+/// schedule's asker, and fires only when `field` in the query's JSON answer is
+/// truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScheduleWhen {
+    /// Target fragment (`<label>--<suffix>`). Omit to query this fragment itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub fragment: Option<String>,
+    /// Declared `query` operation on the target fragment.
+    pub op: String,
+    /// Optional JSON object passed as input to the query (defaults to `{}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub input: Option<Value>,
+    /// Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`).
+    pub field: String,
+}
+
 /// `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md,
 /// "Scheduled records"): at each minute `cron` names (UTC), the fragment
-/// appends `record` to its channel `channel`, as itself.
+/// appends `record` to its channel `channel`, as itself (when `when`, if set,
+/// matches).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AddSchedule {
     pub cron: String,
     pub channel: String,
     pub record: Value,
+    /// Optional pre-fire query guard evaluated as the schedule's asker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub when: Option<ScheduleWhen>,
 }
 
-/// `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires
-/// no more until resumed) or resumed (from its next minute after now).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSchedule {
-    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub if_record: Option<Value>,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled
+/// record immediately outside its regular cron tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FireSchedule {
+    /// When true, bypass the `when.field` truthiness check while still
+    /// enforcing live target access and role checks.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// A scheduled record, as a fragment's viewers read it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Schedule {
     pub id: i64,
@@ -2699,30 +2941,69 @@ pub struct Schedule {
     pub channel: String,
     /// The record's body each fire appends.
     pub record: Value,
+    /// Optional pre-fire query guard, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub when: Option<ScheduleWhen>,
     /// Who added it (an editor).
     pub created_by: String,
     pub created_at: i64,
     pub paused: bool,
     /// When it fires next (ms since the epoch); none while paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub next_at: Option<i64>,
     /// When it last fired; none before its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub last_at: Option<i64>,
 }
 
 /// `GET /api/f/<name>/schedules` (viewer): oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduleList {
     pub schedules: Vec<Schedule>,
 }
 
 /// An add's answer: the schedule, and whether the same one was there
-/// already (the same cron, channel and record: added again, it is that one).
+/// already (the same cron, channel, record, and `when` guard: added again,
+/// it is that one).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ScheduleAdded {
     pub schedule: Schedule,
     pub replayed: bool,
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleUpdated {
+    pub schedule: Schedule,
+}
+
+/// `DELETE /api/f/<name>/schedules/<id>` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleRemoved {
+    pub ok: bool,
+    pub removed: i64,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScheduleFired {
+    pub fired: bool,
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub record: Option<ChannelRecord>,
+    pub schedule: Schedule,
 }
 
 /// `POST /api/f/<name>/replay` (editor): runs a held or blocked run again
@@ -2757,6 +3038,29 @@ pub fn canonical_json(v: &Value) -> String {
     let mut out = String::new();
     write_canonical(v, &mut out);
     out
+}
+
+/// The object key serde_json keeps for itself. Since 1.0.157 (the fix for
+/// RUSTSEC-2026-0649) it refuses to keep JSON as raw JSON when an object
+/// in it has this key first, and the platform keeps an operation's input,
+/// a record's body and an app's answer as raw JSON, written with each
+/// object's keys sorted (`canonical_json`; serde_json's own map sorts them
+/// too). So JSON with an object whose least key is this one is refused
+/// where it comes in (`kept_raw`), before anything is written.
+pub const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Why serde_json would not keep some JSON as raw JSON (its error, `e`),
+/// in words.
+pub fn unkept_raw(e: &serde_json::Error) -> String {
+    format!("an object in it has {RESERVED_KEY:?} as its first key (keys sorted), which serde_json keeps for itself ({e})")
+}
+
+/// `json`, as `canonical_json` writes it, kept as serde_json keeps raw
+/// JSON, or why it would not be (`unkept_raw`). Only for JSON the
+/// platform wrote: any other refusal (whitespace, a syntax error) would be
+/// named wrongly.
+pub fn kept_raw(json: &str) -> Result<&RawValue, String> {
+    serde_json::from_str(json).map_err(|e| unkept_raw(&e))
 }
 
 fn write_canonical(v: &Value, out: &mut String) {
@@ -3011,6 +3315,7 @@ mod tests {
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
             asker: None,
+            schedule: None,
             mandate: None,
         };
         let text = serde_json::to_string(&record).unwrap();
@@ -3103,6 +3408,31 @@ mod tests {
         assert_eq!(canonical_json(&a), r#"{"a":{"c":3,"d":2},"b":1}"#);
     }
 
+    /// JSON as a client may send it: the reserved key after another, which
+    /// the parser keeps as an ordinary key (an object naming it first is
+    /// serde_json's own form, refused or unwrapped as it is parsed).
+    fn naming_it(before: &str) -> Value {
+        serde_json::from_str(&format!(r#"{{"text":"hi","x":[1,{{"{before}":1,"{RESERVED_KEY}":2}}]}}"#)).unwrap()
+    }
+
+    /// `kept_raw` refuses what serde_json refuses: an object whose least
+    /// key is `RESERVED_KEY` (`b` sorts after it, so it is written first),
+    /// as `to_raw_value` does on the same value (the append's path). With a
+    /// key that sorts before it (`!`), or none, both keep it. If serde_json
+    /// renames its key or changes its rule, this fails.
+    #[test]
+    fn kept_raw_refuses_what_serde_json_refuses() {
+        let named = naming_it("b");
+        let why = kept_raw(&canonical_json(&named)).unwrap_err();
+        assert!(why.contains(RESERVED_KEY), "{why}");
+        assert!(serde_json::value::to_raw_value(&named).is_err());
+        for kept in [naming_it("!"), serde_json::json!({ "text": "hi", "n": [1, { "m": 2 }] }), serde_json::json!({ "a": RESERVED_KEY })] {
+            let text = canonical_json(&kept);
+            assert_eq!(kept_raw(&text).map(RawValue::get), Ok(text.as_str()));
+            assert!(serde_json::value::to_raw_value(&kept).is_ok());
+        }
+    }
+
     /// A delivery is its documented shape: `type` beside the record, whose
     /// body passes as it was stored.
     #[test]
@@ -3134,9 +3464,12 @@ mod tests {
         let listed = FragmentList { fragments: vec![ListedFragment { name: "notes-k3x9".into(), role: Role::Owner, kind: FragmentKind::App, title: None, picture: None, agent_role: None, agents: vec![], preview: None, preview_at: None, unread: 0, sharing: None, archived: false, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![] }], limits: None };
         assert_eq!(value(&listed), serde_json::json!({ "fragments": [{ "name": "notes-k3x9", "role": "owner", "kind": "app" }] }));
         // the limits a person's client checks its files against, when the platform names them
-        let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE }) };
+        let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE, store_part_bytes: None }) };
         assert_eq!(value(&limited), serde_json::json!({ "fragments": [], "limits": { "uploadMaxBytes": limits::UPLOAD_MAX_BYTES_DEFAULT, "filesPerMessage": 8 } }));
         assert_eq!(serde_json::from_value::<FragmentList>(value(&limited)).unwrap(), limited);
+        let with_store_parts = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::BLOB_MAX_BYTES, files_per_message: limits::FILES_PER_MESSAGE, store_part_bytes: Some(limits::UPLOAD_MAX_BYTES_DEFAULT) }) };
+        assert_eq!(value(&with_store_parts), serde_json::json!({ "fragments": [], "limits": { "uploadMaxBytes": limits::BLOB_MAX_BYTES, "filesPerMessage": 8, "storePartBytes": limits::UPLOAD_MAX_BYTES_DEFAULT } }));
+        assert_eq!(serde_json::from_value::<FragmentList>(value(&with_store_parts)).unwrap(), with_store_parts);
         let sharing = Sharing { visibility: Visibility::Link, members: 3, guests: 1, invites: Some(2), reach: false };
         let listed = FragmentList {
             fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
@@ -3203,7 +3536,7 @@ mod tests {
         }
         assert!(!old.reach && value(&Sharing { reach: false, ..private }).get("reach").is_none());
         // a chat and an agent are made members only; the rest by link
-        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex")].map(Visibility::made_from), [Visibility::Members; 5]);
+        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex"), Some("slack")].map(Visibility::made_from), [Visibility::Members; 6]);
         assert_eq!([None, Some("todo"), Some("brain"), Some("blank"), Some("skills")].map(Visibility::made_from), [Visibility::Link; 5]);
         // a share is the person's and their agents' (Paul, 2026-10-13): no
         // field says otherwise, and one that tries is refused
@@ -3336,6 +3669,7 @@ mod tests {
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
+            (MembersOnlyHere, "members_only_here"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {
@@ -3360,5 +3694,15 @@ mod tests {
         assert_eq!(ErrorCode::ConflictingBody.status(), 409);
         assert_eq!(serde_json::to_value(ErrorCode::Deploying).unwrap(), "deploying");
         assert_eq!(ErrorCode::Deploying.status(), 503, "a deploy going out is tried again, as a 503 is");
+    }
+
+    #[test]
+    fn set_schedule_distinguishes_omitted_record_from_json_null() {
+        let omitted: SetSchedule = serde_json::from_str(r#"{"cron":"0 * * * *"}"#).unwrap();
+        assert_eq!(omitted.record, None);
+        assert_eq!(omitted.if_record, None);
+        let null_rec: SetSchedule = serde_json::from_str(r#"{"record":null,"if_record":null}"#).unwrap();
+        assert_eq!(null_rec.record, Some(Value::Null));
+        assert_eq!(null_rec.if_record, Some(Value::Null));
     }
 }

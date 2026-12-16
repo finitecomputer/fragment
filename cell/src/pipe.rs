@@ -24,6 +24,7 @@
 //! until its ledger has it.
 
 use fragment_core::ledger::{Meter, MeterBatch, MeterRow, Spend};
+use fragment_core::permit;
 use fragment_core::price::Usage;
 use futures_util::StreamExt;
 use serde_json::json;
@@ -54,10 +55,10 @@ pub struct Bill {
 /// the payer's refusal said first. Its answer is the payer's own fragment
 /// the call is in, which the call's bill names.
 pub async fn gate(env: &Env, payer: &str, fragment: Option<&InFragment<'_>>, after: &dyn Background) -> CellResult<Option<String>> {
-    let own = fragment.filter(|f| f.owner == payer);
+    let own = fragment.filter(|f| permit::owner_is(payer, f.owner));
     let capped = own.filter(|f| !f.by_owner).map(|f| f.name.to_string());
     let may = MaySpend { spend: Spend::AgentTurn, by_owner: capped.is_none(), fragment: capped };
-    let open = fragment.filter(|f| f.owner != payer && !f.by_owner).map(|f| (f.owner, FragmentOpen { fragment: f.name.to_string() }));
+    let open = fragment.filter(|f| !permit::owner_is(payer, f.owner) && !f.by_owner).map(|f| (f.owner, FragmentOpen { fragment: f.name.to_string() }));
     let theirs = open.as_ref().map(|(owner, open)| ledger::may_beside(env, owner, open, after));
     fragment_core::ledger::gate::asked_together(ledger::may_beside(env, payer, &may, after), theirs).await?;
     Ok(own.map(|f| f.name.to_string()))
@@ -87,7 +88,7 @@ pub async fn settle(env: &Env, bills: Vec<(Bill, Option<Usage>)>) {
         return;
     }
     if let Err(e) = js::queue_send(env.as_ref(), QUEUE_BINDING, &bodies).await {
-        console_error!("{}", json!({ "event": "ledger.charge-lost", "refs": refs, "message": e.message }));
+        console_error!("{}", json!({ "event": "ledger.charge-lost", "refs": refs, "error": e.code }));
     }
 }
 

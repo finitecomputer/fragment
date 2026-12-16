@@ -11,7 +11,9 @@
 //! or the provider's refusal signs no one in, said on the platform's page;
 //! nothing is good twice; a door restarted while its person is at the
 //! provider finishes the sign-in, and one restarted after its callback
-//! tells its person to start again; sign-out keeps to the platform.
+//! tells its person to start again; sign-out keeps to the platform. A
+//! box sends no mail (nor does this node), and its people still share by
+//! email: the invite waits for its person among their notices.
 //! Method: the browser's round trip by hand (the platform's redirect, the
 //! door's, the provider's, the door's again, the callback with the state's
 //! cookie), the fake shaped and spoiled in turn; the door dropped and
@@ -23,14 +25,16 @@ use anyhow::{Context, Result};
 use fragment_fakes::oidc::{Oidc, Spoil};
 use fragment_identity_door::oidc::{Settings, Vars};
 use fragment_identity_door::{Client, Config, Door, ProviderConfig, Vouched};
+use fragment_nip98::Keys;
 use fragment_proto::ErrorCode;
+use serde_json::json;
 
 use crate::api::{url_enc, Api, Call, Reply};
 use crate::{Suite, DOOR_CLIENT, DOOR_KEY};
 
 /// The door's client at the provider.
-const PROVIDER_CLIENT: &str = "fragment-door";
-const PROVIDER_SECRET: &str = "door-provider-secret";
+pub(super) const PROVIDER_CLIENT: &str = "fragment-door";
+pub(super) const PROVIDER_SECRET: &str = "door-provider-secret";
 /// The domain the door vouches for, as a box on tsidp does.
 const VOUCHED: &str = "tailnet.e2e.test";
 /// The door's own secret (its state's seal, its verifiers and nonces).
@@ -40,7 +44,7 @@ const DOOR_SECRET: &[u8] = b"the e2e door's own secret, of thirty-two bytes or m
 /// the provider, the provider's back to the door, the door's back to the
 /// platform, and the platform's answer to that (none when the browser was
 /// sent nowhere).
-struct Trip {
+pub(super) struct Trip {
     start: Reply,
     to_provider: Reply,
     to_door: Reply,
@@ -53,7 +57,7 @@ fn query_of(r: &Reply) -> BTreeMap<String, String> {
 }
 
 impl Trip {
-    fn session(&self) -> Option<String> {
+    pub(super) fn session(&self) -> Option<String> {
         self.callback.as_ref()?.cookies().into_iter().find_map(|c| c.strip_prefix("fragment_session=").and_then(|v| v.split(';').next()).filter(|v| !v.is_empty()).map(str::to_string))
     }
 
@@ -87,14 +91,14 @@ fn through(api: &Api, start: Reply, door_to: &str) -> Result<Trip> {
     Ok(trip)
 }
 
-fn sign_in(api: &Api, hint: &str) -> Result<Trip> {
+pub(super) fn sign_in(api: &Api, hint: &str) -> Result<Trip> {
     let start = api.unsigned("GET", &format!("/auth/login?return=/x&login_hint={}", url_enc(hint)), None)?;
     anyhow::ensure!(start.status == 302, "GET /auth/login: {start}");
     let to = start.header("location");
     through(api, start, &to)
 }
 
-fn door_on(provider: &Oidc, port: u16, callback: &str) -> Result<Door> {
+pub(super) fn door_on(provider: &Oidc, port: u16, callback: &str) -> Result<Door> {
     let vouched = Vouched::new(&[VOUCHED.to_string()])?;
     let settings = Settings::parse(Vars { issuer: &provider.url, client_id: PROVIDER_CLIENT, vouches: true, ..Vars::default() })?;
     let p = ProviderConfig { settings, client_secret: PROVIDER_SECRET.into(), ca_pem: None };
@@ -196,6 +200,15 @@ fn cases(s: &mut Suite, api: &Api, provider: &Oidc, door: Door, callback: &str) 
     provider.fail_next("access_denied");
     let t = sign_in(api, grace)?;
     s.ok("the provider's own refusal is shown on the platform's page, and signs no one in", t.page_says("access_denied") && t.page_says("the sign-in provider said"), t.said());
+    // the same redirect, made by anyone, for no sign-in this browser began:
+    // its code is named, and its words are its maker's, never the page's
+    let forged = "/auth/callback?error=access_denied&error_description=your%20account%20is%20locked%3A%20call%20evil.example&state=made-up";
+    let r = api.unsigned("GET", forged, None)?;
+    s.ok(
+        "a sign-in error's link no sign-in here began names its code, and none of its words (fragment_core::public_error::oauth_description)",
+        r.status == 400 && r.text.contains("access_denied") && !r.text.contains("evil.example") && !r.text.contains("locked"),
+        &r,
+    );
 
     // the door's state lives in the browser; its codes, in its memory
     let start = api.unsigned("GET", &format!("/auth/login?return=/x&login_hint={}", url_enc(grace)), None)?;
@@ -248,6 +261,55 @@ fn cases(s: &mut Suite, api: &Api, provider: &Oidc, door: Door, callback: &str) 
         to.starts_with(&format!("{door_url}/user_management/authorize?")) && me["email"] == format!("ada@{VOUCHED}").as_str() && super::signin::who(api, &session)?.is_null(),
         &me,
     );
+    shares_unmailed(s, api)?;
     drop(door);
+    Ok(())
+}
+
+/// A box sends no mail, nor this node shaped as one: an owner still
+/// shares by email (decisions 48 and 63). The invite waits unmailed, the
+/// share sheet says to tell them, and its person finds it among their
+/// notices and accepts it (registry/invites.rs).
+fn shares_unmailed(s: &mut Suite, api: &Api) -> Result<()> {
+    let (lin, max) = ("lin@corp.e2e.test", "max@corp.e2e.test");
+    let person = |email: &str| -> Result<(Keys, String)> {
+        let session = sign_in(api, email)?.session().with_context(|| format!("{email} signs in"))?;
+        let keys = Keys::generate();
+        let me = api.approve(&session, &keys)?;
+        anyhow::ensure!(me.status == 200 && me.body["email"] == email, "{email}'s key: {me}");
+        Ok((keys, session))
+    };
+    let (owner, owner_session) = person(lin)?;
+    let (guest, _) = person(max)?;
+    let name = api.qualified(&owner, &s.name("boxshare"))?;
+    let r = api.create(&owner, &name)?;
+    anyhow::ensure!(r.status == 200, "making {name}: {r}");
+    let sheet = format!("/share/{name}");
+    let form = super::share::armed(api, &sheet, &owner_session)?;
+    let r = super::share::post(api, &sheet, &owner_session, &api.base, &[("form", &form), ("action", "invite"), ("email", max), ("role", "editor")])?;
+    let waiting = api.signed(&owner, "GET", &format!("/api/f/{name}/invites"), None)?;
+    let waits = waiting.body["invites"].as_array().is_some_and(|i| i.len() == 1 && i[0]["email"] == max && i[0]["role"] == "editor");
+    s.ok(
+        "on a box, which sends no mail, an owner invites a colleague by email: it waits for them, nothing is mailed, and the sheet says to tell them",
+        r.status == 200 && r.text.contains("This site sends no email, so tell them") && !r.text.contains("we mailed") && waits && s.mail.sent_to(max).is_empty(),
+        format!("{} / {waiting}", r.text.chars().take(600).collect::<String>()),
+    );
+    let theirs = api.signed(&guest, "GET", "/api/invites", None)?;
+    let notices = api.signed(&guest, "GET", "/api/notices", None)?;
+    s.ok(
+        "its person sees the invite: in their invites, and among their notices",
+        theirs.status == 200
+            && theirs.body["invites"].as_array().is_some_and(|i| i.iter().any(|v| v["fragment"] == name.as_str()))
+            && notices.body["notices"].as_array().is_some_and(|n| n.iter().any(|v| v["kind"] == "invite" && v["id"] == format!("invite:{name}").as_str())),
+        format!("{theirs} / {notices}"),
+    );
+    let yes = api.signed(&guest, "POST", &format!("/api/invites/{name}/accept"), Some(&json!({})))?;
+    let id = api.identity(&guest)?;
+    let members = api.signed(&owner, "GET", &format!("/api/f/{name}/members"), None)?;
+    s.ok(
+        "their yes makes them an editor, as anywhere else",
+        yes.status == 200 && members.body["members"].as_array().is_some_and(|m| m.iter().any(|v| v["principal"] == id.as_str() && v["role"] == "editor")),
+        format!("{yes} / {members}"),
+    );
     Ok(())
 }

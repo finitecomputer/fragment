@@ -10,3 +10,13 @@
 allowBuilds:
   esbuild: true
   workerd: true
+
+# A version a package asks for, overridden for every package that asks
+# (npm's `overrides` in package.json, which pnpm ignores, held it before).
+# ws 8.23.0 under wrangler's miniflare, which pins 8.21.0: 8.21.0 has a
+# denial of service (GHSA-37g9-w4hg-h9qr, FIN-928). It goes when the
+# pinned wrangler's miniflare asks for 8.23.0 or later
+# (docs/technical-debt-ledger.md, "The root lock's ws is newer than
+# miniflare asks for").
+overrides:
+  ws: 8.23.0

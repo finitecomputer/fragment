@@ -74,6 +74,9 @@ pub struct Source {
     /// What was left out unread for what its path says (`skip`): a file
     /// that may hold a secret. No reader finds it.
     pub skipped: Vec<Entry>,
+    /// Restricted folders of organization Brains carried in a move's stage
+    /// (FIN-902), read from its manifest when opened.
+    pub restricted_folders: Vec<fragment_proto::migrations::RestrictedBrain>,
 }
 
 enum Backing {
@@ -320,7 +323,7 @@ impl Source {
         let config = zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0) };
         let archive = zip::ZipArchive::with_config(config, At { file: reader.clone(), pos: 0, len }).with_context(|| format!("reading {said}'s zip"))?;
         let mut src = Source::from_archive(&PathBuf::from(format!("{STAGE_PREFIX}{stage}")), archive, &said)?;
-        (src.stage, src.remote) = (Some(stage.to_string()), Some(reader));
+        (src.stage, src.remote, src.restricted_folders) = (Some(stage.to_string()), Some(reader), opened.manifest.restricted_folders.clone());
         Ok((opened, src))
     }
 
@@ -368,7 +371,7 @@ impl Source {
             true
         });
         let at = entries.iter().enumerate().map(|(n, (e, i))| (e.path.clone(), (n, *i))).collect();
-        Source { origin: origin.to_path_buf(), remote: None, stage: None, backing, entries: entries.into_iter().map(|(e, _)| e).collect(), at, unread, skipped: Vec::new() }
+        Source { origin: origin.to_path_buf(), remote: None, stage: None, backing, entries: entries.into_iter().map(|(e, _)| e).collect(), at, unread, skipped: Vec::new(), restricted_folders: Vec::new() }
     }
 
     /// The folder or the zip it was opened from, as named.

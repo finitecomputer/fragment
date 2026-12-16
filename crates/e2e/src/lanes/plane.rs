@@ -47,7 +47,7 @@ fn files_lane(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("it lives exactly a storage token's lifetime", claims["exp"].as_i64().unwrap_or(0) - claims["iat"].as_i64().unwrap_or(0) == limits::STORAGE_TOKEN_TTL_S, &claims);
     s.ok("it names who minted it (their identity)", claims["sub"] == format!("editor:{}", api.identity(&owner)?), &claims);
     let http = reqwest::blocking::Client::new();
-    let r = http.get(format!("{}/api/repos/{repo}/branch?name=main", s.fake.url)).bearer_auth(&token).send()?;
+    let r = http.get(format!("{}/api/repos/{repo}/branch?name=main", s.store_url())).bearer_auth(&token).send()?;
     let (st, why) = (r.status().as_u16(), r.json::<Value>().map(|b| b["detail"].clone()).unwrap_or_default());
     s.ok("code.storage accepts it (a fresh repo has no main: 404, branch not found)", st == 404 && why == "branch not found", format!("{st} {why}"));
 
@@ -72,12 +72,12 @@ fn files_lane(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the event log says fragment.json's access keys are ignored", r.text.contains("manifest.ignored"), &r);
 
     // pushes no one refreshed
-    s.fake.external_commit(&repo, "main", &[("quiet.md", Some(b"unannounced"))], "unannounced");
+    s.unannounced_commit(&repo, &[("quiet.md", Some(b"unannounced"))], "unannounced");
     let r = api.signed(&owner, "POST", &format!("/api/f/{name}/refresh"), Some(&json!({})))?;
     s.ok("refresh moves main at once", r.status == 200 && r.body["refs"]["main"]["moved"] == true && r.body["refs"]["live"]["absent"] == true, &r);
     s.ok("refresh made the file visible", read(api, &owner, &name, "quiet.md").as_deref() == Some("unannounced"), "");
     // a writer names the ref it moved, and only that one is read again
-    s.fake.external_commit(&repo, "main", &[("named.md", Some(b"main alone"))], "unannounced");
+    s.unannounced_commit(&repo, &[("named.md", Some(b"main alone"))], "unannounced");
     let r = api.signed(&owner, "POST", &format!("/api/f/{name}/refresh"), Some(&json!({ "ref": "main" })))?;
     s.ok(
         "a refresh naming main moves main and reads live not at all",
@@ -86,7 +86,7 @@ fn files_lane(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let r = api.signed(&owner, "POST", &format!("/api/f/{name}/refresh"), Some(&json!({ "ref": "dev" })))?;
     s.ok("a ref the platform does not pin is 400", r.status == 400, &r);
-    s.fake.external_commit(&repo, "main", &[("polled.md", Some(b"found by the poll"))], "unannounced");
+    s.unannounced_commit(&repo, &[("polled.md", Some(b"found by the poll"))], "unannounced");
     let polled = s.eventually(Duration::from_secs(u64::from(crate::POLL_S) * 5), || read(api, &owner, &name, "polled.md").is_some());
     s.ok("the poll backstop finds a commit no one refreshed, a storage token since", polled, "");
     let r = api.unsigned("POST", &format!("/api/f/{name}/webhook"), Some(&json!({})))?;
@@ -135,6 +135,7 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     std::fs::write(site.join("site/index.html"), "<h1>v1 marker</h1>")?;
     let out = s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--note", "first"]);
     s.ok("deploy prints the fragment's own origin", text(&out).contains(&format!("live: {}", api.site_url(&name, "").trim_end_matches('/'))), text(&out));
+    s.ok("a deploy that changes something says nothing of nothing changing", !text(&out).contains("Nothing changed"), text(&out));
     let st = s.cli_json(api, &home, &["status", &name, "--json"])?;
     s.ok("after a deploy live is main's tip", st["pins"]["live"].is_string() && st["pins"]["live"] == st["pins"]["main"], &st);
     s.ok("the site serves the deploy", page(api).contains("v1 marker"), page(api));
@@ -154,10 +155,33 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
         None
     };
 
+    // a deploy of the files live holds already moves nothing and makes no
+    // commit, and says so: its answer's `changed: false`, and a line in
+    // words beside live's URL (an agent read such a deploy as an update)
+    let deploys = |s: &Suite| s.cli_json(api, &home, &["drafts", &name, "--json"]).map(|d| d["deploys"].as_array().map_or(0, Vec::len));
+    let before = deploys(s)?;
+    let same = s.cli_json(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--json"])?;
+    let st_same = s.cli_json(api, &home, &["status", &name, "--json"])?;
+    let after = deploys(s)?;
+    s.ok(
+        "a deploy of the files live holds already answers changed: false, and moves nothing: live, main and the deploys listed are as they were",
+        same["changed"] == false && same["liveTip"] == st["pins"]["live"] && st_same["pins"] == st["pins"] && after == before,
+        json!({ "deploy": same, "pins": [&st["pins"], &st_same["pins"]], "deploys": [before, after] }),
+    );
+    let out = s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap()]);
+    s.ok(
+        "and says so in words, live's URL beside it",
+        out.status.success()
+            && text(&out).contains(&format!("Nothing changed: live is still {}", &live1[..12.min(live1.len())]))
+            && text(&out).contains(&format!("live: {}", api.site_url(&name, "").trim_end_matches('/'))),
+        text(&out),
+    );
+
     std::fs::write(site.join("site/index.html"), "<h1>v2 marker</h1>")?;
-    s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap()]);
+    let moved = s.cli_json(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--json"])?;
     let st2 = s.cli_json(api, &home, &["status", &name, "--json"])?;
     s.ok("a second deploy moves live", st2["pins"]["live"] != st["pins"]["live"], &st2);
+    s.ok("and answers changed: true, naming the new live", moved["changed"] == true && moved["liveTip"] == st2["pins"]["live"], &moved);
     s.ok("the site follows live", page(api).contains("v2 marker"), page(api));
     if cards {
         let second = super::site::card_showing(s, api, &keys, &name, st2["pins"]["live"].as_str().unwrap_or(""));
@@ -178,7 +202,7 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     let repo = created["repo"].as_str().unwrap_or("");
     match s.hosted() {
         true => s.skip("code.storage holds live where the CLI moved it", "it reads the code.storage fake's branches (a preview's git is real)"),
-        false => s.ok("code.storage holds live where the CLI moved it", s.fake.branch(repo, "live").as_deref() == st2["pins"]["live"].as_str(), ""),
+        false => s.ok("code.storage holds live where the CLI moved it", s.head(repo, "live").as_deref() == st2["pins"]["live"].as_str(), ""),
     }
 
     let out = s.cli(api, &home, &["drafts", &name]);
@@ -216,6 +240,17 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     };
     let ok = rolled_back(s) && deployed(s, "v2 marker");
     s.ok("a deploy after a rollback with main unchanged since serves main again (a restore of main's tip)", ok, page(api));
+    let restored = s.cli_json(api, &home, &["status", &name, "--json"])?;
+    let again = s.cli_json(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap(), "--json"])?;
+    let st_again = s.cli_json(api, &home, &["status", &name, "--json"])?;
+    s.ok(
+        "and a deploy again changes nothing: live holds main's files already, though not main's tip (its restore is refused as no change)",
+        again["changed"] == false
+            && restored["pins"]["live"] != restored["pins"]["main"]
+            && again["liveTip"] == restored["pins"]["live"]
+            && st_again["pins"] == restored["pins"],
+        json!({ "deploy": again, "pins": [&restored["pins"], &st_again["pins"]] }),
+    );
     let back = rolled_back(s);
     std::fs::write(site.join("site/index.html"), "<h1>v3 marker</h1>")?;
     let ok = back && deployed(s, "v3 marker");
@@ -291,5 +326,25 @@ pub fn deploy(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let st6 = s.cli_json(api, &home, &["status", &name, "--json"])?;
     s.ok("and the last good code keeps serving", st6["code"]["sha"] == good["code"]["sha"] && st6["pins"]["live"] != good["pins"]["live"], &st6["code"]);
+    let out = s.cli(api, &home, &["deploy", &name, "--dir", site.to_str().unwrap()]);
+    let short = st6["pins"]["live"].as_str().map(|l| l[..12.min(l.len())].to_string()).unwrap_or_default();
+    s.ok(
+        "the same refused deploy again fails as nothing changed, not as live moving",
+        !out.status.success() && text(&out).contains(&format!("nothing changed: live is still {short}, and the platform refused its code")) && !text(&out).contains("live moved"),
+        text(&out),
+    );
+
+    // a fragment on a template the release runs has no repo until its
+    // first writer: its first deploy makes the repo and live in that same
+    // call, a change, never "nothing changed"
+    let made = api.create_with(&keys, json!({ "label": s.name("deploy-brain"), "template": "brain" }))?;
+    let brain = made.body["name"].as_str().unwrap_or("").to_string();
+    let first = s.cli_json(api, &home, &["deploy", &brain, "--json"])?;
+    let st_brain = s.cli_json(api, &home, &["status", &brain, "--json"])?;
+    s.ok(
+        "a first deploy of a fragment the release ran, its repo and live made in that call, answers changed: true",
+        made.status == 200 && first["changed"] == true && st_brain["pins"]["live"].is_string() && first["liveTip"] == st_brain["pins"]["live"],
+        json!({ "made": made.status, "deploy": first, "pins": st_brain["pins"] }),
+    );
     Ok(())
 }

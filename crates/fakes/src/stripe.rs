@@ -688,6 +688,18 @@ fn answer(s: &mut State, req: &Request, f: &BTreeMap<String, String>, base: &str
             if let Some(c) = f.get("cancel_at_period_end") {
                 sub.cancel_at_period_end = c == "true";
             }
+            // a trial's end moved, its period with it, as Stripe's does
+            if let Some(at) = f.get("trial_end") {
+                let Ok(at) = at.parse::<i64>() else {
+                    return (400, json!({ "error": { "type": "invalid_request_error", "message": "Invalid trial_end" } }));
+                };
+                if at <= now_s() {
+                    return (400, json!({ "error": { "type": "invalid_request_error", "message": "trial_end must be in the future" } }));
+                }
+                sub.status = "trialing".into();
+                sub.trial_end = Some(at);
+                sub.period_end = at;
+            }
             let v = s.sub_json(&sub);
             s.subs.insert(id, sub);
             let event = s.event("customer.subscription.updated", v.clone());

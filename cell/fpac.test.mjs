@@ -1,5 +1,5 @@
 // fpac.mjs: the disk route answers FPAC's contract (finitecomputer/fpac,
-// docs/contract.md at v0.1.1): its conformance cases 1-12, the route's own
+// docs/contract.md at v0.1.3): its conformance cases 1-12, the route's own
 // (13-19, the head's rules, are fragment_core::computer::fpac's, tested
 // there), against a stand-in bucket that checks a put's SHA-256 and its
 // condition as R2 does. Valid (open from the props, gets whole and ranged,

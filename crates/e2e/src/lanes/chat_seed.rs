@@ -37,6 +37,12 @@ pub fn chat_seed(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("chat-seed", &[Need::Fakes, Need::Node, Need::Levers]) {
         return Ok(());
     }
+    // every check here is made through code.storage's outages, latency
+    // and request counts: the fake's
+    if !s.store_levers() {
+        s.skip_lever("chat-seed: a chat made and seeded through code.storage's outages and latency", "outages, latency and request counts");
+        return Ok(());
+    }
     let wait = Duration::from_secs(30);
     let owner = api.person()?;
     measure(s, api, &owner)?;
@@ -162,7 +168,7 @@ pub fn chat_seed(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "a writer as the create answers (a storage token) lands its template first: its token names the repo made once, with the template's one commit under it",
         token.status == 200 && !repo.is_empty() && token.body["repo"] == repo.as_str() && st["pins"]["live"].is_string()
-            && s.fake.requests(&repo, "POST commit-pack") == 1 && s.fake.paths(&repo, "main") == ["fragment.json"],
+            && s.fake.requests(&repo, "POST commit-pack") == 1 && s.paths(&repo, "main") == ["fragment.json"],
         format!("{token} {st}"),
     );
 
@@ -288,7 +294,7 @@ fn unfinished_seeds(s: &mut Suite, api: &Api, owner: &crate::Keys, session: &str
         s.owned(&r.body, owner);
         Ok(r.body["name"].as_str().unwrap_or("").to_string())
     };
-    let manifest_at = |s: &Suite, repo: &str| -> Value { s.fake.file_at(repo, "main", "fragment.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null) };
+    let manifest_at = |s: &Suite, repo: &str| -> Value { s.file_at(repo, "main", "fragment.json").and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null) };
 
     // ---- its first writer's repo made and the answer lost on the way
     // back, behind a busy org's newer repos: that writer fails, and the
@@ -356,7 +362,7 @@ fn unfinished_seeds(s: &mut Suite, api: &Api, owner: &crate::Keys, session: &str
     let early = write("half-early")?;
     s.ok(
         "its repo made, its template not landed: a storage token, a deploy and a manifest write each fail as code.storage fails its commits (502), none minted, deployed (no \"nothing to deploy\") or committed",
-        [&token, &deploy, &early].iter().all(|r| r.status == 502) && s.fake.branch(&url, "main").is_none() && events(&half, "storage-token.minted").is_empty(),
+        [&token, &deploy, &early].iter().all(|r| r.status == 502) && s.head(&url, "main").is_none() && events(&half, "storage-token.minted").is_empty(),
         format!("{token} / {deploy} / {early}"),
     );
     // commits back: the first writer lands the template, then its own write on top

@@ -15,7 +15,8 @@ fragment-proto = { path = "../proto" }
 serde_json = "1"
 # the pinned Node (src/node.rs): fetched over HTTPS, checked by its
 # SHA-256, unpacked from its .tar.gz; and the pinned pnpm (src/pnpm.rs),
-# checked by its npm integrity (SHA-512, base64)
+# checked by its npm integrity (SHA-512, base64; src/codestore.rs's test
+# decodes a JWT's signature with it too)
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
 base64 = "0.22"
@@ -31,3 +32,10 @@ libc = "0.2"
 # while no node runs) before dev's WorkOS fake starts (src/lib.rs
 # `signed_in_subjects`): the crate e2e and the CLI pin
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
+# the code store's org key's public half (src/codestore.rs), derived here so
+# macrofiche is never given the private key: the crate core signs with
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
+
+[dev-dependencies]
+# a P-256 org key made for a test (src/codestore.rs), never one committed
+fragment-fakes = { path = "../fakes" }

@@ -652,6 +652,39 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub simplex: bool,
+    /// Restricted folders of organization Brains carried in this stage
+    /// (FIN-902): folders whose access on finite-brain is narrower than the
+    /// full team, so the importer leaves them out of a wider team Brain by
+    /// default unless explicitly included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub restricted_folders: Vec<RestrictedBrain>,
+}
+
+/// Restricted folders of one organization Brain carried in a stage (FIN-902).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RestrictedBrain {
+    /// The Brain's id (`workspace/finitebrain/<brain>`).
+    pub brain: String,
+    /// Total members of the organization Brain on finite-brain.
+    pub members: u32,
+    /// Folders whose audience is narrower than all members of the Brain.
+    pub folders: Vec<RestrictedFolder>,
+}
+
+/// One folder of an organization Brain with narrower access than all members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RestrictedFolder {
+    /// Folder path relative to the Brain's root (no leading slash).
+    pub path: String,
+    /// Access mode on finite-brain (`restricted`, `admin_only`, `owner`).
+    pub access: String,
+    /// Resolved emails (or user IDs when unresolved) granted access.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub readers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -738,6 +771,12 @@ pub struct Offer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub agent: Option<String>,
+    /// The chat its import runs in, as its Yes named it (`OfferYes::chat`,
+    /// FIN-702). None for a Yes that named none: its import runs in its
+    /// agent's home, as any routine naming no chat does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub chat: Option<String>,
 }
 
 /// `POST /api/migrations/offers/{old}/yes`: the person's Yes, bound to an
@@ -748,6 +787,12 @@ pub struct Offer {
 pub struct OfferYes {
     /// The agent: its identity's id or npub.
     pub agent: String,
+    /// The chat its import is to run in (a fragment's full name; FIN-702):
+    /// its routine names it, so it runs there whatever the agent's home.
+    /// None: in its agent's home, as it fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub chat: Option<String>,
 }
 
 // ---- The operators' routes (`/api/admin/migrations`; not on the wire)

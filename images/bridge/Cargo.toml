@@ -23,6 +23,11 @@ doc = false
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+# a move onto a disk (moving.rs): what the save leaves out, read as the
+# save reads it (gitignore, ripgrep's), and its walk (walkdir, already in
+# the lock through it)
+ignore.workspace = true
+walkdir = "2"
 futures-util.workspace = true
 hmac.workspace = true
 http-body-util.workspace = true
@@ -51,3 +56,9 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled", 
 # by (simplex/wire.rs, `valid_name`: its `mkValidName`, ported)
 unicode-properties.workspace = true
 webpki-roots.workspace = true
+
+[dev-dependencies]
+# tokio's test clock (`test-util`, no crate more): paused, it moves only
+# while every task waits, so a test steps the load watch's slices one at a
+# time (load.rs)
+tokio = { workspace = true, features = ["test-util"] }

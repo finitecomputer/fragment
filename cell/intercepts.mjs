@@ -22,11 +22,12 @@ export async function settled(f) {
   }
 }
 
-// Each of `hosts` caught by the swap, on HTTPS and on plain HTTP alike:
-// the swap always sends on over HTTPS, so a credential never crosses the
-// internet in the clear.
+// Each of `hosts` caught by the swap, on HTTPS alone, as a provider's SDK
+// calls it: 2 of a container's 128 entries a host, where HTTP beside it
+// took 4 (fragment_core::computer::egress). A plain-HTTP call to one goes
+// out as it came, carrying its placeholder, never a credential.
 function swapped(c, egress, hosts) {
-  return hosts.flatMap((host) => [() => c.interceptOutboundHttp(host, egress("swap")), () => c.interceptOutboundHttps(host, egress("swap"))]);
+  return hosts.map((host) => () => c.interceptOutboundHttps(host, egress("swap")));
 }
 
 // Registers every egress intercept of a computer's guest on container `c`,

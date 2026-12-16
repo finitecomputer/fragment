@@ -49,7 +49,7 @@ fn of(w: &World, chat: &str, kind: &str, turn: &str) -> usize {
 
 /// Both agents follow their own `tasks` and each chat they are in.
 async fn following(fake: &Fake, sockets: usize) {
-    fake.until(WAIT, "the bridge to follow its channels", |w| w.live_sockets() >= sockets).await;
+    fake.until(WAIT, "the bridge to follow its channels", |w| w.follows() >= sockets).await;
 }
 
 fn posts_to(w: &World, path: &str) -> usize {
@@ -146,7 +146,7 @@ async fn a_crash_before_or_after_the_answer_is_posted() {
             assert!(fake.with(|w| answers(w).is_empty()));
         }
         bridge.kill().await;
-        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
         fake.with(|w| w.fail_channel = None);
         let bridge = support::start_killable(cfg, support::counting(support::script(), &runs));
         fake.until(WAIT, "juniper woken, its turn over", |w| answers(w).len() == 1 && of(w, &home, "turn.end", &woke(&answers(w)[0])) == 1).await;
@@ -184,7 +184,7 @@ async fn a_rollback_answers_once() {
     let asked = asked_turn(&pair, &said);
     fake.until(WAIT, "juniper woken, its turn over", |w| answers(w).len() == 1 && of(w, &home, "turn.end", &woke(&answers(w)[0])) == 1).await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     support::restore_state(&dir, &saved);
     let (pair_work, home_work, tasks) = (format!("/api/f/{pair}/channels/work"), format!("/api/f/{home}/channels/work"), format!("/api/f/{JUNIPER}/channels/tasks"));
     let before = fake.with(|w| (posts_to(w, &pair_work), posts_to(w, &home_work), posts_to(w, &tasks)));
@@ -221,7 +221,7 @@ async fn a_cut_turn_is_answered_lost() {
     let asked = asked_turn(&pair, &said);
     fake.until(WAIT, "rowan waiting on its owner", |w| of(w, &pair, "turn.prompt", &asked) == 1).await;
     bridge.kill().await;
-    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    fake.until(WAIT, "its sockets closed", |w| w.follows() == 0).await;
     let bridge = support::start_killable(cfg, support::counting(support::script(), &runs));
     fake.until(WAIT, "juniper woken", |w| answers(w).len() == 1 && of(w, &home, "turn.start", &woke(&answers(w)[0])) == 1).await;
     fake.with(|w| {

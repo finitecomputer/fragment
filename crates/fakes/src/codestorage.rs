@@ -220,6 +220,10 @@ struct State {
     /// (`advertise_upload_max`); none, as an older platform's.
     #[serde(skip)]
     upload_max: Option<u64>,
+    /// Omit `storePartBytes` from `limits` (`omit_store_part_bytes`), simulating
+    /// an older platform that advertises `uploadMaxBytes` without it.
+    #[serde(skip)]
+    omit_store_part: bool,
     /// The host's blob store once a test keeps one (`keep_blobs`, with
     /// `host_routes`): a fragment's status then answers (its threshold
     /// 1 MiB), and `PUT`, `HEAD` and `GET /api/f/{name}/blobs/{sha}` keep
@@ -641,8 +645,18 @@ impl Inner {
             // owner's, so a bare label resolves (`Client::fragment`)
             if path == "/api/fragments" && m == "GET" {
                 let fragments: Vec<Value> = st.repos.values().map(|r| json!({ "name": r.name, "role": "owner" })).collect();
+                let is_agent = req.header("x-fragment-agent").is_some();
                 return Response::json(200, &match st.upload_max {
-                    Some(n) => json!({ "fragments": fragments, "limits": { "uploadMaxBytes": n, "filesPerMessage": 8 } }),
+                    Some(n) => {
+                        let upload_max = if is_agent { fragment_proto::limits::BLOB_MAX_BYTES } else { n };
+                        let limits = if st.omit_store_part {
+                            json!({ "uploadMaxBytes": upload_max, "filesPerMessage": 8 })
+                        } else {
+                            let store_part = n.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT);
+                            json!({ "uploadMaxBytes": upload_max, "filesPerMessage": 8, "storePartBytes": store_part })
+                        };
+                        json!({ "fragments": fragments, "limits": limits })
+                    }
                     None => json!({ "fragments": fragments }),
                 });
             }
@@ -651,23 +665,28 @@ impl Inner {
                 return Response::json(200, &json!({ "ok": true }));
             }
             // the host's deploy (`POST /api/f/{name}/deploy`): live serves
-            // main's tip, as the cell's `go_live` leaves it; its steps after
-            // a rollback are the cell's, proven by the e2e's deploy lane
+            // main's tip, as the cell's `go_live` leaves it, and `changed`
+            // says whether it moved (not when main's files were live
+            // already); its steps after a rollback are the cell's, proven by
+            // the e2e's deploy lane
             if let Some(name) = path.strip_prefix("/api/f/").and_then(|p| p.strip_suffix("/deploy")).filter(|_| m == "POST") {
                 let Some(url) = st.url_of(name) else { return problem(404, &format!("no fragment {name}")) };
                 let Some(main) = st.repos[&url].branches.get("main").cloned() else { return problem(400, "nothing to deploy: main has no commits") };
-                let live = match st.repos[&url].branches.get("live").cloned() {
-                    Some(live) if live == main => live,
+                let (live, changed) = match st.repos[&url].branches.get("live").cloned() {
+                    Some(live) if live == main => (live, false),
+                    // after a rollback: a restore of main's tip whose files
+                    // live holds already changes nothing (the service's 412)
+                    Some(live) if st.repos[&url].is_ancestor(&main, &live) && st.repos[&url].same_files(&main, &live) => (live, false),
                     Some(live) if !st.repos[&url].is_ancestor(&live, &main) => {
                         let tree = st.repos[&url].commits[&main].tree.clone();
-                        st.commit(&url, Write { branch: "live", message: "deploy", author: "host", changes: &[], from: Some((&main, tree)) }).1
+                        (st.commit(&url, Write { branch: "live", message: "deploy", author: "host", changes: &[], from: Some((&main, tree)) }).1, true)
                     }
                     _ => {
                         st.move_branch(&url, "live", &main);
-                        main
+                        (main, true)
                     }
                 };
-                return Response::json(200, &json!({ "live": live }));
+                return Response::json(200, &json!({ "live": live, "changed": changed }));
             }
         }
         if path == "/api/repos" && m == "POST" {
@@ -1584,6 +1603,11 @@ impl CodeStorage {
     /// `host_routes`) advertises from now on; None, none.
     pub fn advertise_upload_max(&self, bytes: Option<u64>) {
         self.with(|st| st.upload_max = bytes);
+    }
+
+    /// Omit `storePartBytes` from advertised `limits` (an older platform).
+    pub fn omit_store_part_bytes(&self, omit: bool) {
+        self.with(|st| st.omit_store_part = omit);
     }
 
     /// The host routes keep a blob store from now on: a fragment's status

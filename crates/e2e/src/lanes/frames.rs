@@ -209,7 +209,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let buttons = chrome.eval(&shell, "[document.getElementById('ask-cancel').textContent, document.getElementById('ask-go').textContent]")?;
     s.ok(
         "an app's window is lent no microphone (its policy names none, and its page's request is refused); its ask as it loads opens the shell's one dialog, saying the app is shared with them",
-        up && allow == json!("clipboard-write") && said.as_str().is_some_and(|t| t.starts_with("mic:refused")) && asked && title.as_str().is_some_and(|t| t.starts_with("Let ") && t.ends_with(", an app shared with you, use your microphone?")) && buttons == json!(["Not now", "Allow"]),
+        up && allow == json!(format!("clipboard-write {}", api.site_origin(&app))) && said.as_str().is_some_and(|t| t.starts_with("mic:refused")) && asked && title.as_str().is_some_and(|t| t.starts_with("Let ") && t.ends_with(", an app shared with you, use your microphone?")) && buttons == json!(["Not now", "Allow"]),
         json!({ "up": up, "allow": allow, "said": said, "asked": asked, "title": title, "buttons": buttons }),
     );
     let armed = chrome.until(&shell, "!document.getElementById('ask-go').disabled", wait);
@@ -252,7 +252,8 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     chrome.front(&shell)?;
     let armed_again = chrome.until(&shell, "!document.getElementById('ask-go').disabled", wait);
     chrome.click(&shell, "#ask-go")?;
-    let lent_allow = serde_json::to_string(&format!("clipboard-write; microphone {}", api.site_origin(&app)))?;
+    let lent_allow = serde_json::to_string(&format!("clipboard-write {o}; microphone {o}", o = api.site_origin(&app)))?;
+    let clipboard_only = format!("clipboard-write {}", api.site_origin(&app));
     let relent = chrome.until(&shell, &format!("document.querySelector({})?.allow === {lent_allow}", frame_of(&app)), wait);
     let live = s.eventually(wait, || chrome.eval_in_frame(&shell, &app, "document.getElementById('mic').textContent.startsWith('mic:live')").ok() == Some(json!(true)));
     let kept = row_of(&app)["microphone"] == json!(true);
@@ -269,7 +270,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let reloaded = chrome.until(&other, &format!("document.querySelector({})?.allow === {lent_allow}", frame_of(&app)), wait);
     s.ok(
         "its window in another tab, made before the yes, is not made again under their hand, and its Reload makes it with the yes",
-        other_up && other_asked && untouched == json!("clipboard-write") && reloaded,
+        other_up && other_asked && untouched == clipboard_only.as_str() && reloaded,
         json!({ "up": other_up, "asked there": other_asked, "untouched": untouched, "reloaded": reloaded }),
     );
     // its window's More: the microphone taken back, in both tabs
@@ -284,9 +285,9 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     // delivers its resize late, so a press in a later turn could find the
     // menu gone and do nothing (#1580's CI, twice)
     let pressed = chrome.eval(&shell, &format!("(() => {{ let i = {item}; if (!i || i.closest('[inert]')) {{ {more}?.click(); i = {item}; }} i?.click(); return !!i; }})()"))? == json!(true);
-    let unlent = chrome.until(&shell, &format!("document.querySelector({})?.allow === 'clipboard-write'", frame_of(&app)), wait);
+    let unlent = chrome.until(&shell, &format!("document.querySelector({})?.allow === {}", frame_of(&app), serde_json::to_string(&clipboard_only)?), wait);
     let taken = s.eventually(wait, || row_of(&app)["microphone"].is_null());
-    let elsewhere = chrome.until(&other, &format!("document.querySelector({})?.allow === 'clipboard-write'", frame_of(&app)), wait);
+    let elsewhere = chrome.until(&other, &format!("document.querySelector({})?.allow === {}", frame_of(&app), serde_json::to_string(&clipboard_only)?), wait);
     let refused_again = elsewhere && s.eventually(wait, || chrome.eval_in_frame(&other, &app, "document.getElementById('mic').textContent.startsWith('mic:refused')").ok() == Some(json!(true)));
     s.ok(
         "its window's ⋯ offers Turn off microphone while it is lent, which takes the yes back and makes its frame again, lent none, in this tab and the other",
@@ -307,7 +308,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let allow = allow_of(&mut chrome, &shell, "#frames", &app)?;
     s.ok(
         "an app at a chat's address (`/?chat=`), framed in the middle column, is lent no microphone either",
-        framed && allow.as_str().is_some_and(|a| !a.contains("microphone")),
+        framed && allow == json!(format!("clipboard-write {}", api.site_origin(&app))),
         json!({ "framed": framed, "allow": allow }),
     );
     chrome.close(shell)?;
@@ -347,7 +348,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let after = allow_of(&mut chrome, &apps, "#stack", &chat)?;
     s.ok(
         "a chat of the release's (its row says so) is lent no microphone until its person's yes; their one yes for chats lends every chat of theirs, and its window then names the chat's own origin",
-        window && before == json!("clipboard-write") && yes.status == 200 && both && window_again && after == json!(format!("clipboard-write; microphone {}", api.site_origin(&chat))),
+        window && before == json!(format!("clipboard-write {}", api.site_origin(&chat))) && yes.status == 200 && both && window_again && after == json!(format!("clipboard-write {o}; microphone {o}", o = api.site_origin(&chat))),
         json!({ "reaches": reaches, "before": before, "yes": yes.status, "both": both, "after": after }),
     );
     chrome.close(apps)?;
@@ -454,6 +455,20 @@ fn over_http(s: &mut Suite, api: &Api, (owner_session, guest_session, stranger_s
         "a members-only chat shared with someone: their frame's redemption goes straight on to its page, one hop, no mark in its URL",
         chat.status == 302 && chat.header("location") == api.site_url(n.chat, "x"),
         format!("{chat} → {}", chat.header("location")),
+    );
+    // a blessed chat's root (`/`): direct-served in the same round trip with its frame cookie and bootstrap
+    let root_mint = as_browser(api, "GET", format!("{platform}/auth/frame?name={}&return=%2F", n.chat), "iframe", "same-origin", &format!("fragment_session={guest_session}"))?.header("location");
+    let direct = redeem(root_mint)?;
+    s.ok(
+        "a blessed chat's framed root redemption serves the bootstrapped page in the same round trip with its frame cookie, no-store, frame-ancestors, and replaceState",
+        direct.status == 200
+            && direct.header("content-type").starts_with("text/html")
+            && direct.header("cache-control") == "no-store"
+            && direct.header("content-security-policy") == format!("frame-ancestors 'self' {platform}")
+            && !cookie_line(&direct, "fragment_frame").is_empty()
+            && direct.text.contains("chat-bootstrap")
+            && direct.text.contains("history.replaceState"),
+        format!("{direct} csp={:?} cc={:?}", direct.header("content-security-policy"), direct.header("cache-control")),
     );
     // its fragment's visibility not read: the check hop, never one on doubt
     let r = super::ledger::lever(api, n.own, "fail-signin-visibility", json!({ "times": 1 }))?;
@@ -752,6 +767,138 @@ fn dropped_cookie(s: &mut Suite, api: &Api, own: &str, session: &str, landing: &
     Ok(())
 }
 
+/// Direct-served blessed chat whose frame cookie is dropped before its live
+/// socket and scripts load: the inline `<head>` close check detects 401 on
+/// `__members` and hands off to `__signin?check=frame`, showing the shell's
+/// blocked-cookies notice even though `__fragment.js` also failed with 401.
+fn dropped_chat_cookie(s: &mut Suite, api: &Api, chat: &str, session: &str) -> Result<()> {
+    let wait = Duration::from_secs(20);
+    let Some(mut fresh) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let chrome = &mut fresh;
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let shell = chrome.open(&format!("{}/settings", api.base))?;
+    let row = format!("document.querySelector({})", serde_json::to_string(&format!("#chats [data-key=\"chat:{chat}\"] .chat-open"))?);
+    let up = chrome.until(&shell, &format!("!document.getElementById('layout').hidden && !!{row}"), wait);
+    // Hold both the chat's early WebSocket (before it dials) and __fragment.js
+    // so we can delete the frame cookie set by DirectServe before either
+    // reaches the server — matching a browser that discarded Set-Cookie.
+    chrome.before(
+        &shell,
+        r#"(() => {
+            if (window === window.top) return;
+            const Real = window.WebSocket;
+            let held = false;
+            window.WebSocket = function(url, protocols) {
+                if (!held && String(url).includes("__live")) {
+                    held = true;
+                    const proxy = new EventTarget();
+                    proxy.readyState = 0;
+                    proxy.close = () => { proxy.readyState = 3; };
+                    let real = null;
+                    document.addEventListener("e2e-release-live", () => {
+                        real = protocols !== undefined ? new Real(url, protocols) : new Real(url);
+                        real.addEventListener("message", (e) => proxy.dispatchEvent(new MessageEvent("message", { data: e.data })));
+                        real.addEventListener("close", (e) => { proxy.readyState = 3; proxy.dispatchEvent(new CloseEvent("close", { code: e.code, reason: e.reason, wasClean: e.wasClean })); });
+                    }, { once: true });
+                    return proxy;
+                }
+                return protocols !== undefined ? new Real(url, protocols) : new Real(url);
+            };
+            Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+        })();"#,
+    )?;
+    let lib_pat = api.site_url(chat, "__fragment.js*");
+    chrome.hold(&shell, &[&lib_pat])?;
+    chrome.eval(&shell, &format!("({row}?.click(), true)"))?;
+    let site = api.site_url(chat, "");
+    let host = site.split("//").nth(1).and_then(|h| h.split(':').next()).unwrap_or("").to_string();
+    let held = s.eventually(wait, || chrome.held(&shell).is_ok_and(|h| !h.is_empty()));
+    let set = chrome.cookies()?.into_iter().find(|c| c["name"] == "fragment_frame" && c["domain"] == host.as_str());
+    if let Some(cookie) = &set {
+        chrome.delete_cookie(&shell, cookie)?;
+    }
+    let dropped = chrome.cookies()?.iter().all(|c| !(c["name"] == "fragment_frame" && c["domain"] == host.as_str()));
+    let _ = chrome.eval_in_frame(&shell, chat, "(document.dispatchEvent(new CustomEvent('e2e-release-live')), true)");
+    chrome.release(&shell, false)?;
+    let note = "[...document.querySelectorAll('.frame-note')].some((n) => n.innerText.includes(\"can't sign in here\"))";
+    let told = chrome.until(&shell, note, wait);
+    let blocked = chrome.eval(&shell, &format!("document.querySelector({})?.dataset.blocked ?? null", serde_json::to_string(&format!("iframe[data-fragment=\"{chat}\"]"))?))?;
+    s.ok(
+        "a browser that drops the frame cookie on a direct-served blessed chat still triggers the shell's blocked-cookies notice",
+        up && held && set.is_some() && dropped && told && blocked == "cookies",
+        json!({ "up": up, "held": held, "set": set.is_some(), "dropped": dropped, "told": told, "blocked": blocked }),
+    );
+    chrome.close(shell)?;
+    Ok(())
+}
+
+/// A warm chat opened directly after its frame cookie expired or was cleared
+/// falls back once through `/auth/frame` and opens signed in (never throwing
+/// or staying blocked).
+fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str, other_session: &str) -> Result<()> {
+    let wait = Duration::from_secs(20);
+    let Some(mut fresh) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let chrome = &mut fresh;
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let shell = chrome.open(&format!("{}/", api.base))?;
+    let ready = s.eventually(wait, || {
+        chrome.eval_in_frame(&shell, chat, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    let warmed = chrome.until(
+        &shell,
+        &format!("localStorage.getItem('shell.framed.v1')?.includes({})", serde_json::to_string(chat)?),
+        wait,
+    );
+    let site = api.site_url(chat, "");
+    let host = site.split("//").nth(1).and_then(|h| h.split(':').next()).unwrap_or("").to_string();
+    let cookie = chrome.cookies()?.into_iter().find(|c| c["name"] == "fragment_frame" && c["domain"] == host.as_str());
+    if let Some(c) = &cookie {
+        chrome.delete_cookie(&shell, c)?;
+    }
+    let cleared = chrome.cookies()?.iter().all(|c| !(c["name"] == "fragment_frame" && c["domain"] == host.as_str()));
+    let reloaded = chrome.open(&format!("{}/", api.base))?;
+    let recovered = s.eventually(wait, || {
+        chrome.eval_in_frame(&reloaded, chat, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    let no_note = chrome.eval(&reloaded, "document.querySelectorAll('.frame-note').length === 0")?;
+    let reissued = chrome.cookies()?.iter().any(|c| c["name"] == "fragment_frame" && c["domain"] == host.as_str());
+    s.ok(
+        "a warm chat whose frame cookie was cleared falls back once through /auth/frame and opens signed in",
+        ready && warmed && cookie.is_some() && cleared && recovered && no_note == json!(true) && reissued,
+        json!({ "ready": ready, "warmed": warmed, "cookie": cookie.is_some(), "cleared": cleared, "recovered": recovered, "noNote": no_note, "reissued": reissued }),
+    );
+    // Switching accounts in the same browser clears the prior account's warm
+    // hints so a shared chat's cookie jar is never reused across accounts.
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", other_session)?;
+    let switched = chrome.open(&format!("{}/", api.base))?;
+    let cleared_on_switch = chrome.until(
+        &switched,
+        &format!("(() => {{ const v = localStorage.getItem('shell.framed.v1'); return !v || !v.includes({}); }})()", serde_json::to_string(chat)?),
+        wait,
+    );
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let back = chrome.open(&format!("{}/", api.base))?;
+    let back_ready = s.eventually(wait, || {
+        chrome.eval_in_frame(&back, chat, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    s.ok(
+        "switching accounts in the same browser clears warm-frame hints and reopens the owner's chat signed in",
+        cleared_on_switch && back_ready,
+        json!({ "clearedOnSwitch": cleared_on_switch, "backReady": back_ready }),
+    );
+    chrome.close(back)?;
+    chrome.close(switched)?;
+    chrome.close(reloaded)?;
+    chrome.close(shell)?;
+    Ok(())
+}
+
 type Who<'a> = (&'a str, &'a str, &'a str);
 
 /// `owner` and `guest`: each one's identity, platform session and email.
@@ -813,6 +960,11 @@ fn in_chrome(s: &mut Suite, api: &Api, n: &Names<'_>, (owner_id, owner_session, 
     // members-only: one hop, the page refuses; made public under the shell's list: the check hop's note
     dropped_cookie(s, api, n.own, owner_session, &api.site_url(n.own, ""), &|| Ok(()))?;
     dropped_cookie(s, api, n.flipped, owner_session, &format!("{}*", api.site_url(n.flipped, "__signin?check=frame")), flip)?;
+    // direct-served blessed chat whose frame cookie is dropped before subresources/live:
+    // inline live-close check detects 401 and hands off to __signin?check=frame -> blocked notice
+    dropped_chat_cookie(s, api, n.chat, owner_session)?;
+    // warm chat direct open whose frame cookie is later cleared: falls back once to /auth/frame and opens
+    warm_chat_fallback(s, api, n.chat, owner_session, guest_session)?;
 
     // ---- a stranger's members-only fragment: a tab must ask first
     frame(&mut chrome, &shell, &mint(n.theirs))?;
@@ -844,6 +996,62 @@ fn in_chrome(s: &mut Suite, api: &Api, n: &Names<'_>, (owner_id, owner_session, 
     chrome.eval_in_frame(&shell, &beside, &nest(&api.site_url(n.own, "?by-another")))?;
     let elsewhere = s.eventually(Duration::from_secs(5), || chrome.eval_in_frame(&shell, "?by-another", "(document.body?.innerText ?? '').includes('me:')").ok() == Some(json!(true)));
     s.ok("another of the owner's fragments, framed signed in beside it, frames it and shows nothing of it", !elsewhere, "");
+
+    // ---- the deployment's changelog read as the shell reads it in a browser
+    // with credentialless frames (Chromium's: `openPublicFragment`; any other
+    // opens a tab of its own): a frame that sends none of the person's
+    // cookies, so it reads as a stranger, and changes none, so a signed-in
+    // frame of the same fragment stays signed in, whichever opened first
+    // (FIN-1111). Frames are told apart by a mark in their URL.
+    let pane = |mark: &str| format!("{platform}/auth/frame?name={}&return=%2F%3F{mark}", n.flipped);
+    let plain = |mark: &str| api.site_url(n.flipped, &format!("?{mark}"));
+    let changelog = |chrome: &mut Browser, mark: &str| -> Result<Value> {
+        let src = api.site_url(n.flipped, &format!("?{mark}"));
+        chrome.eval(&shell, &format!("(() => {{ const f = document.createElement('iframe'); f.credentialless = true; f.src = {src:?}; document.body.append(f); return true; }})()"))
+    };
+    let stranger = |s: &Suite, chrome: &mut Browser, mark: &str| -> (bool, String) {
+        let shown = frame_says(s, chrome, &shell, mark, "me:anon:", wait) && frame_says(s, chrome, &shell, mark, "email:none", wait);
+        let answered = |chrome: &mut Browser| chrome.eval_in_frame(&shell, mark, "document.getElementById('op')?.textContent ?? ''").ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        let op = if s.eventually(wait, || answered(chrome) != "op?") { answered(chrome) } else { String::new() };
+        (shown && !op.is_empty() && !op.contains(owner_id), op)
+    };
+    // a signed-in frame first, then the changelog: it stays signed in
+    frame(&mut chrome, &shell, &pane("pa1"))?;
+    let live = frame_says(s, &mut chrome, &shell, "?pa1", &format!("me:{owner_id}"), wait);
+    changelog(&mut chrome, "ca1")?;
+    let (anonymous, op) = stranger(s, &mut chrome, "?ca1");
+    frame(&mut chrome, &shell, &plain("pa2"))?;
+    let kept = frame_says(s, &mut chrome, &shell, "?pa2", &format!("me:{owner_id}"), wait) && partitioned(&mut chrome, n.flipped).is_some();
+    s.ok(
+        "the changelog read as the shell reads it (a credentialless frame) after a signed-in frame of the same fragment: it reads as a stranger (me(), and its operation call not the person's), and their frame session is untouched: a frame opened after still signs in on it",
+        live && anonymous && kept,
+        json!({ "live": live, "op": op, "kept": kept }),
+    );
+    // the changelog first, then a signed-in frame: the changelog opened
+    // after it is still a stranger's, handed nothing of theirs
+    if let Some(cookie) = partitioned(&mut chrome, n.flipped) {
+        chrome.delete_cookie(&shell, &cookie)?;
+    }
+    changelog(&mut chrome, "cb1")?;
+    let (before, _) = stranger(s, &mut chrome, "?cb1");
+    frame(&mut chrome, &shell, &pane("pb1"))?;
+    let signed = frame_says(s, &mut chrome, &shell, "?pb1", &format!("me:{owner_id}"), wait);
+    changelog(&mut chrome, "cb2")?;
+    let (after, op) = stranger(s, &mut chrome, "?cb2");
+    s.ok(
+        "the changelog first, then a signed-in frame of the same fragment: that frame signs in, and the changelog opened after it still reads as a stranger, handed nothing of theirs",
+        before && signed && after && partitioned(&mut chrome, n.flipped).is_some(),
+        json!({ "before": before, "signed": signed, "op": op }),
+    );
+    // and nothing at the fragment's origin expires a frame session for a
+    // view as a stranger: the changelog changes no cookie of anyone's
+    let asked = as_browser(api, "GET", api.site_url(n.flipped, "__anonymous?return=%2F"), "iframe", "cross-site", "")?;
+    let expires = cookie_line(&asked, "fragment_frame");
+    s.ok(
+        "no answer of a fragment's origin expires a frame session to show it as a stranger (no `__anonymous`): the changelog changes no cookie of the person's",
+        expires.is_empty(),
+        json!({ "status": asked.status, "expires": !expires.is_empty() }),
+    );
 
     // ---- a fragment shared with the guest, in the guest's page
     chrome.set_cookie(&format!("{platform}/"), "fragment_session", guest_session)?;

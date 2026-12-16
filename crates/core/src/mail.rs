@@ -164,6 +164,23 @@ pub fn invite(to: &str, from: &str, title: &str, edit: bool, link: &str, days: i
     }
 }
 
+/// The mail a fragment's owner (`to`) is sent when someone signed in as
+/// `from` asks for access to it (FIN-502): who asks for what, and the
+/// platform's page (`link`), where the request waits among their notices
+/// to share it or dismiss it. The requester has nothing until they do.
+pub fn access_asked(to: &str, from: &str, title: &str, link: &str) -> Mail {
+    let (title, from) = (one_line(title, SUBJECT_PART_MAX), one_line(from, SUBJECT_PART_MAX));
+    Mail {
+        to: to.to_string(),
+        subject: format!("{from} asked for access to \u{201c}{title}\u{201d}"),
+        text: format!(
+            "{from} asked for access to \u{201c}{title}\u{201d} on {PRODUCT}.\n\n\
+             Share it with them, or dismiss the request: {link}\n\n\
+             They have no access until you share it with them.\n"
+        ),
+    }
+}
+
 /// How a key came to be added to a person, as the mail about it says.
 #[derive(Debug, Clone, Copy)]
 pub enum KeyHow<'a> {
@@ -173,6 +190,9 @@ pub enum KeyHow<'a> {
     /// Added by a key the person already held (`POST /api/identities/{id}/
     /// keys`: `fragment keys rotate`, or any key add), named by its npub.
     ByKey(&'a str),
+    /// A place of theirs's own (docs/api.md, Places), paired as they opened
+    /// it signed in here: the place's origin.
+    Place(&'a str),
 }
 
 /// The mail a person is sent on every key added to them (docs/api.md,
@@ -193,6 +213,9 @@ pub fn key_added(to: &str, npub: &str, platform: &str, how: KeyHow<'_>, now_ms: 
             assert!(by.starts_with("npub1") && by.len() > 8, "a key is named by its npub");
             format!("added by your key ending in {} (`fragment keys rotate` adds one this way).", &by[by.len() - 8..])
         }
+        KeyHow::Place(origin) => format!(
+            "your private home's at {origin}, added when you opened it signed in here. Settings shows it under Account, where Disconnect revokes it."
+        ),
     };
     Mail {
         to: to.to_string(),
@@ -326,6 +349,22 @@ mod tests {
         assert!(m.text.contains("invited you to view"));
     }
 
+    /// Goal: an owner is mailed who asked for what, on one line each, and
+    /// where they answer it (their notices, on the platform's page); the
+    /// requester's email and the title are cut to a subject's length.
+    #[test]
+    fn a_request_names_who_asked_for_what_on_one_line() {
+        let m = access_asked("ann@example.com", "bea@example.com", "Garden\nplans", "https://finite.chat/");
+        assert_eq!(m.to, "ann@example.com");
+        assert_eq!(m.subject, "bea@example.com asked for access to \u{201c}Garden plans\u{201d}");
+        assert!(m.text.contains("bea@example.com asked for access to \u{201c}Garden plans\u{201d} on Finite.Computer.\n"), "{}", m.text);
+        assert!(m.text.contains("Share it with them, or dismiss the request: https://finite.chat/\n"), "{}", m.text);
+        assert!(m.text.contains("They have no access until you share it"), "{}", m.text);
+        assert_eq!(refusal(&m), None);
+        let long = "x".repeat(500);
+        assert_eq!(refusal(&access_asked("ann@example.com", &long, &long, "https://finite.chat/")), None);
+    }
+
     /// Goal: a person reads one name for the platform, in its mail and in
     /// the shell it sends them to. Method: the shell's page and web
     /// manifest, as the cell serves them, name `PRODUCT`.
@@ -355,7 +394,8 @@ mod tests {
         let asked = crate::cli_code::Asked::of(t, Some("Lagos"), Some("NG"), Some("fragment-cli/0.14.1 (linux; x86_64)"));
         let by_code = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Code(&asked), t + 3 * 60_000);
         let by_key = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::ByKey(by), t);
-        for m in [&by_code, &by_key] {
+        let by_place = key_added("bea@example.com", npub, "https://finite.chat", KeyHow::Place("https://home.example.com"), t);
+        for m in [&by_code, &by_key, &by_place] {
             assert_eq!(refusal(m), None);
             assert_eq!(m.to, "bea@example.com");
             assert!(m.subject.contains(&format!("ending in {}", &npub[npub.len() - 8..])));
@@ -365,5 +405,7 @@ mod tests {
         // for, and never to type one someone sent; a key add names the key
         assert!(by_code.text.contains("asked 3 minutes ago from Lagos, NG, by fragment-cli/0.14.1") && by_code.text.contains(crate::cli_code::NEVER_SENT) && by_code.text.contains("https://finite.chat/cli"));
         assert!(by_key.text.contains("added by your key ending in zold4key") && !by_key.text.contains("code"));
+        // a place's names the place, and where its Disconnect is
+        assert!(by_place.text.contains("your private home's at https://home.example.com") && by_place.text.contains("Disconnect") && !by_place.text.contains("code"));
     }
 }

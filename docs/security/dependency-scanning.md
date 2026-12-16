@@ -19,6 +19,7 @@ its own workflow, `.github/workflows/audit.yml`. It was added for FIN-576.
 |---|---|---|
 | `Cargo.lock` | the CLI, the shared core and protocol crates, the identity door, dev and test tooling | cargo-deny, RustSec |
 | `cell/Cargo.lock` | the production Cloudflare Worker (the cell) | cargo-deny, RustSec |
+| `crates/finite-agent/Cargo.lock` | the platform's agent runtime's engine, alone (its tests; the module builds from `cell/Cargo.lock`) | cargo-deny, RustSec |
 | `images/Cargo.lock` | what runs on computers: the bridge, the stub, Hermes' boot, the SimpleX door | cargo-deny, RustSec |
 | `bench/search/Cargo.lock` | the search index benchmark (never shipped) | cargo-deny, RustSec |
 | `pnpm-lock.yaml` | the JavaScript the platform builds and deploys with: wrangler, esbuild, and the Cloudflare Sandbox SDK that the cell bundles | pnpm audit, GitHub Advisory Database |
@@ -138,9 +139,9 @@ These stay on the ignore lists:
 | RUSTSEC-2026-0387, crypto-bigint 0.5 timing | k256/p256 0.13 in every workspace. The cell signs Web Push and code.storage tokens with P-256, and the CLI signs NIP-98 with k256. | Tracked: FIN-636 (move to the 0.14 line) |
 | RUSTSEC-2026-0459, bundled SQLite before 3.54 | rusqlite 0.40: the CLI, dev tooling, and on computers the SimpleX door and Hermes' boot. Only a build dependency in the cell, not part of its Wasm. The CLI's exposure is `fragment session import`, which opens the Hermes database and `-wal` from the archive it is given: a crafted archive from someone else can put bytes of the CLI's memory into the importing person's chats. | Fixed: rusqlite 0.41 (libsqlite3-sys 0.39.1, SQLite 3.54) in all four locks, #1502; the ignores are gone |
 | RUSTSEC-2023-0071, rsa (Marvin) | `crates/fakes` only, the vendor fakes used in tests | Accepted: nothing that ships links rsa |
-| GHSA-mrhx-c7xc-m3w5, zod before 4.6.6 | `@cloudflare/sandbox` 1.0.0, bundled into the cell | Tracked: FIN-639 (sandbox 1.0.3) |
+| GHSA-mrhx-c7xc-m3w5, zod before 4.6.6 | `@cloudflare/sandbox` 1.0.0, bundled into the cell | Fixed: `@cloudflare/sandbox` 1.0.3 brings zod 4.6.7 (FIN-639); the ignore is gone |
 | Eight undici advisories and GHSA-wq5f-xc86-pv6w (sharp) | miniflare under wrangler 4.145, used for dev, e2e and deploy. Not in the Worker. | Tracked: FIN-640 (wrangler 4.167) |
-| GHSA-g3hv-75wg-m249, minimatch | the slides template's build, through shadcn | Accepted: no fixed release yet, and the build uses only its own glob patterns |
+| GHSA-g3hv-75wg-m249, minimatch | the slides template's build, through shadcn | Fixed: shadcn 4.23.1 brings minimatch 11.0.10 (FIN-928); the ignore is gone |
 
 ## Not scanned yet
 

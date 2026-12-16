@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use fragment_core::permit::Action;
 use fragment_core::facet::{self, Answer, Answered, Refusal};
 use fragment_core::npub;
-use fragment_proto::{canonical_json, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
+use fragment_proto::{canonical_json, kept_raw, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -225,22 +225,21 @@ impl FragmentCell {
     /// Test fleets only: one capability call, counted against the
     /// `facet-calls` lever's budget for the facet's current start and
     /// refused past it in the runtime's words (`facet::at_limit`), as
-    /// Cloudflare refuses a facet's subrequests past its life's limit.
-    pub(crate) fn facet_calls_lever(&self) -> CellResult<()> {
+    /// Cloudflare refuses a facet's subrequests past its life's limit: the
+    /// refusal to answer, which is the runtime's and never the platform's
+    /// own failure (the caller answers it unmarked).
+    pub(crate) fn facet_calls_lever(&self) -> CellResult<Option<CellError>> {
         if !self.cfg.test_hooks {
-            return Ok(());
+            return Ok(None);
         }
         let Some(limit) = self.meta(MetaKey::TestFacetCalls)?.and_then(|n| n.parse::<u64>().ok()) else {
-            return Ok(());
+            return Ok(None);
         };
         let start = self.app.starts();
         let (at, made) = self.facet_calls.get();
         let made = if at == start { made + 1 } else { 1 };
         self.facet_calls.set((start, made));
-        if made > limit {
-            return Err(CellError::host(format!("Too many subrequests by single Worker invocation (a test lever: {limit} capability calls a facet start)")));
-        }
-        Ok(())
+        Ok((made > limit).then(|| CellError::host(format!("Too many subrequests by single Worker invocation (a test lever: {limit} capability calls a facet start)"))))
     }
 
     /// The installed app code's identity (its stored loader id), when live has an app.
@@ -251,12 +250,20 @@ impl FragmentCell {
 
     /// `POST /api/f/<name>/ops/<op>`: a signed caller. `reads`: `POST
     /// /api/f/<name>/reads/<op>`, what another app's `job.read` asks as its
-    /// owner (FIN-615, PR 16b): a query alone.
-    pub(crate) async fn api_op(&self, caller: &Caller, op: &str, body: OpCall, reads: bool) -> CellResult<Response> {
+    /// owner (FIN-615, PR 16b): a query alone. `depth`: hop depth carried by
+    /// internal `job.invoke` calls (0 for external callers). `report_kind`:
+    /// attach `x-fragment-op-kind` for internal `job.invoke` callers.
+    pub(crate) async fn api_op(&self, caller: &Caller, op: &str, body: OpCall, reads: bool, depth: u32, report_kind: bool) -> CellResult<Response> {
         let who = self.caller_id(caller)?.to_string();
         let facts = self.facts()?;
-        let result = self.call_op(caller, &facts, &who, false, op, body, reads).await?;
-        json_response(&result)
+        let (result, kind) = self.call_op_with_kind(caller, &facts, &who, false, op, body, reads, depth).await?;
+        let mut resp = json_response(&result)?;
+        if report_kind {
+            if let Some(kind) = kind {
+                resp.headers_mut().set(crate::jobs::OP_KIND_HEADER, kind.as_str())?;
+            }
+        }
+        Ok(resp)
     }
 
     /// Checks and runs one call from outside. `principal` is who the ledger
@@ -266,6 +273,21 @@ impl FragmentCell {
     /// caller may see the fragment (`api_op`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn call_op(&self, caller: &Caller, facts: &Facts, principal: &str, link: bool, op: &str, body: OpCall, reads: bool) -> CellResult<Answered> {
+        Ok(self.call_op_with_kind(caller, facts, principal, link, op, body, reads, 0).await?.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_op_with_kind(
+        &self,
+        caller: &Caller,
+        facts: &Facts,
+        principal: &str,
+        link: bool,
+        op: &str,
+        body: OpCall,
+        reads: bool,
+        depth: u32,
+    ) -> CellResult<(Answered, Option<OpKind>)> {
         // A browser's post (`fragment.post`) takes the call's door on the
         // site, `__op/channels/<channel>` with the body as the input, and so
         // its checks: JSON only, and a session or an anonymous principal.
@@ -273,13 +295,14 @@ impl FragmentCell {
         if let Some(channel) = op.strip_prefix(SITE_POST_PREFIX).filter(|_| caller.site) {
             let (record, replayed) = self.post(caller, facts, principal, link, channel, &body.id, &body.input).await?;
             let result = serde_json::value::to_raw_value(&record).expect("a record serializes");
-            return Ok(Answered { result, replayed });
+            return Ok((Answered { result, replayed }, None));
         }
         let standing = self.standing(caller, link)?;
         // Whether the caller can see the fragment at all comes before
         // anything about its operations.
         decide(facts.visibility, standing, Action::Read(Role::Public))?;
         let decl = self.declared(op)?;
+        let kind = decl.kind;
         if reads && decl.kind != OpKind::Query {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{op} is no query: an app reads another app's queries alone")));
         }
@@ -303,13 +326,13 @@ impl FragmentCell {
         }
         let asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref());
         let other = caller.signed.as_ref().and_then(|s| s.other_asker());
-        let inv = Invocation { principal, asker, other, role, op, decl, id: body.id, input: body.input, depth: 0, via: Via::Call, trigger: None };
+        let inv = Invocation { principal, asker, other, role, op, decl, id: body.id, input: body.input, depth, via: Via::Call, trigger: None };
         let result = self.invoke(inv).await?;
         // a job's run, queued, starts after the answer; a query queues nothing
         if writes {
             self.later();
         }
-        Ok(result)
+        Ok((result, Some(kind)))
     }
 
     /// Runs an admitted call: a query or a mutation in the facet, or a job's
@@ -321,6 +344,10 @@ impl FragmentCell {
         if input_text.len() > limits::INPUT_MAX_BYTES {
             return Err(CellError::too_large("operation input", input_text.len(), limits::INPUT_MAX_BYTES));
         }
+        // the app is handed this text, and answers what it keeps of it as
+        // raw JSON: text serde_json will not keep so (fragment_proto::RESERVED_KEY)
+        // is refused before anything runs
+        kept_raw(&input_text).map_err(|why| CellError::invalid(format!("an operation's input: {why}")))?;
         if let Some(schema) = &inv.decl.input {
             fragment_core::schema::validate(schema, &inv.input).map_err(|e| CellError::invalid(format!("input {e}")))?;
         }
@@ -557,7 +584,8 @@ impl FragmentCell {
                     return Err(CellError::invalid(format!("repo is this fragment's name as repos were named before their owner: {own}")));
                 }
                 self.set_meta(MetaKey::Repo, &own)?;
-                // named so, by no life's key: a delete leaves it, a wipe takes it
+                // named by no life's key: a release rolled back to leaves it
+                // (`MetaKey::RepoOfLife`)
                 self.del_meta(MetaKey::RepoOfLife)?;
                 json!({ "repo": own })
             }
@@ -635,6 +663,22 @@ impl FragmentCell {
                 }
                 self.exec("UPDATE paid SET settled = 0 WHERE run = ?", vec![SqlStorageValue::Integer(run)])?;
                 json!({ "receipts": keys.len() })
+            }
+            Some("forget-repo") => {
+                // a fragment whose facts lost its repository, as a storage
+                // fault might leave it: its files' reads fail as the
+                // platform's own (`fragment::missing`), which the app's
+                // `Files` must not hand its code word for word
+                self.del_meta(MetaKey::Repo)?;
+                json!({ "ok": true })
+            }
+            Some("host-failed") => {
+                // the platform's own failure with a diagnostic of `bytes`,
+                // past what the edge reads of a refusal (error.rs
+                // `public_answer`): it says a sentence all the same
+                let bytes = body["bytes"].as_u64().unwrap_or(0).min(1 << 20) as usize;
+                let diagnostic = format!("D1_ERROR: a test hook's failure {}", "at worker.js:1:2345 ".repeat(bytes / 20 + 1));
+                return Err(CellError::host(diagnostic));
             }
             Some("forget-steps") => {
                 // the kept answers of every run in flight go
@@ -758,6 +802,13 @@ impl FragmentCell {
                 self.del_meta(MetaKey::Grants)?;
                 json!({ "forgot": true })
             }
+            Some("set-grants") => {
+                // write a stored Grants value directly (e.g. to simulate retained
+                // multi-account grants after a deployment lowers `accounts_max` to 1)
+                let grants = fragment_core::grants::Grants::read(&body["grants"].to_string()).map_err(|e| CellError::invalid(format!("grants: {e}")))?;
+                self.set_meta(MetaKey::Grants, &grants.stored())?;
+                json!({ "set": true })
+            }
             Some("posted-kept") => {
                 // a channel people may post to keeps fewer records, trimmed
                 // at its next append (channels.rs `posted_kept`); no number,
@@ -839,6 +890,15 @@ impl FragmentCell {
                 let id = body["schedule"].as_i64().ok_or_else(|| CellError::invalid("legacy-schedule names a schedule's id"))?;
                 let n = self.rows("UPDATE record_schedules SET asker = NULL WHERE id = ? RETURNING id", vec![SqlStorageValue::Integer(id)])?.len();
                 json!({ "schedules": n })
+            }
+            Some("legacy-wake") => {
+                // an agent's wake subscriptions here from before wakes went
+                // to agents (Fragment step 21, 2026-12-09): each naming the
+                // computer it wakes, as such rows were left (runs_on.rs)
+                let principal = body["principal"].as_str().ok_or_else(|| CellError::invalid("legacy-wake names an agent's principal"))?;
+                let computer = body["computer"].as_str().filter(|c| c.starts_with(crate::runs_on::COMPUTER_WAKE_PREFIX)).ok_or_else(|| CellError::invalid("legacy-wake names a computer"))?;
+                let n = self.rows("UPDATE subs SET url = ? WHERE principal = ? AND url LIKE 'agent:%' RETURNING id", vec![computer.into(), principal.into()])?.len();
+                json!({ "subs": n })
             }
             Some("records") => {
                 // posts filled in as a member made them (channels.rs `fill_records`)

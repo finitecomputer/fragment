@@ -17,7 +17,9 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::registry::calls::By;
 use crate::registry::content::{AnswerOffer, ContentOf, OfferAdmin, OffersToMe, StepDown, WithdrawOffer};
-use crate::registry::orgs::{Mine, Mined, OrgOf, Sleeps, SyncSeat};
+use crate::registry::orgs::{Mine, Mined, OrgOf, Sleeps};
+#[cfg(feature = "computer")]
+use crate::registry::orgs::SyncSeat;
 use crate::registry::offers::{AcceptOffer, DeclineOffer, LeaveOrg};
 use crate::registry::seats::{AddAdmin, AddSeat, Added, RemoveAdmin, RemoveSeat};
 use crate::{ask_registry, caller, json_answer, read_body, Caller};
@@ -225,9 +227,41 @@ pub(crate) async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, 
 /// `GET /admin` the page's (shell.rs `admin_page`).
 pub(crate) async fn session_operator(env: &Env, cfg: &Config, token: String) -> CellResult<Option<String>> {
     let view = ask_registry(env, &crate::registry::calls::View { identity: None, by: By::Session(token) }).await?;
-    // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
-    let keys: Vec<String> = view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect();
-    Ok(permit::operator(cfg.operators()?, Some(&view.id), keys.iter().map(String::as_str)).then_some(view.id))
+    Ok(is_operator(cfg, &view)?.then_some(view.id))
+}
+
+/// Whether a person, as the registry sees them, is one of the deployment's
+/// operators (decision 59): an identity it lists, or one who holds a key it
+/// lists, however they asked (signed, or through the shell's session).
+pub(crate) fn is_operator(cfg: &Config, view: &fragment_proto::IdentityView) -> CellResult<bool> {
+    let keys = live_keys(view);
+    Ok(view.kind == fragment_proto::IdentityKind::Person && permit::operator(cfg.operators()?, Some(&view.id), keys.iter().map(String::as_str)))
+}
+
+/// A person's private home, as the deployment lists it
+/// (`private_home::home_for`: listed by their identity or a key they
+/// hold, as an operator is), or none.
+pub(crate) fn private_home<'a>(cfg: &'a Config, view: &fragment_proto::IdentityView) -> Option<&'a fragment_core::private_home::Home> {
+    if view.kind != fragment_proto::IdentityKind::Person {
+        return None;
+    }
+    private_homes(cfg, view).into_iter().next()
+}
+
+/// Every private home the deployment lists for a person (`private_home`'s,
+/// and any other: their places, docs/api.md "Places").
+pub(crate) fn private_homes<'a>(cfg: &'a Config, view: &fragment_proto::IdentityView) -> Vec<&'a fragment_core::private_home::Home> {
+    if view.kind != fragment_proto::IdentityKind::Person {
+        return vec![];
+    }
+    let keys = live_keys(view);
+    fragment_core::private_home::homes_for(&cfg.private_homes, Some(&view.id), keys.iter().map(String::as_str))
+}
+
+/// The keys an identity holds and has not revoked, 64 hex: bounded, as an
+/// identity holds at most KEYS_PER_IDENTITY_MAX keys.
+fn live_keys(view: &fragment_proto::IdentityView) -> Vec<String> {
+    view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect()
 }
 
 /// A log page's `before`, a log entry's number when named.
@@ -272,10 +306,10 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
         None => format!("{} offers you a place on {PRODUCT}", added.org_name),
     };
     let mail = crate::mail::Mail { to: m.email.clone(), subject, text };
-    match crate::mail::send(env, cfg, &mail).await {
+    match crate::mail::send(env, cfg.mailing(), &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.code }));
             false
         }
     }
@@ -286,8 +320,9 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
 /// counted as done). The computer is made whatever this answers; a push
 /// not queued fails the making, so its caller makes it again (the same
 /// one: `POST /api/computers` is idempotent), which asks again.
+#[cfg(feature = "computer")]
 pub(crate) async fn computer_made(env: &Env, person: &str) -> CellResult<()> {
     ask_registry(env, &SyncSeat { person: person.to_string() }).await.inspect_err(|e| {
-        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.message }));
+        console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.code }));
     })
 }

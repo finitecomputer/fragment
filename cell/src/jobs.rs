@@ -51,6 +51,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use fragment_core::inbox::Answer;
 use fragment_core::manifest::{InboxCheck, InboxDecl};
 use fragment_core::secrets::placeholders;
@@ -58,7 +60,8 @@ use fragment_core::steps::{Fetch, NextStep, Step, StepOutcome, StepResult};
 use fragment_core::{cron::Cron, egress, glob, npub, permit, run_retention};
 use fragment_proto::ledger::Why;
 use fragment_proto::{
-    limits, valid_secret_name, Author, ChannelRecord, ErrorCode, OpKind, Replay, Role, Run, RunList, RunStatus, SetPaused, TriggerDecl, TriggerOn, Via,
+    limits, valid_secret_name, Author, CallGrant, CallGrantList, CallGrantRemoved, ChannelRecord, ErrorCode, Identity, IdentityKind, OpKind, PutCallGrant, Replay, Role, Run, RunList, RunStatus,
+    SetPaused, TriggerDecl, TriggerOn, Via,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -71,14 +74,14 @@ use crate::fragment::{json_response, missing, Caller, FragmentCell, MetaKey};
 use crate::ops::{Invocation, JOB_ID_PREFIX};
 use crate::{js, keys};
 
-/// Why a key its owner's Vault lends does not go (`lends_not`): its link
-/// opens it, or it was a connector that runs other code now.
-const LENT_WHILE_LINKED: &str = "its owner's Vault lends nothing to an app shared by link or public: make it members only first";
-const LENT_UNMADE: &str = "this app was a connector that runs other code now, so it is lent nothing from its owner's Vault: an editor can set the app's own";
 use fragment_core::gather::Gathered;
 
 /// How far a fetch carries the chain it is part of (another fragment's inbox reads it).
 pub const HOPS_HEADER: &str = "x-fragment-hops";
+/// Internal header set by `job.invoke` naming the target life (`npub`) bound at grant time.
+pub const EXPECTED_LIFE_HEADER: &str = "x-fragment-expected-life";
+/// Internal response header set by `api_op` for `job.invoke` callers (`query`, `mutation`, `job`).
+pub const OP_KIND_HEADER: &str = "x-fragment-op-kind";
 /// What a fetch that is not a GET or a HEAD names its step by (`step_fetch`).
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// A run whose Workflow could not be started is tried again this soon.
@@ -149,10 +152,13 @@ pub(crate) struct Started {
 }
 
 /// Why a step did not produce a value: for good (the job sees an error it
-/// may catch), or for now (the Workflow retries the step).
+/// may catch), for now (the Workflow retries the step), or waiting on a target
+/// job to finish (the Workflow sleeps without holding a DO and polls that run
+/// directly).
 pub(crate) enum StepFail {
     Permanent(String),
     Retry(String),
+    Wait { ms: u64, run: i64 },
 }
 
 pub(crate) fn permanent(m: impl Into<String>) -> StepFail {
@@ -163,7 +169,7 @@ pub(crate) fn permanent(m: impl Into<String>) -> StepFail {
 /// anything else (a bad path, a file too large) is for good.
 fn settle_files(e: CellError) -> StepFail {
     match e.code {
-        ErrorCode::HostFailed | ErrorCode::UpstreamFailed => StepFail::Retry(e.message),
+        ErrorCode::HostFailed | ErrorCode::UpstreamFailed => StepFail::Retry(e.public_message()),
         _ => permanent(e.message),
     }
 }
@@ -327,7 +333,7 @@ pub(crate) enum Admits {
 /// platform stamped who wrote it and whose ask it was (FIN-615), so an
 /// app's own input schema reads it as it always has.
 fn app_input(record: &ChannelRecord) -> Value {
-    let unstamped = ChannelRecord { author: None, asker: None, mandate: None, ..record.clone() };
+    let unstamped = ChannelRecord { author: None, asker: None, schedule: None, mandate: None, ..record.clone() };
     json!({ "channel": record.channel, "record": unstamped })
 }
 
@@ -905,14 +911,20 @@ impl FragmentCell {
         }
         if !self.is_kept(run.id, run.attempt, index)? {
             let out = match Step::from_parts(&call.kind, call.args) {
-                Ok(step) => self.perform(&run, index, step, call.tried).await,
+                Ok(step) => self.perform(&run, index, step, call.tried, call.waited, call.wait_run).await,
                 // the args come from the app's realm: the job sees why, and may catch it
                 Err(why) => Err(permanent(format!("step {index} ({}): {why}", call.kind))),
             };
+            // its life ended while it ran (the name deleted, maybe made
+            // again): nothing of it is kept in another's (FIN-678)
+            if self.meta(MetaKey::CreatedAt)?.as_deref() != Some(call.incarnation.as_str()) {
+                return Ok(json!({ "stop": true }));
+            }
             let outcome = match out {
                 Ok(v) => StepOutcome::Value(v),
                 Err(StepFail::Permanent(m)) => StepOutcome::Error(clip(&m)),
                 Err(StepFail::Retry(m)) => return Err(CellError::new(ErrorCode::UpstreamFailed, m)),
+                Err(StepFail::Wait { ms, run }) => return Ok(json!({ "wait_ms": ms, "wait_run": run })),
             };
             let mut answer = StepResult { kind: call.kind, outcome };
             // the job's body reads every answer back at each later step
@@ -929,7 +941,7 @@ impl FragmentCell {
     }
 
     /// Performs one step of `run`, on the Workflow's try `tried` of it.
-    async fn perform(&self, run: &RunRow, index: u32, step: Step, tried: Option<u32>) -> Result<Value, StepFail> {
+    async fn perform(&self, run: &RunRow, index: u32, step: Step, tried: Option<u32>, waited: u32, wait_run: Option<i64>) -> Result<Value, StepFail> {
         match step {
             Step::Call { op, input } => self.step_call(run, index, &op, input).await,
             Step::Fetch(f) => self.step_fetch(run, index, f).await,
@@ -938,7 +950,7 @@ impl FragmentCell {
                 let key = format!("{JOB_ID_PREFIX}{}:{index}", run.id);
                 match self.send_push(&key, &who, &payload) {
                     Ok(n) => Ok(json!({ "queued": n })),
-                    Err(e) if e.code == ErrorCode::HostFailed => Err(StepFail::Retry(e.message)),
+                    Err(e) if e.code == ErrorCode::HostFailed => Err(StepFail::Retry(e.public_message())),
                     Err(e) => Err(permanent(e.message)),
                 }
             }
@@ -953,25 +965,27 @@ impl FragmentCell {
                 }
                 self.step_write(run, index, &w.path, Some(bytes), w.expect).await
             }
+            Step::FilesWriteBatch { writes } => self.step_write_batch(run, index, writes).await,
             Step::FilesRemove { path, expect } => self.step_write(run, index, &path, None, expect).await,
             ai @ (Step::AiText(_) | Step::AiDecide(_) | Step::AiImage(_) | Step::AiVideo(_)) => {
                 self.step_ai(run, index, &ai, tried).await
             }
             // what the fragment's own page reads, read for its code: who is
             // in it, their names, and who is here
-            Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.message)),
+            Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.public_message())),
             Step::Read { fragment, op, input } => self.step_read(run, index, &fragment, &op, input).await,
+            Step::Invoke { fragment, op, input, wait } => self.step_invoke(run, index, &fragment, &op, input, wait, waited, wait_run).await,
             Step::People { ids } => {
                 if ids.len() > fragment_core::steps::PEOPLE_MAX {
                     return Err(permanent(format!("job.people names at most {} identities at once", fragment_core::steps::PEOPLE_MAX)));
                 }
                 // the fragment's own code shows its members' emails, as its
                 // members see them, and its agents as its page does
-                let emails_of = self.members_among(&ids).map_err(|e| StepFail::Retry(e.message))?;
+                let emails_of = self.members_among(&ids).map_err(|e| StepFail::Retry(e.public_message()))?;
                 match self.people(ids, emails_of).await {
                     Ok(answer) => Ok(json!(answer)),
                     Err(e) if e.code == ErrorCode::InvalidRequest => Err(permanent(e.message)),
-                    Err(e) => Err(StepFail::Retry(e.message)),
+                    Err(e) => Err(StepFail::Retry(e.public_message())),
                 }
             }
             Step::Presence {} => Ok(json!({ "here": self.present() })),
@@ -1005,7 +1019,7 @@ impl FragmentCell {
             // a step's value is a tree (its answers are stored as JSON with the run's)
             Ok(r) => crate::json_text(r.result.get()).map_err(|e| permanent(format!("{op}: its result does not read as JSON: {e}"))),
             Err(e) => match e.code {
-                ErrorCode::HostFailed | ErrorCode::UpstreamFailed => Err(StepFail::Retry(e.message)),
+                ErrorCode::HostFailed | ErrorCode::UpstreamFailed => Err(StepFail::Retry(e.public_message())),
                 _ => Err(permanent(format!("{op}: {}", e.message))),
             },
         }
@@ -1028,11 +1042,11 @@ impl FragmentCell {
         }
         // its hosts and its sealed value read in one statement, so the value
         // opened is the one those hosts were set with
-        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.message))? else {
+        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? else {
             return Ok((self.lent(name, url).await?, true));
         };
         fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
-        let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.message))?;
+        let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
         Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, false))
     }
 
@@ -1041,22 +1055,19 @@ impl FragmentCell {
     /// none of its own by that name: the one its owner bound to this app as
     /// `name`, toward one of its hosts, and checked against them as its own
     /// is. Asked only then, so an app that holds its keys waits on no hop.
-    /// An owner who is no person (an org's app) has no Vault, and while its
-    /// link opens it, it is lent nothing (a key is reach: reach.rs); nor
-    /// ever once it was a connector that ran other code (`Unmade`: what was
-    /// lent it while it was its owner's alone to edit is not the new
-    /// code's to send): `lends_not`.
+    /// An owner who is no person (an org's app) has no Vault; whether a
+    /// lend goes at all is `permit::may_use`'s, for whoever's run this is.
     async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.message);
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
         let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
-        let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        let Some(owner) = owner else {
             return Err(needs());
         };
-        if let Some(why) = self.lends_not().map_err(retry)? {
-            return Err(permanent(format!("{name}: {why}")));
-        }
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(format!("{name}: {}", why.message())))?;
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, name, host).await {
+        // its life's alone: the life its owner lent it to (FIN-678)
+        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
             Ok(crate::vault::Lent(value, hosts)) => {
                 fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
                 Ok(value)
@@ -1067,16 +1078,13 @@ impl FragmentCell {
         }
     }
 
-    /// Why a key its owner's Vault lends may not go now, if it may not:
-    /// ever once it was a connector that ran other code (`Unmade`), and
-    /// while its link opens it (FIN-352: a key is reach). Read before the
-    /// Vault is asked and again as the fetch is sent, so a change meanwhile
-    /// sends none.
-    fn lends_not(&self) -> CellResult<Option<&'static str>> {
-        if self.meta(MetaKey::Unmade)?.is_some() {
-            return Ok(Some(LENT_UNMADE));
-        }
-        Ok((self.visibility()? != fragment_proto::Visibility::Members).then_some(LENT_WHILE_LINKED))
+    /// This app as `permit::may_use` reads it (FIN-1277), and its owner
+    /// when that is a person: read before what its owner lent it is used,
+    /// and again as a fetch is sent, so a change meanwhile sends none.
+    fn app_hand(&self) -> CellResult<(Option<String>, permit::App)> {
+        let owner = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
+        let app = permit::App { person_owned: owner.is_some(), visibility: self.visibility()?, unmade: self.meta(MetaKey::Unmade)?.is_some() };
+        Ok((owner, app))
     }
 
     /// `job.read(fragment, op, input)` (FIN-615, PR 16b): `fragment`'s query
@@ -1087,27 +1095,29 @@ impl FragmentCell {
     /// anyone else's ask (`MetaKey::OthersWrote`). So no one else's code
     /// reads their things, and no one else sees what it read while it stays
     /// so (SHIP IT, 2026-11-26; anyone else's view waits on the one ask, PR
-    /// 10). The fragment read decides what its owner may read there, and
-    /// answers a query alone (`api_op`'s `reads`). Its `result`; a refusal
-    /// fails the step.
+    /// 10). Their reach is lent to nothing, so it is `permit::may_use`'s
+    /// with what they lend (FIN-1277): never while its link opens it, nor
+    /// once it was a connector that runs other code. The fragment read
+    /// decides what its owner may read there, and answers a query alone
+    /// (`api_op`'s `reads`). Its `result`; a refusal fails the step.
     async fn step_read(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value) -> Result<Value, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.message);
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
         if !fragment_proto::valid_fragment_name(fragment) || !fragment_proto::valid_op_name(op) {
             return Err(permanent("job.read names a fragment (label--suffix) and one of its queries"));
         }
-        let owner = self.must(MetaKey::Owner).map_err(retry)?;
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        let owner = owner.ok_or_else(|| permanent(permit::NotUsable::NoPerson.message()))?;
         let in_person = run.acting_for().is_none() && npub::display(&run.principal) == npub::display(&owner);
-        if !in_person || self.meta(MetaKey::OthersWrote).map_err(retry)?.is_some() || !self.sharing_counts().map_err(retry)?.only_you() {
-            return Err(permanent("This app can read your other apps only while it's yours alone."));
-        }
+        let alone = self.meta(MetaKey::OthersWrote).map_err(retry)?.is_none() && self.sharing_counts().map_err(retry)?.only_you();
+        permit::may_use(permit::Hand::App(app), permit::What::Reach { in_person, alone }).map_err(|why| permanent(why.message()))?;
         let cfg = &self.cfg;
-        let identity = fragment_proto::Identity { id: owner, kind: fragment_proto::IdentityKind::Person, owner: None, held: None };
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
         let url = Url::parse(&format!("{}/api/f/{fragment}/reads/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
         let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
         let body = json!({ "id": format!("read:{}:{index}", run.id), "input": input }).to_string();
         let mut resp = routed.ask(&self.env, Method::Post, &format!("/api/reads/{op}"), Some(&body), None).await.map_err(retry)?;
         let status = resp.status_code();
-        let text = resp.text().await.map_err(|e| StepFail::Retry(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| retry(CellError::from(e)))?;
         let answer: Value = crate::json_text(&text).unwrap_or(Value::Null);
         match status {
             200..=299 => Ok(answer["result"].clone()),
@@ -1116,10 +1126,100 @@ impl FragmentCell {
         }
     }
 
+    /// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): invokes `op` on
+    /// `fragment` directly inside the cell as this fragment's owner, under an
+    /// explicit per-target grant (`call_grants`): what its owner lent it,
+    /// for whoever's run this is, its triggers' too, while it may hold a
+    /// lend (`permit::may_use`, FIN-1277). What is lent is the call as its
+    /// owner: whatever the target's own op does as them comes with it, a
+    /// `job.read` there too while the target is theirs alone (their code).
+    /// Live membership, role, and target life (`target_life`) are enforced on
+    /// the target fragment on every call. When waiting on a target job, polls
+    /// the originally started `wait_run` directly rather than re-invoking `op`.
+    #[allow(clippy::too_many_arguments)]
+    async fn step_invoke(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value, wait: bool, waited: u32, wait_run: Option<i64>) -> Result<Value, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
+        let name = self.name().map_err(retry)?;
+        fragment_core::call_grants::check_grant_target(&name, fragment, op).map_err(permanent)?;
+        if run.depth >= limits::HOP_DEPTH_MAX {
+            return Err(permanent(format!("{} hops deep: cross-fragment invokes reached the hop budget of {}", run.depth + 1, limits::HOP_DEPTH_MAX)));
+        }
+        let (owner, app) = self.app_hand().map_err(retry)?;
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(why.message()))?;
+        let owner = owner.ok_or_else(|| permanent(permit::NotUsable::NoPerson.message()))?;
+        let rows = self
+            .rows("SELECT target_life FROM call_grants WHERE target = ? AND op = ?", vec![fragment.into(), op.into()])
+            .map_err(retry)?;
+        let Some(target_life) = rows.first().and_then(|r| r["target_life"].as_str()).map(str::to_string) else {
+            return Err(permanent(format!("This app is not granted permission to invoke {fragment}/{op}.")));
+        };
+        let cfg = &self.cfg;
+        let identity = Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
+        let target_run = match wait_run {
+            Some(recorded) if wait => recorded,
+            _ => {
+                let url = Url::parse(&format!("{}/api/f/{fragment}/ops/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
+                let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity.clone(), None)), credential: None };
+                let call_id = format!("inv:{}:{index}", self.run_key(run.id).map_err(retry)?);
+                let body = json!({ "id": call_id, "input": input }).to_string();
+                let hops = (run.depth + 1).to_string();
+                let extra = [(HOPS_HEADER, hops.as_str()), (EXPECTED_LIFE_HEADER, target_life.as_str())];
+                let mut resp = routed.ask_with(&self.env, Method::Post, &format!("/api/ops/{op}"), Some(&body), None, &extra).await.map_err(retry)?;
+                let status = resp.status_code();
+                let op_kind = resp.headers().get(OP_KIND_HEADER).ok().flatten();
+                let text = resp.text().await.map_err(|e| retry(CellError::from(e)))?;
+                let answer: Value = crate::json_text(&text).unwrap_or(Value::Null);
+                match status {
+                    200..=299 => {}
+                    429 | 500.. => return Err(StepFail::Retry(format!("{fragment} answered {status}"))),
+                    _ => return Err(permanent(format!("{fragment}: {}", answer["message"].as_str().unwrap_or("refused")))),
+                }
+                let result = answer["result"].clone();
+                if !wait || op_kind.as_deref() != Some("job") {
+                    return Ok(result);
+                }
+                let Some(started_run) = result["run"].as_i64() else {
+                    return Err(permanent(format!("{fragment}/{op} returned no run id")));
+                };
+                if matches!(result["status"].as_str().unwrap_or(""), "queued" | "running") {
+                    return match fragment_core::call_grants::invoke_wait_ms(waited) {
+                        Some(ms) => Err(StepFail::Wait { ms, run: started_run }),
+                        None => Err(permanent(format!("{fragment}/{op} run #{started_run} did not finish in time"))),
+                    };
+                }
+                started_run
+            }
+        };
+        let run_url = Url::parse(&format!("{}/api/f/{fragment}/runs/{target_run}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
+        let run_routed = crate::routed::Routed { name: fragment.to_string(), url: run_url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
+        let run_extra = [(EXPECTED_LIFE_HEADER, target_life.as_str())];
+        let mut run_resp = run_routed.ask_with(&self.env, Method::Get, &format!("/api/runs/{target_run}"), None, None, &run_extra).await.map_err(retry)?;
+        let run_code = run_resp.status_code();
+        let run_text = run_resp.text().await.map_err(|e| retry(CellError::from(e)))?;
+        let detail: Value = crate::json_text(&run_text).unwrap_or(Value::Null);
+        match run_code {
+            200..=299 => {}
+            429 | 500.. => return Err(StepFail::Retry(format!("{fragment} answered {run_code}"))),
+            _ => return Err(permanent(format!("{fragment}: {}", detail["message"].as_str().unwrap_or("refused")))),
+        }
+        match detail["status"].as_str() {
+            Some("succeeded") => Ok(detail["output"].clone()),
+            Some("queued" | "running") => match fragment_core::call_grants::invoke_wait_ms(waited) {
+                Some(ms) => Err(StepFail::Wait { ms, run: target_run }),
+                None => Err(permanent(format!("{fragment}/{op} run #{target_run} did not finish in time"))),
+            },
+            Some(other) => {
+                let err = detail["error"].as_str().unwrap_or("failed");
+                Err(permanent(format!("{fragment}/{op} run #{target_run} {other}: {err}")))
+            }
+            None => Err(permanent(format!("{fragment}/{op} run #{target_run} returned no status"))),
+        }
+    }
+
     async fn step_fetch(&self, run: &RunRow, index: u32, f: Fetch) -> Result<Value, StepFail> {
         // a SimpleX connector's call to its own door (cell/door.mjs), never
         // the internet's; any other fragment's fetch of the door's host is refused
-        let blessed = self.blessed().map_err(|e| StepFail::Retry(e.message))?;
+        let blessed = self.blessed().map_err(|e| StepFail::Retry(e.public_message()))?;
         let door = fragment_core::door::door_route(&f.url, blessed.as_deref()).map_err(permanent)?;
         let to_door = door.is_some();
         // a file of its owner's SimpleX app, or for it: between the
@@ -1135,7 +1235,7 @@ impl FragmentCell {
             None => egress::check(&f.url, self.cfg.egress_local, &self.cfg.egress_allow).map_err(permanent)?,
         };
         // a connector bound as a door that is shut sends nothing (doors.rs)
-        if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.message))? {
+        if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.public_message()))? {
             return Err(permanent(why));
         }
         let method = match f.method.to_ascii_uppercase().as_str() {
@@ -1166,8 +1266,15 @@ impl FragmentCell {
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
         let mut lent = false;
         let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
+        // the life its run was let in as (`current_run`): each fill asks as
+        // it, and a name deleted and made again meanwhile is asked nothing
+        // for it, nor sent anything (FIN-678: what was lent the new life is
+        // the new life's)
+        let life = self.life().map_err(|e| StepFail::Retry(e.message))?;
+        let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
         for name in names {
             if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
+                same_life("while its secrets were filled")?;
                 let (secret, was_lent) = self.fill(slot.key(), &url).await?;
                 lent |= was_lent;
                 slot.insert(secret);
@@ -1195,7 +1302,7 @@ impl FragmentCell {
         // error page, a debug echo of its headers)
         let redact = |text: String| fragment_core::secrets::redact(text, &filled);
         if !matches!(method, Method::Get | Method::Head) && !f.headers.keys().any(|k| k.eq_ignore_ascii_case(IDEMPOTENCY_HEADER)) {
-            let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.message))?);
+            let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.public_message()))?);
             headers.set(IDEMPOTENCY_HEADER, &key).map_err(|e| permanent(e.to_string()))?;
         }
         headers.set(HOPS_HEADER, &(run.depth + 1).to_string()).map_err(|e| permanent(e.to_string()))?;
@@ -1205,7 +1312,7 @@ impl FragmentCell {
         // runner's or its levers'
         let door = match to_door {
             true => {
-                let retry = |e: CellError| StepFail::Retry(e.message);
+                let retry = |e: CellError| StepFail::Retry(e.public_message());
                 let (name, life) = (self.name().map_err(retry)?, self.must(MetaKey::Npub).map_err(retry)?);
                 let id = fragment_core::door::door_id(&name, &life).ok_or_else(|| permanent(format!("{name} names no door")))?;
                 headers.set(fragment_core::door::CONNECTOR_HEADER, &name).map_err(|e| permanent(e.to_string()))?;
@@ -1218,7 +1325,7 @@ impl FragmentCell {
         let blob = match &f.blob {
             Some(sha) => {
                 let found = match fragment_core::blob::valid_sha(sha) {
-                    true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.message))?, None).await.map_err(|e| StepFail::Retry(e.message))?,
+                    true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.public_message()))?, None).await.map_err(|e| StepFail::Retry(e.public_message()))?,
                     false => None,
                 };
                 let found = found.ok_or_else(|| permanent(format!("{} is none of its blobs", sha.chars().take(64).collect::<String>())))?;
@@ -1247,12 +1354,12 @@ impl FragmentCell {
             init.with_body(Some(body));
         }
         let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
-        // a lent key goes only while its link does not open it, decided in
+        same_life("before its fetch was sent")?;
+        // a lent key goes only while it may (`permit::may_use`), decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
-            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.message))? {
-                return Err(permanent(why));
-            }
+            let (_, app) = self.app_hand().map_err(|e| StepFail::Retry(e.public_message()))?;
+            permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| permanent(why.message()))?;
         }
         let req = Request::new_with_init(&to, &init).map_err(|e| permanent(redact(e.to_string())))?;
         let host = url.host_str().unwrap_or("").to_string();
@@ -1328,7 +1435,7 @@ impl FragmentCell {
     /// retried step appends nothing twice, and starts what its record's
     /// triggers did not start before.
     async fn step_publish(&self, run: &RunRow, index: u32, channel: &str, kind: &str, body: Value) -> Result<Value, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.message);
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
         // the one check a mutation's records meet too, on its channel's
         // declaration alone
         let decl = self.declared_channel(channel).map_err(retry)?;
@@ -1356,6 +1463,169 @@ impl FragmentCell {
             crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
             crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
         }
+    }
+
+    /// `job.files.writeBatch(writes)`: up to `FILE_WRITES_MAX` files in one git
+    /// commit, checking each file's optional `expect` before committing.
+    async fn step_write_batch(&self, run: &RunRow, index: u32, writes: Vec<fragment_core::steps::FileWrite>) -> Result<Value, StepFail> {
+        if writes.is_empty() {
+            return Err(permanent("writeBatch requires at least one file"));
+        }
+        if writes.len() > limits::FILE_WRITES_MAX {
+            return Err(permanent(format!("at most {} files per write", limits::FILE_WRITES_MAX)));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut expected = BTreeMap::new();
+        let mut file_writes = Vec::with_capacity(writes.len());
+        let mut total = 0usize;
+        for w in writes {
+            let path = fragment_proto::RepoPath::parse(&w.path).map_err(|not| permanent(not.to_string()))?;
+            if !seen.insert(path.to_string()) {
+                return Err(permanent(format!("duplicate path in writeBatch: {path}")));
+            }
+            let bytes = w.content.into_bytes().map_err(permanent)?;
+            if fragment_core::blob::parse(&bytes).is_some() {
+                return Err(permanent(format!("{path}: an app does not write blob pointers")));
+            }
+            total = total.saturating_add(bytes.len());
+            if total > limits::FILE_WRITE_MAX_BYTES {
+                return Err(permanent(format!("a job step writes at most {} bytes", limits::FILE_WRITE_MAX_BYTES)));
+            }
+            if let Some(e) = w.expect {
+                expected.insert(path.to_string(), e);
+            }
+            file_writes.push(crate::files::FileWrite { path, bytes: Some(bytes) });
+        }
+        // Include a content digest of the batch in the idempotency key so an
+        // explicit replay attempt whose batch changed after an earlier partial
+        // commit never reuses a prior commit's receipt for different files.
+        let mut hasher = Sha256::new();
+        for w in &file_writes {
+            hasher.update(w.path.as_str().as_bytes());
+            hasher.update(b"\0");
+            if let Some(b) = &w.bytes {
+                hasher.update(Sha256::digest(b));
+            }
+            hasher.update(b"\n");
+        }
+        let digest = hex::encode(hasher.finalize());
+        let key = format!("{JOB_ID_PREFIX}{}:{index}:{}", run.id, &digest[..16]);
+        let message = format!("{} run {}: write {} file{}", run.op, run.id, file_writes.len(), if file_writes.len() == 1 { "" } else { "s" });
+        match self.commit_files(&key, &file_writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
+            crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
+            crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
+        }
+    }
+
+    /// `GET /api/f/<name>/grants` (viewer): lists cross-fragment call grants.
+    pub(crate) fn grants_api(&self, caller: &Caller) -> CellResult<Response> {
+        self.require(caller, false, Role::Viewer)?;
+        #[derive(Deserialize)]
+        struct Row {
+            target: String,
+            op: String,
+            granted_by: String,
+            granted_at: i64,
+        }
+        let rows: Vec<Row> = self.typed("SELECT target, op, granted_by, granted_at FROM call_grants ORDER BY target, op", vec![])?;
+        let grants = rows
+            .into_iter()
+            .map(|r| CallGrant { target: r.target, op: r.op, granted_by: npub::display(&r.granted_by), granted_at: r.granted_at })
+            .collect();
+        json_response(&CallGrantList { grants })
+    }
+
+    /// `PUT /api/f/<name>/grants` (owner, in person): grants this fragment
+    /// permission to invoke `body.op` on `body.target`, bound to the target's
+    /// current life (`npub`).
+    pub(crate) async fn put_grant_api(&self, caller: &Caller, body: PutCallGrant) -> CellResult<Response> {
+        self.require(caller, false, Role::Owner)?;
+        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+            return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to set, in person"));
+        };
+        let name = self.name()?;
+        fragment_core::call_grants::check_grant_target(&name, &body.target, &body.op).map_err(CellError::invalid)?;
+        // a grant is a lend: given only where it may be used (`permit::may_use`)
+        let (_, app) = self.app_hand()?;
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| CellError::new(ErrorCode::Forbidden, why.message()))?;
+        self.writable().await?;
+        let exists = !self.rows("SELECT 1 FROM call_grants WHERE target = ? AND op = ?", vec![body.target.as_str().into(), body.op.as_str().into()])?.is_empty();
+        if !exists && self.count_of("SELECT COUNT(*) AS n FROM call_grants", vec![])? >= limits::CALL_GRANTS_MAX as u64 {
+            return Err(CellError::invalid(format!("at most {} cross-fragment grants per fragment", limits::CALL_GRANTS_MAX)));
+        }
+        let life = self.life()?;
+        let check = crate::fragment::calls::TargetCheck { principal: me.id.clone(), op: body.op.clone(), query_only: false, identity: None, acting_for: None };
+        let target_life = crate::fragment::call(&self.env, &body.target, &check)
+            .await?
+            .ok_or_else(|| CellError::new(ErrorCode::Forbidden, format!("cannot grant call to {}/{}: target fragment not found or you lack access to that operation", body.target, body.op)))?;
+        // Re-check source incarnation, owner identity, and eligibility after
+        // the await so a concurrent delete/recreate, a link, or an unmaking
+        // cannot land a grant on a different life or a linked fragment.
+        self.same_life(life, "while checking the target grant")?;
+        let owner_now = self.meta(MetaKey::Owner)?.filter(|o| npub::is_identity(o));
+        if owner_now.as_deref().map(npub::display) != Some(npub::display(&me.id)) {
+            return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to set, in person"));
+        }
+        let (_, app) = self.app_hand()?;
+        permit::may_use(permit::Hand::App(app), permit::What::Lent).map_err(|why| CellError::new(ErrorCode::Forbidden, why.message()))?;
+        let now = js::now_ms();
+        self.exec(
+            "INSERT INTO call_grants (target, op, target_life, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (target, op) DO UPDATE SET target_life = excluded.target_life, granted_by = excluded.granted_by, granted_at = excluded.granted_at",
+            vec![body.target.as_str().into(), body.op.as_str().into(), target_life.into(), me.id.as_str().into(), SqlStorageValue::Integer(now)],
+        )?;
+        self.event("grant.added", &format!("granted {}/{} by {}", body.target, body.op, npub::display(&me.id)), json!({ "target": body.target, "op": body.op }));
+        json_response(&CallGrant { target: body.target, op: body.op, granted_by: npub::display(&me.id), granted_at: now })
+    }
+
+    /// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person): revokes
+    /// a cross-fragment call grant. Always allowed even if read-only.
+    pub(crate) fn delete_grant_api(&self, caller: &Caller, target: &str, op: &str) -> CellResult<Response> {
+        self.require(caller, false, Role::Owner)?;
+        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+            return Err(CellError::new(ErrorCode::Forbidden, "cross-fragment grants are its owner's to revoke, in person"));
+        };
+        if !fragment_proto::valid_fragment_name(target) || !fragment_proto::valid_op_name(op) {
+            return Err(CellError::invalid("a grant names a fragment (<label>--<suffix>) and an operation"));
+        }
+        let gone = self.rows("DELETE FROM call_grants WHERE target = ? AND op = ? RETURNING target", vec![target.into(), op.into()])?;
+        if gone.is_empty() {
+            return Err(CellError::new(ErrorCode::NotFound, format!("no grant for {target}/{op}")));
+        }
+        self.event("grant.removed", &format!("revoked {target}/{op} by {}", npub::display(&me.id)), json!({ "target": target, "op": op }));
+        json_response(&CallGrantRemoved { ok: true, target: target.to_string(), op: op.to_string() })
+    }
+
+    /// `calls::TargetCheck`: whether `req.principal` (a person in person) can
+    /// currently invoke `req.op` on this fragment; if so, returns this
+    /// fragment's life (`npub`), else `None` (uniform, no existence oracle).
+    pub(crate) async fn target_check(&self, req: crate::fragment::calls::TargetCheck) -> CellResult<Option<String>> {
+        if self.meta(MetaKey::CreatedAt)?.is_none() {
+            return Ok(None);
+        }
+        let _ = self.blessed_current().await;
+        let Ok(facts) = self.facts() else { return Ok(None) };
+        let Ok(url) = Url::parse(&format!("{}/api/f/{}/ops/{}", self.cfg.platform(), facts.name, req.op)) else {
+            return Ok(None);
+        };
+        let identity = req.identity.unwrap_or(Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None });
+        let mut signed = crate::routed::Signed::new(identity, None);
+        signed.acting_for = req.acting_for;
+        let Ok(signed) = self.as_whom(Some(signed)) else { return Ok(None) };
+        let caller = Caller { signed, unresolved: None, url, site: false };
+        let Ok(standing) = self.standing(&caller, false) else { return Ok(None) };
+        if crate::fragment::decide(facts.visibility, standing, permit::Action::Read(Role::Public)).is_err() {
+            return Ok(None);
+        }
+        let Ok(decl) = self.declared(&req.op) else { return Ok(None) };
+        if req.query_only && decl.kind != OpKind::Query {
+            return Ok(None);
+        }
+        let action = if decl.kind == OpKind::Query { permit::Action::Read(decl.role) } else { permit::Action::Act(decl.role) };
+        if crate::fragment::decide(facts.visibility, standing, action).is_err() {
+            return Ok(None);
+        }
+        self.meta(MetaKey::Npub)
     }
 
     /// Starts the runs a record on a channel triggers, one for each
@@ -1759,12 +2029,12 @@ impl FragmentCell {
             Ok(Some(at)) => at,
             Ok(None) => return false,
             Err(e) => {
-                console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code, "message": e.message }));
+                console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code }));
                 return false;
             }
         };
         if let Err(e) = self.schedule_by(due).await {
-            console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code, "message": e.message }));
+            console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code }));
             return false;
         }
         true

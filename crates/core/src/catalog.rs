@@ -378,6 +378,44 @@ pub struct ConnectionOAuth {
     /// deletes the account at Pipes and the grant stays at the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke: Option<String>,
+    /// How its provider spells an authorization's scopes and answers its
+    /// grant, where not as RFC 6749 does (`scope`, joined by a space; the
+    /// answer itself, a bearer token): Slack's user token,
+    /// `{"scope_param": "user_scope", "scopes_joined": ",",
+    /// "grant_at": "authed_user", "token_type": "user"}`
+    /// (`connection_signin::answered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<OAuthFormat>,
+    /// The provider's page where an admin installs the client's app in
+    /// their account, for a provider that authorizes no one in an account
+    /// its app is not installed in and whose authorization cannot install
+    /// it (monday.com, for an app not in its marketplace: its
+    /// `response_type=install` link). It returns nowhere, so settings
+    /// offers it as a step of its own beside Connect
+    /// (`connection_signin::install_url`, which adds `client_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
+}
+
+/// A provider's own OAuth spelling (`ConnectionOAuth::format`), each fact
+/// its row's, read by the one sign-in that names no provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthFormat {
+    /// The query parameter its authorization reads scopes in: `scope`, or
+    /// one of its own ending `_scope` (Slack's `user_scope`; its `scope` is
+    /// its bot's).
+    pub scope_param: String,
+    /// What joins its scopes there and in its answer: a space or a comma.
+    pub scopes_joined: String,
+    /// The field of its token answer that holds the grant (Slack's
+    /// `authed_user`, beside its app's own); none, the answer itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_at: Option<String>,
+    /// The grant's `token_type`, where not `bearer` (Slack's `user`): its
+    /// token is sent as a bearer token all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
 }
 
 /// A connection whose accounts each live at a host of their own under its
@@ -445,20 +483,21 @@ pub enum Takes<'a> {
     Account(&'a AccountHost),
 }
 
-/// A connection's accesses, each what its authorization asks for: read and
-/// write, and, where its provider's OAuth has a read-only scope, read only.
-/// Read and write then asks for at least one scope read only does not
-/// (`connection_signin::check`), which is how a grant is told apart
-/// (`connection_signin::access_of`). Where it has none (Salesforce's `api`
-/// is all its user may do), the row names read and write alone: there is
-/// nothing to pick, and what an account may do is its provider user's
-/// permissions (docs/pipes-browser-binding.md, Access).
+/// A connection's accesses, each what its authorization asks for: read only,
+/// read and write, or both (at least one, `connection_signin::check`). Where
+/// a row offers both, read and write asks for at least one scope read only
+/// does not, which is how a grant is told apart (`connection_signin::access_of`).
+/// Where its provider has no read-only scope (Salesforce's `api` is all its
+/// user may do), the row names write alone; where the platform only reads
+/// (Slack's `slack-user`, whose door handles sending), the row names read
+/// alone: there is nothing to pick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Access {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<Grant>,
-    pub write: Grant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Grant>,
 }
 
 impl Access {
@@ -466,13 +505,18 @@ impl Access {
     pub fn of(&self, access: ConnectionAccess) -> Option<&Grant> {
         match access {
             ConnectionAccess::Read => self.read.as_ref(),
-            ConnectionAccess::Write => Some(&self.write),
+            ConnectionAccess::Write => self.write.as_ref(),
         }
     }
 
     /// The accesses a person may pick as they connect, read only first.
     pub fn offered(&self) -> Vec<ConnectionAccess> {
-        self.read.iter().map(|_| ConnectionAccess::Read).chain([ConnectionAccess::Write]).collect()
+        self.read.iter().map(|_| ConnectionAccess::Read).chain(self.write.iter().map(|_| ConnectionAccess::Write)).collect()
+    }
+
+    /// Each grant the row names, read first.
+    pub fn grants(&self) -> impl Iterator<Item = &Grant> {
+        self.read.iter().chain(self.write.iter())
     }
 }
 
@@ -1136,7 +1180,8 @@ impl Catalog {
     }
 
     /// Each name the book prices for this catalog has one price, and the
-    /// book holds them all (`price::PRICES_MAX`): a charge's unit at
+    /// book holds them all with its own keys beside them
+    /// (`price::PRICES_MAX`, less `price::KEYS_RESERVED`): a charge's unit at
     /// another price than a name already priced (a part's, another
     /// charge's) is refused, never priced as whichever came first.
     fn priced_once(&self) -> Result<(), CatalogError> {
@@ -1151,7 +1196,7 @@ impl Catalog {
                 None => seen.push((key, micros, per)),
             }
         }
-        match seen.len() <= crate::price::PRICES_MAX {
+        match seen.len() + crate::price::KEYS_RESERVED <= crate::price::PRICES_MAX {
             true => Ok(()),
             false => Err(CatalogError::TooMany(seen.len())),
         }
@@ -1235,7 +1280,7 @@ impl Catalog {
     pub fn model_providers(&self, set: &[String], narrowed: Option<&[String]>) -> Vec<String> {
         self.providers
             .iter()
-            .filter(|p| p.kind == Kind::Own && p.models.is_some() && set.contains(&p.name) && narrowed.is_none_or(|list| list.contains(&p.name)))
+            .filter(|p| p.kind == Kind::Own && p.models.is_some() && set.contains(&p.name) && crate::grants::allows(narrowed, &p.name))
             .map(|p| p.name.clone())
             .collect()
     }
@@ -1366,9 +1411,19 @@ mod tests {
         let credits = [("/data/metadata/creditsUsed", 5), ("/creditsUsed", 2)];
         assert_eq!(call("firecrawl", &["POST"], "/v2/scrape", 200, &credits), key("firecrawl:credit", 5));
         assert_eq!(call("firecrawl", &["POST"], "/v1/scrape", 200, &credits), key("firecrawl:credit", 5));
+        assert_eq!(call("firecrawl", &["POST"], "/v2/scrape", 200, &[("/data/creditsCost", 5)]), key("firecrawl:credit", 5), "Alexandria scrape says creditsCost under data");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/scrape", 200, &[("/data/alexandria/0/creditsCost", 10)]), key("firecrawl:credit", 10), "Alexandria item-only creditsCost fallback");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/scrape", 200, &[("/creditsUsed", 15)]), key("firecrawl:credit", 15), "fallback top-level creditsUsed on scrape");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/scrape", 200, &[("/data/creditsCost", 0)]), key("firecrawl:credit", 0), "free Alexandria call is 0 credits");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/scrape", 403, &credits), None, "a blocked prompt-injection scrape is refused and charged nothing");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/parse", 200, &[("/creditsUsed", 12), ("/data/metadata/numPages", 12)]), key("firecrawl:credit", 12), "v2 parse says creditsUsed at top level");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/parse", 200, &[("/data/metadata/creditsUsed", 8), ("/data/metadata/numPages", 8)]), key("firecrawl:credit", 8), "parse metadata creditsUsed wins once");
+        assert_eq!(call("firecrawl", &["POST"], "/v2/parse", 200, &[("/data/metadata/numPages", 6)]), key("firecrawl:credit", 6), "parse falls back to numPages");
         assert_eq!(call("firecrawl", &["POST"], "/v2/search", 200, &credits), key("firecrawl:credit", 2));
+        assert_eq!(call("firecrawl", &["POST"], "/v2/search", 200, &[("/creditsUsed", 0)]), key("firecrawl:credit", 0), "Alexandria discovery search is 0 credits");
         assert_eq!(call("firecrawl", &["POST"], "/v2/map", 200, &[]), key("firecrawl:credit", 1), "a map, a credit");
         assert_eq!(call("firecrawl", &["GET"], "/v2/crawl/c1", 200, &credits), None, "a crawl's poll says the credits so far, again");
+        assert_eq!(call("firecrawl", &["GET"], "/v2/batch/scrape/b1", 200, &credits), None, "a batch scrape's poll says the credits so far, again");
         let units = [("x-fal-billable-units", 2)];
         assert_eq!(call("fal", &["POST"], "/fal-ai/flux-2/klein/9b", 200, &units), key("fal:flux-2-klein-9b", 2));
         assert_eq!(call("fal", &["POST"], "/fal-ai/flux-pro", 200, &units), None, "another model's units are priced by no charge");
@@ -1648,8 +1703,13 @@ mod tests {
         let o = one.get("google").unwrap().connection_oauth.as_ref().unwrap();
         assert_eq!((o.access.of(ConnectionAccess::Read), o.access.offered()), (None, vec![ConnectionAccess::Write]));
         assert_eq!(Catalog::parse(&serde_json::to_string(one.providers()).unwrap()).unwrap(), one, "it reads back, naming no read");
+        // a connection that only reads: read only alone
+        let read_only = oauth(json!({ "read": { "scopes": ["mail.read"] } })).unwrap();
+        let o = read_only.get("google").unwrap().connection_oauth.as_ref().unwrap();
+        assert_eq!((o.access.of(ConnectionAccess::Write), o.access.offered()), (None, vec![ConnectionAccess::Read]));
+        assert_eq!(Catalog::parse(&serde_json::to_string(read_only.providers()).unwrap()).unwrap(), read_only, "it reads back, naming no write");
         assert_eq!(Catalog::parse(&serde_json::to_string(c.providers()).unwrap()).unwrap(), c, "the wire form reads back");
-        for bad in [json!({ "read": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": [] }, "write": { "scopes": ["mail.send"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.send"] }, "admin": { "scopes": ["all"] } }), json!({ "read": { "scopes": ["mail.read"], "extra": 1 }, "write": { "scopes": ["mail.send"] } })] {
+        for bad in [json!({}), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": [] }, "write": { "scopes": ["mail.send"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.send"] }, "admin": { "scopes": ["all"] } }), json!({ "read": { "scopes": ["mail.read"], "extra": 1 }, "write": { "scopes": ["mail.send"] } })] {
             assert!(matches!(oauth(bad.clone()), Err(CatalogError::OAuth { .. }) | Err(CatalogError::Shape(_))), "{bad}");
         }
         let mut g = google();

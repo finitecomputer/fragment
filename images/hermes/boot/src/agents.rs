@@ -68,6 +68,12 @@ pub fn of_hermes(a: &Agent) -> bool {
     a.runtime.as_deref().is_none_or(|r| r == fragment_bridge::runtime::DEFAULT)
 }
 
+/// Whether any of `agents` runs on Claude Code (its `agent.json` names
+/// `claude`).
+pub fn any_of_claude(agents: &[Agent]) -> bool {
+    agents.iter().any(|a| a.runtime.as_deref() == Some(claude::NAME))
+}
+
 /// Where an agent's own files are synced with its agent fragment (sync.rs):
 /// a Hermes agent's profile; a Claude agent's working folder (the bridge's,
 /// `<work>/<its fragment>`) and Claude Code's memory for it, in the
@@ -185,6 +191,8 @@ mod tests {
         let restored: Restored = set.iter().map(restored_key).collect();
         assert_eq!(ready_file(&set, &restored), r#"{"agents":["juniper--k3x9","maple--k3x9","rowan--k3x9","oak--k3x9"],"runtimes":{"juniper--k3x9":"hermes","maple--k3x9":"hermes","oak--k3x9":"nobody-runs-this","rowan--k3x9":"claude"}}"#, "every agent the bridge may run, on its runtime");
 
+        assert!(any_of_claude(&set) && !any_of_claude(&set[..2]) && !any_of_claude(&[named("oak", Some("nobody-runs-this"))]), "a Claude agent is one whose agent.json names claude");
+
         let switched = [named("juniper", Some("claude")), named("maple", Some("hermes"))];
         let c = diff(&hermes(&set[..2]), &hermes(&switched));
         assert_eq!((names(&c.added), names(&c.removed)), (vec![], vec!["juniper--k3x9"]), "to Claude: its profile goes");
@@ -220,7 +228,20 @@ mod tests {
     fn a_change_of_credentials_rewrites_the_profile_alone() {
         let with = |label: &str, placeholder: &str| {
             let mut a = agent(label);
-            a.credentials = vec![fragment_bridge::runtime::Credential { provider: "google".into(), kind: "connection".into(), env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()], placeholder: placeholder.into(), hosts: vec!["www.googleapis.com".into()], model_base: None }];
+            a.credentials = vec![fragment_bridge::runtime::Credential {
+                provider: "google".into(),
+                kind: "connection".into(),
+                env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()],
+                placeholder: placeholder.into(),
+                hosts: vec!["www.googleapis.com".into()],
+                model_base: None,
+                account_id: None,
+                account: None,
+                nickname: None,
+                default: false,
+                access: None,
+                granted: vec![],
+            }];
             a
         };
         let c = diff(&[agent("juniper"), agent("maple")], &[with("juniper", "fcx_google_a"), agent("maple")]);

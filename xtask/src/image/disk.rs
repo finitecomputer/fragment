@@ -56,12 +56,20 @@ fn used(stat: &str) -> Result<u64> {
     blocks.checked_sub(available).and_then(|b| b.checked_mul(unit)).with_context(|| format!("stat -f said {stat:?}"))
 }
 
-/// `reference`'s share of a fresh computer's disk, in bytes: Docker's
-/// export of a container made of it (pulled if it is not here) written to
-/// the disk (`script`). An export or a measure that fails is an error.
-pub fn share(reference: &str) -> Result<u64> {
+/// The platforms an image is measured for: Cloudflare's, which a push
+/// measures, and a self-hosted box's on Apple silicon, which images/'s
+/// arm64 Docker lane measures (`--platform`).
+pub const PLATFORMS: [&str; 2] = ["linux/amd64", "linux/arm64"];
+pub const CLOUDFLARE: &str = PLATFORMS[0];
+
+/// `reference`'s share of a fresh computer's disk, in bytes, as built for
+/// `platform`: Docker's export of a container made of it (pulled if it is
+/// not here) written to the disk (`script`). An export or a measure that
+/// fails is an error.
+pub fn share(reference: &str, platform: &str) -> Result<u64> {
+    ensure!(PLATFORMS.contains(&platform), "a platform is one of {PLATFORMS:?}, not {platform:?}");
     let said = |o: &std::process::Output| String::from_utf8_lossy(&o.stderr).trim().to_string();
-    let created = Command::new("docker").args(["create", "--platform", "linux/amd64", reference]).output().context("could not start docker create (is Docker running?)")?;
+    let created = Command::new("docker").args(["create", "--platform", platform, reference]).output().context("could not start docker create (is Docker running?)")?;
     ensure!(created.status.success(), "docker create {reference}: {}", said(&created));
     let id = String::from_utf8_lossy(&created.stdout).trim().to_string();
     let measured = (|| {
@@ -102,10 +110,11 @@ fn tail(text: &str) -> &str {
 }
 const TAIL_BYTES: usize = 2000;
 
-/// Holds `reference` to the budget: its share, or an error past it.
-pub fn check(reference: &str) -> Result<u64> {
+/// Holds `reference`, as built for `platform`, to the budget: its share,
+/// or an error past it.
+pub fn check(reference: &str, platform: &str) -> Result<u64> {
     let (budget, disk) = (fragment_core::computer::IMAGE_DISK_MAX, disk_bytes());
-    let share = share(reference)?;
+    let share = share(reference, platform)?;
     println!("image disk: {share} bytes of a fresh computer's {disk}-byte disk ({:.2} GB; budget {budget} bytes, IMAGE_DISK_MAX; remaining bytes: {})", share as f64 / 1e9, budget as i64 - share as i64);
     ensure!(share > 0 && share < disk, "a measure of {reference}: {share} bytes");
     ensure!(
@@ -116,15 +125,37 @@ pub fn check(reference: &str) -> Result<u64> {
     Ok(share)
 }
 
-/// `cargo xtask image disk <reference>`.
+/// `cargo xtask image disk <reference> [--platform <platform>]`: the
+/// platform Cloudflare's unless named.
 pub(super) fn run(args: &[String]) -> Result<()> {
-    let [reference] = args else { bail!("usage: cargo xtask image disk <reference>: its share of a fresh computer's disk, held to IMAGE_DISK_MAX") };
-    check(reference).map(drop)
+    let usage = "usage: cargo xtask image disk <reference> [--platform linux/amd64|linux/arm64]: its share of a fresh computer's disk, held to IMAGE_DISK_MAX";
+    let (reference, platform) = match args {
+        [reference] => (reference, CLOUDFLARE),
+        [reference, flag, platform] if flag == "--platform" => (reference, platform.as_str()),
+        _ => bail!("{usage}"),
+    };
+    check(reference, platform).map(drop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: an image is measured for a platform we build, named outright:
+    /// Cloudflare's unless the caller names arm64; any other is refused
+    /// before Docker is asked anything. Valid: no flag, either platform.
+    /// Invalid: another platform, a flag without one, another flag.
+    #[test]
+    fn a_measure_names_its_platform() {
+        assert_eq!(CLOUDFLARE, "linux/amd64");
+        let err = share("fragment-hermes:test", "linux/riscv64").unwrap_err().to_string();
+        assert!(err.contains("a platform is one of"), "{err}");
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for bad in [&["t", "--platform"][..], &["t", "--arch", "linux/arm64"], &[], &["t", "--platform", "linux/arm64", "x"]] {
+            assert!(run(&args(bad)).unwrap_err().to_string().starts_with("usage:"), "{bad:?}");
+        }
+        assert!(run(&args(&["t", "--platform", "linux/s390x"])).unwrap_err().to_string().contains("a platform is one of"));
+    }
 
     /// Goal: the disk is a computer's, as production's `df` reads it.
     #[test]
