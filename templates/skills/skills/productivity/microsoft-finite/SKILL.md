@@ -84,6 +84,13 @@ fragment connection call microsoft POST "$G/me/sendMail" --body '{"message": {"s
 
 ## Calendar
 
+For Finite's native Calendar (`calendar`), Google Calendar, iCloud / CalDAV,
+custom Calendar Sources, checking availability across all calendars on
+Schedules, or moving events between Outlook and another calendar, also load
+`skill_view("calendar-finite")`. Use Microsoft Graph here directly for
+Outlook-only setups or Outlook-specific features (Teams links, recurrence,
+RSVPs, mailbox timezone via `$G/me/mailboxSettings/timeZone`).
+
 ```bash
 # the next 7 days, recurring events expanded; times answer in UTC
 fragment connection call microsoft GET "$G/me/calendarView" --param "startDateTime=$(date -u +%FT%TZ)" --param "endDateTime=$(date -u -d '+7 days' +%FT%TZ)" \
