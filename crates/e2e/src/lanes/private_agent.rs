@@ -519,6 +519,21 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
             && platform.status == 403,
         json!([minted.body, redeemed.status, framed.status, framed.header("content-security-policy"), not_listed.status, no_place.status, platform.status]),
     );
+    // its page's socket names the page it speaks to (the hello's
+    // `platform`): the home's, signed in by the home's frame session; the
+    // platform's, signed in by the platform's own frame (`/auth/frame`)
+    let by_platform = as_browser(api, "GET", format!("{}/auth/frame?name={page}&return=%2F", api.base), "iframe", "same-origin", &cookie)?.header("location");
+    let by_platform = as_browser(api, "GET", by_platform, "iframe", "cross-site", "")?;
+    let platform_cookie = by_platform.cookies().into_iter().find(|c| c.starts_with("fragment_frame=")).unwrap_or_default();
+    let hello = |frame: &str| {
+        crate::api::Socket::on_host(api, &page, "__live", None, Some(frame), Some(&api.site_origin(&page))).and_then(|mut live| live.until("hello", 5)).unwrap_or_else(|e| json!({ "error": e.to_string() }))
+    };
+    let (in_home, in_platform) = (hello(&frame_cookie), hello(&platform_cookie));
+    s.ok(
+        "its page's live socket, signed in by the home's frame session, names the home's page as the one it speaks to (the hello's platform); signed in by the platform's own frame, the platform's",
+        in_home["platform"] == door && in_home["role"] == "owner" && in_platform["platform"] == api.base.as_str() && in_platform["role"] == "owner",
+        json!([in_home, in_platform]),
+    );
 
     // Settings shows it, and Disconnect revokes its key (the reverse)
     let waiting = mint(&home)?.body["ticket"].as_str().unwrap_or_default().to_string();
