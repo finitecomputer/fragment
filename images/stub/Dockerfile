@@ -128,11 +128,12 @@ EOF
 # (BRIDGE_CODEX_INSTALLER), laying out the bridge's test double of Codex
 # (fake-codex, answering `echo: <its words>`) as OpenAI's lays out the real
 # one: a release in Codex's home, a link to it. It starts signed out, and
-# its turn's card shows fake-codex's device code, whose sign-in completes
-# 5 s later, as if its person had entered it in their own browser.
+# its turn's card links fake-codex's sign-in, whose login on the computer
+# takes the address a browser would end on (its code `FAKE-1234`, its
+# state the link's), pasted back on the card.
 COPY --from=build /fake-codex /opt/fragment/codex/codex
 COPY <<'EOF' /opt/fragment/codex/fake-codex.json
-{"mode":"echo","signed_out":true,"login_ms":5000}
+{"mode":"echo","signed_out":true}
 EOF
 COPY --chmod=755 <<'EOF' /opt/fragment/bin/install-codex
 #!/bin/sh

@@ -537,12 +537,6 @@ pub enum Event {
     Step { turn: String, step: Step },
     /// A question with buttons; the turn waits for its answer.
     Prompt { turn: String, prompt: String, text: String, options: Vec<PromptOption>, ttl_ms: Option<u64> },
-    /// The turn's own open card settled with no answer on it: its person
-    /// did what it asked somewhere else (signed in from their own
-    /// browser), and the runtime saw it first. It closes answered by the
-    /// agent's owner, `option` and saying `text`, and nothing goes back to
-    /// the runtime; the turn runs on once no card of it is open.
-    Settled { turn: String, prompt: String, option: String, text: String },
     /// The turn asked its asker something to answer in words (the question
     /// itself is a reply part before this): it waits, running, for their
     /// next message in its chat, which the bridge hands it (`Command::Tell`)

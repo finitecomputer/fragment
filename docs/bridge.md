@@ -878,21 +878,28 @@ same core as Claude's: what is above holds for it too, but for this. No
 - **Not installed**, Install runs OpenAI's installer (`INSTALLER`), which
   puts its link in its person's `.local/bin` and its releases in their
   `.codex`, pruning the old.
-- **Signed out** (`codex login status`), a turn shows its person OpenAI's
-  device sign-in on a card (`sign_in_ask`): its page and a code, which
-  they enter in their own browser on any device. Nothing comes back on
-  the card but Cancel. A short-lived app server asks for the code
-  (`account/login/start`, `chatgptDeviceCode`) and waits for the sign-in;
-  once it completes, the card closes answered by its owner ("Signed in",
-  `Event::Settled`), and the turn says so and goes on. Cancel, the card
-  expiring, a Stop or a let-go ends it, its process group killed, and the
-  code lasts 15 minutes (`SIGN_IN_MS_MAX`). A ChatGPT workspace may turn
-  device codes off: OpenAI's page says so, and the card says where to
-  turn them on.
+- **Signed out** (`codex login status`), a turn asks its person on a
+  card to sign in, as Claude Code's: a short-lived app server starts
+  OpenAI's sign-in (`account/login/start`, `chatgpt`), whose page the card
+  links for their own browser on any device (`sign_in_ask`). Signed in
+  there, their browser goes to the login's address on the computer
+  (`localhost`), which it can't reach; they paste that address on the
+  card, an answer for the computer alone (`SIGN_IN_OPTION`, never a
+  record), and the bridge hands its query to the login as their browser
+  would have (`hand_back`). The login's verifier never leaves it (PKCE).
+  Signed in once the app server says so and `codex login status` agrees;
+  an address the login refuses is asked again, three times at most. A
+  Stop, a let-go or the card expiring ends it, its process group killed.
+  A code shown on a card instead (OpenAI's device sign-in) would sign in
+  whoever saw it first, and a chat's cards are its members'.
 - **A thread per agent and chat**, and per room and `/new`: the id Codex
   gives it is kept in its home (`fragment-threads.json`) and resumed
-  (`thread/resume`) by the next process; one Codex no longer has is
-  started anew.
+  (`thread/resume`) by the next process, which opens it before it is told
+  the turn. One Codex no longer has ("no rollout found") is started anew;
+  any other refusal ends the turn saying to send `/new`, and keeps the
+  thread for the next turn to try.
+- **A question it asks as secret** (`isSecret`) is answered on the
+  computer alone, as a sign-in's address is.
 - **Its folder**: an `AGENTS.md` the bridge writes, carrying its
   `SOUL.md` whole (Codex imports no file), and its own `NOTES.md`. The
   boot syncs `SOUL.md` and `NOTES.md` with its agent fragment.

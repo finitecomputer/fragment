@@ -2111,9 +2111,10 @@ with claude". It is Claude Code's in every way above, but for this:
 
 - **Installed and signed in from the chat**: Install runs OpenAI's own
   installer into Hermes' home (`.local/bin/codex`, its releases in
-  `.codex/packages`), and signed out, its turn's card shows OpenAI's
-  device sign-in, a page and a code for the person's own browser
-  (docs/bridge.md, "The Codex runtime"). The sign-in lands in
+  `.codex/packages`), and signed out, its turn's card links OpenAI's
+  sign-in for the person's own browser, and takes back on the computer
+  alone the address it ends on (docs/bridge.md, "The Codex runtime"),
+  as Claude Code's takes its code. The sign-in lands in
   `/data/hermes/.codex`, with its threads.
 - **The agent runs that same Codex** (`BRIDGE_CODEX_BIN`,
   `BRIDGE_CODEX_HOME`), as Hermes' user, each agent in its own work

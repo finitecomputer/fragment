@@ -10,7 +10,9 @@
 //!   thread, its id kept by the chat's `/new` count (`THREADS_FILE`, in
 //!   Codex's own folder, beside the threads it keeps). A process started for
 //!   its first turn resumes it (`thread/resume`), or starts one
-//!   (`thread/start`) when there is none or Codex no longer has it.
+//!   (`thread/start`) when there is none or Codex no longer has it, before
+//!   it is told the turn; any other refusal ends the turn, saying to send
+//!   `/new`.
 //! - **A turn** is one `turn/start`: each agent message is a reply part,
 //!   its words stream as drafts, each tool item is a call as it starts and
 //!   a step as it completes, and `turn/completed` is its end.
@@ -28,7 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use super::cli::{self, as_person, keep, place, uncut, write, CliConfig, Group, Kept, Proc, SignIn, ToSession, Turn, Wire, Words};
@@ -88,33 +91,48 @@ pub const THREADS_FILE: &str = "fragment-threads.json";
 pub const NOT_INSTALLED: &str = "Codex isn't installed on this computer yet. Install it in a terminal on one of your agents' desktops, then sign in there with `codex login --device-auth`";
 
 /// OpenAI's own installer, as its setup page gives it: Codex alone, in
-/// its home, with no Node (Paul, 2026-12-16: the person installs it, as
-/// Claude Code; this runs only when they press Install).
-pub const INSTALLER: &str = "curl -fsSL https://chatgpt.com/codex/install.sh | sh";
+/// its home, with no Node, asking nothing (Paul, 2026-12-16: the person
+/// installs it, as Claude Code; this runs only when they press Install).
+pub const INSTALLER: &str = "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh";
 
 pub const INSTALL_ASK: &str = "Codex isn't installed on your computer yet. Install it? It's OpenAI's own installer, and takes about a minute.";
 pub const INSTALLED_READY: &str = "Codex is installed. What would you like me to do?";
 pub const NOT_NOW: &str = "Okay, not now. Ask me anything when you'd like to install Codex.";
 
-/// The sign-in's card on the turn, and its one option; once its person
-/// signed in, it closes as this (`Event::Settled`).
+/// The sign-in's cards, as Claude Code's (FIN-353): each try's id on the
+/// turn (`sign-in-<n>`), and its one option, the address its person's
+/// browser ended on, answered on the computer alone
+/// (`PromptOption::computer`: docs/bridge.md, "An answer for the
+/// computer"), never in a record.
 pub const SIGN_IN_CARD: &str = "sign-in";
-pub const SIGN_IN_CANCEL: &str = "cancel";
-pub const SIGN_IN_DONE: &str = "signed-in";
-/// Its app server says its device code within this long; `codex login
-/// status` answers within it too.
+pub const SIGN_IN_OPTION: &str = "address";
+/// A sign-in takes at most this many addresses before it gives up.
+pub const SIGN_IN_TRIES_MAX: u32 = 3;
+/// Its app server says its sign-in's address, its login answers an
+/// address, and `codex login status` answers, each within this long.
 pub const SIGN_IN_SAYS_MS: u64 = 30_000;
-/// A device code lasts 15 minutes (OpenAI's); the sign-in waits no longer.
-pub const SIGN_IN_MS_MAX: u64 = 16 * 60_000;
-/// A sign-in its person cancelled, or let expire, ends its turn so.
+/// A pasted address longer than this is none its login gave.
+pub const SIGN_IN_ADDRESS_MAX_BYTES: usize = 8 * 1024;
+/// A sign-in its person let expire, or answered otherwise, ends its turn so.
 pub const SIGN_IN_ENDED: &str = "The sign-in wasn't finished. Send a message when you're ready to sign in.";
+/// A sign-in whose addresses all failed ends its turn so.
+pub const SIGN_IN_GAVE_UP: &str = "That address didn't work three times. Send a message to sign in again.";
 
-/// What a sign-in's card says: OpenAI's device sign-in (`url`) to open in
-/// its person's own browser, the code to enter there, and what to do if
-/// their ChatGPT has device codes off.
-pub fn sign_in_ask(url: &str, code: &str) -> String {
-    format!("Codex needs you to sign in to your ChatGPT account. [Open the sign-in]({url}) in your own browser and enter the code **{code}**. If it says device codes are off, turn on device code sign-in for Codex in ChatGPT's Settings, under Security, then send a message to try again.")
+/// What a sign-in's card says: OpenAI's sign-in (`url`) to open in its
+/// person's own browser, and the address it ends on to paste back; `again`
+/// once an address didn't work.
+pub fn sign_in_ask(url: &str, again: bool) -> String {
+    let first = if again { "That address didn't work." } else { "Codex needs you to sign in to your ChatGPT account." };
+    format!("{first} [Open the sign-in]({url}) in your own browser. Once you've signed in, it goes to a page that won't load: copy that page's whole address from the address bar, and paste it here.")
 }
+
+/// Its app server opens a session's thread within this long as it starts
+/// (a resumed one read back from its own folder).
+pub const START_MS_MAX: u64 = 30_000;
+
+/// What Codex says of a thread it no longer has, refusing to resume it:
+/// the one refusal that starts a new one.
+pub const NO_ROLLOUT: &str = "no rollout found";
 
 static WORDS: Words = Words {
     product: "Codex",
@@ -146,15 +164,13 @@ pub struct Live {
     key: String,
     cwd: PathBuf,
     model: Option<String>,
-    /// Its thread, once started or resumed.
+    /// Its thread, open before any turn is told (`Wire::hello`).
     thread: Option<String>,
-    /// The thread it was asked to resume, until it answers.
+    /// The thread its session keeps, to resume as it starts.
     resuming: Option<String>,
-    /// Its requests' next id, and what each one asked.
+    /// Its requests' next id, and what each of a turn's asked.
     next: u64,
     asked: HashMap<u64, Asking>,
-    /// What a turn told it before its thread was ready.
-    queued: Vec<String>,
     /// The running turn's id, once it says it.
     turn: Option<String>,
     /// An interrupt waiting on the running turn's id.
@@ -163,105 +179,153 @@ pub struct Live {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Asking {
-    Init,
-    Thread,
     Turn,
     Other,
 }
 
 impl Live {
-    fn ask(&mut self, what: Asking) -> u64 {
+    fn id(&mut self) -> u64 {
         self.next += 1;
-        self.asked.insert(self.next, what);
         self.next
+    }
+
+    fn ask(&mut self, what: Asking) -> u64 {
+        let id = self.id();
+        self.asked.insert(id, what);
+        id
     }
 }
 
 /// A request of its, `method` with `params`, asking `what`.
-async fn request(p: &mut Proc<Live>, what: Asking, method: &str, params: Value) {
+async fn request(p: &mut Proc<Live>, what: Asking, method: &str, params: Value) -> std::io::Result<()> {
     let id = p.wire.ask(what);
-    let _ = write(&mut p.stdin, &json!({ "id": id, "method": method, "params": params })).await;
+    write(&mut p.stdin, &json!({ "id": id, "method": method, "params": params })).await
 }
 
-/// Its session's thread: the one it keeps resumed, else a new one; each
-/// with approvals off, no sandbox, and its working folder.
-async fn open_thread(p: &mut Proc<Live>) {
+/// Its session's thread, asked for: the one it keeps resumed, else a new
+/// one; each with approvals off, no sandbox, and its working folder. Its
+/// request's id.
+async fn ask_thread(p: &mut Proc<Live>) -> std::io::Result<u64> {
     let mut params = json!({ "cwd": p.wire.cwd, "approvalPolicy": "never", "sandbox": "danger-full-access" });
     if let Some(m) = &p.wire.model {
         params["model"] = json!(m);
     }
-    match p.wire.resuming.clone() {
+    let method = match p.wire.resuming.clone() {
         Some(thread) => {
             params["threadId"] = json!(thread);
-            request(p, Asking::Thread, "thread/resume", params).await;
+            "thread/resume"
         }
-        None => request(p, Asking::Thread, "thread/start", params).await,
-    }
+        None => "thread/start",
+    };
+    let id = p.wire.id();
+    write(&mut p.stdin, &json!({ "id": id, "method": method, "params": params })).await?;
+    Ok(id)
 }
 
-async fn start_turn(p: &mut Proc<Live>, message: &str) {
-    let thread = p.wire.thread.clone().expect("a thread");
+/// A turn's message, told on its thread: no interrupt waits on it yet.
+async fn start_turn(p: &mut Proc<Live>, message: &str) -> std::io::Result<()> {
+    let Some(thread) = p.wire.thread.clone() else { return Err(std::io::Error::other("its conversation isn't open")) };
     p.wire.turn = None;
-    request(p, Asking::Turn, "turn/start", json!({ "threadId": thread, "input": [{ "type": "text", "text": message, "text_elements": [] }] })).await;
+    p.wire.interrupt = false;
+    request(p, Asking::Turn, "turn/start", json!({ "threadId": thread, "input": [{ "type": "text", "text": message, "text_elements": [] }] })).await
 }
 
 /// The running turn's interrupt, once its id is known.
 async fn send_interrupt(p: &mut Proc<Live>) {
     if let (Some(thread), Some(turn)) = (p.wire.thread.clone(), p.wire.turn.clone()) {
         p.wire.interrupt = false;
-        request(p, Asking::Other, "turn/interrupt", json!({ "threadId": thread, "turnId": turn })).await;
+        let _ = request(p, Asking::Other, "turn/interrupt", json!({ "threadId": thread, "turnId": turn })).await;
     }
 }
 
-/// What answering a response of its came to.
-enum Answered {
-    Nothing,
-    /// Its thread is ready (`Proc::started`).
-    Ready,
-    /// It will not run the turn: why.
-    Refused(String),
+/// A response to a request of a turn's: the turn's id (an interrupt
+/// waiting on it sent), or why Codex refused the turn (and no interrupt
+/// waits on it then).
+async fn answered(p: &mut Proc<Live>, v: &Value) -> Option<String> {
+    let what = v["id"].as_u64().and_then(|id| p.wire.asked.remove(&id))?;
+    let error = v.get("error").map(|e| e["message"].as_str().unwrap_or("an error").to_string());
+    match (what, error) {
+        (Asking::Turn, None) => {
+            p.wire.turn = v["result"]["turn"]["id"].as_str().map(str::to_string);
+            if p.wire.interrupt {
+                send_interrupt(p).await;
+            }
+            None
+        }
+        (Asking::Turn, Some(why)) => {
+            p.wire.interrupt = false;
+            Some(format!("Codex didn't take the message: {}", records::cut(&why, 300)))
+        }
+        (Asking::Other, _) => None,
+    }
 }
 
 impl CodexWire {
-    /// A response to a request of the bridge's: its thread ready (kept,
-    /// queued turns told), or the turn's id (an interrupt waiting on it
-    /// sent), or why not.
-    async fn answered(&self, p: &mut Proc<Live>, v: &Value) -> Answered {
-        let Some(what) = v["id"].as_u64().and_then(|id| p.wire.asked.remove(&id)) else { return Answered::Nothing };
-        let error = v.get("error").map(|e| e["message"].as_str().unwrap_or("an error").to_string());
-        match (what, error) {
-            (Asking::Thread, None) => {
-                let thread = v["result"]["thread"]["id"].as_str().unwrap_or("").to_string();
-                if p.wire.resuming.take().as_deref() != Some(thread.as_str()) {
-                    let kept = self.threads.lock().expect("threads").set(&p.wire.key, &thread);
-                    if let Err(e) = kept {
-                        crate::ev!("codex.thread_unkept", { "error": e.to_string() });
-                    }
+    /// Its app server as it starts, before any turn: told who the bridge
+    /// is, and its session's thread opened: the one it keeps, resumed, else
+    /// a new one (none kept, or Codex no longer has it: `NO_ROLLOUT`). Any
+    /// other refusal keeps the thread for the next turn to try, and the turn
+    /// says how to start anew. Nothing else it says meanwhile is a turn's (a
+    /// request of its, declined). Its requests go as they always went (the
+    /// handshake, then the thread, unanswered), so its recordings replay.
+    async fn open(&self, p: &mut Proc<Live>) -> Result<(), String> {
+        let gone = || "Codex stopped before its conversation opened".to_string();
+        let init = p.wire.id();
+        write(&mut p.stdin, &json!({ "id": init, "method": "initialize", "params": { "clientInfo": { "name": "fragment", "version": env!("CARGO_PKG_VERSION") } } })).await.map_err(|_| gone())?;
+        write(&mut p.stdin, &json!({ "method": "initialized" })).await.map_err(|_| gone())?;
+        let mut opening = ask_thread(p).await.map_err(|_| gone())?;
+        // bounded by `START_MS_MAX` (`hello`), or its output ending: a line per pass
+        while let Some(line) = p.next_line().await {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if v.get("method").is_some() {
+                if v.get("id").is_some() {
+                    requested(None, &v, p, &mpsc::channel(1).0).await;
                 }
-                crate::ev!("codex.thread", { "thread": thread });
-                p.wire.thread = Some(thread);
-                p.started = true;
-                Answered::Ready
+                continue;
             }
-            (Asking::Thread, Some(why)) if p.wire.resuming.is_some() => {
-                // Codex no longer has it: a new one
-                crate::ev!("codex.resume_failed", { "thread": p.wire.resuming, "error": records::cut(&why, 200) });
-                p.wire.resuming = None;
-                open_thread(p).await;
-                Answered::Nothing
-            }
-            (Asking::Thread, Some(why)) => Answered::Refused(format!("Codex didn't start a conversation: {}", records::cut(&why, 300))),
-            (Asking::Turn, None) => {
-                p.wire.turn = v["result"]["turn"]["id"].as_str().map(str::to_string);
-                if p.wire.interrupt {
-                    send_interrupt(p).await;
+            let error = v.get("error").map(|e| records::cut(e["message"].as_str().unwrap_or("an error"), 300));
+            if v["id"] == init {
+                if let Some(why) = error {
+                    return Err(format!("Codex didn't start: {why}"));
                 }
-                Answered::Nothing
+                continue;
             }
-            (Asking::Turn, Some(why)) => Answered::Refused(format!("Codex didn't take the message: {}", records::cut(&why, 300))),
-            (Asking::Init, Some(why)) => Answered::Refused(format!("Codex didn't start: {}", records::cut(&why, 300))),
-            (Asking::Init | Asking::Other, _) => Answered::Nothing,
+            if v["id"] != opening {
+                continue;
+            }
+            match (error, p.wire.resuming.clone()) {
+                (None, resumed) => return self.ready(p, &v["result"], resumed.as_deref()),
+                (Some(why), Some(thread)) if why.contains(NO_ROLLOUT) => {
+                    // Codex no longer has it (its folder restored without it): a new one
+                    crate::ev!("codex.resume_missing", { "thread": thread });
+                    p.wire.resuming = None;
+                    opening = ask_thread(p).await.map_err(|_| gone())?;
+                }
+                (Some(why), Some(thread)) => {
+                    crate::ev!("codex.resume_failed", { "thread": thread, "error": why });
+                    return Err(format!("Codex couldn't open this chat's conversation: {why}. Send /new to start a new one."));
+                }
+                (Some(why), None) => return Err(format!("Codex didn't start a conversation: {why}")),
+            }
         }
+        Err(gone())
+    }
+
+    /// Its thread opened (`result`), kept for its session unless it is the
+    /// one it resumed (`resumed`): its turns are told now.
+    fn ready(&self, p: &mut Proc<Live>, result: &Value, resumed: Option<&str>) -> Result<(), String> {
+        let thread = result["thread"]["id"].as_str().filter(|t| !t.is_empty()).ok_or("Codex opened no conversation")?.to_string();
+        if resumed != Some(thread.as_str()) {
+            let kept = self.threads.lock().expect("threads").set(&p.wire.key, &thread);
+            if let Err(e) = kept {
+                crate::ev!("codex.thread_unkept", { "error": e.to_string() });
+            }
+        }
+        crate::ev!("codex.thread", { "thread": thread });
+        p.wire.resuming = None;
+        p.wire.thread = Some(thread);
+        p.started = true;
+        Ok(())
     }
 }
 
@@ -365,7 +429,7 @@ async fn on_turn(t: &mut Turn, v: &Value, p: &mut Proc<Live>, events: &mpsc::Sen
                     called(t, item, tool, args, category, params["turnId"].as_str().unwrap_or(""), events).await;
                 }
                 let Some((name, (args, category), at, response)) = t.calls.remove(&id) else { return false };
-                let failed = item["status"] != "completed" || item["exitCode"].as_i64().is_some_and(|c| c != 0);
+                let failed = failed(item);
                 let status = if failed && t.stopping { ToolStatus::Cancelled } else if failed { ToolStatus::Failed } else { ToolStatus::Completed };
                 let step = Step { tool: name, args, ok: !failed, excerpt: String::new(), category, evidence: Some(ToolEvidence { tool_call_id: id, status, duration_ms: u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX), response: records::valid_post_id(&response).then_some(response) }) };
                 let _ = events.send(Event::Step { turn: t.id.clone(), step }).await;
@@ -389,6 +453,13 @@ async fn on_turn(t: &mut Turn, v: &Value, p: &mut Proc<Live>, events: &mpsc::Sen
         _ => {}
     }
     false
+}
+
+/// Whether a completed tool item failed: it says so (its status there and
+/// not completed, or a command's exit code not 0); one that says neither
+/// (a kind with no status) completed.
+fn failed(item: &Value) -> bool {
+    item["status"].as_str().is_some_and(|st| st != "completed") || item["exitCode"].as_i64().is_some_and(|c| c != 0)
 }
 
 /// A tool item started: its call, placed among its turn's (Codex says no
@@ -444,52 +515,30 @@ impl Wire for CodexWire {
 
     fn opened(&self, cwd: &Path, id: &str, resume: bool, flags: &ClaudeSettings) -> Live {
         let resuming = resume.then(|| self.threads.lock().expect("threads").of.get(id).cloned()).flatten();
-        Live { key: id.to_string(), cwd: cwd.to_path_buf(), model: flags.model.clone(), thread: None, resuming, next: 0, asked: HashMap::new(), queued: Vec::new(), turn: None, interrupt: false }
+        Live { key: id.to_string(), cwd: cwd.to_path_buf(), model: flags.model.clone(), thread: None, resuming, next: 0, asked: HashMap::new(), turn: None, interrupt: false }
     }
 
-    async fn hello(&self, p: &mut Proc<Live>) -> std::io::Result<()> {
-        let id = p.wire.ask(Asking::Init);
-        write(&mut p.stdin, &json!({ "id": id, "method": "initialize", "params": { "clientInfo": { "name": "fragment", "version": env!("CARGO_PKG_VERSION") } } })).await?;
-        write(&mut p.stdin, &json!({ "method": "initialized" })).await?;
-        open_thread(p).await;
-        Ok(())
+    /// Its thread opened, within `START_MS_MAX` (`CodexWire::open`).
+    async fn hello(&self, p: &mut Proc<Live>) -> Result<(), String> {
+        match tokio::time::timeout(Duration::from_millis(START_MS_MAX), self.open(p)).await {
+            Ok(opened) => opened,
+            Err(_) => Err(format!("Codex didn't open its conversation within {} seconds", START_MS_MAX / 1000)),
+        }
     }
 
     async fn tell(&self, p: &mut Proc<Live>, message: &str) -> std::io::Result<()> {
-        if p.wire.thread.is_some() {
-            start_turn(p, message).await;
-        } else {
-            p.wire.queued.push(message.to_string());
-        }
-        Ok(())
+        start_turn(p, message).await
     }
 
     async fn on_line(&self, t: Option<&mut Turn>, v: &Value, p: &mut Proc<Live>, events: &mpsc::Sender<Event>) -> bool {
-        let mut t = t;
         if v.get("method").is_none() {
-            match self.answered(p, v).await {
-                Answered::Nothing => {}
-                Answered::Ready => {
-                    if let Some(t) = t.as_mut() {
-                        t.message = None;
-                        // stopped before its thread was ready: it never began
-                        if t.stopping && p.wire.queued.is_empty() {
-                            let _ = events.send(Event::End { turn: t.id.clone(), outcome: Outcome::Stopped }).await;
-                            return true;
-                        }
-                    }
-                    for m in std::mem::take(&mut p.wire.queued) {
-                        start_turn(p, &m).await;
-                    }
-                }
-                Answered::Refused(why) => {
-                    // its process is of no use: it ends, and the next turn starts another
-                    let _ = p.child.start_kill();
-                    p.wire.queued.clear();
-                    if let Some(t) = t {
-                        let _ = events.send(Event::End { turn: t.id.clone(), outcome: Outcome::Error(why) }).await;
-                        return true;
-                    }
+            if let Some(why) = answered(p, v).await {
+                // its process is of no use: it ends, and the next turn starts another
+                let _ = p.child.start_kill();
+                if let Some(t) = t {
+                    let outcome = if t.stopping { Outcome::Stopped } else { Outcome::Error(why) };
+                    let _ = events.send(Event::End { turn: t.id.clone(), outcome }).await;
+                    return true;
                 }
             }
             return false;
@@ -505,10 +554,7 @@ impl Wire for CodexWire {
     }
 
     async fn interrupt(&self, p: &mut Proc<Live>, _n: u64) {
-        if p.wire.thread.is_none() {
-            // its turn waits on its thread: it never begins
-            p.wire.queued.clear();
-        } else if p.wire.turn.is_some() {
+        if p.wire.turn.is_some() {
             send_interrupt(p).await;
         } else {
             p.wire.interrupt = true;
@@ -517,15 +563,8 @@ impl Wire for CodexWire {
 
     async fn drained(&self, p: &mut Proc<Live>, v: &Value) -> bool {
         if v.get("method").is_none() {
-            return match self.answered(p, v).await {
-                // the turn let go of never began
-                Answered::Ready => {
-                    p.wire.queued.clear();
-                    true
-                }
-                Answered::Refused(_) => true,
-                Answered::Nothing => false,
-            };
+            // the turn let go of never began, if Codex refused it
+            return answered(p, v).await.is_some();
         }
         if v.get("id").is_some() {
             requested(None, v, p, &mpsc::channel(1).0).await;
@@ -572,13 +611,28 @@ impl Wire for CodexWire {
     }
 }
 
+/// What came of a sign-in's address.
+enum Came {
+    SignedIn,
+    /// Its login refused it as no address of this sign-in's: asked again.
+    Invalid,
+    Failed(String),
+}
+
 /// Its person signs Codex in from the turn's card, with their ChatGPT
-/// account: its app server starts a device sign-in, whose page and code the
-/// card shows for its person's own browser on any device; signed in once
-/// it says the sign-in completed and `codex login status` agrees. No key or
-/// token passes the bridge (Codex keeps its own, in `CODEX_HOME`). The card
-/// answered (Cancel) or expired, a Stop, a let-go, or the code's expiry
-/// ends it, its process group killed.
+/// account, as Claude Code's (FIN-353): its app server starts OpenAI's
+/// sign-in in a browser, whose page the card links for its person's own
+/// browser on any device. Signed in there, their browser goes back to its
+/// login on this computer (`localhost`), which theirs can't reach: that
+/// address goes back on the card, to this computer alone
+/// (`SIGN_IN_OPTION`), and to its login here, as their browser would have
+/// taken it (`hand_back`). Signed in once its app server says the sign-in
+/// completed and `codex login status` agrees; an address its login refuses
+/// (another sign-in's) is asked again, at most `SIGN_IN_TRIES_MAX` times.
+/// Its verifier never leaves its login (PKCE), no key or token passes the
+/// bridge (Codex keeps its own, in `CODEX_HOME`), and the address is never
+/// logged or kept. A Stop, a let-go or the card's expiry, at any point
+/// (`uncut`), ends it, its process group killed.
 async fn sign_in(wire: &CodexWire, cfg: &CliConfig, turn: &str, rx: &mut mpsc::Receiver<ToSession>, events: &mpsc::Sender<Event>) -> SignIn {
     let didnt = |why: String| SignIn::Ended(Outcome::Error(format!("Codex didn't sign in: {why}")));
     let mut c = as_person(wire, cfg, &cfg.bin);
@@ -594,12 +648,12 @@ async fn sign_in(wire: &CodexWire, cfg: &CliConfig, turn: &str, rx: &mut mpsc::R
     let started = async {
         write(&mut stdin, &json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "fragment", "version": env!("CARGO_PKG_VERSION") } } })).await?;
         write(&mut stdin, &json!({ "method": "initialized" })).await?;
-        write(&mut stdin, &json!({ "id": 2, "method": "account/login/start", "params": { "type": "chatgptDeviceCode" } })).await
+        write(&mut stdin, &json!({ "id": 2, "method": "account/login/start", "params": { "type": "chatgpt" } })).await
     };
     if let Err(e) = started.await {
         return didnt(e.to_string());
     }
-    // its device code, or why not
+    // its sign-in's address, or why not
     let said = uncut(turn, rx, async {
         tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), async {
             // bounded by its timeout: one line per pass
@@ -622,45 +676,177 @@ async fn sign_in(wire: &CodexWire, cfg: &CliConfig, turn: &str, rx: &mut mpsc::R
         Err(cut) => return cut,
     };
     let r = &v["result"];
-    let (Some(url), Some(code), Some(login)) = (r["verificationUrl"].as_str(), r["userCode"].as_str(), r["loginId"].as_str()) else {
+    let (Some(url), Some(login)) = (r["authUrl"].as_str(), r["loginId"].as_str()) else {
         return didnt(records::cut(v["error"]["message"].as_str().unwrap_or("it said no sign-in to open"), 300));
     };
+    let Some((authority, port)) = callback_of(url) else { return didnt("its sign-in goes back to no address on this computer".into()) };
     crate::ev!("codex.sign_in", { "turn": turn });
-    let prompt = format!("{SIGN_IN_CARD}-1");
-    let options = vec![PromptOption { id: SIGN_IN_CANCEL.into(), label: "Cancel".into(), style: None, words: false, computer: false }];
-    let _ = events.send(Event::Prompt { turn: turn.to_string(), prompt: prompt.clone(), text: sign_in_ask(url, code), options, ttl_ms: Some(SIGN_IN_MS_MAX) }).await;
-    let deadline = tokio::time::sleep(Duration::from_millis(SIGN_IN_MS_MAX));
-    tokio::pin!(deadline);
-    // bounded by `SIGN_IN_MS_MAX`: one message or line per pass
-    loop {
-        tokio::select! {
-            m = rx.recv() => match m {
-                // its login process killed (`Group`), nothing polls the code
-                // again, and OpenAI expires it
-                Some(ToSession::Answer { turn: t, prompt: p, .. }) if t == turn && p == prompt => return SignIn::Ended(Outcome::Error(SIGN_IN_ENDED.into())),
-                Some(ToSession::Stop(t)) if t == turn => return SignIn::Ended(Outcome::Stopped),
-                Some(ToSession::Forget(t)) if t == turn => return SignIn::LetGo,
-                None => return SignIn::LetGo,
-                Some(_) => {}
-            },
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { return didnt("it stopped before the sign-in completed".into()) };
-                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                if v["method"] != "account/login/completed" || v["params"]["loginId"].as_str().is_some_and(|l| l != login) {
-                    continue;
+    for attempt in 1..=SIGN_IN_TRIES_MAX {
+        let prompt = format!("{SIGN_IN_CARD}-{attempt}");
+        let options = vec![PromptOption { id: SIGN_IN_OPTION.into(), label: "Paste the address".into(), style: None, words: true, computer: true }];
+        let _ = events.send(Event::Prompt { turn: turn.to_string(), prompt: prompt.clone(), text: sign_in_ask(url, attempt > 1), options, ttl_ms: None }).await;
+        // its person's address, from their computer (or a Stop, a let-go,
+        // the card's expiry, or its login's end first)
+        let pasted = loop {
+            tokio::select! {
+                m = rx.recv() => match m {
+                    Some(ToSession::Answer { turn: t, prompt: p, option, words, .. }) if t == turn && p == prompt => match (option.as_deref(), words) {
+                        (Some(SIGN_IN_OPTION), Some(address)) => break address,
+                        _ => return SignIn::Ended(Outcome::Error(SIGN_IN_ENDED.into())),
+                    },
+                    Some(ToSession::Stop(t)) if t == turn => return SignIn::Ended(Outcome::Stopped),
+                    Some(ToSession::Forget(t)) if t == turn => return SignIn::LetGo,
+                    None => return SignIn::LetGo,
+                    Some(_) => {}
+                },
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { return didnt("it stopped before the sign-in completed".into()) };
+                    if let Some(done) = completed(&line, login) {
+                        return match came_of(wire, cfg, done).await {
+                            Came::SignedIn => signed(turn),
+                            Came::Failed(why) => didnt(why),
+                            Came::Invalid => didnt("its login refused it".into()),
+                        };
+                    }
                 }
-                if v["params"]["success"] == true && wire.signed_in(cfg).await {
-                    crate::ev!("codex.signed_in", { "turn": turn });
-                    // its person signed in in their own browser: the card
-                    // says so, and waits on no one
-                    let _ = events.send(Event::Settled { turn: turn.to_string(), prompt, option: SIGN_IN_DONE.into(), text: "Signed in".into() }).await;
-                    return SignIn::Done;
-                }
-                return didnt(records::cut(v["params"]["error"].as_str().unwrap_or("it didn't complete"), 300));
             }
-            _ = &mut deadline => return SignIn::Ended(Outcome::Error(SIGN_IN_ENDED.into())),
+        };
+        let Some(query) = callback_query(&pasted) else {
+            crate::ev!("codex.sign_in_invalid", { "turn": turn, "attempt": attempt, "why": "no sign-in's address" });
+            continue;
+        };
+        // what came of it: its login takes it, and says the sign-in
+        // completed, or refuses it
+        let came = uncut(turn, rx, async {
+            tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), async {
+                match hand_back(&authority, port, query).await {
+                    Ok(status) if (400..500).contains(&status) => return Came::Invalid,
+                    Ok(_) => {}
+                    Err(e) => return Came::Failed(format!("its sign-in on this computer didn't answer: {e}")),
+                }
+                // bounded by its timeout, or its output ending: a line per pass
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(done) = completed(&line, login) {
+                        return came_of(wire, cfg, done).await;
+                    }
+                }
+                Came::Failed("it stopped before the sign-in completed".into())
+            })
+            .await
+            .unwrap_or_else(|_| Came::Failed("it didn't finish the sign-in".into()))
+        })
+        .await;
+        match came {
+            Ok(Came::SignedIn) => return signed(turn),
+            Ok(Came::Invalid) => crate::ev!("codex.sign_in_invalid", { "turn": turn, "attempt": attempt, "why": "refused" }),
+            Ok(Came::Failed(why)) => return didnt(why),
+            Err(cut) => return cut,
         }
     }
+    SignIn::Ended(Outcome::Error(SIGN_IN_GAVE_UP.into()))
+}
+
+fn signed(turn: &str) -> SignIn {
+    crate::ev!("codex.signed_in", { "turn": turn });
+    SignIn::Done
+}
+
+/// Its login's end, if `line` says it (`account/login/completed`, of
+/// `login`): signed in, or why not.
+fn completed(line: &str, login: &str) -> Option<Result<(), String>> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["method"] != "account/login/completed" || v["params"]["loginId"].as_str().is_some_and(|l| l != login) {
+        return None;
+    }
+    Some(if v["params"]["success"] == true { Ok(()) } else { Err(records::cut(v["params"]["error"].as_str().unwrap_or("it didn't complete"), 300)) })
+}
+
+/// What its login's end came to: signed in once `codex login status`
+/// agrees.
+async fn came_of(wire: &CodexWire, cfg: &CliConfig, done: Result<(), String>) -> Came {
+    match done {
+        Ok(()) if wire.signed_in(cfg).await => Came::SignedIn,
+        Ok(()) => Came::Failed("it says it isn't signed in".into()),
+        Err(why) => Came::Failed(why),
+    }
+}
+
+/// Where its login waits on this computer for its person's browser, from
+/// its sign-in's address (`redirect_uri`, `http://localhost:<port>/auth/callback`):
+/// the host their browser names (its `Host`), and its port. None unless
+/// it is on this computer.
+pub fn callback_of(auth_url: &str) -> Option<(String, u16)> {
+    let (_, query) = auth_url.split_once('?')?;
+    let uri = unescape(query.split('&').find_map(|kv| kv.strip_prefix("redirect_uri="))?)?;
+    let (authority, path) = uri.strip_prefix("http://")?.split_once('/')?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok().filter(|p| *p != 0)?;
+    (matches!(host, "localhost" | "127.0.0.1") && path == "auth/callback").then(|| (authority.to_string(), port))
+}
+
+/// A query value's `%XX` escapes (and `+`) undone; none if one is no
+/// escape. The images' workspace has no URL crate, and this reads one
+/// value its own login wrote.
+fn unescape(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    // bounded by its length: a byte or an escape per pass
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = b.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+                out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// What of a pasted address its login takes: the query of the address its
+/// person's browser ended on (`…/auth/callback?code=…&state=…`), as their
+/// browser would send it. None unless it holds a code and a state, in an
+/// address's characters alone, within `SIGN_IN_ADDRESS_MAX_BYTES`.
+pub fn callback_query(pasted: &str) -> Option<&str> {
+    let pasted = pasted.trim();
+    if pasted.len() > SIGN_IN_ADDRESS_MAX_BYTES {
+        return None;
+    }
+    let (_, rest) = pasted.split_once("/auth/callback?")?;
+    let query = rest.split('#').next().unwrap_or("");
+    if query.is_empty() || !query.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let has = |k: &str| query.split('&').any(|kv| kv.split_once('=').is_some_and(|(n, v)| n == k && !v.is_empty()));
+    (has("code") && has("state")).then_some(query)
+}
+
+/// The address its person's browser ended on, handed to its login on this
+/// computer as their browser would have (`GET`, named by their `Host`):
+/// the status it answered (below 400: taken; 4xx: not this sign-in's).
+async fn hand_back(authority: &str, port: u16, query: &str) -> std::io::Result<u16> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
+    s.write_all(format!("GET /auth/callback?{query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 256];
+    // bounded by its status line's bound, or its answer's end
+    while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 1024 {
+        let n = s.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| std::io::Error::other("it gave no status"))
 }
 
 /// What of `SOUL.md` its `AGENTS.md` carries, at most: well within the
@@ -733,6 +919,60 @@ mod tests {
         for none in ["agentMessage", "reasoning", "plan", "userMessage", "contextCompaction"] {
             assert_eq!(shown(&json!({ "type": none })), None, "{none}");
         }
+    }
+
+    /// Goal: a completed item failed only when it says so; one with no
+    /// status (a web search's) completed.
+    #[test]
+    fn an_item_failed_only_when_it_says_so() {
+        assert!(!failed(&json!({ "type": "commandExecution", "status": "completed", "exitCode": 0 })));
+        assert!(!failed(&json!({ "type": "webSearch", "query": "rust" })), "no status: completed");
+        assert!(failed(&json!({ "type": "commandExecution", "status": "failed", "exitCode": null })));
+        assert!(failed(&json!({ "type": "commandExecution", "status": "completed", "exitCode": 2 })));
+        assert!(failed(&json!({ "type": "fileChange", "status": "declined" })));
+    }
+
+    /// Goal: where its login waits is read from its sign-in's address, on
+    /// this computer alone. Invalid: another host, scheme or path, no port,
+    /// or a broken escape is none.
+    #[test]
+    fn its_login_is_found_from_its_sign_ins_address() {
+        let at = |redirect: &str| format!("https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_x&redirect_uri={redirect}&scope=openid%20profile&state=abc");
+        assert_eq!(callback_of(&at("http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback")), Some(("localhost:1455".into(), 1455)));
+        assert_eq!(callback_of(&at("http%3A%2F%2F127.0.0.1%3A40123%2Fauth%2Fcallback")), Some(("127.0.0.1:40123".into(), 40123)));
+        for invalid in ["http%3A%2F%2Fevil.example%3A1455%2Fauth%2Fcallback", "https%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback", "http%3A%2F%2Flocalhost%2Fauth%2Fcallback", "http%3A%2F%2Flocalhost%3A0%2Fauth%2Fcallback", "http%3A%2F%2Flocalhost%3A1455%2Fother", "http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback%ZZ"] {
+            assert_eq!(callback_of(&at(invalid)), None, "{invalid}");
+        }
+        assert_eq!(callback_of("https://auth.openai.com/oauth/authorize?state=abc"), None, "no redirect");
+        assert_eq!(unescape("a%20b+c%2F"), Some("a b c/".into()));
+        assert_eq!(unescape("%+1"), None, "no escape");
+    }
+
+    /// Goal: of what its person pastes, its login gets the query of the
+    /// address their browser ended on, and nothing else. Invalid: no code
+    /// or state, a break or space in it (no header of its own), past its
+    /// bound. Replay: the same address, the same query.
+    #[test]
+    fn a_pasted_address_is_its_query_alone() {
+        let address = "http://localhost:1455/auth/callback?code=ac_123&scope=openid+profile&state=xyz";
+        assert_eq!(callback_query(address), Some("code=ac_123&scope=openid+profile&state=xyz"));
+        assert_eq!(callback_query(&format!("  {address}#frag \n")), Some("code=ac_123&scope=openid+profile&state=xyz"), "trimmed, its fragment no part");
+        assert_eq!(callback_query(address), callback_query(address), "replay");
+        for invalid in [
+            "",
+            "signed in!",
+            "http://localhost:1455/auth/callback?state=xyz",
+            "http://localhost:1455/auth/callback?code=&state=xyz",
+            "http://localhost:1455/auth/callback?code=ac_123",
+            "http://localhost:1455/auth/callback?code=ac 123&state=xyz",
+            "http://localhost:1455/auth/callback?code=ac_123&state=xyz\r\nHost: evil",
+            "http://localhost:1455/success?code=ac_123&state=xyz",
+        ] {
+            assert_eq!(callback_query(invalid), None, "{invalid:?}");
+        }
+        let long = format!("{address}&pad={}", "a".repeat(SIGN_IN_ADDRESS_MAX_BYTES));
+        assert_eq!(callback_query(&long), None, "past its bound");
+        assert!(sign_in_ask("https://x", false).starts_with("Codex needs you") && sign_in_ask("https://x", true).starts_with("That address didn't work."));
     }
 
     /// Goal: its folder is ready for Codex: an `AGENTS.md` naming it, the

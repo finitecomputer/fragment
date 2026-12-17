@@ -1115,37 +1115,6 @@ fn an_approval_answered() {
     assert!(commands(&second).is_empty(), "the first answer won");
 }
 
-/// Goal (FIN-1224): a card its runtime settles itself (its person signed in
-/// from their own browser) closes answered by the agent's owner, saying
-/// so, and the turn runs on: nothing goes back to the runtime, and no
-/// answer is asked for after. Invalid: a card of no such id, or a settle
-/// with no words, leaves the card open. Replay: settled again, or answered
-/// after, nothing more.
-#[test]
-fn a_card_its_runtime_settles_closes_answered() {
-    let a = agent("juniper");
-    let v = view(&[&a]);
-    let mut e = engine(std::slice::from_ref(&a));
-    let turn = started(&said(&mut e, &a, &v, 1, "npub1paul", json!({ "text": "plan my garden" }), T0)).expect("started").turn;
-    let options = vec![PromptOption { id: "cancel".into(), label: "Cancel".into(), style: None, words: false, computer: false }];
-    ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "sign-in-1".into(), text: "Sign in".into(), options, ttl_ms: None }, T0 + 10);
-    let settle = |option: &str, text: &str, prompt: &str| Event::Settled { turn: turn.clone(), prompt: prompt.into(), option: option.into(), text: text.into() };
-    for (bad, why) in [(settle("signed-in", "Signed in", "sign-in-2"), "no card of that id"), (settle("signed-in", "  ", "sign-in-1"), "no words"), (settle("not a token", "Signed in", "sign-in-1"), "no option it could name")] {
-        let s = ev(&mut e, bad, T0 + 11);
-        assert!(posts(&s).is_empty() && commands(&s).is_empty(), "{why}");
-    }
-    let s = ev(&mut e, settle("signed-in", "Signed in to ChatGPT", "sign-in-1"), T0 + 12);
-    assert_eq!(posts(&s), vec![(records::work_id(&turn, "pc:sign-in-1"), json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "sign-in-1", "outcome": "answered", "option": "signed-in", "by": "npub1paul", "text": "Signed in to ChatGPT" }))]);
-    assert!(commands(&s).is_empty(), "the runtime knew first");
-    assert_eq!(keepalive(&s), Some(true), "running again");
-    let again = ev(&mut e, settle("signed-in", "Signed in to ChatGPT", "sign-in-1"), T0 + 13);
-    assert!(posts(&again).is_empty(), "settled once");
-    let late = said(&mut e, &a, &v, 2, "npub1paul", json!({ "kind": "prompt_response", "prompt": "sign-in-1", "option": "cancel" }), T0 + 14);
-    assert!(commands(&late).is_empty() && posts(&late).is_empty(), "closed: an answer after it is no answer");
-    let end = ev(&mut e, Event::End { turn: turn.clone(), outcome: Outcome::Idle }, T0 + 15);
-    assert!(!posts(&end).iter().any(|(id, _)| id.contains("pc:")), "its end closes no card again");
-}
-
 /// Goal (audit M7, residual): prompt ids are each agent's own, so another
 /// agent of the chat may show a card of the same id; the owner's click on
 /// that card names its agent and turn (the chat's page does), and must

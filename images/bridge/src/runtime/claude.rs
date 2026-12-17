@@ -205,7 +205,7 @@ impl Wire for ClaudeWire {
 
     fn opened(&self, _cwd: &Path, _id: &str, _resume: bool, _flags: &ClaudeSettings) {}
 
-    async fn hello(&self, _p: &mut Proc<()>) -> std::io::Result<()> {
+    async fn hello(&self, _p: &mut Proc<()>) -> Result<(), String> {
         Ok(())
     }
 

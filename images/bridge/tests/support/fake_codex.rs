@@ -23,16 +23,23 @@
 //!   composed script's) pauses; `exit` exits.
 //! - `{"mode": "echo"}`: answers each turn `echo: <its words>`, keeping its
 //!   threads in `$CODEX_HOME/fake-threads/` (so a later process resumes
-//!   one, and one gone is refused as the real one refuses it).
+//!   one, and one gone is refused as the real one refuses it); with
+//!   `"resume_refused": <why>`, it refuses every resume so.
 //!
 //! Each line it is given is appended to `heard.jsonl` beside it; each
 //! process first appends its arguments there (`{"args": [...]}`).
 //!
-//! An app server whose first request is `account/login/start` is a device
-//! sign-in, in any mode: its code is `SIGN_IN_CODE`, and it completes after
-//! `login_ms` (default 300; `"login_waits": true`, never), writing
-//! `$CODEX_HOME/auth.json`. `codex login status` is signed in
-//! unless its config says `"signed_out": true` and no sign-in completed.
+//! An app server whose first request is `account/login/start` is a
+//! ChatGPT sign-in in a browser, in any mode, as the real one's: its login
+//! listens on this computer (`127.0.0.1`, a port of its own), and its
+//! address (`authUrl`) goes back there (`redirect_uri`, named `localhost`)
+//! with its `state`, `SIGN_IN_STATE`. Its login takes
+//! `/auth/callback?code=SIGN_IN_CODE&state=SIGN_IN_STATE`, writing
+//! `$CODEX_HOME/auth.json`, and says its sign-in completed; another state,
+//! or none, it refuses (400, as the real one's "State mismatch") and waits
+//! on; another code fails the sign-in (500, and its completion says so),
+//! as a code OpenAI refused. `codex login status` is signed in unless its
+//! config says `"signed_out": true` and no sign-in completed.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -45,8 +52,9 @@ use serde_json::{json, Value};
 /// The model a recording may run (the cheapest: Paul, 2026-12-15).
 const RECORD_MODEL: &str = "gpt-6-luna";
 
-/// Its device sign-in's code.
+/// The code its sign-in takes, and its sign-in's state.
 pub const SIGN_IN_CODE: &str = "FAKE-1234";
+pub const SIGN_IN_STATE: &str = "fake-state";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -75,14 +83,14 @@ fn main() {
         input.buffered.push_back(line);
         match v["method"].as_str() {
             Some("initialize" | "initialized") => continue,
-            Some("account/login/start") => return login(&cfg, &home, input),
+            Some("account/login/start") => return login(&home, input),
             _ => break,
         }
     }
     match cfg["mode"].as_str() {
         Some("record") => record(&cfg, &args, input),
         Some("replay") => replay(Path::new(cfg["script"].as_str().expect("script")), input),
-        Some("echo") => echo(&home, input),
+        Some("echo") => echo(&cfg, &home, input),
         other => panic!("fake-codex: no mode {other:?}"),
     }
 }
@@ -125,9 +133,9 @@ fn say(out: &Mutex<std::io::Stdout>, v: Value) {
     o.flush().expect("flushed");
 }
 
-/// A sign-in's app server: its device code, then completed after
-/// `login_ms` (unless its config has it wait).
-fn login(cfg: &Value, home: &Path, mut input: Input) {
+/// A sign-in's app server: its address, and its login listening for its
+/// person's browser to come back.
+fn login(home: &Path, mut input: Input) {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     // bounded by its input
     while let Some(line) = input.next() {
@@ -135,26 +143,59 @@ fn login(cfg: &Value, home: &Path, mut input: Input) {
         match v["method"].as_str() {
             Some("initialize") => say(&out, json!({ "id": v["id"], "result": { "userAgent": "fake-codex/0.177.3", "platformFamily": "unix", "platformOs": "linux" } })),
             Some("account/login/start") => {
-                say(&out, json!({ "id": v["id"], "result": { "type": "chatgptDeviceCode", "loginId": "fake-login", "verificationUrl": "https://auth.openai.com/codex/device", "userCode": SIGN_IN_CODE } }));
-                if cfg["login_waits"] != true {
-                    let (out, home, ms) = (out.clone(), home.to_path_buf(), cfg["login_ms"].as_u64().unwrap_or(300));
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(ms));
-                        std::fs::create_dir_all(&home).expect("its home");
-                        std::fs::write(home.join("auth.json"), b"{}").expect("its login");
-                        say(&out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": true, "error": null } }));
-                    });
-                }
+                assert_eq!(v["params"]["type"], "chatgpt", "fake-codex: a sign-in in a browser");
+                let server = std::net::TcpListener::bind("127.0.0.1:0").expect("its login's port");
+                let port = server.local_addr().expect("its port").port();
+                let url = format!("https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_fake&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fauth%2Fcallback&scope=openid%20profile%20email&code_challenge=fake&code_challenge_method=S256&state={SIGN_IN_STATE}&originator=codex_cli_rs");
+                say(&out, json!({ "id": v["id"], "result": { "type": "chatgpt", "loginId": "fake-login", "authUrl": url } }));
+                let (out, home) = (out.clone(), home.to_path_buf());
+                std::thread::spawn(move || callbacks(&server, &home, &out));
             }
             _ => {}
         }
     }
 }
 
+/// Its login: each browser that comes back answered, until one with its
+/// state ends it.
+fn callbacks(server: &std::net::TcpListener, home: &Path, out: &Mutex<std::io::Stdout>) {
+    // bounded by its sign-in: it ends at the first address of its own
+    for conn in server.incoming() {
+        let Ok(conn) = conn else { continue };
+        let mut reader = std::io::BufReader::new(&conn);
+        let mut request = String::new();
+        let _ = reader.read_line(&mut request);
+        // the rest of its request read, so its answer is never cut short
+        let mut header = String::new();
+        while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+            header.clear();
+        }
+        let query = request.split_whitespace().nth(1).and_then(|p| p.strip_prefix("/auth/callback?")).unwrap_or("");
+        let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=')));
+        let answer = |status: &str, body: &str| {
+            let _ = (&conn).write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        };
+        if param("state") != Some(SIGN_IN_STATE) || param("code").is_none_or(str::is_empty) {
+            answer("400 Bad Request", "State mismatch");
+            continue;
+        }
+        if param("code") == Some(SIGN_IN_CODE) {
+            std::fs::create_dir_all(home).expect("its home");
+            std::fs::write(home.join("auth.json"), b"{}").expect("its login");
+            answer("302 Found", "");
+            say(out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": true, "error": null } }));
+        } else {
+            answer("500 Internal Server Error", "Token exchange failed");
+            say(out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": false, "error": "Token exchange failed" } }));
+        }
+        return;
+    }
+}
+
 /// A scripted Codex (the stub image's: images/stub/Dockerfile): each turn
 /// answered `echo: <its words>` on Codex's own wire, its threads kept in
 /// `home` as files (so a later process resumes one), an interrupt answered.
-fn echo(home: &Path, mut input: Input) {
+fn echo(cfg: &Value, home: &Path, mut input: Input) {
     let out = Mutex::new(std::io::stdout());
     let threads = home.join("fake-threads");
     let mut n = 0u64;
@@ -173,7 +214,9 @@ fn echo(home: &Path, mut input: Input) {
             }
             Some("thread/resume") => {
                 let thread = v["params"]["threadId"].as_str().unwrap_or("");
-                if !thread.is_empty() && threads.join(thread).is_file() {
+                if let Some(why) = cfg["resume_refused"].as_str() {
+                    say(&out, json!({ "id": id, "error": { "code": -32600, "message": why } }));
+                } else if !thread.is_empty() && threads.join(thread).is_file() {
                     say(&out, json!({ "id": id, "result": { "thread": { "id": thread } } }));
                 } else {
                     say(&out, json!({ "id": id, "error": { "code": -32600, "message": format!("no rollout found for thread id {thread}") } }));

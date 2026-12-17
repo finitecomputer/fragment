@@ -155,8 +155,10 @@ pub trait Wire: Send + Sync + 'static {
     fn args(&self, cfg: &CliConfig, id: &str, resume: bool, flags: &ClaudeSettings) -> Vec<String>;
     /// What it keeps of a process started for session `id`.
     fn opened(&self, cwd: &Path, id: &str, resume: bool, flags: &ClaudeSettings) -> Self::Proc;
-    /// What it is told as it starts, before any turn (a handshake).
-    fn hello(&self, p: &mut Proc<Self::Proc>) -> impl Future<Output = std::io::Result<()>> + Send;
+    /// What it is told as it starts, before any turn (a handshake): why
+    /// it will not run, if it will not (its process is killed, and the
+    /// turn ends saying so).
+    fn hello(&self, p: &mut Proc<Self::Proc>) -> impl Future<Output = Result<(), String>> + Send;
     /// A turn's message, told.
     fn tell(&self, p: &mut Proc<Self::Proc>, message: &str) -> impl Future<Output = std::io::Result<()>> + Send;
     /// One line of its output, for its running turn if any: what it means
@@ -336,6 +338,15 @@ pub struct Proc<S> {
     /// Credential environment variables it was started with.
     env_vars: Vec<(String, String)>,
     pub wire: S,
+}
+
+impl<S> Proc<S> {
+    /// The next line of its output (none once it ended), for a wire that
+    /// waits on its CLI outside a turn (`Wire::hello`), within a bound of
+    /// its own.
+    pub async fn next_line(&mut self) -> Option<String> {
+        self.lines.recv().await
+    }
 }
 
 /// One question the CLI asked its person, shown as cards.
@@ -1158,8 +1169,12 @@ async fn spawn<W: Wire>(wire: &W, cfg: &CliConfig, agent: &Agent, cwd: &Path, id
     });
     crate::ev!(&format!("{}.start", wire.name()), { "agent": agent.fragment, "session": id, "resume": resume });
     let mut p = Proc { child, stdin, lines, stderr, resumed: resume, started: false, wire: wire.opened(cwd, id, resume, &flags), flags, env_vars };
-    // one that will not be told its start is gone, its next line saying so
-    let _ = wire.hello(&mut p).await;
+    if let Err(why) = wire.hello(&mut p).await {
+        crate::ev!(&format!("{}.hello_failed", wire.name()), { "agent": agent.fragment, "session": id, "error": records::cut(&why, 300) });
+        let _ = p.child.start_kill();
+        let _ = p.child.wait().await;
+        return Err(why);
+    }
     Ok(p)
 }
 
@@ -1256,8 +1271,10 @@ pub fn place(said: &mut Option<(String, u32)>, response: &str) -> u32 {
 /// The cards of a question the CLI asked (`questions`, each with its
 /// `question` and `options[].label`), each by its call's id and its place
 /// (so a call asked again is the same card), its options, and "Other" in
-/// words; kept as the turn's (`Turn::asked`), the call's answer waiting on
-/// them all (`answered`).
+/// words, answered on the computer alone (`PromptOption::computer`, never
+/// in a record) when the question says it is secret (`isSecret`); kept as
+/// the turn's (`Turn::asked`), the call's answer waiting on them all
+/// (`answered`).
 pub async fn ask_cards(t: &mut Turn, request: &str, tool_use_id: &str, input: Value, questions: &[Value], events: &mpsc::Sender<Event>) {
     let mut cards = Vec::new();
     for (i, q) in questions.iter().enumerate() {
@@ -1265,7 +1282,8 @@ pub async fn ask_cards(t: &mut Turn, request: &str, tool_use_id: &str, input: Va
         let text = q["question"].as_str().unwrap_or("").to_string();
         let labels: Vec<String> = q["options"].as_array().into_iter().flatten().filter_map(|o| o["label"].as_str().map(str::to_string)).collect();
         let mut options: Vec<PromptOption> = labels.iter().enumerate().map(|(j, l)| PromptOption { id: format!("o{j}"), label: l.clone(), style: None, words: false, computer: false }).collect();
-        options.push(PromptOption { id: "other".into(), label: "Other".into(), style: None, words: true, computer: false });
+        let secret = q["isSecret"] == true;
+        options.push(PromptOption { id: "other".into(), label: if secret { "Your answer" } else { "Other" }.into(), style: None, words: true, computer: secret });
         let _ = events.send(Event::Prompt { turn: t.id.clone(), prompt: card.clone(), text: text.clone(), options, ttl_ms: None }).await;
         cards.push((card, text, labels, None));
     }
