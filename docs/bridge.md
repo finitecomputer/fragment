@@ -943,8 +943,9 @@ terms allow running it unmodified through such an interface
   it on the card, an answer for the computer alone (`SIGN_IN_OPTION`,
   never a record), and the bridge hands it to the waiting login. A code
   the login refuses is asked again on a new login, three times at most;
-  what the login says back never carries the code. A Stop, a let-go or
-  the card expiring ends it, its process group killed.
+  the bridge logs none of what the login says once it has the code. A
+  Stop, a let-go or the card expiring ends it, its process group killed,
+  from the code's hand-off through the check that it signed in.
 - **A session per agent and chat**, and per room and `/new`: the id
   Antigravity gives it is kept in its config (`fragment-sessions.json`)
   and resumed (`session/resume`, else `session/load`) by the next process

@@ -578,6 +578,12 @@ impl Login {
     fn start(wire: &AntigravityWire, cfg: &CliConfig) -> std::io::Result<Login> {
         let mut c = as_person(wire, cfg, &cfg.bin);
         c.args(["login", "--no-browser"]).env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env_remove("BROWSER");
+        Login::spawn(c)
+    }
+
+    /// `c` run as a login: its input the code, its output read a line at a
+    /// time, its process group ended with it.
+    fn spawn(mut c: tokio::process::Command) -> std::io::Result<Login> {
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).kill_on_drop(true);
         let mut child = c.spawn()?;
         let group = Group(child.id());
@@ -599,33 +605,21 @@ impl Login {
         None
     }
 
-    /// The code, told, and how it ended: signed in, or what it said last.
+    /// The code, told, and how it ended: signed in, or refused. Never what
+    /// it said once told: it may say the code back, whole or in part (the
+    /// code alone, out of a pasted address), and the log holds no words.
     async fn told(&mut self, code: &str) -> Result<(), String> {
-        let mut last = String::new();
         if self.stdin.write_all(format!("{code}\n").as_bytes()).await.and(self.stdin.flush().await).is_err() {
             return Err("it stopped before it took the code".into());
         }
         // bounded by its output's end (and the caller's timeout): a line per pass
-        while let Some(line) = self.lines.recv().await {
-            if !line.trim().is_empty() {
-                last = line.trim().to_string();
-            }
-        }
+        while self.lines.recv().await.is_some() {}
         match self.child.wait().await {
             Ok(s) if s.success() => Ok(()),
-            _ => Err(said_back(&last, code)),
+            Ok(s) => Err(format!("it refused the code (exit {})", s.code().unwrap_or(-1))),
+            Err(e) => Err(format!("its login: {e}")),
         }
     }
-}
-
-/// What a login that refused `code` said last, as the bridge logs it: the
-/// code taken out of it before it is cut short, so no part of it is left
-/// (never logged, never in a record).
-pub fn said_back(last: &str, code: &str) -> String {
-    if last.is_empty() {
-        return "it refused the code".into();
-    }
-    records::cut(&last.replace(code, "(the code)"), 300)
 }
 
 /// Its person signs Antigravity in from the turn's card, with their Google
@@ -692,15 +686,17 @@ async fn sign_in(wire: &AntigravityWire, cfg: &CliConfig, turn: &str, rx: &mut m
             crate::ev!("antigravity.sign_in_invalid", { "turn": turn, "attempt": attempt, "why": "no code" });
             continue;
         };
-        // the code told, and its login asked whether it signed in: both cut
-        // by a Stop or a let-go, so a stopped turn is never told after all
+        // the code told (within `SIGN_IN_SAYS_MS`), and its login asked
+        // whether it signed in (within its own): both cut by a Stop or a
+        // let-go, so a stopped turn is never told after all
         let signed = async {
-            match l.told(code).await {
-                Ok(()) => Ok(wire.signed_in(cfg).await),
-                Err(why) => Err(why),
+            match tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), l.told(code)).await {
+                Ok(Ok(())) => Ok(Ok(wire.signed_in(cfg).await)),
+                Ok(Err(why)) => Ok(Err(why)),
+                Err(late) => Err(late),
             }
         };
-        let told = uncut(turn, rx, tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), signed)).await;
+        let told = uncut(turn, rx, signed).await;
         match told {
             Ok(Ok(Ok(true))) => {
                 crate::ev!("antigravity.signed_in", { "turn": turn });
@@ -792,21 +788,27 @@ mod tests {
         assert_eq!(code_of(&"a".repeat(SIGN_IN_CODE_MAX_BYTES + 1)), None, "past its bound");
     }
 
-    /// Goal: what a login that refused a code said, as the bridge logs it,
-    /// holds no part of the code, however long the code and wherever the
-    /// login says it back (Codex's review: cut first, a code past the cut
-    /// was left in part). Invalid: a login that said nothing. Replay: the
-    /// same words, the same line.
-    #[test]
-    fn a_refused_codes_login_never_says_it_back() {
-        let code = format!("https://antigravity.google/oauth-callback?code=4/0{}&state=fake-state", "Ab".repeat(200));
-        let said = format!("Error: login failed: invalid authorization code {code}");
-        let logged = said_back(&said, &code);
-        assert!(!logged.contains("4/0Ab"), "{logged}");
-        assert!(logged.starts_with("Error: login failed: invalid authorization code (the code)"), "{logged}");
-        assert_eq!(said_back(&format!("{code} was refused: {}", "x".repeat(400)), &code).chars().count(), 300, "still cut short");
-        assert_eq!(said_back("", &code), "it refused the code");
-        assert_eq!(said_back(&said, &code), logged, "replay");
+    /// Goal: a login that refused a code says why with no word of what it
+    /// said, so no part of the code reaches the bridge's log, even said back
+    /// out of a pasted address (Codex's fix-check: a pasted address's code
+    /// alone, said back, was left whole). Invalid: a login that ends before
+    /// it reads the code. Replay: the same refusal, the same reason.
+    #[tokio::test]
+    async fn a_refused_codes_login_never_says_it_back() {
+        let pasted = "https://antigravity.google/oauth-callback?code=4/0AbSecret&state=fake-state";
+        let refusing = || {
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", r#"read p; c=${p#*code=}; echo "Error: login failed: invalid authorization code ${c%%&*}" >&2; exit 1"#]);
+            Login::spawn(c).expect("a login")
+        };
+        let why = refusing().told(pasted).await.expect_err("refused");
+        assert!(!why.contains("4/0Ab"), "{why}");
+        assert_eq!(why, "it refused the code (exit 1)");
+        assert_eq!(refusing().told(pasted).await, Err(why), "replay");
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", "exit 2"]);
+        let gone = Login::spawn(c).expect("a login").told(pasted).await.expect_err("ended first");
+        assert!(!gone.contains("4/0Ab"), "{gone}");
     }
 
     /// Goal: a permission Antigravity asks anyway is allowed once, never
