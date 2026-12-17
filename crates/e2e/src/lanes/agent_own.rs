@@ -231,6 +231,11 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     s.commit(&made, &[("fragment.json", Some(CHAT_JSON))]);
     s.deploy(&made);
     api.signed(&mover, "PUT", &format!("/api/f/{birch_chat}/members/{birch_id}"), Some(&json!({ "role": "editor" })))?;
+    // it ran there first, its chat followed (as an existing agent's is),
+    // then that computer slept
+    let said = api.signed(&mover, "POST", &format!("/api/f/{birch_chat}/channels/chat"), Some(&json!({ "id": "unmoved-1", "body": { "text": "hello on your person's computer" } })))?;
+    let ran = said.status == 200 && s.eventually(WAKE, || !agent_replies(&records(api, &mover, &birch_chat, "chat"), &birch_id).is_empty());
+    let (slept, _) = put_to_sleep(s, api, &mover, &theirs);
     let its = own_computer(api, &mover, &birch)?;
     let birchs = its.body["computer"].as_str().unwrap_or("").to_string();
     let moved = assign(api, &mover, &birchs, &birch)?;
@@ -238,8 +243,10 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     let list = listed(api, &mover);
     let (_, left) = view(api, &mover, &theirs);
     s.ok(
-        "an agent on its person's own computer goes to its own: made by its name, assigned there, then taken off theirs; their list holds both, theirs with no agent",
+        "an agent that ran on its person's own computer goes to its own: made by its name, assigned there, then taken off theirs; their list holds both, theirs with no agent",
         before.status == 200
+            && ran
+            && slept
             && its.status == 200
             && birchs == fragment_core::computer::default_computer_of(&birch_id)
             && moved.status == 200
@@ -247,10 +254,10 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
             && off.status == 200
             && list == vec![(theirs.clone(), false), (birchs.clone(), true)]
             && left["agents"].as_array().is_some_and(Vec::is_empty),
-        json!({ "before": before.status, "made": its.to_string(), "moved": moved.to_string(), "off": off.to_string(), "list": list, "theirs": left["agents"] }),
+        json!({ "before": before.status, "ran": ran, "slept": slept, "made": its.to_string(), "moved": moved.to_string(), "off": off.to_string(), "list": list, "theirs": left["agents"] }),
     );
     let said = api.signed(&mover, "POST", &format!("/api/f/{birch_chat}/channels/chat"), Some(&json!({ "id": "moved-1", "body": { "text": "hello from your new computer" } })))?;
-    let answered = said.status == 200 && s.eventually(WAKE, || !agent_replies(&records(api, &mover, &birch_chat, "chat"), &birch_id).is_empty());
+    let answered = said.status == 200 && s.eventually(WAKE, || agent_replies(&records(api, &mover, &birch_chat, "chat"), &birch_id).len() >= 2);
     let (woke, stayed) = (phase(api, &mover, &birchs), phase(api, &mover, &theirs));
     let back = assign(api, &mover, &theirs, &birch)?;
     s.ok(
