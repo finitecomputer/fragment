@@ -610,6 +610,29 @@ pub async fn digest_and_crc(body: ReadableStream) -> CellResult<(String, u32)> {
     Ok((hex::encode(digest.digest().await?.to_vec()), crc.finalize()))
 }
 
+/// The SHA-256 (hex) and length of a stream's bytes, read to its end
+/// through `crypto.DigestStream` as `blob_put` hashes, keeping none of
+/// them; `None` once they pass `max`, where reading stops.
+pub async fn digest_within(body: ReadableStream, max: u64) -> CellResult<Option<(String, u64)>> {
+    use futures_util::StreamExt;
+    let digest = DigestStream::new(DigestStreamAlgorithm::Sha256);
+    let writer = digest.raw().get_writer().map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    let mut size: u64 = 0;
+    let mut chunks = worker::ByteStream::from(body);
+    // bounded: reading stops at the chunk that passes `max`
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| CellError::host(format!("reading the bytes: {e}")))?;
+        size += chunk.len() as u64;
+        if size > max {
+            let _ = JsFuture::from(writer.abort()).await;
+            return Ok(None);
+        }
+        JsFuture::from(writer.write_with_chunk(&js_sys::Uint8Array::from(chunk.as_slice()))).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    }
+    JsFuture::from(writer.close()).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    Ok(Some((hex::encode(digest.digest().await?.to_vec()), size)))
+}
+
 /// A blob's bytes as a stream: (body, whole size, the served range as
 /// (offset, length) when `range` asked for one), or `None` when absent.
 pub struct BlobBody {

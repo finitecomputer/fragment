@@ -1409,8 +1409,8 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     polish::finished_card_times(s, api, &owner, &mut chrome)?;
     alerts_in_frame(s, api, &mut chrome, &owner, &owner_session, &member_session, &owner_site, &chat_name, &identity)?;
     card_to_computer(s, api, &mut chrome, &owner, &chat_name, &shots)?;
-    claude_install(s, api, &mut chrome, &owner, &computer, &shots)?;
-    codex_install(s, api, &mut chrome, &owner, &computer, &shots)?;
+    claude_install(s, api, &mut chrome, &owner, &shots)?;
+    codex_install(s, api, &mut chrome, &owner, &shots)?;
     // last: it restarts every object
     made_with_agent(s, api, &owner, &agent_name, &identity)?;
 
@@ -1594,13 +1594,18 @@ const CLAUDE_SIGN_IN_CODE: &str = "the-right-code";
 /// computer alone. A wrong code is asked again; the right one signs in, the
 /// turn says so and answers what was asked, and no record holds either
 /// code. Its own agent and chat, after the rest, so it changes nothing they
-/// count. Screenshots for FIN-353.
-fn claude_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, computer: &str, shots: &Path) -> Result<()> {
+/// count. On a computer of its own, as the shell's Add puts a Claude agent
+/// (agent-runtimes.js `ownComputer`): one on its person's computer, the
+/// shell's page moves there (`moveAlone`). Screenshots for FIN-353.
+fn claude_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, shots: &Path) -> Result<()> {
     let name = s.named(api, owner, "rowan")?;
     let agent = s.create(api, owner, &name)?;
     s.commit(&agent, &[("fragment.json", Some(AGENT_JSON)), ("agent.json", Some(b"{ \"runtime\": \"claude\" }\n"))]);
     s.deploy(&agent);
     super::computers::members_only(api, owner, &name)?;
+    let own = api.signed(owner, "POST", "/api/computers", Some(&json!({ "agent": name })))?;
+    anyhow::ensure!(own.status == 200 && own.body["agentsOwn"] == true, "making the Claude agent's own computer: {own}");
+    let computer = own.body["computer"].as_str().unwrap_or("");
     let r = api.signed(owner, "PUT", &format!("/api/computers/{computer}/agents/{name}"), Some(&json!({})))?;
     let identity = r.body["agents"].as_array().into_iter().flatten().find(|a| a["fragment"] == name.as_str()).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && fragment_core::npub::is_identity(&identity), "assigning the Claude agent: {r}");
@@ -1721,13 +1726,18 @@ fn codex_came_back(link: &str, code: &str, state: Option<&str>) -> Option<String
 /// straight to the computer, to Codex's login there. Another sign-in's
 /// address is asked again; this one's signs Codex in, and the turn says so
 /// and answers what was asked; no record holds either. Its own agent and
-/// chat, after the rest, so it changes nothing they count.
-fn codex_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, computer: &str, shots: &Path) -> Result<()> {
+/// chat, after the rest, so it changes nothing they count. On a computer of
+/// its own, as Claude's (`claude_install`): Codex runs alone, as every
+/// runtime but Hermes and the platform's (agent-runtimes.js `ownComputer`).
+fn codex_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, shots: &Path) -> Result<()> {
     let name = s.named(api, owner, "hazel")?;
     let agent = s.create(api, owner, &name)?;
     s.commit(&agent, &[("fragment.json", Some(AGENT_JSON)), ("agent.json", Some(b"{ \"runtime\": \"codex\" }\n"))]);
     s.deploy(&agent);
     super::computers::members_only(api, owner, &name)?;
+    let own = api.signed(owner, "POST", "/api/computers", Some(&json!({ "agent": name })))?;
+    anyhow::ensure!(own.status == 200 && own.body["agentsOwn"] == true, "making the Codex agent's own computer: {own}");
+    let computer = own.body["computer"].as_str().unwrap_or("");
     let r = api.signed(owner, "PUT", &format!("/api/computers/{computer}/agents/{name}"), Some(&json!({})))?;
     let identity = r.body["agents"].as_array().into_iter().flatten().find(|a| a["fragment"] == name.as_str()).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && fragment_core::npub::is_identity(&identity), "assigning the Codex agent: {r}");

@@ -252,7 +252,7 @@ class JobResponse {
     this.ok = v.status >= 200 && v.status < 300;
     this.headers = new Headers(v.headers || {});
     this.body = v.body ?? "";
-    // a fetch that kept its door's file: the blob it is now, {sha256, size, type}
+    // a fetch that kept a file: the blob it is now, {sha256, size, type}
     this.blob = v.blob ?? null;
   }
   text() {
@@ -314,9 +314,11 @@ class Job {
     const args = { url, method: init.method || "GET", headers };
     if (body != null) args.body = body;
     // a SimpleX connector's, to its own door alone: one of its blobs as
-    // the body, or the door's file kept as one of its blobs
+    // the body; or a file its owner sent kept as one of its blobs (its
+    // door's, or an open connector's GET of it), served as `type`
     if (init.blob != null) args.blob = String(init.blob);
     if (init.keep === true) args.keep = true;
+    if (init.keep === true && typeof init.type === "string") args.type = init.type;
     return this.#step("fetch", args).then((v) => new JobResponse(v));
   }
 

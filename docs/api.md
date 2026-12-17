@@ -344,8 +344,8 @@ signer's key, 64 hex>]`.
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
 | `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
-| `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
-| `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
+| `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added; a person is mailed (Mail). Held by someone else, or revoked: 409. At most `KEYS_PER_IDENTITY_MAX` live keys (revoked ones don't count), else 400 saying to revoke one; and `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, which the view lists: past that, the oldest revoked key, of any kind, is let go, with its sign-in session and pairing tickets; never the key the identity is named by. A revoked key stays revoked while it is kept; one let go of comes back only as a new key does, added by its person |
+| `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, and stays revoked (above). An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
 | `PUT /api/identities/{agent}/held` | its owner | `{held: "viewer" \| "editor" \| null}` → the agent, held below its owner (decision 36): it acts with at most that wherever its owner's access reaches; its own memberships are not held. Anyone else 403; `owner` or `public` 400 |
 | `PUT /api/identities/me/picture` | a person | the image (PNG, JPEG, WebP or GIF by its bytes; at most `PICTURE_MAX_BYTES`) → `{sha, mime}` |
@@ -583,7 +583,8 @@ tickets.
   the person's own place, where it is useless to whoever sent it.
 - **Unpairing.** Revoking the key (`DELETE /api/identities/me/keys/{npub}`,
   Settings' Disconnect) ends what it opened: its tickets, its frame
-  sessions. A revoked key never pairs again; the place makes a new one.
+  sessions. A revoked key doesn't pair again (Identities: it stays
+  revoked while it is kept); the place makes a new one.
 - **Across origins.** The API (`/api/…`) answers a listed place's page:
   a preflight (`OPTIONS` with `Access-Control-Request-Method`) is `204`
   with what it may send, and a signed call's answer (one with
@@ -2355,7 +2356,7 @@ steps:
 - `job.call(op, input)`: an operation of this fragment as the run's
   principal, its id `job:<run>:<step>`. Calling a job starts it (`{run,
   status}`), one hop deeper.
-- `job.fetch(url, {method, headers, body, blob?, keep?})` → `{status, ok, headers,
+- `job.fetch(url, {method, headers, body, blob?, keep?, type?})` → `{status, ok, headers,
   text(), json(), blob}`, the app's one way out. `{{NAME}}` in a header value,
   or in the URL's path or query, is the secret `NAME`, filled at the
   egress toward its hosts only (Control API); a fetch elsewhere fails the
@@ -2379,8 +2380,15 @@ steps:
   streamed with its length; none such fails the step) or keep the door's
   answer as one of its blobs (`keep: true`: a 2xx's body, the file
   `x-door-sha256` names, at most `BLOB_MAX_BYTES`, its bytes checked
-  against that name as they are stored, typed as the door said when that
-  is passive media), answered `blob: {sha256, size, type}` and no body.
+  against that name as they are stored). An open hosted door's GET
+  elsewhere, and no other app's, may keep its answer too: a file its
+  owner sent through it (Telegram's), whose 2xx body names no SHA-256, so
+  it is hashed as it streams, at most the deployment's
+  `limits.uploadMaxBytes` (a person's file; past it the step fails for
+  good), then asked again and stored under that name, its bytes checked
+  against it. A kept file is served as `type` says, or else as its answer
+  said, when that is passive media; answered `blob: {sha256, size, type}`
+  and no body.
 - `job.publish(channel, body, kind)`: a record.
 - `job.sleep(ms | "N seconds|minutes|hours|days")`, up to 30 days.
 - `job.members()`, `job.people(ids)` (at most 64), `job.presence()`: as the
@@ -2801,7 +2809,7 @@ is that key's. It reads unless its person let it change things
 | `GET /.well-known/oauth-authorization-server` | anyone | → RFC 8414's metadata: codes, `S256` alone, public clients (`none`), `iss` in answers (RFC 9207) |
 | `POST /oauth/register` | anyone | RFC 7591's `{client_name?, redirect_uris, …}` → 201 `{client_id, client_name, redirect_uris, …}`: https redirects, or http to this computer (any port at answer time, RFC 8252); a name of at most 64 characters (none: "An MCP client"). Counted with a CLI's begins by address (429); one no one says yes to goes after a day |
 | `GET /oauth/authorize?response_type=code&client_id&redirect_uri&code_challenge&code_challenge_method=S256[&state][&resource]` | a browser, signed in (else sent to sign in, and back) | → the consent page: the client's name, the host it goes back to, and "Let it change them too", unticked. A client or redirect URI it can't trust is a page; anything else wrong goes back to the client (RFC 6749, 4.1.2.1) |
-| `POST /oauth/authorize?<the same>` | that page (Origin, session, form token) | `answer=yes\|no[&write=1]` → 303 to the redirect URI with `code` (ten minutes, spent once) or `error=access_denied`, `state` and `iss` |
+| `POST /oauth/authorize?<the same>` | that page (Origin, session, form token) | `answer=yes\|no[&write=1]` → 303 to the redirect URI with `code` (ten minutes, spent once) or `error=access_denied`, `state` and `iss`. A person with no room for the key it would make (`POST /api/identities/{id\|me}/keys`' limits) is told so on a page, and nothing goes back |
 | `POST /oauth/token` | a client | `grant_type=authorization_code&code&code_verifier&redirect_uri&client_id[&resource]`, or `grant_type=refresh_token&refresh_token&client_id` → `{access_token, token_type: "Bearer", expires_in: 3600, refresh_token}`, `no-store`. A code makes its connection's key, mailed to its person. A refresh token lives 30 days and is replaced at each use: sent again, `invalid_grant` (the connection stays). A revoked key's are `invalid_grant` |
 | `POST /mcp` | a bearer token | a JSON-RPC message → its JSON answer (a notification, 202); `initialize`, `ping`, `tools/list`, `tools/call`. Stateless: no session and no stream (`GET` 405). No token, or one expired or revoked: 401 with `WWW-Authenticate: Bearer resource_metadata="<platform>/.well-known/oauth-protected-resource/mcp"` (`error="invalid_token"` for a token that came). The token reaches nothing else |
 
@@ -3042,7 +3050,7 @@ share of the disk").
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `POST /api/computers` | a person | `{agent?}` → `ComputerView`: theirs, made asleep on `FRAGMENT_COMPUTER_IMAGE`; again, the same one. When the registry does not take its ask for its seat's push, 503 `registry_unavailable`: make it again. With `agent`, an agent fragment of theirs by its name: that agent's own computer (docs/computers.md, "What a computer is"; `agentsOwn` in its view), named by its agent's key, which its assign then puts the agent on. 400 a bad name or an unknown field; 403 someone else's agent; 404 no such fragment; 409 its agent runs on another computer already |
+| `POST /api/computers` | a person | `{agent?}` → `ComputerView`: theirs, made asleep on `FRAGMENT_COMPUTER_IMAGE`; again, the same one. When the registry does not take its ask for its seat's push, 503 `registry_unavailable`: make it again. With `agent`, an agent fragment of theirs by its name: that agent's own computer (docs/computers.md, "What a computer is"; `agentsOwn` in its view), named by its agent's key, which its assign then puts the agent on. 400 a bad name or an unknown field; 403 someone else's agent; 404 no such fragment; 409 its agent runs on the platform (take it off there first) |
 | `GET /api/computers` | a person | → `{computers: [ComputerView], support}`: their own (when made), then each of their agents' own, in their agents' order; `support` `FRAGMENT_SUPPORT_URL` or `null`. A computer's refusal (a deploy under way) is the list's answer |
 | `GET /api/computers/{id}` | its owner (anyone else 404) | → `ComputerView`. Their pages are told when it changes (`watch`'s `changed`) |
 | `POST /api/computers/{id}/files/delete` | its owner | `FileAsk {path}` → `ComputerView`: one regular file of its work (`work/…`, as its `sizes` names it) removed in its container, its disk read again (docs/computers.md, "Room to restore"). 400 a path outside its work or with a `.` or `..` part; 404 none there, a folder or a link; 409 not awake |
@@ -3054,7 +3062,7 @@ share of the disk").
 | `POST /api/computers/{id}/awake/stop` | its owner | `AwakeStop {agent, since}` → the view, that agent's awake hold asked at `since` ended (an `awake` notice's Stop): it sleeps as it would have with none. None held, or one asked since (an older notice's Stop), the view as it is |
 | `PUT /api/computers/{id}/diagnose` | its owner | `{on}` → the view: `on`, its owner lets Finite diagnose it for a day from now (`diagnoseUntil`, `fragment_core::computer::DIAGNOSE_MS`), when its log lines may say what its agents did (each model call's agent, path, status and timing; a path or host reached, a credential's name, a file left out of a save, an error's words), never what was said (`fragment_core::diagnose`; its health, named by its id, is logged always); off, no call begun after says it (one under way does, as its answer begins). Its running start's intercepts are armed again with it; one that does not take it keeps the flag as it was, and the answer is an error |
 | `PUT /api/computers/{id}/image` | its owner | `{image}` → the view: its next start's image; one the deployment lacks 400 |
-| `PUT /api/computers/{id}/agents/{fragment}` | the owner of both | → the view: the agent fragment runs on it, its own key the agent's identity, an editor of its own fragment. Again, nothing changes |
+| `PUT /api/computers/{id}/agents/{fragment}` | the owner of both | → the view: the agent fragment runs on it, its own key the agent's identity, an editor of its own fragment. Again, nothing changes. One on its person's computer may come to its own, then is taken off theirs (`DELETE`); 409 one on its own computer, or on the platform (take it off there first) |
 | `DELETE /api/computers/{id}/agents/{fragment}` | the same | → the view: it signs nothing for the guest from now on. One gone or not on it: the view, unchanged |
 | `PUT /api/computers/{id}/agents/{fragment}/accounts/{provider}` | its owner | `{account: "<id>" \| null, accounts?: ["<id>"] \| null}` → the view: the agent's default account (`account`; `null` follows the owner's chosen default, else oldest connected) and optional allowed subset (`accounts`). Omitting `accounts` or passing `accounts: null` clears any explicit subset (`account: null` allows every connected account; a non-null `account` keeps legacy single-account narrowing to that account). `account` not in `accounts` 400; an account not theirs 404; another provider or missing `account` 400 |
 | `PUT /api/computers/{id}/agents/{fragment}/connections` | its owner | `{connections: [provider] \| null}` → the view: the providers the agent may have swapped in; `null` every one its owner has (decision 44). One not offered, or none named, 400 |
@@ -3186,7 +3194,10 @@ nor speak through one (`fragment_core::door`):
   replies there carry (`PUT /api/f/{name}/blobs/{sha256}`: rule 5's one
   exception, `fragment_core::permit`), which its door sends on where it
   can (a SimpleX door's) and says are in the chat where it cannot
-  (Telegram's); it is a viewer there for all else. Its rules are
+  (Telegram's); it is a viewer there for all else. Its owner's files come
+  in through either: kept as the connector's blobs (`job.fetch`'s `keep`)
+  and named by the relayed record's `attachments`, as a file attached in
+  the chat is. Its rules are
   cell/src/doors.rs's.
 - **A SimpleX connector's door** (`simplex`) is the platform's SimpleX
   door of the connector's life (cell/door.mjs): named for its name and

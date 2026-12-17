@@ -51,8 +51,8 @@ where that frame can't sign in, in a tab.
   pairing is still its one Start tap. Messages sent between the old agent
   stopping and pairing here are dropped (the account isn't paired yet), so
   the Vault offer line and the import report tell the owner to resend them
-  and what didn't carry over (other approved users, groups, media and
-  Telegram routines). Use another bot asks for a token.
+  and what didn't carry over (other approved users, groups, voice messages
+  and Telegram routines). Use another bot asks for a token.
   In a tab of its own (a frame that cannot sign in) there is no Settings
   to ask, so it asks for a token (docs/technical-debt-ledger.md).
 - **Reconnecting** (the bot stopped, or another bot): Settings, Set up,
@@ -84,7 +84,19 @@ where that frame can't sign in, in a tab.
   characters), then its text with every line quoted (`> `), so none of it
   reads as theirs; a reply to another chat's message keeps their words
   theirs, after a line naming where the message came from and the part
-  they quoted, quoted so. Only their own `/start` pairs. `mirror` sends
+  they quoted, quoted so. Only their own `/start` pairs.
+- **Files in:** a photo, or a document, video or audio file, they send
+  the bot reaches their agent as a file attached in the chat does: the
+  connector asks Telegram for it (`getFile`, then its file link, the
+  token filled at the platform's egress) and keeps it as one of this
+  chat's blobs (`job.fetch`'s `keep`, the platform hashing and storing
+  it), then publishes the message with it as its `attachments`, its
+  caption as its words (a photo is its largest size, as a JPEG). The
+  agent's runtime gets it as any attachment, and the chat shows it. A
+  file past Telegram's 20 MB (the most its Bot API hands a bot, below
+  what a person may attach in the chat) is answered so in Telegram, with
+  what to do instead, as is a voice or video message, a sticker, and
+  anything else that is neither words nor a file; none of it goes on. `mirror` sends
   each reply an agent posts here (not its interim words), and each
   question it asks its owner (a card on `work`, worded by
   `applib/question.mjs`, the SimpleX connector's), to the paired chat, in
@@ -102,8 +114,9 @@ where that frame can't sign in, in a tab.
   2026-10-31), the latter literally: Telegram's servers read its messages,
   where SimpleX's (tagged "Secure" in Settings) are end to end.
 - **What it is not:** end-to-end encrypted (Telegram's servers, and the
-  platform, carry the text), a group bot, or a carrier of files and voice:
-  the agent, a viewer here, attaches no file (its reply says it could
-  not), and a message without text is answered so. Telegram topics,
-  several chats per connector, come later: each connector chat is its own
-  door.
+  platform, carry its words and files), a group bot, a carrier of voice
+  or video messages, or a way for the agent to send files: its replies'
+  files stay in the chat (Telegram is told so with its words). An album
+  of photos arrives as that many messages, each its own turn. Telegram
+  topics, several chats per connector, come later: each connector chat is
+  its own door.
