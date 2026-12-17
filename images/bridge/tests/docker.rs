@@ -1313,6 +1313,74 @@ async fn a_claude_agents_self_outlasts_its_computer() {
     assert_eq!(kept, ["CLAUDE.md", "SOUL.md", "agent.json", "memories/claude/MEMORY.md", "memories/claude/tomatoes.md"], "main whole: nothing deleted by the empty disk");
 }
 
+/// Goal (FIN-1224): a Codex agent on our Hermes image, as a Claude agent
+/// is: its `SOUL.md` reaches its working folder before its first turn, and
+/// the notes it writes there (`NOTES.md`) are committed to its agent
+/// fragment. Its first turn runs the person's Codex, which isn't installed
+/// here: it asks on a card to install it, its words Codex's. Restart on a
+/// new computer, `/data` empty: its soul and notes are back before the
+/// bridge runs it, the agents' own. No model call, and no Codex.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_codex_agents_self_outlasts_its_computer() {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &[]).await;
+    let chat = fake.chat("garden", &["ash"]);
+    fake.add_agent_with("ash", r#"{"runtime":"codex"}"#);
+    fake.with(|w| w.fragments.get_mut("ash--k3x9").unwrap().files.insert("SOUL.md".into(), bytes::Bytes::from_static(b"You are Ash, a gardener.\n")));
+    let model = Model::start("0.0.0.0:0").await;
+    let work = "/data/work/ash--k3x9";
+    let run = || Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("HERMES_BOOT_SYNC_MS", "2000")]);
+    let ready = |c: &Container| c.exec_out(&["cat", "/var/lib/fragment-run/agents.json"]).contains(r#""ash--k3x9":"codex""#);
+
+    let c = run();
+    let t = Instant::now();
+    while !ready(&c) {
+        assert!(t.elapsed() < Duration::from_secs(120), "the ready file never named ash");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(c.exec_out(&["cat", &format!("{work}/SOUL.md")]), "You are Ash, a gardener.\n", "its soul in its folder before its first turn");
+    assert!(!c.exec(&["test", "-d", "/data/hermes/profiles/ash--k3x9"]), "no Hermes profile");
+    // its first turn: the person's Codex, not installed, asked for on a card
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": "plan my beds" }));
+    let turn = fragment_bridge::records::turn_id("ash--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+    let t = Instant::now();
+    let card = loop {
+        if let Some(p) = fake.with(|w| w.bodies(&chat, "work", "turn.prompt").into_iter().find(|p| p["turn"] == turn.as_str() && p["prompt"] == "install")) {
+            break p;
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "ash's Codex turn never came: {}", c.logs().lines().filter(|l| l.contains("codex") || l.contains("runtime")).collect::<Vec<_>>().join("\n"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(card["text"], fragment_bridge::runtime::codex::INSTALL_ASK);
+    // the agent writes its own notes, as the agents' user
+    assert!(c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", &format!("printf 'Beds face south.\\n' > {work}/NOTES.md")]));
+    let main = |path: &str| fake.with(|w| w.fragments["ash--k3x9"].files.get(path).map(|b| String::from_utf8_lossy(b).into_owned()));
+    let t = Instant::now();
+    while main("NOTES.md").is_none() {
+        assert!(t.elapsed() < Duration::from_secs(60), "never committed: {}", c.logs().lines().filter(|l| l.contains("\"sync.")).collect::<Vec<_>>().join("\n"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(main("NOTES.md").as_deref(), Some("Beds face south.\n"));
+    assert!(main("AGENTS.md").is_none(), "what the computer writes stays the computer's");
+    drop(c);
+
+    // a new computer, its /data empty
+    let c = run();
+    let t = Instant::now();
+    while !ready(&c) {
+        assert!(t.elapsed() < Duration::from_secs(120), "the ready file never named ash again");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(c.exec_out(&["cat", &format!("{work}/NOTES.md")]), "Beds face south.\n", "its notes back before its first turn");
+    assert_eq!(c.exec_out(&["cat", &format!("{work}/SOUL.md")]), "You are Ash, a gardener.\n");
+    for p in [format!("{work}/NOTES.md"), work.into()] {
+        assert_eq!(c.exec_out(&["stat", "-c", "%U", &p]).trim(), "hermes", "the agents' own, as Codex runs: {p}");
+    }
+    let kept: Vec<String> = fake.with(|w| w.fragments["ash--k3x9"].files.keys().cloned().collect());
+    assert_eq!(kept, ["NOTES.md", "SOUL.md", "agent.json"], "main whole: nothing deleted by the empty disk");
+}
+
 /// `turn`'s first Claude turn (Claude Code's install card, none being
 /// installed here): by then `label`'s soul is in its folder.
 async fn claude_turn_after_its_soul(fake: &Fake, c: &Container, chat: &str, turn: &str, label: &str) {
