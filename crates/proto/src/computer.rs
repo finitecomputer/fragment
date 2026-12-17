@@ -88,6 +88,14 @@ pub struct ComputerAgent {
     /// (fragment_core::door).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Its fragment did not answer what it may use when this view was
+    /// made (a failure that may pass; a refusal, it running elsewhere now
+    /// or gone, is an answer): `connections`, `accounts` and `account_sets`
+    /// show none, as it runs meanwhile, not what it was granted. Nothing
+    /// that would carry its grants elsewhere (a move to its own computer)
+    /// acts on such a view; a later one asks again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grants_unread: bool,
 }
 
 /// The deployment's model routes as a computer's guest and its owner's
@@ -1081,9 +1089,12 @@ mod tests {
         assert_eq!(all.connections, None);
         let narrowed: AgentConnections = serde_json::from_str(r#"{"connections":["github"]}"#).unwrap();
         assert_eq!(narrowed.connections, Some(vec!["github".to_string()]));
-        let agent = ComputerAgent { fragment: "juniper--k3x9".into(), identity: "id:a".into(), label: "juniper".into(), owner: "id:p".into(), connections: None, model_providers: vec![], credentials: vec![], accounts: Default::default(), account_sets: Default::default(), key: None };
+        let agent = ComputerAgent { fragment: "juniper--k3x9".into(), identity: "id:a".into(), label: "juniper".into(), owner: "id:p".into(), connections: None, model_providers: vec![], credentials: vec![], accounts: Default::default(), account_sets: Default::default(), key: None, grants_unread: false };
         let v = serde_json::to_value(&agent).unwrap();
         assert_eq!(v["connections"], serde_json::Value::Null, "the default is named, as null");
+        assert!(v.get("grantsUnread").is_none(), "grants answered, nothing said");
+        let unread = ComputerAgent { grants_unread: true, ..agent.clone() };
+        assert_eq!(serde_json::to_value(&unread).unwrap()["grantsUnread"], true, "grants unanswered, said so");
         assert!(v.get("credentials").is_none(), "the owner's view names no placeholder");
         assert!(v.get("modelProviders").is_none(), "none whose models it may run, left out");
         assert_eq!((v["name"].as_str(), v.get("label")), (Some("juniper"), None), "its label, on the wire as `name`, as it always was");
