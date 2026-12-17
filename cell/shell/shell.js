@@ -3331,7 +3331,7 @@ addEventListener("message", (event) => {
     }
     directFrames.delete(frame);
     if (frame.dataset.fragment) markWarmFrame(frame.dataset.fragment);
-    refresh.greet(frame);
+    refresh.greet(frame, d.busy === true);
   } else if (d.busy === true) {
     refresh.busy(frame, true);
     // busy as the reload is under way (a file picked, a memo begun, a
