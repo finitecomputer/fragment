@@ -106,8 +106,9 @@ pub struct Words {
     pub product: &'static str,
     /// Its sessions, as "too many … conversations" names them.
     pub conversations: &'static str,
-    /// Its environment variable naming its own folder (`CliConfig::config_dir`).
-    pub config_env: &'static str,
+    /// Its environment variable naming its own folder
+    /// (`CliConfig::config_dir`); none: it finds it in its `HOME`.
+    pub config_env: Option<&'static str>,
     /// What a turn says when its computer has no CLI and nothing installs it.
     pub not_installed: &'static str,
     /// The install card's words.
@@ -734,7 +735,10 @@ pub fn as_person<W: Wire>(wire: &W, cfg: &CliConfig, program: &Path) -> tokio::p
             c.env_remove(&name);
         }
     }
-    c.env("HOME", &cfg.home).env(wire.words().config_env, &cfg.config_dir);
+    c.env("HOME", &cfg.home);
+    if let Some(var) = wire.words().config_env {
+        c.env(var, &cfg.config_dir);
+    }
     if let Some((uid, gid)) = cfg.run_as {
         c.uid(uid).gid(gid);
     }
@@ -1339,6 +1343,48 @@ impl Kept {
     }
 }
 
+/// What of `SOUL.md` an agent's `AGENTS.md` carries, at most: well within
+/// the project instructions Codex reads (32 KiB by default).
+pub const SOUL_MAX_BYTES: usize = 16 * 1024;
+
+/// The agent's `AGENTS.md`, which Codex and Antigravity each read in its
+/// working folder as a conversation starts (and nothing above it): who it
+/// is, the `fragment` CLI that acts as it, and its soul (`soul`: its
+/// `SOUL.md`, none if it has none), carried whole, as Claude Code's
+/// `@SOUL.md` imports it (neither imports a file, and a read of it would be
+/// a step of every conversation's first turn).
+pub fn agents_md(agent: &Agent, soul: Option<&str>) -> String {
+    let soul = match soul.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) if s.len() > SOUL_MAX_BYTES => format!("{}\n\n(The rest is in `SOUL.md`.)", records::cut_bytes(s, SOUL_MAX_BYTES)),
+        Some(s) => s.to_string(),
+        None => "Your owner hasn't written it yet.".to_string(),
+    };
+    format!(
+        "# This computer\n\n\
+         You are {name}, an agent fragment (`{fragment}`) on its owner's computer, working for `{owner}`. Each chat you are in is a fragment; what you write in your turn is your reply there.\n\n\
+         The `fragment` CLI acts as you here: the computer signs each request as you, so it needs no login or keys, and it acts for your owner where they may. Run `fragment skill` for its guide: making, deploying and sharing apps, reading and writing fragments, routines, and search.\n\n\
+         Your computer writes this file again when it changes. Keep your own notes in `NOTES.md` in this folder, and read them when you need them. Your agent fragment keeps them and `SOUL.md`, so they outlast this computer.\n\n\
+         # Who you are and your job\n\n\
+         This is your `SOUL.md`, in this folder, which your owner edits too.\n\n\
+         {soul}\n",
+        name = agent.name,
+        fragment = agent.fragment,
+        owner = agent.owner,
+    )
+}
+
+/// The agent's working directory, made ready for a CLI that reads
+/// `AGENTS.md`: its own (`run_as`'s), with its `AGENTS.md` as it is now
+/// (its soul as it is now).
+pub fn prepare_agents_md(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<()> {
+    std::fs::create_dir_all(cwd)?;
+    if let Some((uid, gid)) = run_as {
+        std::os::unix::fs::chown(cwd, Some(uid), Some(gid))?;
+    }
+    let soul = std::fs::read_to_string(cwd.join("SOUL.md")).ok();
+    keep(&cwd.join("AGENTS.md"), &agents_md(agent, soul.as_deref()), run_as)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1349,5 +1395,36 @@ mod tests {
     fn a_speaker_keeps_to_one_label() {
         assert_eq!(speaker("[ann]\nbo"), "ann bo");
         assert_eq!(speaker(" "), "someone");
+    }
+
+    /// Goal: its folder is ready for a CLI that reads `AGENTS.md`: one
+    /// naming it, the `fragment` CLI and its soul. Replay: the same agent again writes nothing.
+    #[test]
+    fn an_agents_folder_names_it_its_soul_and_the_cli() {
+        let dir = std::env::temp_dir().join(format!("cli-agents-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Agent { fragment: "rowan--k3x9".into(), identity: "npub1rowan".into(), name: "Rowan".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: Some("codex".into()), claude: Default::default() };
+        let cwd = dir.join("work").join(&a.fragment);
+        prepare_agents_md(&cwd, &a, None).expect("prepared");
+        let agents = std::fs::read_to_string(cwd.join("AGENTS.md")).expect("its AGENTS.md");
+        for said in ["You are Rowan", "`rowan--k3x9`", "`npub1paul`", "`fragment skill`", "`SOUL.md`", "`NOTES.md`", "Your owner hasn't written it yet."] {
+            assert!(agents.contains(said), "{said}: {agents}");
+        }
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1);
+        std::fs::File::options().write(true).open(cwd.join("AGENTS.md")).and_then(|f| f.set_modified(long_ago)).expect("its time set");
+        prepare_agents_md(&cwd, &a, None).expect("again");
+        assert_eq!(std::fs::metadata(cwd.join("AGENTS.md")).and_then(|m| m.modified()).expect("a time"), long_ago, "replay writes nothing");
+        assert!(!cwd.join("CLAUDE.md").exists(), "nothing of Claude Code's");
+        // its soul, carried whole: written again as it changes
+        std::fs::write(cwd.join("SOUL.md"), "You grow tomatoes.\n").expect("its soul");
+        prepare_agents_md(&cwd, &a, None).expect("its soul now");
+        let agents = std::fs::read_to_string(cwd.join("AGENTS.md")).expect("again");
+        assert!(agents.ends_with("You grow tomatoes.\n") && !agents.contains("hasn't written"), "{agents}");
+        // invalid: past its bound, cut, and the rest named
+        std::fs::write(cwd.join("SOUL.md"), "a".repeat(SOUL_MAX_BYTES + 10)).expect("a long soul");
+        prepare_agents_md(&cwd, &a, None).expect("cut");
+        let agents = std::fs::read_to_string(cwd.join("AGENTS.md")).expect("again");
+        assert!(agents.contains("(The rest is in `SOUL.md`.)") && agents.len() < SOUL_MAX_BYTES + 2048, "{}", agents.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
