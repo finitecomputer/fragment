@@ -1,6 +1,8 @@
 //! Telegram's Bot API, for the Telegram connector's lane (templates/telegram):
-//! `getMe`, `setWebhook`, `sendMessage`, `sendRichMessage`, `sendChatAction`
-//! and `getFile` at `/bot<token>/<method>`, and a file's bytes at
+//! `getMe`, `setWebhook`, `sendMessage`, `sendRichMessage`, `sendChatAction`,
+//! `getFile`, and `sendDocument` and `sendPhoto` (an upload: a
+//! `multipart/form-data` body, its file one part, as Telegram takes one)
+//! at `/bot<token>/<method>`, and a file's bytes at
 //! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
 //! bot was given (its URL and `secret_token`: a lane delivers updates there
 //! as Telegram would, the secret in its header), and records each message
@@ -9,7 +11,7 @@
 //! their path and the file route serves as Telegram does, every one
 //! `application/octet-stream`; one too big for a bot (`too_big`) `getFile`
 //! refuses as Telegram does past its 20 MB. It counts what was asked of
-//! each.
+//! each, and keeps each file the bot sent (`uploads`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -37,6 +39,36 @@ struct World {
     /// `getFile` asks, by `file_id`, and downloads, by path.
     file_asks: BTreeMap<String, usize>,
     downloads: BTreeMap<String, usize>,
+    /// The files the bot sent, in order.
+    uploads: Vec<Upload>,
+}
+
+/// A file the bot sent (`sendDocument`, `sendPhoto`), as its form carried it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upload {
+    pub method: String,
+    /// Its form's `chat_id`.
+    pub chat_id: String,
+    /// Its file's part: its field, its file name and type, its bytes.
+    pub field: String,
+    pub name: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+    /// The request said its whole length (`content-length`), and it was so:
+    /// a body sent with its length, not in chunks.
+    pub with_length: bool,
+}
+
+/// An upload's form, read as Telegram reads one: its `chat_id`, and the
+/// part named `field` that is a file; else why not, as Telegram says it.
+fn upload(req: &Request, method: &str, field: &str) -> Result<Upload, &'static str> {
+    use fragment_core::multipart;
+    let boundary = multipart::boundary(req.header("content-type").unwrap_or_default()).map_err(|_| "Bad Request: an upload is multipart/form-data")?;
+    let parts = multipart::parts(&req.body, &boundary).map_err(|_| "Bad Request: the form is malformed")?;
+    let chat_id = parts.iter().find(|p| p.name == "chat_id" && p.filename.is_none()).map(|p| String::from_utf8_lossy(p.data).into_owned()).ok_or("Bad Request: chat_id is empty")?;
+    let file = parts.iter().find(|p| p.name == field && p.filename.is_some()).ok_or(if field == "photo" { "Bad Request: there is no photo in the request" } else { "Bad Request: there is no document in the request" })?;
+    let with_length = req.header("content-length").and_then(|l| l.parse::<usize>().ok()) == Some(req.body.len());
+    Ok(Upload { method: method.into(), chat_id, field: field.into(), name: file.filename.clone(), content_type: file.content_type.clone(), bytes: file.data.to_vec(), with_length })
 }
 
 pub struct Telegram {
@@ -103,6 +135,17 @@ impl Telegram {
                         None => Response::json(400, &json!({ "ok": false, "error_code": 400, "description": "Bad Request: invalid file_id" })),
                     }
                 }
+                "sendDocument" | "sendPhoto" => {
+                    let field = if method == "sendPhoto" { "photo" } else { "document" };
+                    match upload(req, method, field) {
+                        Ok(up) => {
+                            let mut world = w.lock().expect("telegram");
+                            world.uploads.push(up);
+                            answer(json!({ "message_id": 10_000 + world.uploads.len() }))
+                        }
+                        Err(why) => Response::json(400, &json!({ "ok": false, "error_code": 400, "description": why })),
+                    }
+                }
                 "sendChatAction" => {
                     let mut world = w.lock().expect("telegram");
                     let after = world.sent.len();
@@ -139,6 +182,11 @@ impl Telegram {
     /// How many times the file at `path` was downloaded.
     pub fn downloads(&self, path: &str) -> usize {
         self.world.lock().expect("telegram").downloads.get(path).copied().unwrap_or(0)
+    }
+
+    /// The files the bot sent, in order.
+    pub fn uploads(&self) -> Vec<Upload> {
+        self.world.lock().expect("telegram").uploads.clone()
     }
 
     /// What the bot sent, in order.
@@ -178,5 +226,27 @@ impl Telegram {
             message["caption"] = json!(c);
         }
         json!({ "update_id": update_id, "message": message })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fragment_core::multipart::{form, Field};
+
+    /// Valid: an upload is kept as its form carried it, its bytes whole;
+    /// invalid: one with no file of its method's field, or no form, is
+    /// refused as Telegram refuses it, and keeps nothing.
+    #[test]
+    fn an_upload_is_kept_as_its_form_carried_it() {
+        let tg = Telegram::start("t0k").unwrap();
+        let bytes = b"%PDF\r\n--b\r\n\x00".to_vec();
+        let body = form("fragment-1", &[Field { name: "chat_id", filename: None, content_type: None, data: b"42" }, Field { name: "document", filename: Some("r\u{e9}sum\u{e9}.pdf"), content_type: Some("application/pdf"), data: &bytes }]).unwrap();
+        let send = |method: &str, body: &[u8], kind: &str| crate::http::post(&format!("{}/bott0k/{method}", tg.url), &[("content-type", kind)], body).unwrap();
+        assert_eq!(send("sendDocument", &body, "multipart/form-data; boundary=fragment-1"), 200);
+        assert_eq!(tg.uploads(), [Upload { method: "sendDocument".into(), chat_id: "42".into(), field: "document".into(), name: Some("r\u{e9}sum\u{e9}.pdf".into()), content_type: Some("application/pdf".into()), bytes, with_length: true }]);
+        assert_eq!(send("sendPhoto", &body, "multipart/form-data; boundary=fragment-1"), 400, "a photo's field is `photo`");
+        assert_eq!(send("sendDocument", b"{\"chat_id\":42}", "application/json"), 400, "an upload is a form");
+        assert_eq!(tg.uploads().len(), 1);
     }
 }

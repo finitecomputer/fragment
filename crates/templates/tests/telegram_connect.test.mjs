@@ -197,8 +197,11 @@ test("a forwarded pairing command pairs no one: only its owner's own /start prop
 });
 
 // its mirror's job, as the platform hands one a trigger's record: its door
-// bound to the agent, and Telegram's sends kept
-function mirroring(door = { relayed: { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" }, to: "npub1juniper" }) {
+// bound to the agent, and Telegram's sends kept: a JSON body's fields, or
+// an upload's form as the job hands it the platform. `answer(method, init)`
+// says what Telegram answers, else its ok; one that throws is a step that
+// failed.
+function mirroring(door = { relayed: { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" }, to: "npub1juniper" }, answer = () => null) {
   const { app } = world(BOTS);
   app.put("paired", { user: 424242, chat: 424242, name: "Paul", bot: 7 });
   const sent = [];
@@ -206,7 +209,11 @@ function mirroring(door = { relayed: { via: "telegram", for: "npub1paul", agent:
     via,
     door,
     call: async (op, input) => app[op](input, { agent: null }),
-    fetch: async (url, init) => (sent.push({ method: new URL(url).pathname.split("/").pop(), ...JSON.parse(init.body) }), { ok: true, status: 200, json: () => ({ ok: true, result: {} }) }),
+    fetch: async (url, init) => {
+      const method = new URL(url).pathname.split("/").pop();
+      sent.push(init.form ? { method, form: init.form } : { method, ...JSON.parse(init.body) });
+      return answer(method, init) ?? { ok: true, status: 200, json: () => ({ ok: true, result: {} }) };
+    },
   });
   return { app, sent, job };
 }
@@ -239,26 +246,90 @@ test("only a question its bound agent asks its owner goes to Telegram, and nothi
   assert.deepEqual(await unbound.app.mirror(card(5), unbound.job()), { sent: 0, why: "not linked" });
 });
 
-test("agent replies go via sendRichMessage with native Markdown, and attachment-only replies go plain (FIN-1280)", async () => {
-  const m = mirroring();
-  const reply = (text, extra = {}) => m.app.mirror({ record: { channel: "chat", seq: 10, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, m.job());
+// a reply's file as its agent's bridge names it (docs/chat-records.md)
+const PDF = { sha256: "a".repeat(64), size: 48_213, type: "application/pdf", name: "report.pdf" };
+const PNG = { sha256: "b".repeat(64), size: 912_004, type: "image/png", name: "chart.png" };
+const sentAs = (method, field, f, type = f.type) => ({ method, form: { chat_id: "424242", [field]: { blob: f.sha256, name: f.name, type } } });
+const replying = (m, text, extra = {}, via) => m.app.mirror({ record: { channel: "chat", seq: 10, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, m.job(via));
 
-  assert.deepEqual(await reply("## Report\n\n**Passed** with `code`"), { sent: 1 });
+test("agent replies go via sendRichMessage with native Markdown, bounded with its note (FIN-1280)", async () => {
+  const m = mirroring();
+  assert.deepEqual(await replying(m, "## Report\n\n**Passed** with `code`"), { sent: 1 });
   assert.deepEqual(m.sent, [{ method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "## Report\n\n**Passed** with `code`" } }]);
 
-  // Past Telegram's 32,768-char rich limit, keep both attachment and truncation notes within cap.
+  // Past Telegram's 32,768-char rich limit, its truncation note within cap.
   m.sent.length = 0;
-  assert.deepEqual(await reply("a".repeat(35_000), { attachments: [{ sha256: "a".repeat(64) }] }), { sent: 1 });
+  assert.deepEqual(await replying(m, "a".repeat(35_000)), { sent: 1 });
   assert.equal(m.sent.length, 1);
   assert.equal(m.sent[0].method, "sendRichMessage");
   const md = m.sent[0].rich_message.markdown;
   assert.ok([...md].length <= 32_768);
-  assert.ok(md.endsWith("\n\n(Sent a file: open the chat to see it.)\n\n(The rest is in the chat.)"));
+  assert.ok(md.endsWith("\n\n(The rest is in the chat.)"));
+});
 
-  // Attachment-only reply goes as a plain sendMessage.
+test("a reply's files reach Telegram after its words: an image within a photo's bound as a photo, anything else as a document, each from the chat's blobs (FIN-1279)", async () => {
+  const m = mirroring();
+  m.app.put("typing", { id: 3, answered: false });
+  assert.deepEqual(await replying(m, "Here's the **report**.", { attachments: [PDF, PNG] }), { sent: 3, files: 2 });
+  assert.deepEqual(m.sent, [
+    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "Here's the **report**." } },
+    sentAs("sendDocument", "document", PDF),
+    sentAs("sendPhoto", "photo", PNG),
+  ]);
+  assert.deepEqual(m.app.owed({ id: 3 }), { typing: false }, "its answer went: no longer typing");
+  // its files alone: no words sent first
   m.sent.length = 0;
-  assert.deepEqual(await reply("", { attachments: [{ sha256: "a".repeat(64) }] }), { sent: 1 });
-  assert.deepEqual(m.sent, [{ method: "sendMessage", chat_id: 424242, text: "(Sent a file: open the chat to see it.)" }]);
+  assert.deepEqual(await replying(m, "", { attachments: [PDF] }), { sent: 1, files: 1 });
+  assert.deepEqual(m.sent, [sentAs("sendDocument", "document", PDF)]);
+  // an image past a photo's 10 MB, or a GIF, goes as a document
+  m.sent.length = 0;
+  const big = { ...PNG, size: 10 * 1024 * 1024 + 1 };
+  const gif = { ...PNG, type: "image/gif", name: "wave.gif" };
+  assert.deepEqual(await replying(m, "", { attachments: [big, gif] }), { sent: 2, files: 2 });
+  assert.deepEqual(m.sent, [sentAs("sendDocument", "document", big), sentAs("sendDocument", "document", gif)]);
+});
+
+test("a file past what a bot sends, one Telegram refuses, one whose step failed, and one out of shape are each named in one line after the rest, saying where it is (FIN-1279)", async () => {
+  const refuse = (description, status = 400) => ({ ok: false, status, json: () => ({ ok: false, error_code: status, description }) });
+  const m = mirroring(undefined, (method, init) => {
+    const name = init.form?.document?.name ?? init.form?.photo?.name;
+    if (name === "wide.png" && method === "sendPhoto") return refuse("Bad Request: PHOTO_INVALID_DIMENSIONS");
+    if (name === "refused.zip") return refuse("Bad Request: wrong file identifier/HTTP URL specified");
+    if (name === "huge.mov") return refuse("Request Entity Too Large", 413);
+    if (name === "gone.txt") throw new Error("fetch: ab… is none of its blobs");
+    return null;
+  });
+  const files = [
+    { ...PNG, name: "wide.png" },
+    { sha256: "c".repeat(64), size: 51 * 1024 * 1024, type: "video/mp4", name: "film.mp4" },
+    { sha256: "d".repeat(64), size: 9_000, type: "application/zip", name: "refused.zip" },
+    { sha256: "e".repeat(64), size: 30 * 1024 * 1024, type: "video/quicktime", name: "huge.mov" },
+    { sha256: "f".repeat(64), size: 12, type: "text/plain", name: "gone.txt" },
+    { sha256: "not-a-sha", size: 1, type: "text/plain", name: "odd.txt" },
+  ];
+  assert.deepEqual(await replying(m, "Done.", { attachments: files }), { sent: 3, files: 1 });
+  assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendPhoto", "sendDocument", "sendDocument", "sendDocument", "sendDocument", "sendMessage"], "a photo Telegram will not show goes again as a document; a file past 50 MB is asked of no one");
+  assert.deepEqual(m.sent[2], sentAs("sendDocument", "document", files[0]));
+  assert.equal(m.sent.at(-1).text, [
+    "\u201cfilm.mp4\u201d is 51 MB, more than a Telegram bot can send (50 MB): it's in your agent's chat in Finite.",
+    "\u201crefused.zip\u201d didn't come through here: it's in your agent's chat in Finite.",
+    "\u201chuge.mov\u201d is too big for Telegram: it's in your agent's chat in Finite.",
+    "\u201cgone.txt\u201d didn't come through here: it's in your agent's chat in Finite.",
+    "A file didn't come through here: it's in your agent's chat in Finite.",
+  ].join("\n"));
+});
+
+test("at most as many files as one message carries go, the rest said so; a name goes on one line within its bound, a type as a form carries one (FIN-1279)", async () => {
+  const m = mirroring();
+  const many = Array.from({ length: 10 }, (_, i) => ({ ...PDF, sha256: String(i).repeat(64), name: `page-${i}.pdf` }));
+  assert.deepEqual(await replying(m, "", { attachments: many }), { sent: 9, files: 8 });
+  assert.equal(m.sent.filter((s) => s.method === "sendDocument").length, 8);
+  assert.equal(m.sent.at(-1).text, "2 more files are in your agent's chat in Finite.");
+  m.sent.length = 0;
+  const odd = { sha256: "a".repeat(64), size: 5, type: "Text/Plain; charset=utf-8", name: "line\r\nbreak\u0000.txt" };
+  const long = { sha256: "b".repeat(64), size: 5, type: "not a type", name: "\u00e9".repeat(150) };
+  assert.deepEqual(await replying(m, "", { attachments: [odd, long, { ...odd, name: "" }] }), { sent: 3, files: 3 });
+  assert.deepEqual(m.sent.map((s) => [s.form.document.name, s.form.document.type]), [["line break .txt", "text/plain"], ["\u00e9".repeat(100), "application/octet-stream"], ["file", "text/plain"]]);
 });
 
 test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-format refusal (FIN-1280)", async () => {
@@ -282,12 +353,12 @@ test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-fo
     return { sent, reply };
   };
 
-  // 400 rich-message rejection -> falls back to plain sendMessage (preserving attachment note).
+  // 400 rich-message rejection -> falls back to plain sendMessage.
   const fb = runWith(() => ({ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) }));
-  assert.deepEqual(await fb.reply("**Hello**", { attachments: [{ sha256: "a".repeat(64) }] }), { sent: 1 });
+  assert.deepEqual(await fb.reply("**Hello**"), { sent: 1 });
   assert.deepEqual(fb.sent, [
-    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "**Hello**\n\n(Sent a file: open the chat to see it.)" } },
-    { method: "sendMessage", chat_id: 424242, text: "**Hello**\n\n(Sent a file: open the chat to see it.)" },
+    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "**Hello**" } },
+    { method: "sendMessage", chat_id: 424242, text: "**Hello**" },
   ]);
 
   // 400 chat not found, 401 unauthorized, and synthetic HTTP 500 with error_code 400 must NOT duplicate.

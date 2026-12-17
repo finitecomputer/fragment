@@ -24,6 +24,7 @@
     "leery": { "kind": "job" },
     "probe": { "kind": "job" },
     "forge": { "kind": "job" },
+    "carry": { "kind": "job" },
     "spell": { "kind": "job" },
     "parent": { "kind": "job" },
     "wrong": { "kind": "job" },

@@ -1222,21 +1222,40 @@ impl FragmentCell {
         let blessed = self.blessed().map_err(|e| StepFail::Retry(e.public_message()))?;
         let door = fragment_core::door::door_route(&f.url, blessed.as_deref()).map_err(permanent)?;
         let to_door = door.is_some();
-        // a file for its owner's SimpleX app: from the connector's blobs to
-        // its own door alone, never the internet
-        if f.blob.is_some() && !to_door {
-            return Err(permanent(format!("a fetch carries one of its blobs to https://{}/ alone", fragment_core::door::DOOR_HOST)));
+        // One rule moves a file, out (one of its blobs: `blob`, as the body
+        // or a form's file) or in (its answer kept as one: `keep`): a
+        // connector's, between its owner and their agent. To or from its
+        // own door (a SimpleX connector's), or with the internet while it is
+        // an open hosted door (Telegram's: a file its owner sent, its
+        // agent's reply's file). Never another app's: an open door's code is
+        // the platform's template, unforked, and only its owner edits it
+        // (doors.rs), so which of its files go where is the platform's
+        // code's choice, toward the hosts its owner's secrets name.
+        if (f.blob.is_some() || f.keep) && !to_door && self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))?.is_none() {
+            return Err(permanent("a fetch moves one of its blobs (sends it, or keeps its answer as one) to or from its own door, or as an open connector's, and no other way"));
         }
-        // a file its owner sent, kept as one of its blobs: from its own
-        // door (SimpleX's), or asked of the internet by an open hosted door,
-        // as its owner sent it there (Telegram's), never by any other app
-        let kept_from_vendor = f.keep && !to_door;
-        if kept_from_vendor && (!f.method.eq_ignore_ascii_case("GET") || self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))?.is_none()) {
-            return Err(permanent("a fetch keeps its answer as one of its blobs from its own door, or as an open connector's GET of a file its owner sent through it, and no other way"));
+        // its shapes: a kept answer from elsewhere is asked for twice
+        // (`keep_sent`), so a GET's alone; a body is one thing
+        if f.keep && !to_door && !f.method.eq_ignore_ascii_case("GET") {
+            return Err(permanent("a fetch keeps a file from elsewhere than its own door with a GET alone: it is asked for twice"));
         }
         if f.blob.is_some() && f.body.is_some() {
             return Err(permanent("a fetch's body is its text or one of its blobs, not both"));
         }
+        if f.form.is_some() && f.blob.is_none() {
+            return Err(permanent("a form's file is one of its blobs: it sends text as its body"));
+        }
+        let kept_from_vendor = f.keep && !to_door;
+        // a form's text and its file's headers, written before anything is
+        // asked, around a random boundary (`multipart::around`)
+        let form = match &f.form {
+            Some(form) => {
+                let boundary = format!("fragment-{}", js::random_hex::<16>());
+                let (before, after) = form.around(&boundary).map_err(permanent)?;
+                Some((format!("multipart/form-data; boundary={boundary}"), before, after))
+            }
+            None => None,
+        };
         let url = match door {
             Some(url) => url,
             None => egress::check(&f.url, self.cfg.egress_local, &self.cfg.egress_allow).map_err(permanent)?,
@@ -1328,16 +1347,26 @@ impl FragmentCell {
             }
             false => None,
         };
-        // one of its blobs, streamed as the body with its length
-        let blob = match &f.blob {
+        // one of its blobs, streamed as the body with its length, or as its
+        // form's file, between the form's halves, with the whole's (its
+        // type the form's own, whatever the job set: the boundary is ours)
+        let blob: Option<JsValue> = match &f.blob {
             Some(sha) => {
                 let found = match fragment_core::blob::valid_sha(sha) {
                     true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.public_message()))?, None).await.map_err(|e| StepFail::Retry(e.public_message()))?,
                     false => None,
                 };
                 let found = found.ok_or_else(|| permanent(format!("{} is none of its blobs", sha.chars().take(64).collect::<String>())))?;
-                headers.set("content-length", &found.size.to_string()).map_err(|e| permanent(e.to_string()))?;
-                Some(found.body)
+                match form {
+                    Some((kind, before, after)) => {
+                        headers.set("content-type", &kind).map_err(|e| permanent(e.to_string()))?;
+                        Some(js::between(before, found.body, found.size, after))
+                    }
+                    None => {
+                        headers.set("content-length", &found.size.to_string()).map_err(|e| permanent(e.to_string()))?;
+                        Some(found.body.into())
+                    }
+                }
             }
             None => None,
         };
@@ -1355,8 +1384,8 @@ impl FragmentCell {
             // to its door, another object, through a stream of its own
             // (`js::passed_on`, Cloudflare's reorder)
             let body = match door {
-                Some(_) => js::passed_on(body.into()),
-                None => body.into(),
+                Some(_) => js::passed_on(body),
+                None => body,
             };
             init.with_body(Some(body));
         }

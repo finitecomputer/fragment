@@ -22,8 +22,11 @@
 //   not carry, is answered so there.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
-//   account, while the door is open. Their next message answers a
-//   question that takes words.
+//   account, while the door is open: a reply's words, then each of its
+//   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
+//   photo, or a document by its name); one that cannot go is said so, in
+//   a line after them. Their next message answers a question that takes
+//   words.
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
 //   for at most TYPING_ROUNDS_MAX rounds.
@@ -33,8 +36,8 @@
 // platform's rule for a connector (docs/api.md, "An agent's doors").
 //
 // Telegram carries it all in the clear to and from its servers: it is not
-// end-to-end encrypted. Direct messages only; text, photos and files in,
-// text out, for now.
+// end-to-end encrypted. Direct messages only; text, photos and files
+// both ways.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
 
@@ -45,7 +48,6 @@ const TEXT_MAX = 4096;
 const RICH_TEXT_MAX = 32_768;
 // A plain reply goes in at most this many messages; the rest is the chat's.
 const PARTS_MAX = 4;
-const FILE_NOTE = "(Sent a file: open the chat to see it.)";
 const MORE_NOTE = "(The rest is in the chat.)";
 // 400s that mean the recipient cannot be reached, so falling back to plain
 // `sendMessage` would only repeat the same refusal.
@@ -71,6 +73,19 @@ const FILE_MAX = 20 * 1024 * 1024;
 // which it drops the whole message.
 const FILE_NAME_MAX_BYTES = 200;
 const FILE_TYPE_MAX_BYTES = 100;
+// What a bot may send (Bot API): a file of at most 50 MB, a photo of at
+// most 10 MB; a photo is a JPEG, PNG or WebP, which Telegram shows in the
+// chat (compressed, as it shows every photo). Anything else goes as a
+// document, its name and type kept.
+const SEND_MAX = 50 * 1024 * 1024;
+const PHOTO_MAX = 10 * 1024 * 1024;
+const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+// A reply's files sent at most: as many as one message carries
+// (limits::FILES_PER_MESSAGE); past them, said so.
+const FILES_OUT_MAX = 8;
+// A type a form carries as it is (the platform's `multipart::header_safe`):
+// one with parameters goes as its type alone.
+const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const nameOf = (from) => [from?.first_name, from?.last_name].filter((s) => typeof s === "string" && s).join(" ").slice(0, 64) || (from?.username ? `@${from.username}` : "someone");
@@ -161,10 +176,12 @@ function marked(m, text) {
 }
 
 /// A Bot API call, the bot's token filled at the platform's egress point,
-/// toward Telegram's host alone (its secret's).
-async function telegram(job, api, method, { query = "", body } = {}) {
+/// toward Telegram's host alone (its secret's): its JSON `body`, or a
+/// `form` whose one file is one of this chat's blobs, which the platform
+/// streams as Telegram takes an upload (`job.fetch`'s `form`).
+async function telegram(job, api, method, { query = "", body, form } = {}) {
   const url = `${api}/bot{{TELEGRAM_BOT_TOKEN}}/${method}${query ? `?${query}` : ""}`;
-  const init = body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {};
+  const init = body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : form ? { method: "POST", form } : {};
   const resp = await job.fetch(url, init);
   let answer = {};
   try {
@@ -253,43 +270,86 @@ async function send(job, api, chat, text) {
   if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
 }
 
-async function sendPlain(job, api, chat, text, tail = "") {
+async function sendPlain(job, api, chat, text) {
   const chars = [...text];
-  const suffix = tail ? `\n\n${tail}` : "";
   const more = `\n\n${MORE_NOTE}`;
   const step = TEXT_MAX - 64;
   let parts = 0;
   // bounded: PARTS_MAX messages; what is past them stays in the chat
   for (let at = 0; at < chars.length && parts < PARTS_MAX; at += step) {
     const last = parts === PARTS_MAX - 1 && at + step < chars.length;
-    const end = at + step >= chars.length;
-    const note = last ? `${suffix}${more}` : end ? suffix : "";
-    await send(job, api, chat, chars.slice(at, at + step - (last ? suffix.length : 0)).join("") + note);
+    await send(job, api, chat, chars.slice(at, at + step).join("") + (last ? more : ""));
     parts += 1;
   }
   return parts;
 }
 
 // Bound a Markdown reply for Telegram's `sendRichMessage` (32,768 UTF-8 chars),
-// always keeping an attachment notice and truncation note at the end.
-function boundedRich(said, files) {
-  const tail = files ? `\n\n${FILE_NOTE}` : "";
+// its truncation note kept at the end.
+function boundedRich(said) {
   const more = `\n\n${MORE_NOTE}`;
   const chars = [...said];
-  if (chars.length + tail.length <= RICH_TEXT_MAX) return said + tail;
-  return chars.slice(0, RICH_TEXT_MAX - tail.length - more.length).join("") + tail + more;
+  if (chars.length <= RICH_TEXT_MAX) return said;
+  return chars.slice(0, RICH_TEXT_MAX - more.length).join("") + more;
 }
 
 // Send an agent reply via Telegram's native Markdown (`sendRichMessage`),
 // falling back once to plain `sendMessage` on a 400 formatting/limit refusal.
-async function sendRich(job, api, chat, said, files) {
-  const sent = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: { markdown: boundedRich(said, files) } } });
+async function sendRich(job, api, chat, said) {
+  const sent = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: { markdown: boundedRich(said) } } });
   if (sent.ok) return 1;
   if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
-    return sendPlain(job, api, chat, said, files ? FILE_NOTE : "");
+    return sendPlain(job, api, chat, said);
   }
   throw new Error(`sendRichMessage: ${sent.description}`);
 }
+
+// A reply's file as `sendFile` sends it, or null: one of this chat's blobs
+// (the agent uploaded it here), named within what a form carries (no
+// control characters, at most FILE_NAME_MAX_BYTES), typed as a form
+// carries a type, else as bytes.
+function outgoing(a) {
+  if (typeof a?.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(a.sha256) || !Number.isInteger(a.size) || a.size < 0) return null;
+  const name = within(typeof a.name === "string" ? a.name.replace(/\p{C}+/gu, " ").trim() : "", FILE_NAME_MAX_BYTES) || "file";
+  const said = typeof a.type === "string" ? a.type.split(";")[0].trim().toLowerCase() : "";
+  return { sha256: a.sha256, size: a.size, name, type: MEDIA_TYPE.test(said) && said.length <= FILE_TYPE_MAX_BYTES ? said : "application/octet-stream" };
+}
+
+/// One of a reply's files, sent to the paired chat from this chat's blobs:
+/// an image within a photo's bound as a photo, anything else (or a photo
+/// Telegram will not show: too wide, say) as a document, its name and
+/// type kept. Null once it went, else why not (`big`: past what a bot
+/// sends; `lost`: anything else, Telegram's refusal or a step that failed).
+async function sendFile(job, api, chat, f) {
+  if (f.size > SEND_MAX) return "big";
+  const file = { blob: f.sha256, name: f.name, type: f.type };
+  const photo = PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX;
+  // bounded: at most a photo, then a document
+  for (const [method, field] of photo ? [["sendPhoto", "photo"], ["sendDocument", "document"]] : [["sendDocument", "document"]]) {
+    let sent;
+    try {
+      sent = await telegram(job, api, method, { form: { chat_id: String(chat), [field]: file } });
+    } catch {
+      return "lost";
+    }
+    if (sent.ok) return null;
+    if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return "big";
+    // a photo Telegram will not take as one goes as a document; any
+    // other refusal (the chat unreachable, the bot refused) ends it
+    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return "lost";
+  }
+  return "lost";
+}
+
+// What its owner is told of a reply's file that did not reach Telegram:
+// where it is.
+const NOT_SENT = (f, why) => {
+  const it = f ? `\u201c${f.name}\u201d` : "A file";
+  const where = "it's in your agent's chat in Finite.";
+  if (why !== "big") return `${it} didn't come through here: ${where}`;
+  return f.size > SEND_MAX ? `${it} is ${mb(f.size)}, more than a Telegram bot can send (${mb(SEND_MAX)}): ${where}` : `${it} is too big for Telegram: ${where}`;
+};
+const MORE_FILES = (n) => `${n} more ${n === 1 ? "file is" : "files are"} in your agent's chat in Finite.`;
 
 /// What a run says to Telegram when it may: a bound connector whose door
 /// is shut (its deployment turned it off) sends nothing, and that is no
@@ -552,7 +612,7 @@ export class App extends DurableObject {
     const b = record?.body;
     const isWork = record.channel === "work";
     let text = "";
-    let files = 0;
+    let files = [];
     if (isWork) {
       // a question, only one that asks its owner (whom the door is theirs)
       text = asked(b);
@@ -561,19 +621,31 @@ export class App extends DurableObject {
     } else {
       if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
       text = typeof b.text === "string" ? b.text.trim() : "";
-      // its files stay in the chat (Telegram carries its words alone): said so
-      files = Array.isArray(b.attachments) ? b.attachments.length : 0;
-      if (!text && !files) return { sent: 0, why: "nothing said" };
+      files = Array.isArray(b.attachments) ? b.attachments : [];
+      if (!text && !files.length) return { sent: 0, why: "nothing said" };
     }
     const { api, paired } = await job.call("route", {});
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
     if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
-    if (!text) {
-      await send(job, api, paired.chat, FILE_NOTE);
-      return { sent: 1 };
+    // its words, then its files, each as Telegram shows it; those that
+    // did not go are said so after them, where they are instead
+    let sent = text ? await sendRich(job, api, paired.chat, text) : 0;
+    let carried = 0;
+    const missed = [];
+    // bounded: FILES_OUT_MAX files, each at most two sends
+    for (const a of files.slice(0, FILES_OUT_MAX)) {
+      const f = outgoing(a);
+      const why = f ? await sendFile(job, api, paired.chat, f) : "lost";
+      if (why) missed.push(NOT_SENT(f, why));
+      else carried += 1;
     }
-    return { sent: await sendRich(job, api, paired.chat, text, files) };
+    if (files.length > FILES_OUT_MAX) missed.push(MORE_FILES(files.length - FILES_OUT_MAX));
+    if (missed.length) {
+      await send(job, api, paired.chat, missed.join("\n"));
+      sent += 1;
+    }
+    return { sent: sent + carried, ...(files.length ? { files: carried } : {}) };
   }
 }
