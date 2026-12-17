@@ -2355,7 +2355,7 @@ steps:
 - `job.call(op, input)`: an operation of this fragment as the run's
   principal, its id `job:<run>:<step>`. Calling a job starts it (`{run,
   status}`), one hop deeper.
-- `job.fetch(url, {method, headers, body, blob?, keep?})` → `{status, ok, headers,
+- `job.fetch(url, {method, headers, body, blob?, keep?, type?})` → `{status, ok, headers,
   text(), json(), blob}`, the app's one way out. `{{NAME}}` in a header value,
   or in the URL's path or query, is the secret `NAME`, filled at the
   egress toward its hosts only (Control API); a fetch elsewhere fails the
@@ -2379,8 +2379,15 @@ steps:
   streamed with its length; none such fails the step) or keep the door's
   answer as one of its blobs (`keep: true`: a 2xx's body, the file
   `x-door-sha256` names, at most `BLOB_MAX_BYTES`, its bytes checked
-  against that name as they are stored, typed as the door said when that
-  is passive media), answered `blob: {sha256, size, type}` and no body.
+  against that name as they are stored). An open hosted door's GET
+  elsewhere, and no other app's, may keep its answer too: a file its
+  owner sent through it (Telegram's), whose 2xx body names no SHA-256, so
+  it is hashed as it streams, at most the deployment's
+  `limits.uploadMaxBytes` (a person's file; past it the step fails for
+  good), then asked again and stored under that name, its bytes checked
+  against it. A kept file is served as `type` says, or else as its answer
+  said, when that is passive media; answered `blob: {sha256, size, type}`
+  and no body.
 - `job.publish(channel, body, kind)`: a record.
 - `job.sleep(ms | "N seconds|minutes|hours|days")`, up to 30 days.
 - `job.members()`, `job.people(ids)` (at most 64), `job.presence()`: as the
@@ -3186,7 +3193,10 @@ nor speak through one (`fragment_core::door`):
   replies there carry (`PUT /api/f/{name}/blobs/{sha256}`: rule 5's one
   exception, `fragment_core::permit`), which its door sends on where it
   can (a SimpleX door's) and says are in the chat where it cannot
-  (Telegram's); it is a viewer there for all else. Its rules are
+  (Telegram's); it is a viewer there for all else. Its owner's files come
+  in through either: kept as the connector's blobs (`job.fetch`'s `keep`)
+  and named by the relayed record's `attachments`, as a file attached in
+  the chat is. Its rules are
   cell/src/doors.rs's.
 - **A SimpleX connector's door** (`simplex`) is the platform's SimpleX
   door of the connector's life (cell/door.mjs): named for its name and
