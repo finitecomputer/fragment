@@ -457,11 +457,12 @@ async fn asker(env: &Env, signed: &Signed, named: bool) -> CellResult<(String, S
 }
 
 /// What `person`'s agents may use changed (a secret set, removed, lent or
-/// granted): their open pages are told (`tell`), and their computer's
-/// guest, whose view lists each agent's secrets (`computer::view_changed`).
+/// granted): their open pages are told (`tell`), and each of their
+/// computers' guests, whose view lists each agent's secrets
+/// (`computer::each_view_changed`).
 async fn changed(env: &Env, person: &str) {
     tell(env, person).await;
-    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "vault").await;
+    crate::computer::each_view_changed(env, person, "vault").await;
 }
 
 /// Tells `person`'s open pages that what they are told changed (an ask

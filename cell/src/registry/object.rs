@@ -15,7 +15,7 @@ use worker::wasm_bindgen::{JsCast, JsValue};
 use crate::error::{CellError, CellResult};
 use crate::js;
 use calls::{
-    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
+    Active, AddKey, AgentForgotten, Agents, AgentsOf, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
     ProfilesAnswer, Redeem, RegisterAgent, Resolve, RevokeKey, Session, SetPicture, SubjectOf, TestHook, View, WipeBegin, WipeBilling, WipeLook, WipeStep,
     DownFor, TEST_DOWN_FOR_MAX, TEST_HOLD_MAX_MS,
 };
@@ -31,6 +31,7 @@ mod billing;
 mod connection_signin;
 mod content;
 mod invites;
+mod oauth;
 mod offers;
 mod orgs;
 mod places;
@@ -230,7 +231,8 @@ impl KeyRow {
     }
 }
 
-/// `keys`, as an identity's view lists them.
+/// `keys`, as an identity's view lists them, with a connection's
+/// (oauth.rs) whether it writes while it lives.
 #[derive(Deserialize)]
 struct KeyViewRow {
     key: String,
@@ -238,6 +240,8 @@ struct KeyViewRow {
     added_by: String,
     revoked_at: Option<i64>,
     place: Option<String>,
+    label: Option<String>,
+    write: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -463,7 +467,7 @@ impl RegistryCell {
     fn view(&self, who: &Identity, created: Option<bool>) -> CellResult<IdentityView> {
         let mut keys = vec![];
         let key_rows = self.rows::<KeyViewRow>(
-            "SELECT key, added_at, added_by, revoked_at, place FROM keys WHERE identity = ? ORDER BY added_at, key",
+            "SELECT k.key, k.added_at, k.added_by, k.revoked_at, k.place, k.label, c.write FROM keys k LEFT JOIN client_keys c ON c.key = k.key WHERE k.identity = ? ORDER BY k.added_at, k.key",
             vec![who.id.as_str().into()],
         )?;
         // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
@@ -471,7 +475,15 @@ impl RegistryCell {
             if !npub::is_hex_key(&r.key) {
                 return Err(CellError::host(format!("keys.key {:?} is not 64 hex", r.key)));
             }
-            keys.push(KeyView { npub: npub::encode(&r.key), added_at: r.added_at, added_by: r.added_by, revoked_at: r.revoked_at, place: r.place });
+            keys.push(KeyView {
+                npub: npub::encode(&r.key),
+                added_at: r.added_at,
+                added_by: r.added_by,
+                revoked_at: r.revoked_at,
+                place: r.place,
+                label: r.label,
+                writes: r.write.map(|w| w != 0),
+            });
         }
         let agents = self
             .rows::<IdRow>("SELECT id FROM identities WHERE owner = ? AND kind = 'agent' ORDER BY created_at, id", vec![who.id.as_str().into()])?
@@ -576,6 +588,18 @@ impl RegistryCell {
         Ok(AgentForgotten { forgot: !gone.is_empty() })
     }
 
+    /// A person's agents whose fragments live (`agent_fragments`), the first
+    /// made first: a deleted agent's identity stays, its fragment's row does
+    /// not. Bounded by what an owner may hold.
+    fn live_agents_of(&self, b: AgentsOf) -> CellResult<Agents> {
+        let rows = self.rows::<IdRow>(
+            "SELECT i.id FROM identities i JOIN agent_fragments a ON a.identity = i.id WHERE i.owner = ? AND i.kind = 'agent' ORDER BY i.created_at, i.id LIMIT ?",
+            vec![b.person.as_str().into(), SqlStorageValue::Integer(limits::AGENTS_PER_OWNER_MAX as i64)],
+        )?;
+        assert!(rows.len() as u64 <= limits::AGENTS_PER_OWNER_MAX, "a person's agents are bounded");
+        Ok(Agents { agents: rows.into_iter().map(|r| r.id).collect() })
+    }
+
     /// Holds an agent below its owner (`held`: the most it acts with), or
     /// lets it go; only its owner does, and never above editor (an agent
     /// never acts as an owner).
@@ -655,7 +679,8 @@ impl RegistryCell {
         if active <= 1 && !signs_in {
             return Err(CellError::invalid("an agent keeps at least one key: add the new key before revoking the last"));
         }
-        self.exec("UPDATE keys SET revoked_at = ? WHERE key = ?", vec![SqlStorageValue::Integer(js::now_ms()), b.key.as_str().into()])?;
+        // a connection's tokens and sealed secret go with it (oauth.rs)
+        self.retire_key(&b.key, js::now_ms())?;
         self.view(&who, Some(true))
     }
 
@@ -848,6 +873,9 @@ impl RegistryCell {
         if let Some(answer) = self.admin_route(&path, &bytes) {
             return answer;
         }
+        if let Some(answer) = self.oauth_route(&path, &bytes).await {
+            return answer;
+        }
         match path.as_str() {
             calls::AddressOf::PATH => reply::<calls::AddressOf>(self.address_of(body(&bytes)?)),
             calls::ClaimAddress::PATH => reply::<calls::ClaimAddress>(self.claim_address(body(&bytes)?)),
@@ -861,6 +889,7 @@ impl RegistryCell {
             Lookup::PATH => reply::<Lookup>(self.lookup(body(&bytes)?)),
             RegisterAgent::PATH => reply::<RegisterAgent>(self.register_agent(body(&bytes)?)),
             ForgetAgent::PATH => reply::<ForgetAgent>(self.forget_agent(body(&bytes)?)),
+            AgentsOf::PATH => reply::<AgentsOf>(self.live_agents_of(body(&bytes)?)),
             Hold::PATH => reply::<Hold>(self.hold(body(&bytes)?)),
             SubjectOf::PATH => reply::<SubjectOf>(self.subject_of(body(&bytes)?)),
             Profiles::PATH => reply::<Profiles>(self.profiles(body(&bytes)?)),

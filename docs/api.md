@@ -343,7 +343,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added (at most `KEYS_PER_IDENTITY_MAX`, revoked ones counted); a person is mailed (Mail). Held by someone else, or revoked: 409 |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, for good. An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -599,9 +599,33 @@ tickets.
 - **Frames.** `POST /api/f/{name}/session` with `embedder: <its origin>`,
   signed by the place's key, mints a frame redemption for a frame of the
   place's page (Frame sessions): its answers show there and in the
-  fragment's own frames alone (`frame-ancestors 'self' <origin>`). An
-  embedder the deployment does not list, or a key that is no place's or
-  another place's, is 403.
+  fragment's own frames alone (`frame-ancestors 'self' <origin>`), and
+  its page's `__live` hello names the place as its `platform`, the page it
+  speaks to, and the deployment's as its `inbox`, where outside senders
+  reach it. An embedder the deployment does not list, or a key that is no
+  place's or another place's, is 403.
+- **At the home.** A private home's cell names its platform
+  (`FRAGMENT_HOME_OF`: `{platform, fragments, email}`, `fragments` its
+  fragments' origin with `{name}` where the name goes, `email` its
+  owner's). It keeps one key for its owner there, sealed in its registry;
+  the secret never leaves the cell. Its owner's shell session alone (the
+  email a session signed in with, any case; no key, no agent) reaches it:
+  `GET /api/places/key` → `PlaceKey {platform, fragments, email, key,
+  paired}`; `POST /api/places/key {ticket}` redeems a pairing's ticket
+  there; `DELETE /api/places/key?key=<npub>` forgets that key, as one the
+  platform revoked, and answers the next; `POST /api/places/sign {method,
+  url, payload?}` → `{authorization}`, the NIP-98 header of a call the
+  shell makes there itself (GET, POST, PUT or DELETE, under the platform's
+  `/api/`, `payload` the body's SHA-256 hex; anything else 400, a key not
+  paired 409). `GET /auth/frame?name=&return=&at=<platform>` mints the
+  frame's session there with the key (embedder: the home) and sends the
+  frame to its sign-in, so the platform's pages show in the home's.
+  Anyone else is 403, no session 401, and a cell that is no home 404.
+  The home's page names its platform (`<meta
+  name="fragment-home-platform">`, empty at any other cell, whose shell
+  asks for no key) and may call, picture and frame it (its CSP); the
+  shell lists both places' things in one sidebar, and pairs a key never
+  paired once a tab, by itself; one revoked waits for a tap.
 
 ## Operators: wiping a person
 
@@ -1205,6 +1229,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/card` | editor | → `{ok, live, since, joined}`: a shot of the live again (Cards). A chat, agent or members-only fragment, or nothing deployed, 400; an owner who pays for nothing 402; within `card::AGAIN_EVERY_MS` of the last ask, 429 |
 | `PUT /api/f/{name}/card` | editor | a 1280×800 JPEG of at most `card::BYTES_MAX`, whole (`media::jpeg_whole`) → `{ok, blob, size}`. Anything else, or a chat or agent, 400; too big 413; past the overdraft 402 |
 | `GET /api/f/{name}/icon`, `PUT`, `DELETE`, `POST …/icon/make` | Icons | |
+| `GET /api/f/{name}/comments`, `POST`, `PUT …/comments/{id}`, `DELETE …/comments/{id}` | Comments | |
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}`. An `input` with an object whose first key, keys sorted, is `$serde_json::private::RawValue` is 400: serde_json keeps that key for itself, and will not keep such JSON as raw JSON (`fragment_proto::kept_raw`); so are a record's body (a post, an app's or a job's publish) and a scheduled record |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
@@ -1779,6 +1804,52 @@ later moves shoot nothing until the next deploy.
   owner_pays}`, `card.failed` `{failures}`, `page.errors`.
 
 A page's Open Graph image stays `__preview.svg`: the card is its members'.
+
+### Comments (FIN-205)
+
+A fragment's **comments** are its members' notes on its pages: each first
+comment points at an element of a page, its replies hang on it, and an
+agent told to act on them reads what each points at (`fragment comment
+list`). One store for every app and brain (`fragment_core::comment`,
+cell/src/comments.rs), kept in its `comments` table; a chat, an agent and
+other kinds take none (400).
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /api/f/{name}/comments` | its members | → `CommentList {comments, authors}`: every comment, oldest first; `authors` names them (a person's email to a member, an agent's title) |
+| `POST /api/f/{name}/comments` | its members, signed in | `AddComment {text, target?, replyTo?}` → the `Comment` |
+| `PUT /api/f/{name}/comments/{id}` | editors | `SetComment {resolved}` on a thread's first comment → the `Comment` |
+| `DELETE /api/f/{name}/comments/{id}` | its author, or an editor | → `{removed}`; a first comment's replies go with it |
+
+- **Who.** Its members alone, signed in: a share link's holder and a
+  public app's other visitors see none (403). Each use asks
+  `permit::decide` for its action (`comment::READ`, `WRITE`, `RESOLVE`,
+  `delete`), and `permit::owner_is` says whose a comment is. Writing one
+  is an act of one's own (`Act(Viewer)`): an agent's owner does not
+  comment through their agent's membership.
+- **A comment** is `text` (at most `COMMENT_TEXT_MAX_CHARS`) and either a
+  `target` (a first comment) or `replyTo`, a thread's first comment (a
+  reply to a reply is 400). A fragment keeps at most `COMMENTS_MAX`.
+- **Its target** is what the page's picker said of the element clicked:
+  `{path, selector, tag, text, html, width, height, viewport, atX?, atY?}`
+  (`atX`, `atY`: where in the element it was clicked, in thousandths of
+  its size, where its pin is drawn; an area dragged out adds `atW`, `atH`,
+  its size within the deepest element holding it, from that point), each held
+  to `COMMENT_*_MAX_CHARS`. An agent names its element by selector alone
+  (`fragment comment add --on`): its tag and sizes none, its pin on the
+  element's top left. The page's own code could alter it: a hint for
+  whoever acts, never a grant. The shell shows the note and a pin, and
+  names the element in words; the rest is for agents. `live` is the live
+  deploy its page showed, so a later deploy says the page changed.
+- **The picker.** Each HTML page of an app (its live's and a blessed
+  template's), every reader's, carries one tag after all of its own
+  (`site::inject_comments`): `__comments.js` from its own origin
+  (cell/comments.mjs), asleep until the shell wakes it over the frame
+  messages (`comments`, `comment-pick`, …: frame-messages.js). Its page's
+  entity tag names it (`site::COMMENTS_TAG`).
+- **Writes** are refused while the owner's fragments are read-only.
+- **Events:** `comment.added` `{comment, replyTo, by}`, `comment.resolved`,
+  `comment.reopened`, `comment.removed` `{comment, by}`.
 
 ### Icons (issue #587)
 
@@ -2599,9 +2670,10 @@ between two changes to the fragment, one at a time per id (429
 - `blob(file, {name?, type?})` → `{sha256, size, type, name}`, uploaded as
   an editor.
 - `me({email?})` → the hello's `{id, principal, role, platform, limits,
-  inbox?}` (`inbox`: where outside senders reach apps' inboxes, on a
-  deployment whose isn't the platform's origin: a self-hosted box's public
-  inbox, `FRAGMENT_INBOX_URL`; a status's `urls.inbox` says the same);
+  inbox?}` (`inbox`: where outside senders reach apps' inboxes, when that
+  isn't `platform`: a self-hosted box's public inbox, `FRAGMENT_INBOX_URL`,
+  which a status's `urls.inbox` says too, or the platform's origin when
+  `platform` names a private home (Places));
   with `email: true`, and `email` for a signed-in member: `__people`'s
   answer for their own id (decision 48), asked once a principal and
   waited on at most 5 s (else none); an anonymous visitor, a link holder
@@ -2708,6 +2780,38 @@ the platform's agent's, read-only): `GET /api/fragments`, a fragment's
 `--write`, `POST ops/{op}` (a mutation or a job) and `POST
 /api/fragments` (from `todo`, `inbox`, `calories` or `doc`) too.
 
+### Connecting an MCP client (`/mcp`)
+
+A client that cannot run the CLI (claude.ai, ChatGPT, any remote MCP
+client) connects to `<platform>/mcp`, which serves what `fragment mcp`
+with no fragment serves (`fragment_core::tools::agent`), and signs in
+with OAuth 2.1 (cell/src/oauth.rs, cell/src/mcp.rs; the rules are
+`fragment_core::oauth`'s). A connection is a key on its person's
+identity, like a CLI's: the platform makes it at their yes, keeps its
+secret sealed in the Registry (`client_keys`), and labels it with the
+client's name and the host it sends them back to. Each tool call is the
+API request the CLI would make, signed with that key and answered by the
+same routes in the same request, so every check applies and what it does
+is that key's. It reads unless its person let it change things
+(`fragment-call`, `fragment-create`).
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | anyone | → RFC 9728's `{resource: "<platform>/mcp", authorization_servers: ["<platform>"], …}` |
+| `GET /.well-known/oauth-authorization-server` | anyone | → RFC 8414's metadata: codes, `S256` alone, public clients (`none`), `iss` in answers (RFC 9207) |
+| `POST /oauth/register` | anyone | RFC 7591's `{client_name?, redirect_uris, …}` → 201 `{client_id, client_name, redirect_uris, …}`: https redirects, or http to this computer (any port at answer time, RFC 8252); a name of at most 64 characters (none: "An MCP client"). Counted with a CLI's begins by address (429); one no one says yes to goes after a day |
+| `GET /oauth/authorize?response_type=code&client_id&redirect_uri&code_challenge&code_challenge_method=S256[&state][&resource]` | a browser, signed in (else sent to sign in, and back) | → the consent page: the client's name, the host it goes back to, and "Let it change them too", unticked. A client or redirect URI it can't trust is a page; anything else wrong goes back to the client (RFC 6749, 4.1.2.1) |
+| `POST /oauth/authorize?<the same>` | that page (Origin, session, form token) | `answer=yes\|no[&write=1]` → 303 to the redirect URI with `code` (ten minutes, spent once) or `error=access_denied`, `state` and `iss` |
+| `POST /oauth/token` | a client | `grant_type=authorization_code&code&code_verifier&redirect_uri&client_id[&resource]`, or `grant_type=refresh_token&refresh_token&client_id` → `{access_token, token_type: "Bearer", expires_in: 3600, refresh_token}`, `no-store`. A code makes its connection's key, mailed to its person. A refresh token lives 30 days and is replaced at each use: sent again, `invalid_grant` (the connection stays). A revoked key's are `invalid_grant` |
+| `POST /mcp` | a bearer token | a JSON-RPC message → its JSON answer (a notification, 202); `initialize`, `ping`, `tools/list`, `tools/call`. Stateless: no session and no stream (`GET` 405). No token, or one expired or revoked: 401 with `WWW-Authenticate: Bearer resource_metadata="<platform>/.well-known/oauth-protected-resource/mcp"` (`error="invalid_token"` for a token that came). The token reaches nothing else |
+
+These answer any origin (CORS `*`): a browser's client (MCP Inspector)
+registers and trades its code from its own page, and the token is the
+only credential `/mcp` reads. Settings lists each connection (a key with
+a `label`, and `writes` while it lives: `GET /api/identities/me`'s
+`keys`) to revoke (`DELETE /api/identities/me/keys/{npub}`), which ends
+its tokens at once; so does `fragment keys revoke`, and a wipe.
+
 ## Connections (decisions 22 and 37)
 
 Every provider of the deployment's catalog (`FRAGMENT_PROVIDERS`,
@@ -2785,7 +2889,8 @@ cell/shell/frame-messages.js links to it): every kind, who sends it to
 whom, its fields and what it does. The shell takes a message only from a
 frame it made, at that frame's own origin, and answers that frame alone;
 a page's messages ask, never grant. Framed pages take messages only from
-their parent at the platform's origin (the `__live` hello's `platform`).
+their parent at the origin the `__live` hello names (`platform`): the
+platform's, or a private home's for a frame session made for it (Places).
 
 ### A new release
 
@@ -2937,8 +3042,8 @@ share of the disk").
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `POST /api/computers` | a person | → `ComputerView`: theirs, made asleep on `FRAGMENT_COMPUTER_IMAGE`; again, the same one. When the registry does not take its ask for its seat's push, 503 `registry_unavailable`: make it again |
-| `GET /api/computers` | a person | → `{computers: [ComputerView], support}`, `support` `FRAGMENT_SUPPORT_URL` or `null` |
+| `POST /api/computers` | a person | `{agent?}` → `ComputerView`: theirs, made asleep on `FRAGMENT_COMPUTER_IMAGE`; again, the same one. When the registry does not take its ask for its seat's push, 503 `registry_unavailable`: make it again. With `agent`, an agent fragment of theirs by its name: that agent's own computer (docs/computers.md, "What a computer is"; `agentsOwn` in its view), named by its agent's key, which its assign then puts the agent on. 400 a bad name or an unknown field; 403 someone else's agent; 404 no such fragment; 409 its agent runs on another computer already |
+| `GET /api/computers` | a person | → `{computers: [ComputerView], support}`: their own (when made), then each of their agents' own, in their agents' order; `support` `FRAGMENT_SUPPORT_URL` or `null`. A computer's refusal (a deploy under way) is the list's answer |
 | `GET /api/computers/{id}` | its owner (anyone else 404) | → `ComputerView`. Their pages are told when it changes (`watch`'s `changed`) |
 | `POST /api/computers/{id}/files/delete` | its owner | `FileAsk {path}` → `ComputerView`: one regular file of its work (`work/…`, as its `sizes` names it) removed in its container, its disk read again (docs/computers.md, "Room to restore"). 400 a path outside its work or with a `.` or `..` part; 404 none there, a folder or a link; 409 not awake |
 | `POST /api/computers/{id}/wake` | its owner | → the view once its start is up; 503 `wont_wake` when it would not start. It waits for that one start alone: one that falls back (past a save that would not restore, a snapshot that came up dead, or the container before it still running) answers `starting`, the start after it made by its alarm; follow the view (`GET`) to `awake`, or `wont_wake` |

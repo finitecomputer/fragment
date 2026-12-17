@@ -6,7 +6,7 @@
 //! CLI's does: what it may do is decided where every caller's is
 //! (`fragment_core::permit`), by whom it is.
 
-use fragment_core::places::{self, Cors};
+use fragment_core::places::{self, Cors, HomeOf};
 use fragment_core::npub;
 use fragment_nip98::Payload;
 use fragment_proto::{ErrorCode, IdentityView, PlaceView};
@@ -15,7 +15,7 @@ use worker::*;
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::registry::calls;
-use crate::registry::places::{PairBegin, PairPlace, WatchTicketMint};
+use crate::registry::places::{PairBegin, PairPlace, PlaceKeyOf, PlaceKeyPaired, WatchTicketMint};
 use fragment_proto::PlacePaired;
 use crate::{ask_registry, auth, authenticate, json_response::json_answer, names_for, read_body, FOR_HONORED};
 
@@ -144,4 +144,190 @@ pub(crate) fn readable_at(resp: Response, origin: &str) -> CellResult<Response> 
     h.set("access-control-expose-headers", places::EXPOSE_HEADERS)?;
     h.append("vary", "origin")?;
     Ok(resp.with_headers(h))
+}
+
+// ---- a private home's side: the key it keeps for its owner at its
+// platform (`HomeOf`), which its shell signs that platform's calls with.
+
+/// What the home's platform answers it, read at most: a ticket's pairing,
+/// or a frame's link.
+const PLATFORM_ANSWER_MAX_BYTES: usize = 8 * 1024;
+
+/// The home this cell is, for the session `token`'s person when they are
+/// its owner (`permit::home_owner`, by their email). No home, 404; a
+/// session not live, 401; anyone else the home lets in, 403.
+async fn home_for_owner<'a>(env: &Env, cfg: &'a Config, token: String) -> CellResult<&'a HomeOf> {
+    let home = cfg.home_of.as_ref().ok_or_else(|| CellError::new(ErrorCode::NotFound, "this is no private home: it keeps no key for another place"))?;
+    let live = ask_registry(env, &calls::Session { token, fragment: None, frame: false }).await?;
+    if !fragment_core::permit::home_owner(Some(&home.email), live.email.as_deref()) {
+        return Err(CellError::new(ErrorCode::Forbidden, "this home's key for its platform is its owner's alone"));
+    }
+    Ok(home)
+}
+
+/// `GET`, `POST` and `DELETE /api/places/key` (docs/api.md, "Places"): at
+/// a private home, the key it keeps for its owner at its platform, to the
+/// owner's shell alone (its session on this origin: a signature, an
+/// agent's or the CLI's, is refused). `GET` answers it, made the first
+/// time. `POST {ticket}` redeems the ticket the platform sent this page,
+/// signed by the key, and keeps that the key is paired. `DELETE ?key=<npub>`
+/// forgets that key, as one the platform revoked, and answers the next.
+pub(crate) async fn key(mut req: Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<Response> {
+    let Some(token) = crate::shell_session(cfg, &req, url)? else {
+        return Err(CellError::new(ErrorCode::Unauthenticated, "sign in to your home on its own page: its key is its owner's shell's"));
+    };
+    let home = home_for_owner(env, cfg, token).await?;
+    let method = req.method();
+    let forget = match method {
+        Method::Delete => {
+            let named = url.query_pairs().find(|(k, _)| k == "key").map(|(_, v)| v.into_owned()).unwrap_or_default();
+            Some(npub::parse(&named).ok_or_else(|| CellError::invalid("name the key the platform revoked: ?key=<npub>"))?)
+        }
+        _ => None,
+    };
+    let ticket = match method {
+        Method::Post => {
+            let body = read_body(&mut req, BODY_MAX_BYTES).await?;
+            let pair: fragment_proto::PairPlace = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if !places::ticket_ok(&pair.ticket) {
+                return Err(CellError::invalid("a pairing's ticket is 64 hex, as the platform sent it"));
+            }
+            Some(pair.ticket)
+        }
+        Method::Get | Method::Delete => None,
+        _ => return Err(CellError::new(ErrorCode::NotFound, "GET, POST or DELETE a home's key")),
+    };
+    let mut held = ask_registry(env, &PlaceKeyOf { place: home.platform.clone(), forget }).await?;
+    if let Some(ticket) = ticket {
+        let body = serde_json::to_vec(&fragment_proto::PairPlace { ticket }).map_err(|e| CellError::host(format!("a pairing's body: {e}")))?;
+        let (status, answer) = ask_platform(home, &held.secret, Method::Post, places::PAIR_API_PATH, Some(&body)).await?;
+        if status != 200 {
+            return Err(refused_there(status, &answer));
+        }
+        held.paired = ask_registry(env, &PlaceKeyPaired { place: home.platform.clone(), pubkey: held.pubkey.clone() }).await?.kept;
+    }
+    json_answer(&fragment_proto::PlaceKey {
+        platform: home.platform.clone(),
+        fragments: home.fragments.clone(),
+        email: home.email.clone(),
+        key: npub::encode(&held.pubkey),
+        paired: held.paired,
+    })
+}
+
+/// A call to sign, at most: its method, its URL and its body's hash.
+const SIGN_MAX_BYTES: usize = 4 * 1024;
+
+/// `POST /api/places/sign` (docs/api.md, "Places"): at a private home, one
+/// call of its owner's shell to the home's platform, signed by the home's
+/// key, which never leaves the home. Only a call there (a URL on the
+/// platform's origin, under `/api/`, written as a URL writes itself), by a
+/// method its API takes, with its body's SHA-256 when it sends one; and
+/// only while the key is paired (409: the shell pairs it first).
+pub(crate) async fn sign(mut req: Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<Response> {
+    let Some(token) = crate::shell_session(cfg, &req, url)? else {
+        return Err(CellError::new(ErrorCode::Unauthenticated, "sign in to your home on its own page: its key signs its owner's shell's calls alone"));
+    };
+    let home = home_for_owner(env, cfg, token).await?;
+    let body = read_body(&mut req, SIGN_MAX_BYTES).await?;
+    let ask: fragment_proto::PlaceSign = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+    if !places::sign_ok(&home.platform, &ask.method, &ask.url, ask.payload.as_deref()) {
+        return Err(CellError::invalid("a home signs a call to its own platform's API alone: GET, POST, PUT or DELETE, its URL in full, and its body's SHA-256 in 64 hex"));
+    }
+    let held = ask_registry(env, &PlaceKeyOf { place: home.platform.clone(), forget: None }).await?;
+    if !held.paired {
+        return Err(CellError::new(ErrorCode::Conflict, "this home's key is not paired with its platform yet: pair it first"));
+    }
+    let keys = fragment_nip98::Keys::from_secret_hex(&held.secret).ok_or_else(|| CellError::host("a home's key is no nostr key"))?;
+    json_answer(&fragment_proto::PlaceSigned { authorization: keys.header_for_payload(&ask.method, &ask.url, ask.payload.as_deref(), crate::js::now_ms() / 1000) })
+}
+
+/// The home's platform asked `method path`, signed by the home's key
+/// (`secret`), with `body` as JSON: its status and answer, read whole (at
+/// most `PLATFORM_ANSWER_MAX_BYTES`; a longer one, none). Never followed
+/// anywhere it redirects, and nothing of it logged.
+async fn ask_platform(home: &HomeOf, secret: &str, method: Method, path: &str, body: Option<&[u8]>) -> CellResult<(u16, Vec<u8>)> {
+    let keys = fragment_nip98::Keys::from_secret_hex(secret).ok_or_else(|| CellError::host("a home's key is no nostr key"))?;
+    let url = format!("{}{path}", home.platform);
+    let headers = Headers::new();
+    headers.set("accept", "application/json")?;
+    headers.set("authorization", &keys.header(method.as_ref(), &url, body.unwrap_or_default(), crate::js::now_ms() / 1000))?;
+    if body.is_some() {
+        headers.set("content-type", "application/json")?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(method).with_headers(headers).with_redirect(RequestRedirect::Manual);
+    if let Some(body) = body {
+        init.with_body(Some(js_sys::Uint8Array::from(body).into()));
+    }
+    let a = crate::cs::fetch_all(Request::new_with_init(&url, &init)?, crate::keys::VENDOR_TIMEOUT, PLATFORM_ANSWER_MAX_BYTES)
+        .await
+        .map_err(|_| CellError::new(ErrorCode::UpstreamFailed, "your platform did not answer your home: try again"))?;
+    Ok((a.status, if a.cut { Vec::new() } else { a.body }))
+}
+
+/// The platform's refusal, said by the home: what it said when it said
+/// it in its own words (a key it revoked is 409 there and here), and
+/// 502 for an answer that is no refusal of its.
+fn refused_there(status: u16, answer: &[u8]) -> CellError {
+    #[derive(serde::Deserialize)]
+    struct Said {
+        message: String,
+    }
+    let said = serde_json::from_slice::<Said>(answer).map(|s| s.message.chars().take(200).collect::<String>());
+    match (status, said) {
+        (409, Ok(why)) => CellError::new(ErrorCode::Conflict, why),
+        (400..=499, Ok(why)) => CellError::new(ErrorCode::InvalidRequest, why),
+        _ => CellError::new(ErrorCode::UpstreamFailed, format!("your platform answered your home {status}: try again")),
+    }
+}
+
+/// What a frame of the home's page gets for one of its platform's
+/// fragments (`frame_at`).
+pub(crate) enum MintedThere {
+    /// The fragment's one-use sign-in, on its origin there.
+    To(String),
+    /// The fragment asks the person first: a page no frame shows.
+    Consent,
+    /// The home's key is not paired, or the platform refused it.
+    SignedOut,
+}
+
+/// `GET /auth/frame?at=<platform>&name=&return=` at a private home: a
+/// frame of its shell's page signed in to its platform's fragment `name`
+/// at `back`, for the owner (`token`, their session here) by the home's
+/// key: `POST /api/f/{name}/session` there, with this home's page as the
+/// embedder, so its answers show in this page's frames alone. `at` is the
+/// home's platform, or none is minted.
+pub(crate) async fn frame_at(env: &Env, cfg: &Config, token: String, at: &str, name: &str, back: &str) -> CellResult<MintedThere> {
+    let home = home_for_owner(env, cfg, token).await?;
+    if home.platform != at {
+        return Err(CellError::new(ErrorCode::NotFound, "a home frames its own platform's pages alone"));
+    }
+    let held = ask_registry(env, &PlaceKeyOf { place: home.platform.clone(), forget: None }).await?;
+    if !held.paired {
+        return Ok(MintedThere::SignedOut);
+    }
+    let body = serde_json::to_vec(&serde_json::json!({ "returnTo": back, "embedder": cfg.platform() })).map_err(|e| CellError::host(format!("a frame's ask: {e}")))?;
+    let (status, answer) = ask_platform(home, &held.secret, Method::Post, &format!("/api/f/{name}/session"), Some(&body)).await?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Minted {
+        consent_required: bool,
+        url: Option<String>,
+    }
+    match (status, serde_json::from_slice::<Minted>(&answer)) {
+        (200, Ok(Minted { consent_required: true, .. })) => Ok(MintedThere::Consent),
+        (200, Ok(Minted { url: Some(to), .. })) if signin_of(home, name, &to) => Ok(MintedThere::To(to)),
+        (200, _) => Err(CellError::new(ErrorCode::UpstreamFailed, "your platform answered your home a frame's link that is none")),
+        (401 | 403, _) => Ok(MintedThere::SignedOut),
+        (status, _) => Err(refused_there(status, &answer)),
+    }
+}
+
+/// Whether `to` is `name`'s sign-in on its own origin at the home's
+/// platform, as its fragments' origin names it: the one place a frame of
+/// the home's page goes for it.
+fn signin_of(home: &HomeOf, name: &str, to: &str) -> bool {
+    to.starts_with(&format!("{}/__signin?token=", home.fragments.replace(places::NAME_MARK, name)))
 }

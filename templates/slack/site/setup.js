@@ -22,7 +22,7 @@
 // Settings binds it as its agent's door as it makes it; `__door` is read
 // here only to say so when it is not.
 import * as fragment from "./__fragment.js";
-import { button, copyButton, el, platformJson, randomHex, row, signedIn, stepper } from "./setup-page.js";
+import { button, copyButton, el, platformJson, randomHex, row, sendersReach, signedIn, stepper } from "./setup-page.js";
 
 const SLACK_HOST = "slack.com";
 const POLL_MS = 1000;
@@ -113,11 +113,10 @@ export async function setup(root) {
   const me = await signedIn();
   const platform = me.platform;
   // the agent's name, as Settings names it, and this chat's inbox: where
-  // outside senders reach it (a self-hosted box's public inbox, `me.inbox`),
-  // else on the platform
+  // outside senders reach it (`sendersReach`)
   const agent = new URLSearchParams(location.search).get("name") ?? "";
   const mine = location.hostname.match(NAME_AT)?.[0];
-  const inbox = mine ? `${new URL(me.inbox ?? platform).origin}/api/f/${mine}/inbox` : null;
+  const inbox = mine ? `${sendersReach(me)}/api/f/${mine}/inbox` : null;
 
   let state = null;
   let error = "";

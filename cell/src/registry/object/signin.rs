@@ -4,7 +4,7 @@
 
 use crate::registry::signin::*;
 use fragment_core::cli_code::{self, Misses};
-use fragment_core::{levers, site_signin};
+use fragment_core::{levers, oauth, site_signin};
 use fragment_proto::Subject;
 use serde::de::IgnoredAny;
 use sha2::{Digest, Sha256};
@@ -194,6 +194,9 @@ struct EarliestRow {
     session: Option<i64>,
     cli_code: Option<i64>,
     cli_miss: Option<i64>,
+    oauth_code: Option<i64>,
+    client_token: Option<i64>,
+    oauth_client: Option<i64>,
     place_ticket: Option<i64>,
 }
 
@@ -263,6 +266,26 @@ impl RegistryCell {
                 vec![SqlStorageValue::Integer(now - cli_code::TTL_MS), batch.clone()],
             )?
             .len(),
+            // MCP clients' (oauth.rs): codes, tokens, and registrations no one said yes to
+            self.rows::<IgnoredAny>(
+                "DELETE FROM oauth_codes WHERE hash IN (SELECT hash FROM oauth_codes WHERE created_at <= ? LIMIT ?) RETURNING hash",
+                vec![SqlStorageValue::Integer(now - oauth::CODE_TTL_MS), batch.clone()],
+            )?
+            .len(),
+            // a connection whose refresh token expired ends, as a revoke ends it
+            // (its tokens with it); expired access tokens alone go here, so no
+            // refresh token goes without its connection ending
+            self.end_unused(now, SWEEP_BATCH as i64)?,
+            self.rows::<IgnoredAny>(
+                "DELETE FROM client_tokens WHERE hash IN (SELECT hash FROM client_tokens WHERE refresh = 0 AND expires_at <= ? LIMIT ?) RETURNING hash",
+                vec![SqlStorageValue::Integer(now), batch.clone()],
+            )?
+            .len(),
+            self.rows::<IgnoredAny>(
+                "DELETE FROM oauth_clients WHERE id IN (SELECT id FROM oauth_clients WHERE used_at IS NULL AND created_at <= ? LIMIT ?) RETURNING id",
+                vec![SqlStorageValue::Integer(now - oauth::UNUSED_CLIENT_MS), batch.clone()],
+            )?
+            .len(),
             self.rows::<IgnoredAny>(
                 "DELETE FROM place_tickets WHERE hash IN (SELECT hash FROM place_tickets WHERE expires_at <= ? LIMIT ?) RETURNING hash",
                 vec![SqlStorageValue::Integer(now), batch],
@@ -280,12 +303,15 @@ impl RegistryCell {
             .row::<EarliestRow>(
                 "SELECT (SELECT MIN(expires_at) FROM connection_signins) AS connection, (SELECT MIN(created_at) FROM logins) AS login, (SELECT MIN(expires_at) FROM redemptions) AS redeem,
                         (SELECT MIN(expires_at) FROM sessions) AS session, (SELECT MIN(created_at) FROM cli_codes) AS cli_code,
-                        (SELECT MIN(since) FROM cli_misses) AS cli_miss, (SELECT MIN(expires_at) FROM place_tickets) AS place_ticket",
+                        (SELECT MIN(since) FROM cli_misses) AS cli_miss, (SELECT MIN(created_at) FROM oauth_codes) AS oauth_code,
+                        (SELECT MIN(expires_at) FROM client_tokens) AS client_token, (SELECT MIN(created_at) FROM oauth_clients WHERE used_at IS NULL) AS oauth_client,
+                        (SELECT MIN(expires_at) FROM place_tickets) AS place_ticket",
                 vec![],
             )?
             .ok_or_else(|| CellError::host("the sweep's MIN answered no row"))?;
         let cli = [r.cli_code, r.cli_miss].into_iter().flatten().map(|at| at + cli_code::TTL_MS);
-        let earliest = [r.connection, r.login.map(|c| c + LOGIN_TTL_MS), r.redeem, r.session, r.place_ticket].into_iter().flatten().chain(cli).min();
+        let mcp = [r.oauth_code.map(|c| c + oauth::CODE_TTL_MS), r.client_token, r.oauth_client.map(|c| c + oauth::UNUSED_CLIENT_MS)].into_iter().flatten();
+        let earliest = [r.connection, r.login.map(|c| c + LOGIN_TTL_MS), r.redeem, r.session, r.place_ticket].into_iter().flatten().chain(cli).chain(mcp).min();
         Ok(earliest.map(|at| at + SWEEP_SLACK_MS))
     }
 
@@ -353,6 +379,7 @@ impl RegistryCell {
             SigninsHook::ExpireConnection(state) => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms()), sha(&state).into()])?;
             }
+            SigninsHook::ExpireToken(token) => self.expire_token(&token)?,
             SigninsHook::ExpireConnectionIn { state, ms } => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms() + ms.clamp(0, 600_000)), sha(&state).into()])?;
             }

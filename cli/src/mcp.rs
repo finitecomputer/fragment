@@ -336,43 +336,20 @@ impl Server<'_> {
 
 impl Handler for Platform<'_> {
     fn request(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
-        match method {
-            "initialize" => Ok(envelope::initialized(params, "Your fragments", crate::VERSION, &platform::instructions(self.write))),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": platform::offered(self.write) })),
-            "tools/call" => self.call(params),
-            other => Err(no_method(other)),
+        match platform::serve(method, params, self.write, crate::VERSION, "`fragment mcp --write` serves those that change things too") {
+            platform::Served::Answered(answer) => answer,
+            platform::Served::Run(call) => Ok(match self.run(&call) {
+                Ok(text) => envelope::said(text),
+                Err(text) => envelope::refused(text),
+            }),
         }
     }
 }
 
 impl Platform<'_> {
-    /// A tool's call: its words, or why it did not do what it asked (the
-    /// tool's error, which the model can act on). A tool this server does
-    /// not offer is JSON-RPC's error, as MCP says.
-    fn call(&self, params: &Value) -> Result<Value, RpcError> {
-        let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(INVALID_PARAMS, "tools/call names its tool (params.name)"))?;
-        let args = match params.get("arguments") {
-            None | Some(Value::Null) => Map::new(),
-            Some(Value::Object(args)) => args.clone(),
-            Some(_) => return Err(RpcError::new(INVALID_PARAMS, "a tool's arguments are an object")),
-        };
-        if !platform::offered(self.write).iter().any(|t| t["name"] == name) {
-            let why = match self.write {
-                true => format!("no tool {name:?} (tools/list lists them)"),
-                false => format!("no tool {name:?} (tools/list lists them; `fragment mcp --write` serves those that change things too)"),
-            };
-            return Err(RpcError::new(INVALID_PARAMS, why));
-        }
-        Ok(match self.run(name, args) {
-            Ok(text) => envelope::said(text),
-            Err(text) => envelope::refused(text),
-        })
-    }
-
-    /// Tool `name` called with `args`: its words, or why not.
-    fn run(&self, name: &str, args: Map<String, Value>) -> Result<String, String> {
-        let call = Call::read(name, args, self.write)?;
+    /// A tool's call run: its words, or why it did not do what it asked
+    /// (the tool's error, which the model can act on).
+    fn run(&self, call: &Call) -> Result<String, String> {
         let first = self.ask(&call.ask()).map_err(|f| format!("{}: {}", f.code, f.message))?;
         // a fresh id: each call is an action of its own, and the client's
         // retries of one request reuse it, so it runs once

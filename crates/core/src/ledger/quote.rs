@@ -79,7 +79,8 @@ fn quote_one(item: &Planned, book: &PriceBook, models: &Models, plan: Plan, coun
         Err((priced_as, why)) => return unknown(priced_as, why),
     };
     let priced_as = Some(name_of(&usage));
-    match row_charge(&usage, book, plan) {
+    // a quote names no computer: none a $200 seat covers (`super::covers`)
+    match row_charge(&usage, false, book, plan) {
         Ok((_, each)) => {
             let charge = i64::try_from(calls).ok().and_then(|c| each.checked_mul(c)).expect("QUOTE_CALLS_MAX × CHARGE_MAX fits an i64");
             Quoted { priced_as, each_micros: Some(each), calls, charge_micros: Some(charge), unknown: None }
@@ -290,13 +291,16 @@ mod tests {
         assert_eq!((quoted[4].each_micros, quoted[5].each_micros), (Some(9_000), Some(185_186)));
     }
 
-    /// Goal: the always-on seat's awake time is quoted at nothing, as its
-    /// ledger charges it (decision 25). Method: the same hour on both seats.
+    /// Goal: awake time is quoted as a ledger charges a row that names no
+    /// computer: at its price on every seat. A quote names no computer, and
+    /// a $200 seat covers its person's own computer alone (decision 25), so
+    /// a planned job on any other is not quoted free. Method: the same hour
+    /// on both seats.
     #[test]
-    fn an_always_on_seats_awake_time_is_quoted_free() {
+    fn awake_time_is_quoted_at_its_price_on_every_seat() {
         let hour = [usage(json!({ "kind": "awake", "instance": crate::price::INSTANCE, "ms": 3_600_000 }), None)];
         let models = Models::defaults();
-        for (plan, each) in [(Plan::Seat, 64_224 * 3 / 2), (Plan::SeatAlwaysOn, 0)] {
+        for (plan, each) in [(Plan::Seat, 64_224 * 3 / 2), (Plan::SeatAlwaysOn, 64_224 * 3 / 2)] {
             let mut payer = Payer::on(plan);
             let (quoted, total) = quote(&hour, &payer.book.clone(), &models, plan, &counted());
             let charged = payer.charged(&Usage::Awake { instance: crate::price::INSTANCE.into(), ms: 3_600_000 }, 1);

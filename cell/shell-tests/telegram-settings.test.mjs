@@ -119,7 +119,7 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
   };
   const telegram = createConnectors({
     api, el: (tag, cls, text) => new Node(tag, cls, text), section, actionLine, named: (node, f) => Object.assign(node, { textContent: f }), seg: (s) => s,
-    computer: () => ({ agents: AGENTS }), fragments: () => list, listed: () => at.listed, own: (f) => f.role === "owner",
+    computerAgents: () => AGENTS, fragments: () => list, listed: () => at.listed, own: (f) => f.role === "owner",
     connectorLabel: (agent, door) => `${agent.split("--")[0]}-${door}`, markOffer: (node, agent, what) => Object.assign(node, { offer: [agent, what] }),
     framed: (name, path) => `/auth/frame?name=${name}&return=${path}`, frameOf, originAt, pressSetup: () => 1, openSetup: (o) => opened.push(o), openChat: () => {},
     titleOf: (agent) => `${agent[0].toUpperCase()}${agent.slice(1).split("--")[0]}`, computerRow, computerKey: () => "",

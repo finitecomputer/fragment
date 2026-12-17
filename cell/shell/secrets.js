@@ -45,7 +45,7 @@ function formatDate(ms) {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
-export function createSecrets({ api, el, section, named, computer, asks, isOpen, reopenSettings, embedded = EMBEDDED }) {
+export function createSecrets({ api, el, section, named, computerAgents, asks, isOpen, reopenSettings, embedded = EMBEDDED }) {
   // Keep the open detail sheet across reloads in the same settings visit
   // (leaving Settings closes it: connections.js closes every provider-sheet).
   let openSheet = null;
@@ -105,9 +105,9 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
   }
 
   // The section as last drawn, the Vault it was drawn from, and the
-  // identities it drew the computer's agents as (`livesOf`)
+  // identities it drew their computers' agents as (`livesOf`)
   let drawn = null;
-  const livesOf = () => (computer()?.agents ?? []).map((a) => `${a.fragment} ${a.identity}`).join(" ");
+  const livesOf = () => computerAgents().map((a) => `${a.fragment} ${a.identity}`).join(" ");
 
   function secretsSection(vault) {
     const s = section("Secrets");
@@ -122,7 +122,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     s.append(el("p", "muted", "Secrets your agents can send to specific hosts without ever seeing the values."));
     const list = vault.secrets ?? [];
     s.append(lines);
-    const agents = computer()?.agents ?? [];
+    const agents = computerAgents();
     // In another site's page, which could lay controls of its own over
     // these and steer a press, a secret is added, and what may use it and
     // where it goes are changed, in this home's own tab alone (embedded.js):

@@ -53,7 +53,7 @@ function connections() {
     section: (title) => new Node("section", null, title),
     named: () => {},
     seg: (s) => s,
-    computer: () => ({ agents: [] }),
+    computerAgents: () => [],
     getAgents: () => new Map(),
     computerIs: () => false,
     asks: { now: () => 0, current: () => true },

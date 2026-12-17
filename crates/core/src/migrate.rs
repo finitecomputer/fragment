@@ -133,6 +133,7 @@ pub const FRAGMENT: Class = Class {
         step!("schedule_when", "fragment/0020_schedule_when.sql"),
         step!("agent_wakes_forward_only", "fragment/0021_agent_wakes_forward_only.sql"),
         step!("agent_host_forward_only", "fragment/0022_agent_host_forward_only.sql"),
+        step!("comments", "fragment/0023_comments.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -170,6 +171,8 @@ pub const REGISTRY: Class = Class {
         step!("announcements", "registry/0022_announcements.sql"),
         step!("signin_allowlist", "registry/0023_signin_allowlist.sql"),
         step!("places", "registry/0024_places.sql"),
+        step!("mcp_clients", "registry/0025_mcp_clients.sql"),
+        step!("place_keys", "registry/0026_place_keys.sql"),
     ],
     variants: &[],
     kept: &[],

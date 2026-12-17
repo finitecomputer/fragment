@@ -18,6 +18,16 @@
 
 export const RUNTIME_OFFERS = { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"], finite: [] };
 
+// Where a new agent of `runtime` runs, chosen at its making
+// (onboarding.js `makeAgent`; docs/computers.md, "What a computer is"):
+// Hermes on its person's own computer, beside their other Hermes agents
+// (and awake with it on an always-on seat); the platform's own runtime on
+// no computer; every other runtime on a computer of its own, which runs it
+// alone and always sleeps (FIN-1223).
+export function ownComputer(runtime) {
+  return runtime !== "hermes" && runtime !== "finite";
+}
+
 export function createRuntimes({ agentJson, agents, own, byName }) {
   const runtimes = new Map();
   const reading = new Set();
