@@ -121,6 +121,11 @@ effective config uses is to confirm:
   on the computer, signed in with the person's own ChatGPT account, and
   calls OpenAI itself (docs/computers.md, "Codex in our Hermes image";
   `images/bridge/src/runtime/codex.rs`).
+- **Google**, for an agent on the Antigravity runtime, the same way:
+  Antigravity runs on the computer, signed in with the person's own
+  Google account, and calls Google itself (docs/computers.md,
+  "Antigravity in our Hermes image";
+  `images/bridge/src/runtime/antigravity.rs`).
 - **The embeddings provider**, for searchable content: Workers AI by
   default, or an OpenAI-compatible API the config names
   (`cell/src/searchable.rs`, `cell/src/models.rs`, `embedded`).
@@ -198,7 +203,7 @@ where the agent puts it while doing what the person asked:
 |---|---|---|
 | The computer's memory and `/data` | the runtime's context, transcripts and working files | docs/computers.md, "Durability" |
 | The computer's saves in R2 | the newest three saves of `/data`, plus a fourth when the running computer came up from an older one, and saves set aside for 30 days | docs/computers.md, "Saves and what a wake restores"; `crates/core/src/computer/saves.rs` (`saved`) |
-| A model provider, in transit | the agent's prompt, when it carries Google content: Workers AI through AI Gateway (`collectLog: false` on each call), OpenRouter (the example config asks for zero-data-retention endpoints on its OpenRouter slots; production's config and OpenRouter's retention to confirm), the person's own OpenRouter account, Anthropic on the Claude Code runtime, OpenAI on the Codex runtime, the embeddings provider for searchable content, or another API a model slot names (list above) | decision 23; docs/computers.md, "Models"; `deploy/example.jsonc` |
+| A model provider, in transit | the agent's prompt, when it carries Google content: Workers AI through AI Gateway (`collectLog: false` on each call), OpenRouter (the example config asks for zero-data-retention endpoints on its OpenRouter slots; production's config and OpenRouter's retention to confirm), the person's own OpenRouter account, Anthropic on the Claude Code runtime, OpenAI on the Codex runtime, Google on the Antigravity runtime, the embeddings provider for searchable content, or another API a model slot names (list above) | decision 23; docs/computers.md, "Models"; `deploy/example.jsonc` |
 | Chat records | what the agent writes in a chat, in the chat fragment's Durable Object | docs/chat-records.md |
 | The agent's repo | memories the agent writes, in code.storage git | docs/MODEL.md ("An agent's self") |
 | Any fragment the agent writes to | an app's SQLite, git files, R2 blobs, search index | docs/MODEL.md |

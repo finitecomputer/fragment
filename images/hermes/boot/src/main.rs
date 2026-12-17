@@ -11,9 +11,8 @@
 //!                          SIGTERM, the agents followed as they change
 //!                          (agents.rs)
 //! hermes-boot readahead    warm the page cache with the gateway's files
-//! hermes-boot warm <cli>   (main's, on a disk, for a Claude or Codex
-//!                          agent) read the person's Claude Code or Codex
-//!                          once
+//! hermes-boot warm <cli>   (main's, on a disk, for a Claude, Codex or
+//!                          Antigravity agent) read the person's CLI once
 //! hermes-boot screen-start <agent>
 //!                          (the bridge's, when a viewer finds an agent's
 //!                          screen down) that agent's desktop
@@ -42,7 +41,7 @@ use fragment_bridge::api::Api;
 use fragment_bridge::driver::{with_runtimes, RuntimeNames};
 use fragment_bridge::ev;
 use fragment_bridge::runtime::relay::wire;
-use fragment_bridge::runtime::{claude, codex, Agent};
+use fragment_bridge::runtime::Agent;
 
 /// Where the image keeps its own files.
 const OPT: &str = "/opt/fragment";
@@ -122,11 +121,12 @@ fn home() -> PathBuf {
     PathBuf::from(env("HERMES_HOME").unwrap_or_else(|| "/data/hermes".into()))
 }
 
-/// A coding agent's CLI (`agents::CLIS`): its link in Hermes' home, where
-/// its maker's installer puts it, naming the version it runs
-/// (docs/computers.md, "Claude Code in our Hermes image", "Codex").
-fn cli_bin(name: &str) -> PathBuf {
-    home().join(".local/bin").join(name)
+/// A coding agent's CLI (`agents::CLIS`): its program in Hermes' home,
+/// where its maker's installer puts it (a link naming the version it runs,
+/// or the program itself) (docs/computers.md, "Claude Code in our Hermes
+/// image", "Codex", "Antigravity").
+fn cli_bin(cli: &str) -> PathBuf {
+    home().join(".local/bin").join(agents::bin_of(cli).unwrap_or(cli))
 }
 
 fn fail(why: &str) -> ! {
@@ -598,8 +598,8 @@ fn readahead() -> ! {
 /// wait on it. Nothing installed, nothing read; a version it updates to
 /// while awake was written here, so it is local too.
 fn cli_warm(name: Option<&str>) -> ! {
-    let Some(name) = name.filter(|n| agents::CLIS.contains(n)) else {
-        fail(&format!("hermes-boot warm <{}>", agents::CLIS.join(" | ")));
+    let Some(name) = name.filter(|n| agents::bin_of(n).is_some()) else {
+        fail(&format!("hermes-boot warm <{}>", agents::CLIS.map(|(c, _)| c).join(" | ")));
     };
     match warm(&cli_bin(name), WARM_BYTES_MAX, WARM_PARTS) {
         Ok(None) => {}
@@ -1244,22 +1244,21 @@ fn spawn_bridge(card_timeout_s: u64) -> Option<Child> {
         // simplex/run.rs): the core the image carries. It runs only while
         // the computer is always on, and only for a linked agent.
         .env("BRIDGE_SIMPLEX_BIN", SIMPLEX_CHAT)
-        // Claude Code, for the agents that name it, is the person's own
-        // (docs/computers.md, "Claude Code"): installed in a terminal of an
-        // agent's desktop, whose home is Hermes' (its gateway's), so it lands
-        // in /data, on the image's PATH; run as Hermes' user, signed in as
-        // the person signed in there. Until they install it, a turn says how.
-        .env("BRIDGE_CLAUDE_BIN", cli_bin(claude::NAME))
-        .env("BRIDGE_CLAUDE_HOME", home())
-        // Codex too (docs/computers.md, "Codex"): the person's own,
-        // installed from its agent's chat into Hermes' home, run as Hermes'
-        // user and signed in with the person's ChatGPT plan.
-        .env("BRIDGE_CODEX_BIN", cli_bin(codex::NAME))
-        .env("BRIDGE_CODEX_HOME", home())
         // The restore already happened: the bridge reads /data at once.
         .env_remove("RESTORE_PENDING");
-    if let Some((uid, gid)) = hermes_ids() {
-        c.env("BRIDGE_CLAUDE_USER", format!("{uid}:{gid}")).env("BRIDGE_CODEX_USER", format!("{uid}:{gid}"));
+    // Each coding agent's CLI (Claude Code, Codex, Antigravity), for the
+    // agents that name it, is the person's own (docs/computers.md, "Claude
+    // Code"): installed from its agent's chat, or in a terminal of an agent's
+    // desktop, whose home is Hermes' (its gateway's), so it lands in /data,
+    // on the image's PATH; run as Hermes' user, signed in with the person's
+    // own plan there. Until they install it, a turn offers to.
+    let ids = hermes_ids();
+    for (cli, _) in agents::CLIS {
+        let var = cli.to_uppercase();
+        c.env(format!("BRIDGE_{var}_BIN"), cli_bin(cli)).env(format!("BRIDGE_{var}_HOME"), home());
+        if let Some((uid, gid)) = ids {
+            c.env(format!("BRIDGE_{var}_USER"), format!("{uid}:{gid}"));
+        }
     }
     match c.spawn() {
         Ok(child) => Some(child),

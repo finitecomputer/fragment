@@ -556,7 +556,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     } else {
       const owner = person().email || "your person";
       // what it runs on, as the bridge reads it (docs/bridge.md): another
-      // runtime named (Claude Code, Codex, the platform's own), else Hermes
+      // runtime named (Claude Code, Codex, Antigravity, the platform's own), else Hermes
       // (none named) on the deployment's default route (none named)
       const runs = setup.runtime && setup.runtime !== "hermes" ? { runtime: setup.runtime } : {};
       if (setup.from) runs.from = setup.from;

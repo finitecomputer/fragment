@@ -258,7 +258,7 @@ pub fn platform_agents(s: &mut Suite, api: &Api) -> Result<()> {
 }
 
 /// The operator's shell: Settings lists their agent on the platform (no
-/// computer lists it), New agent offers Hermes, Claude Code, Codex and FiniteAgent,
+/// computer lists it), New agent offers Hermes, Claude Code, Codex, Antigravity and FiniteAgent,
 /// and one made with FiniteAgent runs on the platform, no computer made for
 /// it, and answers in its own chat. Shot at a desktop's width and a
 /// phone's, light and dark.
@@ -284,8 +284,8 @@ fn shell_ui(s: &mut Suite, api: &Api, op: &Keys, session: &str, juniper: &str) -
     let _ = b.screenshot(&page, &shots.join("new-agent-390.png"));
     b.viewport(&page, 1280, 900, false)?;
     s.ok(
-        "an operator's Settings lists their agent on the platform, and New agent offers Hermes, Claude Code, Codex and FiniteAgent",
-        listed && opened && runs == json!([["hermes", "Hermes"], ["claude", "Claude Code"], ["codex", "Codex"], ["finite", "FiniteAgent"]]),
+        "an operator's Settings lists their agent on the platform, and New agent offers Hermes, Claude Code, Codex, Antigravity and FiniteAgent",
+        listed && opened && runs == json!([["hermes", "Hermes"], ["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["finite", "FiniteAgent"]]),
         json!({ "listed": listed, "opened": opened, "runs": runs }),
     );
     b.eval(&page, "(document.querySelector('#new-agent .agent-add')?.requestSubmit(), true)")?;

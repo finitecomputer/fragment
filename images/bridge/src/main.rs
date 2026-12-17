@@ -23,6 +23,7 @@ use fragment_bridge::driver::{self, Config};
 use fragment_bridge::engine::Settings;
 use fragment_bridge::runtime::relay::{Relay, RelayConfig};
 use fragment_bridge::runtime::script::{Script, ScriptConfig};
+use fragment_bridge::runtime::antigravity::{self, Antigravity};
 use fragment_bridge::runtime::claude::{self, Claude};
 use fragment_bridge::runtime::cli::{self, CliConfig};
 use fragment_bridge::runtime::codex::{self, Codex};
@@ -50,9 +51,9 @@ fn parse_ms(name: &str, default: u64) -> u64 {
 }
 
 /// The runtimes the bridge runs: the default (`runtime()`), and each coding
-/// agent's CLI (Claude Code, Codex) for agents whose `agent.json` names it,
-/// only where the image sets its `BRIDGE_<NAME>_BIN` (docs/bridge.md, "The
-/// coding agents' runtimes").
+/// agent's CLI (Claude Code, Codex, Antigravity) for agents whose
+/// `agent.json` names it, only where the image sets its `BRIDGE_<NAME>_BIN`
+/// (docs/bridge.md, "The coding agents' runtimes").
 fn runtimes() -> Runtimes {
     let mut r = Runtimes::from(runtime());
     if let Some(config) = cli_config("CLAUDE", claude::config_dir, claude::INSTALLER) {
@@ -60,6 +61,9 @@ fn runtimes() -> Runtimes {
     }
     if let Some(config) = cli_config("CODEX", codex::config_dir, codex::INSTALLER) {
         r = r.with(codex::NAME, Box::new(Codex { config }));
+    }
+    if let Some(config) = cli_config("ANTIGRAVITY", antigravity::config_dir, antigravity::INSTALLER) {
+        r = r.with(antigravity::NAME, Box::new(Antigravity { config }));
     }
     r
 }

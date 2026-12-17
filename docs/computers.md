@@ -2132,6 +2132,30 @@ with claude". It is Claude Code's in every way above, but for this:
   its own `NOTES.md` in its work directory. Codex keeps no memory of its
   own in files.
 
+### Antigravity in our Hermes image
+
+Paul (2026-12-16, FIN-1225): an agent whose `agent.json` names
+`antigravity` runs on Antigravity, Google's coding agent, signed in with
+its person's own Google plan, as Codex does above, but for this:
+
+- **Installed and signed in from the chat**: Install runs Google's own
+  installer into Hermes' home (`.local/bin/agy`, one program), and signed
+  out, its turn's card links Google's sign-in for the person's own
+  browser, and takes back on the computer alone the code Google shows
+  once they have signed in (docs/bridge.md, "The Antigravity runtime"),
+  as Claude Code's takes its code. The computer has no keyring, so the
+  sign-in is a file in Hermes' home on `/data`; its conversations are in
+  `/data/hermes/.gemini`.
+- **The agent runs that same Antigravity** (`BRIDGE_ANTIGRAVITY_BIN`,
+  `BRIDGE_ANTIGRAVITY_HOME`), as Hermes' user, each agent in its own work
+  directory. On a disk, its program comes off it as the bridge starts
+  (`hermes-boot warm antigravity`).
+- **Its updates are Google's**: Antigravity updates itself in place, as
+  Claude Code does, and an install again takes the newest.
+- **Its self is its fragment's**, as a Codex agent's: its `SOUL.md` and
+  its own `NOTES.md` in its work directory. Antigravity keeps no memory of
+  its own in files there.
+
 ## Billing
 
 Awake time, operator keys' calls, model calls, what it keeps in the

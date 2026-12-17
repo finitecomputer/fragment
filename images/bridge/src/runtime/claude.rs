@@ -140,7 +140,7 @@ pub struct ClaudeWire;
 static WORDS: Words = Words {
     product: "Claude Code",
     conversations: "Claude",
-    config_env: "CLAUDE_CONFIG_DIR",
+    config_env: Some("CLAUDE_CONFIG_DIR"),
     not_installed: NOT_INSTALLED,
     install_ask: INSTALL_ASK,
     installed_ready: INSTALLED_READY,

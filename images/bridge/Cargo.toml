@@ -27,6 +27,13 @@ path = "tests/support/fake_codex.rs"
 test = false
 doc = false
 
+# Test-only: Antigravity's ACP wire, recorded and replayed (tests/antigravity.rs).
+[[bin]]
+name = "fake-agy"
+path = "tests/support/fake_agy.rs"
+test = false
+doc = false
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
