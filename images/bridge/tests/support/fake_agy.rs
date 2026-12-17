@@ -33,7 +33,7 @@
 //! (or an address holding it), writing its login in its home; another code
 //! it refuses, saying it back (as a login might), and exits 1. `agy login
 //! --status` is signed in unless its config says `"signed_out": true` and
-//! no sign-in completed.
+//! no sign-in completed; once one did, it takes `status_ms` to say so.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
@@ -64,6 +64,10 @@ fn main() {
     if args.first().map(String::as_str) == Some("login") {
         match args.get(1).map(String::as_str) {
             Some("--status") => {
+                // `status_ms`: a check that takes its time once signed in here
+                if let Some(ms) = cfg["status_ms"].as_u64().filter(|_| login_file.is_file()) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
                 let signed_in = cfg["signed_out"] != true || login_file.is_file();
                 println!("{}", if signed_in { "Signed in as someone@example.com (Google OAuth)." } else { "Error: not signed in; run 'agy login' to sign in" });
                 std::process::exit(if signed_in { 0 } else { 1 });

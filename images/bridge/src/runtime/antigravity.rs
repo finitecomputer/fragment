@@ -304,13 +304,14 @@ impl AntigravityWire {
 }
 
 /// A request of its to the bridge (`id` and `method`): a permission,
-/// allowed once (no technical approvals); anything else, refused.
+/// allowed once (no technical approvals: `allowed_once`); anything else,
+/// refused.
 async fn requested(v: &Value, p: &mut Proc<Live>) {
     let id = v["id"].clone();
     let answer = match v["method"].as_str().unwrap_or("") {
         "session/request_permission" => {
             let options = v["params"]["options"].as_array().cloned().unwrap_or_default();
-            let allow = ["allow_once", "allow_always"].iter().find_map(|k| options.iter().find(|o| o["kind"] == *k)).and_then(|o| o["optionId"].as_str());
+            let allow = allowed_once(&options);
             crate::ev!("antigravity.permission", { "allowed": allow.is_some() });
             match allow {
                 Some(option) => json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "selected", "optionId": option } } }),
@@ -323,6 +324,13 @@ async fn requested(v: &Value, p: &mut Proc<Live>) {
         }
     };
     let _ = write(&mut p.stdin, &answer).await;
+}
+
+/// The option a permission it asks is answered with: allowed once, never
+/// for always (which Antigravity would keep in its person's own settings,
+/// past this agent's turn). None offered: cancelled.
+pub fn allowed_once(options: &[Value]) -> Option<&str> {
+    options.iter().find(|o| o["kind"] == "allow_once").and_then(|o| o["optionId"].as_str())
 }
 
 /// A tool call as a step shows it: its tool's name, what it was called
@@ -605,10 +613,19 @@ impl Login {
         }
         match self.child.wait().await {
             Ok(s) if s.success() => Ok(()),
-            // what it said, without the code if it says it back (never in a record)
-            _ => Err(records::cut(if last.is_empty() { "it refused the code" } else { &last }, 300).replace(code, "(the code)")),
+            _ => Err(said_back(&last, code)),
         }
     }
+}
+
+/// What a login that refused `code` said last, as the bridge logs it: the
+/// code taken out of it before it is cut short, so no part of it is left
+/// (never logged, never in a record).
+pub fn said_back(last: &str, code: &str) -> String {
+    if last.is_empty() {
+        return "it refused the code".into();
+    }
+    records::cut(&last.replace(code, "(the code)"), 300)
 }
 
 /// Its person signs Antigravity in from the turn's card, with their Google
@@ -675,13 +692,21 @@ async fn sign_in(wire: &AntigravityWire, cfg: &CliConfig, turn: &str, rx: &mut m
             crate::ev!("antigravity.sign_in_invalid", { "turn": turn, "attempt": attempt, "why": "no code" });
             continue;
         };
-        let told = uncut(turn, rx, tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), l.told(code))).await;
+        // the code told, and its login asked whether it signed in: both cut
+        // by a Stop or a let-go, so a stopped turn is never told after all
+        let signed = async {
+            match l.told(code).await {
+                Ok(()) => Ok(wire.signed_in(cfg).await),
+                Err(why) => Err(why),
+            }
+        };
+        let told = uncut(turn, rx, tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), signed)).await;
         match told {
-            Ok(Ok(Ok(()))) if wire.signed_in(cfg).await => {
+            Ok(Ok(Ok(true))) => {
                 crate::ev!("antigravity.signed_in", { "turn": turn });
                 return SignIn::Done;
             }
-            Ok(Ok(Ok(()))) => return didnt("it says it isn't signed in".into()),
+            Ok(Ok(Ok(false))) => return didnt("it says it isn't signed in".into()),
             Ok(Ok(Err(why))) => {
                 // refused: the next try is a new login's
                 crate::ev!("antigravity.sign_in_invalid", { "turn": turn, "attempt": attempt, "why": why });
@@ -765,6 +790,37 @@ mod tests {
             assert_eq!(code_of(invalid), None, "{invalid:?}");
         }
         assert_eq!(code_of(&"a".repeat(SIGN_IN_CODE_MAX_BYTES + 1)), None, "past its bound");
+    }
+
+    /// Goal: what a login that refused a code said, as the bridge logs it,
+    /// holds no part of the code, however long the code and wherever the
+    /// login says it back (Codex's review: cut first, a code past the cut
+    /// was left in part). Invalid: a login that said nothing. Replay: the
+    /// same words, the same line.
+    #[test]
+    fn a_refused_codes_login_never_says_it_back() {
+        let code = format!("https://antigravity.google/oauth-callback?code=4/0{}&state=fake-state", "Ab".repeat(200));
+        let said = format!("Error: login failed: invalid authorization code {code}");
+        let logged = said_back(&said, &code);
+        assert!(!logged.contains("4/0Ab"), "{logged}");
+        assert!(logged.starts_with("Error: login failed: invalid authorization code (the code)"), "{logged}");
+        assert_eq!(said_back(&format!("{code} was refused: {}", "x".repeat(400)), &code).chars().count(), 300, "still cut short");
+        assert_eq!(said_back("", &code), "it refused the code");
+        assert_eq!(said_back(&said, &code), logged, "replay");
+    }
+
+    /// Goal: a permission Antigravity asks anyway is allowed once, never
+    /// for always, which it would keep in its person's own settings past
+    /// this agent's turn (Codex's review). Invalid: none offered once is
+    /// cancelled. Replay: the same options, the same answer.
+    #[test]
+    fn a_permission_is_allowed_once_never_always() {
+        let opt = |id: &str, kind: &str| json!({ "optionId": id, "name": id, "kind": kind });
+        let offered = [opt("always", "allow_always"), opt("once", "allow_once"), opt("no", "reject_once")];
+        assert_eq!(allowed_once(&offered), Some("once"));
+        assert_eq!(allowed_once(&[opt("always", "allow_always"), opt("no", "reject_once")]), None, "never for always");
+        assert_eq!(allowed_once(&[]), None);
+        assert_eq!(allowed_once(&offered), allowed_once(&offered), "replay");
     }
 
     /// Goal: a turn on a computer with no Antigravity says how to sign in

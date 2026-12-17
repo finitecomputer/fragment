@@ -502,6 +502,39 @@ async fn a_turn_asks_its_person_to_sign_in_with_google() {
     s.done().await;
 }
 
+/// Goal: a Stop pressed once the code is pasted, while Antigravity's login
+/// is asked whether it signed in, ends the turn stopped, and Antigravity is
+/// never told it (Codex's review: that check ran past the Stop, so the
+/// stopped turn went on to its person's plan). Replay: the next message is
+/// signed in, and asks nothing.
+#[tokio::test]
+async fn a_stop_while_its_sign_in_is_checked_tells_antigravity_nothing() {
+    let s = Scenario::echo("sign-in-stop").await;
+    s.configure(|m| {
+        m["signed_out"] = json!(true);
+        m["status_ms"] = json!(3000);
+    });
+    let (bridge, base) = s.start_screen();
+    s.following().await;
+    let said = s.say(json!({ "text": "Hello" }));
+    let turn = fragment_bridge::records::turn_id("juniper--k3x9", &s.chat, "chat", said["seq"].as_u64().expect("a seq"));
+    let card = s.card(1, "the sign-in card").await;
+    assert_eq!(s.on_computer(&base, &card, "code", SIGN_IN_CODE).await.0, 200);
+    let login = s.config_dir().join("antigravity-cli/fake-login");
+    support::until(wait(), "its login signed in", || login.is_file()).await;
+    s.say(json!({ "kind": "stop", "turn": turn }));
+    s.ended(1, "the stopped turn's end").await;
+    assert_eq!(s.ends()[0]["outcome"], "stopped", "{:?}", s.ends());
+    assert!(s.heard_method("session/prompt").is_empty() && s.replies().is_empty(), "never told: {:?}", s.replies());
+
+    // replay: signed in, the next message asks nothing and is answered
+    s.say(json!({ "text": "Again" }));
+    s.ended(2, "the next turn's end").await;
+    assert_eq!((s.cards().len(), s.replies()), (1, vec!["echo: [paul] Again".to_string()]));
+    bridge.stop().await;
+    s.done().await;
+}
+
 /// Goal: a session Antigravity has but won't open (any refusal but its not
 /// having it) is never thrown away: the turn ends saying to send `/new`,
 /// before it is told; the chat keeps that session, which the next turn
