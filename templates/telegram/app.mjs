@@ -40,10 +40,16 @@ import { asked } from "./applib/question.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
-// Telegram's limit on one message's text.
+// Telegram's limit on one plain `sendMessage` and one `sendRichMessage`.
 const TEXT_MAX = 4096;
-// A reply goes in at most this many messages; the rest is the chat's.
+const RICH_TEXT_MAX = 32_768;
+// A plain reply goes in at most this many messages; the rest is the chat's.
 const PARTS_MAX = 4;
+const FILE_NOTE = "(Sent a file: open the chat to see it.)";
+const MORE_NOTE = "(The rest is in the chat.)";
+// 400s that mean the recipient cannot be reached, so falling back to plain
+// `sendMessage` would only repeat the same refusal.
+const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
 // Connect attempts whose answer is kept, the latest last, so a page sees its
@@ -164,7 +170,7 @@ async function telegram(job, api, method, { query = "", body } = {}) {
   try {
     answer = resp.json();
   } catch {}
-  return { ok: resp.ok && answer.ok === true, result: answer.result, description: typeof answer.description === "string" ? answer.description : `Telegram answered ${resp.status}` };
+  return { ok: resp.ok && answer.ok === true, status: resp.status, code: Number.isInteger(answer.error_code) ? answer.error_code : resp.status, result: answer.result, description: typeof answer.description === "string" ? answer.description : `Telegram answered ${resp.status}` };
 }
 
 // The file a message carries, as Telegram describes it, or null: a photo
@@ -245,6 +251,44 @@ async function keep(job, api, f) {
 async function send(job, api, chat, text) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
   if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+}
+
+async function sendPlain(job, api, chat, text, tail = "") {
+  const chars = [...text];
+  const suffix = tail ? `\n\n${tail}` : "";
+  const more = `\n\n${MORE_NOTE}`;
+  const step = TEXT_MAX - 64;
+  let parts = 0;
+  // bounded: PARTS_MAX messages; what is past them stays in the chat
+  for (let at = 0; at < chars.length && parts < PARTS_MAX; at += step) {
+    const last = parts === PARTS_MAX - 1 && at + step < chars.length;
+    const end = at + step >= chars.length;
+    const note = last ? `${suffix}${more}` : end ? suffix : "";
+    await send(job, api, chat, chars.slice(at, at + step - (last ? suffix.length : 0)).join("") + note);
+    parts += 1;
+  }
+  return parts;
+}
+
+// Bound a Markdown reply for Telegram's `sendRichMessage` (32,768 UTF-8 chars),
+// always keeping an attachment notice and truncation note at the end.
+function boundedRich(said, files) {
+  const tail = files ? `\n\n${FILE_NOTE}` : "";
+  const more = `\n\n${MORE_NOTE}`;
+  const chars = [...said];
+  if (chars.length + tail.length <= RICH_TEXT_MAX) return said + tail;
+  return chars.slice(0, RICH_TEXT_MAX - tail.length - more.length).join("") + tail + more;
+}
+
+// Send an agent reply via Telegram's native Markdown (`sendRichMessage`),
+// falling back once to plain `sendMessage` on a 400 formatting/limit refusal.
+async function sendRich(job, api, chat, said, files) {
+  const sent = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: { markdown: boundedRich(said, files) } } });
+  if (sent.ok) return 1;
+  if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
+    return sendPlain(job, api, chat, said, files ? FILE_NOTE : "");
+  }
+  throw new Error(`sendRichMessage: ${sent.description}`);
 }
 
 /// What a run says to Telegram when it may: a bound connector whose door
@@ -506,32 +550,30 @@ export class App extends DurableObject {
     if (!job.door) return { sent: 0, why: "not linked" };
     if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
     const b = record?.body;
-    let text;
-    if (record.channel === "work") {
+    const isWork = record.channel === "work";
+    let text = "";
+    let files = 0;
+    if (isWork) {
       // a question, only one that asks its owner (whom the door is theirs)
       text = asked(b);
       if (!text) return { sent: 0, why: "not a question" };
       if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
     } else {
       if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
-      const said = typeof b.text === "string" ? b.text.trim() : "";
+      text = typeof b.text === "string" ? b.text.trim() : "";
       // its files stay in the chat (Telegram carries its words alone): said so
-      const files = Array.isArray(b.attachments) ? b.attachments.length : 0;
-      text = [said, files ? "(Sent a file: open the chat to see it.)" : ""].filter(Boolean).join("\n\n");
-      if (!text) return { sent: 0, why: "nothing said" };
+      files = Array.isArray(b.attachments) ? b.attachments.length : 0;
+      if (!text && !files) return { sent: 0, why: "nothing said" };
     }
     const { api, paired } = await job.call("route", {});
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
-    const chars = [...text];
-    let parts = 0;
-    // bounded: PARTS_MAX messages; what is past them stays in the chat
-    for (let at = 0; at < chars.length && parts < PARTS_MAX; at += TEXT_MAX - 64) {
-      const last = parts === PARTS_MAX - 1 && at + TEXT_MAX - 64 < chars.length;
-      await send(job, api, paired.chat, chars.slice(at, at + TEXT_MAX - 64).join("") + (last ? "\n\n(The rest is in the chat.)" : ""));
-      parts += 1;
+    if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
+    if (!text) {
+      await send(job, api, paired.chat, FILE_NOTE);
+      return { sent: 1 };
     }
-    return { sent: parts };
+    return { sent: await sendRich(job, api, paired.chat, text, files) };
   }
 }

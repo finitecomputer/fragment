@@ -97,10 +97,12 @@ where that frame can't sign in, in a tab.
   what a person may attach in the chat) is answered so in Telegram, with
   what to do instead, as is a voice or video message, a sticker, and
   anything else that is neither words nor a file; none of it goes on. `mirror` sends
-  each reply an agent posts here (not its interim words), and each
-  question it asks its owner (a card on `work`, worded by
-  `applib/question.mjs`, the SimpleX connector's), to the paired chat, in
-  at most four messages, while the door is open. Their next message
+  each reply an agent posts here (not its interim words) via Telegram's
+  native Markdown (`sendRichMessage`, falling back once to plain
+  `sendMessage` if Telegram rejects the rich payload), and each question
+  it asks its owner (a card on `work`, worded literally by
+  `applib/question.mjs`, the SimpleX connector's), to the paired chat,
+  while the door is open. Their next message
   answers a question that takes words; one that needs a button says so. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)

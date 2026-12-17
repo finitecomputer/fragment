@@ -238,3 +238,66 @@ test("only a question its bound agent asks its owner goes to Telegram, and nothi
   const unbound = mirroring(null);
   assert.deepEqual(await unbound.app.mirror(card(5), unbound.job()), { sent: 0, why: "not linked" });
 });
+
+test("agent replies go via sendRichMessage with native Markdown, and attachment-only replies go plain (FIN-1280)", async () => {
+  const m = mirroring();
+  const reply = (text, extra = {}) => m.app.mirror({ record: { channel: "chat", seq: 10, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, m.job());
+
+  assert.deepEqual(await reply("## Report\n\n**Passed** with `code`"), { sent: 1 });
+  assert.deepEqual(m.sent, [{ method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "## Report\n\n**Passed** with `code`" } }]);
+
+  // Past Telegram's 32,768-char rich limit, keep both attachment and truncation notes within cap.
+  m.sent.length = 0;
+  assert.deepEqual(await reply("a".repeat(35_000), { attachments: [{ sha256: "a".repeat(64) }] }), { sent: 1 });
+  assert.equal(m.sent.length, 1);
+  assert.equal(m.sent[0].method, "sendRichMessage");
+  const md = m.sent[0].rich_message.markdown;
+  assert.ok([...md].length <= 32_768);
+  assert.ok(md.endsWith("\n\n(Sent a file: open the chat to see it.)\n\n(The rest is in the chat.)"));
+
+  // Attachment-only reply goes as a plain sendMessage.
+  m.sent.length = 0;
+  assert.deepEqual(await reply("", { attachments: [{ sha256: "a".repeat(64) }] }), { sent: 1 });
+  assert.deepEqual(m.sent, [{ method: "sendMessage", chat_id: 424242, text: "(Sent a file: open the chat to see it.)" }]);
+});
+
+test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-format refusal (FIN-1280)", async () => {
+  const runWith = (onRich) => {
+    const { app } = world(BOTS);
+    app.put("paired", { user: 424242, chat: 424242, name: "Paul", bot: 7 });
+    const sent = [];
+    const job = {
+      via: "channel",
+      door: { relayed: { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" }, to: "npub1juniper" },
+      call: async (op, input) => app[op](input, { agent: null }),
+      fetch: async (url, init) => {
+        const method = new URL(url).pathname.split("/").pop();
+        const body = JSON.parse(init.body);
+        sent.push({ method, ...body });
+        if (method === "sendRichMessage") return onRich();
+        return { ok: true, status: 200, json: () => ({ ok: true, result: { message_id: sent.length } }) };
+      },
+    };
+    const reply = (text, extra = {}) => app.mirror({ record: { channel: "chat", seq: 11, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, job);
+    return { sent, reply };
+  };
+
+  // 400 rich-message rejection -> falls back to plain sendMessage (preserving attachment note).
+  const fb = runWith(() => ({ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) }));
+  assert.deepEqual(await fb.reply("**Hello**", { attachments: [{ sha256: "a".repeat(64) }] }), { sent: 1 });
+  assert.deepEqual(fb.sent, [
+    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "**Hello**\n\n(Sent a file: open the chat to see it.)" } },
+    { method: "sendMessage", chat_id: 424242, text: "**Hello**\n\n(Sent a file: open the chat to see it.)" },
+  ]);
+
+  // 400 chat not found, 401 unauthorized, and synthetic HTTP 500 with error_code 400 must NOT duplicate.
+  for (const resp of [
+    { ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: chat not found" }) },
+    { ok: false, status: 401, json: () => ({ ok: false, error_code: 401, description: "Unauthorized" }) },
+    { ok: false, status: 500, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) },
+  ]) {
+    const r = runWith(() => resp);
+    await assert.rejects(() => r.reply("**Hello**"), /sendRichMessage:/);
+    assert.equal(r.sent.length, 1);
+  }
+});
