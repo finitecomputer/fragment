@@ -24,6 +24,7 @@
 //! commands (docs/bridge.md, "Which runtime runs an agent").
 
 pub mod claude;
+pub mod cli;
 pub mod relay;
 pub mod script;
 
