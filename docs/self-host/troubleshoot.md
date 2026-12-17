@@ -764,10 +764,14 @@ desktop, needs its memory beside the VM and macOS's 16 GB.
 
 **Cause:** the computers' budget takes nearly all of the box's memory.
 Chats, pages and apps then have no room once computers are busy, and the
-box answers them "the server is busy right now".
+box answers them "the server is busy right now". It happens to a large
+box whose budget was worked out from the memory the VM was given in
+`box.yaml`: Linux in the box has about 2% less, several GB on a large
+VM.
 
 **Fix:** set `memory_mib_max` in `/etc/sandcastle/engine.json` to at most
-the number `check` gives ([Step 4](install.md#step-4-the-sandcastle-engine)).
+the number `check` gives. The budget
+[Step 4](install.md#step-4-the-sandcastle-engine) prints is below it.
 Then stop Fragment, restart the engine, and start Fragment again, so chats
 and pages get their share:
 
@@ -827,3 +831,18 @@ app instead of to `tailscaled`.
 **Cause:** the VM's files are under one of those folders.
 
 **Fix:** keep everything under `~/fragment-box`.
+
+## Copying files to a Mac
+
+### `rsync` on a Mac says ``unrecognized option `--append-verify'``
+
+**Cause:** macOS's own `rsync` is openrsync. It has `--partial` and
+`--append`, which pick up a copy that was cut short, but not
+`--append-verify`, which also checks the part already copied. Run on a
+Mac, it refuses that option. When another machine's `rsync` sends to a
+Mac, don't count on that check either.
+
+**Fix:** copy with `--partial --append`. Once the copy is done, compare
+the file's checksum at both ends: `shasum -a 256 <file>` on the Mac,
+and `sha256sum <file>` (or `shasum -a 256`) where it came from. If they
+differ, delete the copy and send it again.

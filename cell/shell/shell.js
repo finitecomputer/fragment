@@ -36,7 +36,7 @@ import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
-import { createRuntimes } from "./agent-runtimes.js";
+import { createRuntimes, moveAlone } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
 import { createSecrets } from "./secrets.js";
 import { createConnectorSetup } from "./connector-setup.js";
@@ -1136,7 +1136,7 @@ addEventListener("resize", () => closeMenu(true));
 
 const watching = { on: false, socket: null, wait: 1000, timer: null, settle: null };
 const listLive = () => watching.socket?.readyState === WebSocket.OPEN;
-const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain } = createChatList({
+const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain, doingOf } = createChatList({
   api, ui: { $, el, patch, agentFace, mark, notice },
   data: { byName, own, chats, shown, titleOf, chatTitle: (name) => (byName(name)?.kind === "sessions" ? sessionArchive.title() : chatTitle(name)), homeMark: (f) => homeMark(f), isGroup, agentOfChat: (name) => agentOfChat(name), agentsOf,
     agents: () => state.agents, allFragments: () => state.fragments, computerFor, isGuest: () => state.guest, personId: () => state.me?.id,
@@ -1196,8 +1196,25 @@ const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentF
   primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
-// from its agent.json as Settings reads it
-const { loadRuntimes, offers, markOffer } = createRuntimes({ agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName });
+// from its agent.json as Settings reads it; one read that runs alone, on
+// their own computer still, goes to its own (`moveAlone`) at a load when
+// none of its chats says it works or waits (none known while the list is
+// not live), and one put off or failed is tried again at the next load
+const toOwn = moveAlone({
+  computerFor, computerOf: (agent) => computerOf(agent),
+  assign: async (id, agent) => computerIs(await api("PUT", `/api/computers/${seg(id)}/agents/${seg(agent)}`, {})),
+  unassign: async (id, agent) => computerIs(await api("DELETE", `/api/computers/${seg(id)}/agents/${seg(agent)}`)),
+  busy: (agent) => {
+    const identity = [...state.agents.values()].find((a) => a.fragment === agent)?.identity;
+    const doing = identity ? doingOf(identity) : null;
+    return doing === null || doing.length > 0;
+  },
+  wake: async (id) => computerIs(await api("POST", `/api/computers/${seg(id)}/wake`, {})),
+});
+const { loadRuntimes, offers, markOffer } = createRuntimes({
+  agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName,
+  read: (agent, runtime) => toOwn(agent, runtime).then((moved) => moved && load().catch(() => {}), (e) => console.error("Its own computer:", agent, e.message)),
+});
 const { chatTitle, moveChatOf, routineChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
   el, icon, named, actionLine, settingLabel, modelOption, savePick,
   agents: () => state.agents, chats, own, labelOf, byName, titleOf, agentsOwnChat,
@@ -3331,7 +3348,7 @@ addEventListener("message", (event) => {
     }
     directFrames.delete(frame);
     if (frame.dataset.fragment) markWarmFrame(frame.dataset.fragment);
-    refresh.greet(frame);
+    refresh.greet(frame, d.busy === true);
   } else if (d.busy === true) {
     refresh.busy(frame, true);
     // busy as the reload is under way (a file picked, a memo begun, a

@@ -418,13 +418,17 @@ impl FragmentCell {
     }
 
     /// That its agent may go to computer `to` as it runs now: an agent on
-    /// its own computer runs there for life, so it goes nowhere else from
-    /// there, nor there from elsewhere (409).
+    /// its own computer runs there for the rest of its life, so it goes
+    /// nowhere else from there (409). One on its person's computer may go
+    /// to its own, which runs it from then (an agent made before its
+    /// runtime ran alone: the shell moves it, agent-runtimes.js
+    /// `moveAlone`); one on the platform is taken off it first (409).
     fn for_life(&self, to: &str) -> CellResult<()> {
         let own = fragment_core::computer::default_computer_of(&self.must(MetaKey::Npub)?);
-        match self.meta(MetaKey::Host)?.filter(|now| now != to && (*now == own || to == own)) {
-            Some(now) => Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {now}: an agent runs on a computer of its own for its whole life, or never", self.name()?))),
-            None => Ok(()),
+        match self.meta(MetaKey::Host)?.filter(|now| now != to) {
+            Some(now) if now == own => Err(CellError::new(ErrorCode::Conflict, format!("{} runs on {now}, a computer of its own, for the rest of its life", self.name()?))),
+            Some(now) if now == host::PLATFORM => Err(CellError::new(ErrorCode::Conflict, format!("{} runs on the platform: take it off there first", self.name()?))),
+            _ => Ok(()),
         }
     }
 
@@ -441,9 +445,10 @@ impl FragmentCell {
                 }
                 let (owner, npub) = (self.must(MetaKey::Owner)?, self.must(MetaKey::Npub)?);
                 let own = fragment_core::computer::default_computer_of(&npub);
-                // one that runs elsewhere already stays there, never given a
-                // second; asked again past the registry's await, where an
-                // assign elsewhere may have landed (Codex, FIN-1223)
+                // one on the platform is taken off it first (`for_life`); one
+                // on its person's computer runs there until its assign here;
+                // asked again past the registry's await, where an assign may
+                // have landed (Codex, FIN-1223)
                 self.for_life(&own)?;
                 // its agent named as its assign names it: their computers are
                 // read from the registry's agents (computer.rs `theirs`), so
@@ -466,8 +471,8 @@ impl FragmentCell {
                 }
                 // on a computer: its owner's own, or its own, never another
                 // agent's own (fragment_core::computer::may_run); and its own
-                // runs it for life, so it goes nowhere else from there, nor
-                // there from elsewhere
+                // runs it for the rest of its life, so it goes nowhere else
+                // from there (`for_life`)
                 if host != Host::Platform {
                     let npub = self.must(MetaKey::Npub)?;
                     if fragment_core::computer::may_run(&b.host, &b.owner, &npub) == fragment_core::computer::Runs::Neither {

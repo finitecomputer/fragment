@@ -470,7 +470,7 @@ impl RegistryCell {
             "SELECT k.key, k.added_at, k.added_by, k.revoked_at, k.place, k.label, c.write FROM keys k LEFT JOIN client_keys c ON c.key = k.key WHERE k.identity = ? ORDER BY k.added_at, k.key",
             vec![who.id.as_str().into()],
         )?;
-        // bounded: an identity holds at most KEYS_PER_IDENTITY_MAX keys
+        // bounded: an identity keeps at most KEYS_KEPT_PER_IDENTITY_MAX keys, live and revoked (`key_room`)
         for r in key_rows {
             if !npub::is_hex_key(&r.key) {
                 return Err(CellError::host(format!("keys.key {:?} is not 64 hex", r.key)));
@@ -637,6 +637,40 @@ impl RegistryCell {
         Ok(who)
     }
 
+    /// Whether `who` has room for one more key: at most
+    /// `KEYS_PER_IDENTITY_MAX` live, revoked ones not counted. With
+    /// `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, the key
+    /// it lets go of to make room: the oldest revoked, of any kind (Paul,
+    /// 2026-12-16: "sure, delete oldest revoked key that's fine"), but never
+    /// the key the identity is named by (`make`), which would then name
+    /// two. There is always one, as fewer are live than are kept. A revoked
+    /// key stays revoked while it is kept; one let go of can come back only
+    /// as a new key does, added again by its person, and nothing of it
+    /// outlives it (`insert_key`). `insert_key` asks this, and so do the
+    /// pages whose add happens out of their person's sight (oauth.rs
+    /// `oauth_grant`, places.rs `pair_begin`), so a refusal is said where
+    /// they see it.
+    pub(super) fn key_room(&self, who: &str) -> CellResult<Option<String>> {
+        let live = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ? AND revoked_at IS NULL", vec![who.into()])?;
+        if live >= limits::KEYS_PER_IDENTITY_MAX {
+            return Err(CellError::invalid(format!(
+                "This account holds {} keys, the most it may at once. Revoke one it no longer uses (in Settings, or with `fragment keys revoke`), then try again.",
+                limits::KEYS_PER_IDENTITY_MAX
+            )));
+        }
+        let kept = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", vec![who.into()])?;
+        if kept < limits::KEYS_KEPT_PER_IDENTITY_MAX {
+            return Ok(None);
+        }
+        let named_by = npub::parse(who).unwrap_or_default();
+        let oldest = self.row::<IdRow>(
+            "SELECT key AS id FROM keys WHERE identity = ? AND revoked_at IS NOT NULL AND key != ? ORDER BY revoked_at, key LIMIT 1",
+            vec![who.into(), named_by.into()],
+        )?;
+        let oldest = oldest.ok_or_else(|| CellError::host("an identity keeping every key it may, with room for a live one, holds a revoked one"))?;
+        Ok(Some(oldest.id))
+    }
+
     /// `key` joins `who`, added by `by`: false when it is theirs already.
     fn insert_key(&self, who: &str, key: &str, by: &str) -> CellResult<bool> {
         match self.key_row(key)? {
@@ -645,14 +679,21 @@ impl RegistryCell {
             Some(_) => return Err(conflict("this key already belongs to someone")),
             None => {}
         }
-        let n = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", vec![who.into()])?;
-        if n >= limits::KEYS_PER_IDENTITY_MAX {
-            return Err(CellError::invalid(format!("an identity holds at most {} keys, revoked ones included", limits::KEYS_PER_IDENTITY_MAX)));
+        if let Some(gone) = self.key_room(who)? {
+            // its sign-in session goes with it (and so every site session
+            // made from that), and any pairing ticket naming it, so nothing
+            // given while it was theirs adds it back; its connection's token
+            // and secret went with its revoke (`retire_key`)
+            self.exec("DELETE FROM sessions WHERE device_key = ?", vec![gone.as_str().into()])?;
+            self.exec("DELETE FROM place_tickets WHERE identity = ? AND key = ?", vec![who.into(), gone.as_str().into()])?;
+            self.exec("DELETE FROM keys WHERE key = ? AND identity = ? AND revoked_at IS NOT NULL", vec![gone.as_str().into(), who.into()])?;
         }
         self.exec(
             "INSERT INTO keys (key, identity, added_at, added_by) VALUES (?, ?, ?, ?)",
             vec![key.into(), who.into(), SqlStorageValue::Integer(js::now_ms()), by.into()],
         )?;
+        let kept = self.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", vec![who.into()])?;
+        assert!(kept <= limits::KEYS_KEPT_PER_IDENTITY_MAX, "an identity keeps at most KEYS_KEPT_PER_IDENTITY_MAX keys");
         Ok(true)
     }
 
