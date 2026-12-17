@@ -58,7 +58,7 @@ export const foldsOf = (saved) => new Set(Array.isArray(saved) ? saved.filter((k
 
 export function createChatList({ api, ui, data, selection, menus, navigation, listLive, load, store }) {
   const { $, el, patch, agentFace, notice } = ui;
-  const { byName, own, chats, shown, titleOf, chatTitle, homeMark, isGroup, agentOfChat, agentsOf, agents, allFragments, computer, isGuest, personId, isThread, waitingOn, renderThreads, offers } = data;
+  const { byName, own, chats, shown, titleOf, chatTitle, homeMark, isGroup, agentOfChat, agentsOf, agents, allFragments, computerFor, isGuest, personId, isThread, waitingOn, renderThreads, offers } = data;
   // `onScreen`: the chat whose row is active (making.js `shownChat`);
   // `reading`: the chat whose messages are on screen (`readChat`), the one
   // alone marked seen and counted nothing unread (a chat being made's room
@@ -157,14 +157,15 @@ export function createChatList({ api, ui, data, selection, menus, navigation, li
   // first, each with when it stops counting (`until`).
   function doingIn(f, who) {
     if (!who.length || !listLive()) return [];
-    const awake = computer()?.phase === "awake";
+    // each agent's own computer's word (a computer per agent: FIN-1223)
+    const awake = (id) => computerFor(agents().get(id)?.fragment)?.phase === "awake";
     const now = Date.now();
     const out = [];
     for (const r of f.listed ?? []) {
       const kind = r.channel === "work" && who.includes(r.principal) ? DOING_OF_KIND[r.kind] : undefined;
       if (!kind) continue;
       if (r.kind === "turn.prompt.closed" && r.fields?.outcome !== "answered") continue;
-      if (!awake && r.kind !== "turn.prompt") continue;
+      if (!awake(r.principal) && r.kind !== "turn.prompt") continue;
       const doing = kind === "asked" ? (r.fields?.asks === personId() ? "you" : "waiting") : kind;
       const until = r.at + DOING_QUIET_MS[doing === "working" ? "working" : "waiting"];
       if (until > now) out.push({ chat: f.name, doing, at: r.at, until });
@@ -334,7 +335,7 @@ export function createChatList({ api, ui, data, selection, menus, navigation, li
       { icon: "rename", text: "Rename…", onClick: () => rename(agent.fragment) },
       ...(pins ? [pinItem(agent.fragment, "Pin to top")] : []),
       ...(offers(agent.fragment, "profile") ? [{ icon: "agent", text: "Its profile", onClick: () => openApp(agent.fragment) }] : []),
-      ...(computer() && offers(agent.fragment, "screen") ? [{ icon: "screen", text: "Its screen", onClick: () => openScreen(agent.fragment) }] : []),
+      ...(computerFor(agent.fragment) && offers(agent.fragment, "screen") ? [{ icon: "screen", text: "Its screen", onClick: () => openScreen(agent.fragment) }] : []),
     ];
     const nav = $("chats");
     const short = items.length * 34 + 16 - (innerHeight - (trigger.closest(".agent-hero") ?? trigger).getBoundingClientRect().bottom - 8);
@@ -558,9 +559,9 @@ export function createChatList({ api, ui, data, selection, menus, navigation, li
       ? agentsOf(name).map((id) => agents().get(id)?.fragment).filter((a) => a && offers(a, "profile")).map((a) => ({ icon: "agent", text: `${titleOf(a)}'s profile`, onClick: () => openApp(a) }))
       : agent && offers(agent, "profile") ? [{ icon: "agent", text: "Its profile", onClick: () => openApp(agent) }] : [];
     // each agent's own desktop: a group's agents each have one to pick from
-    const screens = !computer() ? [] : group
-      ? agentsOf(name).map((id) => agents().get(id)?.fragment).filter((a) => a && offers(a, "screen")).map((a) => ({ icon: "screen", text: `${titleOf(a)}'s screen`, onClick: () => openScreen(a) }))
-      : agent && offers(agent, "screen") ? [{ icon: "screen", text: "Its screen", onClick: () => openScreen(agent) }] : [];
+    const screens = group
+      ? agentsOf(name).map((id) => agents().get(id)?.fragment).filter((a) => a && computerFor(a) && offers(a, "screen")).map((a) => ({ icon: "screen", text: `${titleOf(a)}'s screen`, onClick: () => openScreen(a) }))
+      : agent && computerFor(agent) && offers(agent, "screen") ? [{ icon: "screen", text: "Its screen", onClick: () => openScreen(agent) }] : [];
     openMenu(trigger, [
       { icon: "rename", text: "Rename…", onClick: () => rename(name) },
       pinItem(name),

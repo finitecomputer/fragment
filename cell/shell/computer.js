@@ -74,16 +74,29 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
-  // ---- the computer: awake while the person is here, and its updates ----
-  // The person's computer, made once (making it again is the same one:
-  // docs/api.md).
-  let making = null;
-  function computerOf() {
-    making ??= api("POST", "/api/computers", {}).then((c) => { made(c); return c; });
-    making.catch(() => { making = null; });
-    return making;
+// `computer`: the person's own computer (none before it is made);
+// `computers`: every computer of theirs, their own first, then each
+// agent's own (a computer per agent, FIN-1223); `wakeTargets`: those a
+// sign of use wakes.
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, computers = () => (computer() ? [computer()] : []), wakeTargets = () => (computer() ? [computer()] : []), notices, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
+  // ---- the computers: each awake while the person uses its agent, and
+  // their updates ----
+  // The person's own computer (`agent` none), made once (making it again is
+  // the same one: docs/api.md); or an agent's own, by its agent fragment's
+  // name, one making at a time: a name deleted and made again is another
+  // agent, with another computer (Codex, FIN-1223), so none is kept.
+  const making = new Map();
+  function computerOf(agent = null) {
+    if (!making.has(agent)) {
+      const m = api("POST", "/api/computers", agent ? { agent } : {}).then((c) => { made(c); return c; });
+      const done = () => making.get(agent) === m && making.delete(agent);
+      m.then(() => agent && done(), done);
+      making.set(agent, m);
+    }
+    return making.get(agent);
   }
+  // a computer of theirs, as last read
+  const viewOf = (id) => computers().find((c) => c.computer === id) ?? null;
   // The pre-wake races the computer's start against what the person is
   // about to ask of it. Each sign that they mean to use their agent (a
   // chat picked, shell.js `pickChat`, from an alert with the shell open or
@@ -99,15 +112,18 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // starts kept failing, so the next is theirs to ask for (Restart, in its
   // notice), never one every visit pays for unasked. While the first run
   // makes the agent, its computer starts once it is in its chat (the
-  // platform's `joined`), with the agent assigned, not before.
+  // platform's `joined`), with the agent assigned, not before. What it
+  // wakes is the computer the person is about to use (`wakeTargets`: the
+  // open chat's agents'), each on its own minute.
   const PREWAKE_AGAIN_MS = 60_000;
-  let woke = -Infinity;
+  const woke = new Map();
   function prewake() {
-    if (setupPending()) return;
-    const c = computer();
-    if (!c || document.hidden || c.phase === "wont_wake" || now() - woke < PREWAKE_AGAIN_MS) return;
-    woke = now();
-    api("POST", `/api/computers/${seg(c.computer)}/wake`, {}).then(computerIs).catch(() => {});
+    if (setupPending() || document.hidden) return;
+    for (const c of wakeTargets()) {
+      if (c.phase === "wont_wake" || now() - (woke.get(c.computer) ?? -Infinity) < PREWAKE_AGAIN_MS) continue;
+      woke.set(c.computer, now());
+      api("POST", `/api/computers/${seg(c.computer)}/wake`, {}).then(computerIs).catch(() => {});
+    }
   }
   // ---- what the person is told (FIN-458, `GET /api/notices`): each
   // notice in the server's own words, the most pressing first, drawn the
@@ -121,19 +137,28 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // notice was as the phase the computer reports; past `SLOW_MS` a line
   // says a big one takes minutes. Hidden, the page reads nothing.
   const SLOW_MS = 30_000;
-  const follow = createRestartFollow({
-    read: () => (computer() ? api("GET", `/api/computers/${seg(computer().computer)}`) : Promise.reject(new Error("no computer"))),
-    ask: (asked) => api("POST", `/api/computers/${seg(computer().computer)}/restart`, { generation: asked }),
-    view: () => computer(),
-    // a view unchanged draws only the restart's line (its slow line comes)
-    take: (v) => (v?.computer && JSON.stringify(v) !== JSON.stringify(computer()) ? computerIs(v) : renderComputer()),
-    changed: () => renderComputer(),
-    hidden: () => document.hidden,
-  });
-  const followVisibility = () => follow.visibility();
+  // each computer's restart, followed on its own
+  const follows = new Map();
+  function followOf(id) {
+    if (!follows.has(id)) {
+      follows.set(id, createRestartFollow({
+        read: () => api("GET", `/api/computers/${seg(id)}`),
+        ask: (asked) => api("POST", `/api/computers/${seg(id)}/restart`, { generation: asked }),
+        view: () => viewOf(id),
+        // a view unchanged draws only the restart's line (its slow line comes)
+        take: (v) => (v?.computer && JSON.stringify(v) !== JSON.stringify(viewOf(id)) ? computerIs(v) : renderComputer()),
+        changed: () => renderComputer(),
+        hidden: () => document.hidden,
+      }));
+    }
+    return follows.get(id);
+  }
+  // the computers whose restart is followed now
+  const restarting = () => [...follows].filter(([, f]) => f.op()).map(([id]) => id);
+  const followVisibility = () => { for (const f of follows.values()) f.visibility(); };
   document.addEventListener("visibilitychange", followVisibility);
-  // whether the last drawing showed a restart: one gone since is done
-  let drewRestart = false;
+  // the computers whose restart the last drawing showed: one gone since is done
+  let drewRestart = new Set();
   // what the restart is doing, as the computer last said
   function restartStep(c, op) {
     if (c?.phase === "sleeping") return "Saving…";
@@ -142,15 +167,16 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (c?.phase === "asleep" && c.generation > op.asked) return "Starting again…";
     return "Restarting…";
   }
-  // A notice's action that restarts the computer is its restart, followed
-  // (its progress is the page's own row, not a notice's): the one route
-  // the band knows, never a kind.
-  const restarts = (a) => !!computer() && a.post === `/api/computers/${seg(computer().computer)}/restart`;
-  // Settings' Computer as last built: its State's words, and its Restart's
-  // buttons, painted again as the computer changes (`paintSettings`); its
-  // buttons only when the restart's step changed, so a Restart now asked
-  // stays until pressed or cancelled.
-  const shown = { section: null, state: null, asks: null, said: null, painted: null, storage: null, storageDrawn: null };
+  // A notice's action that restarts a computer of theirs is its restart,
+  // followed (its progress is the page's own row, not a notice's): the one
+  // route the band knows, never a kind. The computer it restarts, else none.
+  const restarts = (a) => computers().find((c) => a.post === `/api/computers/${seg(c.computer)}/restart`)?.computer ?? null;
+  // Each computer's section in Settings as last built, by its computer: its
+  // State's words, and its Restart's buttons, painted again as the computer
+  // changes (`paintSettings`); its buttons only when the restart's step
+  // changed, so a Restart now asked stays until pressed or cancelled.
+  const cards = new Map();
+  const shownCards = () => [...cards.values()].filter((k) => k.section?.isConnected);
   // a button with its icon before its words; `words`, the span its words
   // are in (a named one: renderNames rewrites only its text)
   const iconed = (name, words, cls = "quiet") => {
@@ -393,7 +419,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // 2026-11-09: an invite's app, a checkout), opened once that read has it.
   async function act(n, a) {
     // the start the server named, so a stale row's press restarts nothing newer
-    if (restarts(a)) { restartComputer(a.body?.generation); return true; }
+    const restarted = restarts(a);
+    if (restarted) { restartComputer(a.body?.generation, restarted); return true; }
     if (pending.has(n.id)) return false;
     // an action that takes its notice's field sends what it holds as `value`
     // (a client of before posts none, and the server refuses the empty)
@@ -456,7 +483,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (next.length) tick = timers.setTimeout(countdown, Math.min(...next));
   }
   // the page's own rows: a deploy, a read that failed, a restart under way
-  function pageRow(kind) {
+  // (`id`, its computer's)
+  function pageRow(kind, id = null) {
     const row = el("div", "computer-notice");
     row.dataset.kind = kind;
     const copy = el("div", "notice-copy");
@@ -469,18 +497,24 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       actions.append(b);
     };
     if (kind === "restart") {
-      const op = follow.op();
+      const op = followOf(id).op();
+      row.dataset.computer = id;
+      // an agent's own computer is named by its agent
+      const whose = (said, alone) => {
+        const agent = viewOf(id)?.agentsOwn ? viewOf(id).agents?.[0]?.fragment : null;
+        return agent ? named(el("strong"), agent, (t) => said(`${t}'s computer`)) : el("strong", null, alone);
+      };
       if (op.state === FAILED) {
         row.classList.add("warn");
-        copy.append(el("strong", null, "Your computer didn't restart"), el("p", null, op.error));
-        button("Try again", "restart", () => restartComputer());
+        copy.append(whose((c) => `${c} didn't restart`, "Your computer didn't restart"), el("p", null, op.error));
+        button("Try again", "restart", () => restartComputer(undefined, id));
       } else if (op.state === READ_FAILED) {
         // a read that failed: no news of the restart, which may go on
         copy.append(el("strong", null, "Couldn't check on the restart"), el("p", "notice-detail", op.error));
-        button("Check again", "restart-read", () => follow.readAgain());
+        button("Check again", "restart-read", () => followOf(id).readAgain());
       } else {
-        const step = restartStep(computer(), op);
-        copy.append(el("strong", null, "Restarting your computer"));
+        const step = restartStep(viewOf(id), op);
+        copy.append(whose((c) => `Restarting ${c}`, "Restarting your computer"));
         if (Date.now() - op.at >= SLOW_MS) copy.append(el("p", null, step === "Saving…" ? "A big save can take a few minutes." : "A big restore can take a few minutes."));
         const status = el("span", "restart-status", step);
         status.setAttribute("role", "status");
@@ -773,16 +807,16 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // read said, with Try again; a confirmed deploy waits by itself
   function renderComputer() {
     // a view taken from elsewhere (the list's read) may say it is done
-    follow.check();
-    const restart = !!follow.op();
-    if (drewRestart && !restart) redrawSection();
-    drewRestart = restart;
+    for (const f of follows.values()) f.check();
+    const now_ = restarting();
+    for (const id of drewRestart) if (!now_.includes(id)) redrawSection(id);
+    drewRestart = new Set(now_);
     const box = document.getElementById("computer-notices");
     const t = now();
     const all = notices() ?? [];
 
     // a notice a restart answers waits while it runs; one whose time passed is gone
-    const told = all.filter((n) => !(n.until && n.until.at <= t) && !(restart && (n.actions ?? []).some(restarts)));
+    const told = all.filter((n) => !(n.until && n.until.at <= t) && !(n.actions ?? []).some((a) => now_.includes(restarts(a))));
     // a failure whose notice is not drawn (the read has it no more, or its
     // time passed): a refusal stays, a line of its own; a call that never
     // reached the server goes with it
@@ -802,7 +836,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (!card) docked = null;
     const rising = docked && docked.id !== wasDockedId;
     // Quiet notices live in the notifications inbox only; docked asks live over their agent's chat.
-    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && !n.quiet && n !== docked).map(noticeRow), ...refusals];
+    const rows = [...own.map((k) => pageRow(k)), ...now_.map((id) => pageRow("restart", id)), ...told.filter((n) => !n.mustAnswer && !n.quiet && n !== docked).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
     const want = focusedNotice();
     if (typing) {
@@ -878,21 +912,22 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       }
     };
     cover.setAttribute("aria-label", n.title);
-    cover.replaceChildren(...own.map(pageRow), noticeRow(n));
+    cover.replaceChildren(...own.map((k) => pageRow(k)), noticeRow(n));
     if (!cover.open) reshow(cover);
     focusChosen(cover, fresh);
   }
   // The restart, done: awake on a newer start, or a newer start that won't
-  // (its notice then says so, with Try again). Settings' Computer, shown,
-  // is drawn again in place (its version, the latest), under its heading,
-  // which settings' links name: nothing else read again, nothing moved.
-  function redrawSection() {
-    const old = shown.section;
-    const c = computer();
+  // (its notice then says so, with Try again). That computer's section in
+  // Settings, shown, is drawn again in place (its version, the latest),
+  // under its heading, which settings' links name: nothing else read
+  // again, nothing moved.
+  function redrawSection(id) {
+    const old = cards.get(id)?.section;
+    const c = viewOf(id);
     if (!old?.isConnected || !c) return;
     const fresh = computerSection(c);
     old.replaceChildren(old.querySelector(":scope > h2"), ...[...fresh.children].slice(1));
-    shown.section = old;
+    cards.get(id).section = old;
   }
   // Try again: the list and the computer read again (`load`, which goes on
   // with what the failure put off). The list's read failing too, the line
@@ -907,29 +942,35 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // Restart: the computer saves if it can, then starts fresh from its newest
   // good save. It names the start the person saw (`asked`: a notice's own,
   // else the view's), so pressed twice (or in two tabs, or on a stale row)
-  // it restarts once. Its progress shows where its notice was (`follow`),
-  // and so does its ask's failure, with Try again.
-  function restartComputer(asked) {
-    follow.press(asked);
+  // it restarts once. Its progress shows where its notice was (`followOf`),
+  // and so does its ask's failure, with Try again. `id`: the computer's (none:
+  // their own).
+  function restartComputer(asked, id = computer()?.computer) {
+    if (id) followOf(id).press(asked);
   }
 
+  // A computer's section in Settings: their own ("Computer"; `c` none
+  // before it is read or made), or an agent's own, named by its agent.
   function computerSection(c) {
     // the version it runs (asleep: the one it starts on), and the latest when
     // it runs an older one (docs/computers.md, "What its owner is told")
     const behind = !!(c?.version && c.latest && c.version !== c.latest);
+    const card = c ? { id: c.computer, section: null, state: null, asks: null, said: null, painted: null, storage: null, storageDrawn: null } : null;
+    // an agent's own computer runs that agent alone (docs/computers.md)
+    const alone = c?.agentsOwn ? (c.agents ?? [])[0]?.fragment ?? null : null;
     const computer = section(
       "Computer",
       ...(c
         ? [
-            stateLine(c),
+            stateLine(c, card),
             line("Version", c.version ?? c.latest ?? c.image),
-            storageBlock(c),
+            storageBlock(c, card),
             ...(behind
               ? [
                   line("Latest version", c.latest),
                   // its update waits for room (docs/computers.md, "An image's
                   // share of the disk"): no restart offered to get it
-                  el("p", "muted", c.roomFirst ? "Make room first to get the latest version: ask your agent to move big files to storage." : `Restart to get the latest version.${c.alwaysOn ? "" : " It also updates by itself the next time your computer sleeps."}`),
+                  el("p", "muted", c.roomFirst ? "Make room first to get the latest version: ask your agent to move big files to storage." : `Restart to get the latest version.${c.alwaysOn ? "" : ` It also updates by itself the next time ${alone ? "it" : "your computer"} sleeps.`}`),
                 ]
               : []),
             ...(c.why ? [el("p", "settings-warning", c.why)] : []),
@@ -937,6 +978,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         : // never read: a failed read is not "none" (shown again once one answers: `load`)
           [el("p", "muted", computerFailed() ? "Couldn't load your computer." : "Your computer starts with your first agent.")]),
     );
+    if (alone) {
+      named(computer.querySelector(":scope > h2"), alone, (t) => `${t}'s computer`);
+      computer.dataset.computer = c.computer;
+      computer.append(el("p", "muted", "It runs this agent alone, and sleeps whenever it is idle."));
+    }
     // a row of Computer: its label, a short line under it, and its buttons
     // on the right
     const row = (key, sub, ...buttons) => {
@@ -948,10 +994,10 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       line.append(info, control);
       return line;
     };
-    // each agent's own desktop, where its runtime offers one (`markOffer`:
-    // agent-runtimes.js), and the line gone with the last
+    // each of its agents' own desktop, where its runtime offers one
+    // (`markOffer`: agent-runtimes.js), and the line gone with the last
     const screens = [];
-    for (const a of c ? agents().values() : []) {
+    for (const a of c ? c.agents ?? [] : []) {
       const screen = iconed("screen", named(el("span"), a.fragment, (t) => `Open ${t}'s screen`));
       screen.dataset.screenFor = a.fragment;
       screen.onclick = () => openScreen(a.fragment);
@@ -967,26 +1013,27 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // more before it cuts what its agents are doing
     if (c) {
       const asks = el("span", "settings-actions");
-      const restartRow = row("Restart", "Saves your computer if it can, then starts it fresh from that save. Anything its agents are doing stops.", asks);
+      const restartRow = row("Restart", alone ? "Saves its computer if it can, then starts it fresh from that save. Anything it is doing stops." : "Saves your computer if it can, then starts it fresh from that save. Anything its agents are doing stops.", asks);
       // why its ask failed, under its words (never beside its button, which
       // would squeeze them)
       const said = el("p", "form-error");
       restartRow.querySelector(".settings-info").append(said);
-      Object.assign(shown, { asks, said });
-      paintAsks(asks);
+      Object.assign(card, { asks, said });
+      paintAsks(card);
       computer.append(restartRow);
+      card.section = computer;
+      cards.set(card.id, card);
     }
-    shown.section = computer;
     return computer;
   }
   // Storage: a bar of what takes its disk by kind, the room left, the
   // biggest files; asleep, awake or not waking alike (its view keeps it)
   // (drawn again by `paintSettings` once a view that says otherwise lands)
-  function storageBlock(c) {
+  function storageBlock(c, card) {
     const parts = storageParts(c);
-    shown.storageDrawn = storageKey(c);
-    shown.storage = parts ? storageDrawn(c, parts) : storageUnread(c);
-    return shown.storage;
+    card.storageDrawn = storageKey(c);
+    card.storage = parts ? storageDrawn(c, parts) : storageUnread(c);
+    return card.storage;
   }
   // what its Storage is drawn from: its parts, whether it is awake (its
   // Delete buttons), and what it keeps
@@ -1081,30 +1128,35 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     box.append(ask);
     return box;
   }
-  function stateLine(c) {
-    const l = line("State", stateSaid(c, active(follow.op())));
-    shown.state = l.querySelector(".settings-value");
+  function stateLine(c, card) {
+    const l = line("State", stateSaid(c, active(followOf(c.computer).op())));
+    card.state = l.querySelector(".settings-value");
     return l;
   }
   function paintSettings() {
-    const c = computer();
-    if (shown.state?.isConnected && c) shown.state.textContent = stateSaid(c, active(follow.op()));
-    if (shown.asks?.isConnected && restartSaid() !== shown.painted) paintAsks(shown.asks);
-    // its Storage, as the view that landed says it (Codex on #1428)
-    if (shown.storage?.isConnected && c && storageKey(c) !== shown.storageDrawn) shown.storage.replaceWith(storageBlock(c));
+    for (const card of shownCards()) {
+      const c = viewOf(card.id);
+      if (!c) continue;
+      if (card.state?.isConnected) card.state.textContent = stateSaid(c, active(followOf(card.id).op()));
+      if (card.asks?.isConnected && restartSaid(card.id) !== card.painted) paintAsks(card);
+      // its Storage, as the view that landed says it (Codex on #1428)
+      if (card.storage?.isConnected && storageKey(c) !== card.storageDrawn) card.storage.replaceWith(storageBlock(c, card));
+    }
   }
-  // what settings' Restart says now: nothing but its button, the restart's
-  // step, or why its ask failed
-  function restartSaid() {
-    const op = follow.op();
-    return !op ? "" : op.state === FAILED || op.state === READ_FAILED ? `${op.state}: ${op.error}` : restartStep(computer(), op);
+  // what a section's Restart says now: nothing but its button, the
+  // restart's step, or why its ask failed
+  function restartSaid(id) {
+    const op = followOf(id).op();
+    return !op ? "" : op.state === FAILED || op.state === READ_FAILED ? `${op.state}: ${op.error}` : restartStep(viewOf(id), op);
   }
-  function paintAsks(asks) {
-    const step = restartSaid();
+  function paintAsks(card) {
+    const { asks, id } = card;
+    const follow = followOf(id);
+    const step = restartSaid(id);
     const op = follow.op();
-    shown.painted = step;
-    shown.said.textContent = op?.state === FAILED ? `It didn't restart: ${op.error}` : op?.state === READ_FAILED ? `Couldn't check on the restart: ${op.error}` : "";
-    shown.said.hidden = !shown.said.textContent;
+    card.painted = step;
+    card.said.textContent = op?.state === FAILED ? `It didn't restart: ${op.error}` : op?.state === READ_FAILED ? `Couldn't check on the restart: ${op.error}` : "";
+    card.said.hidden = !card.said.textContent;
     if (op?.state === READ_FAILED) {
       const check = iconed("reload", "Check again");
       check.dataset.action = "restart-read";
@@ -1123,7 +1175,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     go.onclick = () => {
       const sure = iconed("reload", "Restart now");
       sure.dataset.action = "restart";
-      sure.onclick = () => restartComputer();
+      sure.onclick = () => restartComputer(undefined, id);
       const cancel = el("button", "quiet", "Cancel");
       cancel.type = "button";
       cancel.onclick = () => asks.replaceChildren(go);
@@ -1155,7 +1207,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       timers.clearTimeout(doneTimer);
       timers.clearTimeout(leaveTimer);
       raised.disconnect();
-      follow.dispose();
+      for (const f of follows.values()) f.dispose();
     },
   };
 }

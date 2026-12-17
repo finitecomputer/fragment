@@ -187,43 +187,79 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
     let person = facts.identity.as_str();
     match step {
         Step::Computer => {
-            let computer = fragment_core::computer::default_computer_of(person);
+            // their own and each of their agents' own; a call cut short goes
+            // on at the next, where a computer wiped already is quick to
+            // wipe again
             let mut deleted = 0u64;
-            // when its disk is settled, as its last answer said
-            let mut settled_at = None;
-            // bounded: COMPUTER_CALLS_MAX calls, each its own pages, and
-            // each wait within the call's deadline
-            for _ in 0..COMPUTER_CALLS_MAX {
-                let w = crate::computer::call(env, &computer, &crate::computer::calls::Wipe {}).await?;
-                deleted += w.records + w.objects;
-                if !w.more {
-                    return Ok(Did::finished(deleted));
-                }
-                // its disk still settles (`fpac::WIPE_SETTLE_MS`): waited out
-                // here, within the call's time, so each call of an operator's
-                // wipe spends its time on it and few come back with nothing
-                // done (Codex on #1552: the CLI stops after `WIPE_STALLED_MAX`
-                // such calls)
-                let settling = w.settle_ms.max(0);
-                let now = js::now_ms();
-                settled_at = (settling > 0).then_some(now + settling);
-                if now >= deadline {
-                    break;
-                }
-                if settling > 0 {
-                    Delay::from(std::time::Duration::from_millis(settling.min(deadline - now) as u64)).await;
-                    // a wait that took the call's time begins no call more:
-                    // the wipe's own goes on past its deadline (Codex on #1552)
-                    if js::now_ms() >= deadline {
-                        break;
-                    }
+            let all = fragment_core::computer::computers_of(person, &facts.agents);
+            // an agent's own computer that holds nothing (never made: a
+            // Hermes agent's, on their own) is left as it is, unmarked; each
+            // asked at once, as its wipe is begun below, so a person of many
+            // agents spends no call's time asking one after another (Codex,
+            // FIN-1223)
+            // bounded: their agents are
+            let views = futures_util::future::join_all(all.iter().skip(1).map(|c| crate::computer::call(env, c, &crate::computer::calls::WipeView {}))).await;
+            let mut computers = vec![all[0].clone()];
+            for (computer, view) in all.iter().skip(1).zip(views) {
+                if holds_anything(&view?) {
+                    computers.push(computer.clone());
                 }
             }
-            let note = match settled_at {
-                Some(at) => format!("its disk settles {} s more before its last list: the next call goes on", ((at - js::now_ms()).max(0) + 999) / 1000),
-                None => "its saves' prefix holds more: the next call deletes on".into(),
-            };
-            Ok(Did::going(deleted, note))
+            // each one's wipe begun before any is waited on, so their disks
+            // settle at once, never one after another (an operator's CLI
+            // stops after `WIPE_STALLED_MAX` calls that finish no step); one
+            // that fails is asked again by the next call
+            let begun = futures_util::future::join_all(computers.iter().map(|c| crate::computer::call(env, c, &crate::computer::calls::Wipe {}))).await;
+            for w in begun {
+                let w = w?;
+                deleted += w.records + w.objects;
+            }
+            // bounded: their agents are, and COMPUTER_CALLS_MAX calls a computer
+            for computer in computers {
+                if js::now_ms() >= deadline {
+                    return Ok(Did::going(deleted, format!("the call's time ran out before {computer}: the next call wipes on")));
+                }
+                // when its disk is settled, as its last answer said
+                let mut settled_at = None;
+                let mut more = true;
+                // bounded: COMPUTER_CALLS_MAX calls, each its own pages, and
+                // each wait within the call's deadline
+                for _ in 0..COMPUTER_CALLS_MAX {
+                    let w = crate::computer::call(env, &computer, &crate::computer::calls::Wipe {}).await?;
+                    deleted += w.records + w.objects;
+                    more = w.more;
+                    if !more {
+                        break;
+                    }
+                    // its disk still settles (`fpac::WIPE_SETTLE_MS`): waited out
+                    // here, within the call's time, so each call of an operator's
+                    // wipe spends its time on it and few come back with nothing
+                    // done (Codex on #1552: the CLI stops after `WIPE_STALLED_MAX`
+                    // such calls)
+                    let settling = w.settle_ms.max(0);
+                    let now = js::now_ms();
+                    settled_at = (settling > 0).then_some(now + settling);
+                    if now >= deadline {
+                        break;
+                    }
+                    if settling > 0 {
+                        Delay::from(std::time::Duration::from_millis(settling.min(deadline - now) as u64)).await;
+                        // a wait that took the call's time begins no call more:
+                        // the wipe's own goes on past its deadline (Codex on #1552)
+                        if js::now_ms() >= deadline {
+                            break;
+                        }
+                    }
+                }
+                if more {
+                    let note = match settled_at {
+                        Some(at) => format!("{computer}'s disk settles {} s more before its last list: the next call goes on", ((at - js::now_ms()).max(0) + 999) / 1000),
+                        None => format!("{computer}'s saves' prefix holds more: the next call deletes on"),
+                    };
+                    return Ok(Did::going(deleted, note));
+                }
+            }
+            Ok(Did::finished(deleted))
         }
         Step::Fragments => {
             let names = theirs(env, facts, true).await?;
@@ -416,6 +452,14 @@ async fn report(env: &Env, facts: &WipeFacts, ran: Vec<Ran>) -> CellResult<WipeR
 
 /// What the person and their agents hold now, from each object a wipe
 /// empties: the registry's rows (`facts`), their lists, computer and ledger.
+/// Whether a computer's wipe view (`calls::WipeView`) finds anything of
+/// it: made, or its saves, its archives or its disk's objects left. An
+/// agent's own computer never made (an agent on its person's own) holds
+/// nothing, and a wipe leaves it unmarked.
+fn holds_anything(c: &Value) -> bool {
+    c["made"] == true || c["saves"].as_u64().unwrap_or(0) > 0 || c["backups"].as_u64().unwrap_or(0) > 0 || c["disk"].as_u64().unwrap_or(0) > 0 || c["more"] == true
+}
+
 async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Found> {
     let (mut fragments, mut memberships, mut lists) = (vec![], vec![], 0u64);
     for (principal, _) in whom(facts) {
@@ -426,6 +470,25 @@ async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Fo
                 Some(Role::Owner) => fragments.push(fragment),
                 Some(role) => memberships.push(format!("{fragment} ({}, {principal})", role.as_str())),
             }
+        }
+    }
+    let found = |computer: String, c: Value| ComputerFound {
+        computer,
+        phase: c["phase"].as_str().map(str::to_string),
+        saves: c["saves"].as_u64().unwrap_or(0),
+        backups: c["backups"].as_u64().unwrap_or(0),
+        more: c["more"] == true,
+        snapshot: c["snapshot"] == true,
+    };
+    // their agents' own computers, each as found, all asked at once
+    let mut computers = vec![];
+    // bounded: their agents are
+    let theirs: Vec<String> = fragment_core::computer::computers_of(&facts.identity, &facts.agents).into_iter().skip(1).collect();
+    let views = futures_util::future::join_all(theirs.iter().map(|c| crate::computer::call(env, c, &crate::computer::calls::WipeView {}))).await;
+    for (computer, c) in theirs.into_iter().zip(views) {
+        let c = c?;
+        if holds_anything(&c) {
+            computers.push(found(computer, c));
         }
     }
     let computer = fragment_core::computer::default_computer_of(&facts.identity);
@@ -441,14 +504,8 @@ async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Fo
         agents: if state == WipeState::Wiped { vec![] } else { facts.agents.clone() },
         fragments: rules::listed(fragments),
         memberships: rules::listed(memberships),
-        computer: Some(ComputerFound {
-            computer,
-            phase: c["phase"].as_str().map(str::to_string),
-            saves: c["saves"].as_u64().unwrap_or(0),
-            backups: c["backups"].as_u64().unwrap_or(0),
-            more: c["more"] == true,
-            snapshot: c["snapshot"] == true,
-        }),
+        computer: Some(found(computer, c)),
+        computers,
         ledger: ledger["held"] == true,
         vault: vault["held"] == true,
         lists,

@@ -50,7 +50,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
   const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
-  const { getComputer, getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
+  const { getComputer, getComputers = () => [], getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
   // The CLI's one-line install, for macOS and Linux, from the exact release
@@ -361,7 +361,11 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       return tell();
     }
     const c = getComputer();
-    const computer = computerSection(c);
+    // their own computer's section (until one is made, where it will be,
+    // unless only agents' own are theirs), then each agent's own computer's
+    // (docs/computers.md, "What a computer is")
+    const alone = getComputers().filter((x) => x.agentsOwn);
+    const computers = [...(c || !alone.length ? [computerSection(c)] : []), ...alone.map((x) => computerSection(x))];
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
@@ -370,7 +374,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };
     returnSaid(back);
-    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), appsSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
+    renderSettingsPage(page, [account, ...billing, ...computers, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), appsSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
     // a home read that answered while these were built shown now they are in
     paintHomes();

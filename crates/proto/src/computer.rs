@@ -537,6 +537,11 @@ pub struct ComputerView {
     /// unless they let it sleep (docs/billing.md).
     #[serde(default)]
     pub always_on: bool,
+    /// It is an agent's own computer (docs/computers.md, "What a computer
+    /// is"): it runs that agent alone and always sleeps. Absent: its
+    /// person's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agents_own: bool,
     /// The image it is on does SimpleX: its bridge said so
     /// (`fragment_core::computer::does_simplex`), and its owner's Settings
     /// offer SimpleX only then. Absent for an image that never said so.
@@ -946,6 +951,15 @@ pub struct AwakeStop {
 #[serde(deny_unknown_fields)]
 pub struct DiagnoseAsk {
     pub on: bool,
+}
+
+/// `POST /api/computers`: the computer made. `agent` (an agent fragment of
+/// theirs, by its name) makes that agent's own; none, their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MakeComputer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// `POST /api/computers/{id}/restart`: the start its owner restarts, as

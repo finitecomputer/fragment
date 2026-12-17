@@ -11,25 +11,44 @@ between a runtime and the platform is the bridge (docs/bridge.md).
 
 ## What a computer is
 
-- One per person for now (decision 13): `computer:<24 hex>`, its id
+- A person's own computer (decision 13): `computer:<24 hex>`, its id
   derived from its owner, made asleep by `POST /api/computers`. It runs
   one image, pinned per computer (decision 19), at the price book's
   instance (`fragment_core::price::INSTANCE`).
+- An agent's own computer (FIN-1223): the same, its id derived from its
+  agent's key (`fragment_core::computer::default_computer_of`), made
+  asleep by `POST /api/computers {agent}`, the agent fragment's name. Its
+  person owns it and pays for it as for any computer: its awake time
+  too, on a $200 seat, which covers their own computer's alone (decision
+  25). It runs that agent
+  alone (`AGENTS_ON_OWN_MAX`), for the agent's life: the agent goes to no
+  other computer, and none comes to it (`fragment_core::computer::
+  may_run`). It is never always-on, a $200 seat's included (`may_be_
+  always_on`): it sleeps when idle and wakes for its agent's work. The
+  platform names no runtime: the shell's Add puts every runtime but
+  Hermes on one (cell/shell/agent-runtimes.js `ownComputer`), so a Hermes
+  agent never shares a computer with another runtime's.
+- A person's computers are listed (`GET /api/computers`) as their own,
+  then each of their agents' own, kept nowhere: read from the registry's
+  agents and their own computer's (cell/src/computer.rs `theirs`). Their
+  notices, their connections' and secrets' changes, their export and a
+  wipe of them reach each.
 - Its agents are fragments of kind `agent` assigned to it (decision 14),
   at most 16. An agent's identity is its agent fragment's npub (decision
   45); the computer signs as an agent only while it is assigned there.
   The guest acts *as* its agents, with at most their grants, never as its
   owner (decision 36). An agent fragment deleted leaves its computer as
-  an unassign does.
+  an unassign does; an agent's own computer ends with it, saves included
+  (cell/src/ended.rs).
 - The Computer DO is the only thing that talks to its container: it
   starts and stops it, saves and restores `/data`, runs its egress
   intercepts, proxies its ports, and wakes it. It never reads what the
   image runs.
 - Its owner's export holds its view, its newest save that restores, and,
   beside it, the newest save set aside, if it keeps one (docs/api.md,
-  Export). It is deleted only with its owner, by an
+  Export). A person's own is deleted only with its owner, by an
   operator's wipe (docs/api.md, "Operators: wiping a person"), saves
-  included. Cloudflare has no delete for a container snapshot: a wiped
+  included; an agent's own with its agent too. Cloudflare has no delete for a container snapshot: a wiped
   computer's is forgotten, never restored, and expires within 30 days.
 
 ## Lifecycle

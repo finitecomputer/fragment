@@ -50,9 +50,16 @@ function world({ cut = Infinity, legacy = false } = {}) {
   // older release's pages, with no `more`, were never cut at their bytes).
   // `read` counts the pages asked for and the records they hold.
   const read = { pages: 0, records: 0 };
+  // `gate.tasks`: a promise the asker's `tasks` reads wait on, once one is
+  // asked (`gate.reached`)
+  const gate = { tasks: null, reached: false };
   const api = async (method, path) => {
     const m = path.match(/^\/api\/f\/([^/]+)\/channels\/([a-z]+)\?(before|after)=(\d+)&limit=(\d+)$/);
     assert.ok(method === "GET" && m, `${method} ${path}`);
+    if (gate.tasks && m[2] === "tasks") {
+      gate.reached = true;
+      await gate.tasks;
+    }
     const [cursor, limit] = [Number(m[4]), Math.min(Number(m[5]), CHANNEL_PAGE, cut)];
     const all = records.get(`${m[1]}/${m[2]}`) ?? [];
     const past = m[3] === "before" ? all.filter((r) => r.seq < cursor) : all.filter((r) => r.seq > cursor);
@@ -100,7 +107,7 @@ function world({ cut = Infinity, legacy = false } = {}) {
     work(ASKING, ANN, "turn.start", `answer-${turn}`, { cause: { fragment: ANN.fragment, channel: "tasks", seq: a.seq } });
     work(ASKING, ANN, "turn.end", `answer-${turn}`, { outcome: "idle" });
   };
-  return { publish, lines, ask, work, answer, post, read, records, rows };
+  return { publish, lines, ask, work, answer, post, read, records, rows, threads, strip, gate };
 }
 
 test("the pair chat's label is the CLI's (cli/src/ask.rs pair_label)", () => {
@@ -152,6 +159,72 @@ test("an answer that came before its thread's end was read still takes its line 
     w.publish(PAIR);
     assert.deepEqual(await w.lines(), [], "the second's end read, its answer is found");
     assert.deepEqual(await w.lines(), [], "and stays found");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+// The shell drawn again by another read (a computer's answer, the list)
+// while a fresh read's answers are looked for: a thread that ended and was
+// answered before the page came is never drawn meanwhile, so its line never
+// takes the chat's room for a moment and gives it back (#1901's phone check:
+// the chat's page fitted to the room left, its composer 148 px up).
+test("a pair chat read afresh is drawn only once its threads' answers are looked for", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    const q = w.ask("what is the time");
+    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q.seq } });
+    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+    w.answer("t1");
+    w.publish(PAIR);
+    w.publish(ASKING);
+    let open;
+    w.gate.tasks = new Promise((resolve) => { open = resolve; });
+    const refreshing = w.threads.refresh();
+    for (let i = 0; i < 100 && !w.gate.reached; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(w.gate.reached, "its answer is being looked for");
+    w.threads.render();
+    assert.deepEqual([w.strip.hidden, w.strip.children.length], [true, 0], "nothing drawn while its answer is looked for");
+    open();
+    await refreshing;
+    w.threads.render();
+    assert.deepEqual([w.strip.hidden, w.strip.children.length], [true, 0], "its answer found: never drawn");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+// Codex's check of the above: two refreshes at once, the earlier one's
+// answers slower to come. The later keeps what it read (the second thread
+// ended and answered); the earlier, done after, keeps nothing older over it.
+test("a refresh done after a later one keeps nothing older over what the later read", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    const q1 = w.ask("first");
+    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q1.seq } });
+    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+    w.answer("t1");
+    const q2 = w.ask("second");
+    w.work(PAIR, BOB, "turn.start", "t2", { cause: { channel: "chat", seq: q2.seq } });
+    w.publish(PAIR);
+    w.publish(ASKING);
+    let open;
+    w.gate.tasks = new Promise((resolve) => { open = resolve; });
+    const earlier = w.threads.refresh();
+    for (let i = 0; i < 100 && !w.gate.reached; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(w.gate.reached, "the earlier refresh looks for its answers");
+    w.gate.tasks = null;
+    w.work(PAIR, BOB, "turn.end", "t2", { outcome: "idle" });
+    w.answer("t2");
+    w.publish(PAIR);
+    w.publish(ASKING);
+    assert.deepEqual(await w.lines(), [], "the later refresh: both answered");
+    open();
+    await earlier;
+    w.threads.render();
+    assert.deepEqual([w.strip.hidden, w.strip.children.length], [true, 0], "the earlier one done after: still none");
   } finally {
     mock.timers.reset();
   }

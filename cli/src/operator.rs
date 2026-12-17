@@ -131,10 +131,11 @@ fn print_found(f: &Found) {
     };
     listed("fragments they own", &f.fragments);
     listed("memberships elsewhere", &f.memberships);
-    if let Some(c) = &f.computer {
+    // their own computer, then each of their agents' own
+    for (what, c) in f.computer.iter().map(|c| ("computer", c)).chain(f.computers.iter().map(|c| ("an agent's computer", c))) {
         let more = if c.more { "+" } else { "" };
         let snapshot = if c.snapshot { ", a snapshot" } else { "" };
-        println!("  computer {} ({}): {} saves, {}{more} objects in R2{snapshot}", c.computer, c.phase.as_deref().unwrap_or("none"), c.saves, c.backups);
+        println!("  {what} {} ({}): {} saves, {}{more} objects in R2{snapshot}", c.computer, c.phase.as_deref().unwrap_or("none"), c.saves, c.backups);
     }
     println!("  ledger: {}; list rows: {}", if f.ledger { "holds entries" } else { "empty" }, f.lists);
     // what the `billing` step does to each org (docs/billing.md)

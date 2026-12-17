@@ -1,11 +1,12 @@
 import { seatOffer } from "./billing.js";
+import { ownComputer } from "./agent-runtimes.js";
 import { PHASE } from "./computer.js";
 
 export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged, platformHosted = () => {} }) {
   const { $, el, notice } = ui;
   const { person, isGuest, setGuest, told } = account;
   const { allFragments, chats: listedChats, own, labelOf, titleOf, primaryAgent: mainOf, agentsOwnChat: ownChatOf, freeLabel, slug, seg, atHere = () => true } = fragments;
-  const { computerView, computerFailed, agents: allAgents, computerOf, computerIs } = computer;
+  const { computerView, computerFor = () => null, computerFailed, agents: allAgents, computerOf, computerIs } = computer;
   // At a private home, the first run is the home's own (FIN-1266): a chat,
   // an agent or a main agent of its platform's, listed beside the home's,
   // is none of the home's (`atHere`: the page's own place's names), so a
@@ -313,11 +314,13 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     const made = allFragments().find((f) => f.kind === "agent" && own(f) && labelOf(f.name) === setup.label);
     const t = made ? titleOf(made.name) : setup.title;
     const step = (text, done, now) => ({ text, state: done ? "done" : !now ? "todo" : setup.error ? "failed" : "doing" });
+    // the computer that runs it: its own (`ownComputer`), else theirs
+    const c = (setup.agent && computerFor(setup.agent)) || computerView();
     return {
       steps: [
         step(setup.made ? `${t} is made` : `Making ${t}`, setup.made, !setup.made),
         step(setup.joined ? `${t} is in this chat` : `Adding ${t} to this chat`, setup.joined, setup.made && !setup.joined),
-        step(setup.ready ? `${t} is ready` : computerView()?.phase === "awake" ? `${t} is starting on its computer` : `Its computer: ${PHASE[computerView()?.phase] ?? "not made yet"}`, setup.ready, setup.joined && !setup.ready),
+        step(setup.ready ? `${t} is ready` : c?.phase === "awake" ? `${t} is starting on its computer` : `Its computer: ${PHASE[c?.phase] ?? "not made yet"}`, setup.ready, setup.joined && !setup.ready),
       ],
       error: setup.error,
     };
@@ -497,12 +500,17 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     // assigned before it wakes, with the agent's configuration deployed. An
     // agent on the platform's own runtime (`finite`, an operator's:
     // docs/cloudflare-v1.md, decision 15) has none: the platform takes it.
+    // One that runs alone (`ownComputer`: Claude Code's) has a computer of
+    // its own, made once its agent fragment is, whose key names it.
     const onPlatform = setup.runtime === "finite";
-    const prepared = await Promise.allSettled([skillsFragment(), onPlatform ? null : computerOf()]);
+    const alone = ownComputer(setup.runtime ?? "hermes");
+    const prepared = await Promise.allSettled([skillsFragment(), onPlatform || alone ? null : computerOf()]);
     // Finish both before offering Retry: no previous create is left in flight.
     for (const result of prepared) if (result.status === "rejected") throw result.reason;
-    const computer = prepared[1].value;
     const agent = await agentWritten();
+    // one already on a computer (an Add a release before began, gone on
+    // with after a reload: Codex, FIN-1223) stays there
+    const computer = alone ? (computerFor(agent) ?? (await computerOf(agent))) : prepared[1].value;
     let id;
     if (onPlatform) {
       id = (await api("PUT", `/api/platform/agents/${seg(agent)}`, {})).identity;
@@ -542,8 +550,9 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     const read = await api("GET", `/api/f/${seg(agent)}/file?path=agent.json`).then((json) => ({ json }), (e) => { if (e.status === 404) return null; throw e; });
     if (read) {
       if (read.json?.from && !setup.from) setupChanged({ from: read.json.from });
-      // one made for the platform (an Add gone on with after a reload) is so still
-      if (read.json?.runtime === "finite") setupChanged({ runtime: "finite" });
+      // one made for a runtime (an Add gone on with after a reload) is so
+      // still: the platform's, or one on a computer of its own
+      if (typeof read.json?.runtime === "string") setupChanged({ runtime: read.json.runtime });
     } else {
       const owner = person().email || "your person";
       // what it runs on, as the bridge reads it (docs/bridge.md): Claude

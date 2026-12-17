@@ -9,7 +9,7 @@
 use fragment_proto::ledger::{GrantCredit, Plan, SeatState, SetFragmentCap, SetOverdraft, SetPlan, SetSeat, Standing, Why};
 use fragment_proto::ErrorCode;
 
-use super::sim::{apply, Op, Outcome, T0};
+use super::sim::{apply, Op, Outcome, PERSON, T0};
 use super::*;
 use crate::price::{KeyPrice, PriceBook, StorageClass, UsageFault, USD};
 
@@ -776,20 +776,38 @@ fn every_refusal_of_a_row() {
     assert_eq!(again, Outcome::Metered(Metered { charged: 2, rows_new: 1, rows_before: 0, refused: vec![] }));
 }
 
-/// Decision 25: a $200 seat's always-on computer is not metered for its
-/// awake time; the row is still kept.
+/// Decision 25 (Paul, 2026-12-16: "$200 seat cover one always on
+/// computer"): a $200 seat's awake time is not charged on its person's own
+/// computer, the one it keeps always on; the row is still kept, priced.
+/// Invalid, each charged as any computer's: their agent's own computer,
+/// which always sleeps; another person's computer; a row that names none;
+/// and their own computer's storage, which is not awake time. Without the
+/// $200 seat, their own computer's awake time is charged too.
 #[test]
-fn an_always_on_seats_awake_time_is_not_charged() {
+fn a_200_seat_waives_its_own_computers_awake_time_alone() {
+    const HOUR: i64 = 96_336;
     let mut w = World::seat();
     w.ok(plan("p2", Plan::SeatAlwaysOn));
     let hour = || Usage::Awake { instance: "2vcpu-6gib".into(), ms: 3_600_000 };
-    let answer = w.ok(meter("b1", vec![row("awake:1", hour(), None, T0)]));
-    assert_eq!(answer, Outcome::Metered(Metered { charged: 0, rows_new: 1, rows_before: 0, refused: vec![] }));
+    let on = |reference: &str, usage: Usage, computer: Option<String>| MeterRow { computer, ..row(reference, usage, None, T0) };
+    let own = || Some(crate::computer::default_computer_of(PERSON));
+    let answer = w.ok(meter("b1", vec![on("awake:1", hour(), own())]));
+    assert_eq!(answer, Outcome::Metered(Metered { charged: 0, rows_new: 1, rows_before: 0, refused: vec![] }), "their own computer's");
     let Some(Entry::Row { priced, charge, .. }) = w.store.entry("awake:1") else { panic!("the row is kept") };
-    assert_eq!((priced.charge, charge), (96_336, 0));
+    assert_eq!((priced.charge, charge), (HOUR, 0));
+    let agents = Some(crate::computer::default_computer_of("npub1juniper"));
+    let anns = Some(crate::computer::default_computer_of("npub1ann"));
+    for (i, computer) in [agents.clone(), anns, None].into_iter().enumerate() {
+        let answer = w.ok(meter(&format!("b2:{i}"), vec![on(&format!("awake:2:{i}"), hour(), computer.clone())]));
+        assert_eq!(answer, Outcome::Metered(Metered { charged: HOUR, rows_new: 1, rows_before: 0, refused: vec![] }), "{computer:?}");
+    }
+    let stored = Usage::Storage { class: StorageClass::R2, byte_hours: 1_000_000_000_000 };
+    let Outcome::Metered(m) = w.ok(meter("b3", vec![on("stored:1", stored, own())])) else { panic!("a batch answers Metered") };
+    assert!(m.charged > 0 && m.rows_new == 1, "their own computer's storage: {m:?}");
+    // without the $200 seat: their own computer's awake time, and their agent's
     w.ok(plan("p3", Plan::Seat));
-    let answer = w.ok(meter("b2", vec![row("awake:2", hour(), None, T0)]));
-    assert_eq!(answer, Outcome::Metered(Metered { charged: 96_336, rows_new: 1, rows_before: 0, refused: vec![] }));
+    let answer = w.ok(meter("b4", vec![on("awake:4", hour(), own()), on("awake:5", hour(), agents)]));
+    assert_eq!(answer, Outcome::Metered(Metered { charged: 2 * HOUR, rows_new: 2, rows_before: 0, refused: vec![] }));
 }
 
 // Sweeps
