@@ -2829,8 +2829,8 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     // open, renamed elsewhere; then nothing the shell draws, nor any page it
     // frames, says a name it had, in its text, its labels or its titles. A
     // surface that copies a name once fails here, wherever it is.
-    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=Files]", js(&format!("app:{agent}"))))))?;
-    let files_open = b.until(page, &format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&format!("tree:{agent}"))))), wait);
+    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=More]", js(&format!("app:{agent}"))))))?;
+    let files_open = menu_item(b, page, "Files")? && b.until(page, &format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&format!("tree:{agent}"))))), wait);
     b.click(page, "#chat-options")?;
     let screen_open = menu_item(b, page, "Its screen")? && screen_named(s, b, "Frankie");
     b.click(page, "#settings")?;
@@ -3393,7 +3393,10 @@ fn phone_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &st
         places.push(("its chat's page, a long word, code and a wide table", framed));
         // a chat's stand-in (frame-standin.js) holds its composer's box, so
         // nothing jumps when its page comes: one put over this chat, measured
-        let real = b.eval_in_frame(page, &chat, "(() => { const r = document.querySelector('.composer').getBoundingClientRect(); return { left: r.left, right: innerWidth - r.right, bottom: innerHeight - r.bottom, height: r.height }; })()")?;
+        let real = b.eval_in_frame(page, &chat, "(() => { const r = document.querySelector('.composer').getBoundingClientRect(); const d = document.getElementById('dock'); return { left: r.left, right: innerWidth - r.right, bottom: innerHeight - r.bottom, height: r.height, dock: d ? [d.getBoundingClientRect().height, d.innerText.slice(0, 300), d.className, d.style.cssText] : null, prompts: [...document.querySelectorAll('.prompt:not(.closed)')].map((p) => p.innerText.slice(0, 160)), placeholder: document.getElementById('text')?.placeholder, inner: [innerWidth, innerHeight] }; })()")?;
+        // what else held room over the chat when its composer was measured
+        // (a docked card, another frame or a sheet), said when it fails
+        let ask_dock = b.eval(page, "(() => { const a = document.getElementById('ask-dock'); return { ask: a ? { hidden: a.hidden, text: a.innerText.slice(0, 300) } : null, frames: [...document.querySelectorAll('#frames iframe:not([hidden])')].map((f) => [f.dataset.fragment ?? f.className, Math.round(f.getBoundingClientRect().top), Math.round(f.getBoundingClientRect().height)]), viewport: [innerWidth, innerHeight] }; })()")?;
         let stand = b.eval(
             page,
             "(() => { const f = [...document.querySelectorAll('#frames iframe')].find((x) => !x.hidden).getBoundingClientRect(); const s = document.createElement('div'); s.className = 'frame-standin'; \
@@ -3401,7 +3404,7 @@ fn phone_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &st
              return { left: r.left - f.left, right: f.right - r.right, bottom: f.bottom - r.bottom, height: r.height }; })()",
         )?;
         let same = ["left", "right", "bottom", "height"].iter().all(|k| real[*k].as_f64().zip(stand[*k].as_f64()).is_some_and(|(a, b)| (a - b).abs() <= 1.0));
-        places.push(("a chat's stand-in, its composer's box", json!({ "ok": same, "composer": real, "standin": stand })));
+        places.push(("a chat's stand-in, its composer's box", json!({ "ok": same, "composer": real, "standin": stand, "held": ask_dock })));
         if let Ok(Value::Array(l)) = b.eval_in_frame(page, &chat, SMALL_FIELDS) { small.extend(l.into_iter().map(|f| json!({ "width": w, "in": "chat", "field": f }))); }
         if w == 320 || w == 430 {
             let _ = b.screenshot(page, &shots.join(format!("phone-{w}-chat.png")));
