@@ -209,6 +209,21 @@ test("its own computer's wake refused, it is moved all the same", async () => {
   assert.equal(on("clio--a1b2").computer, "computer:clio");
 });
 
+// Codex on the move: a row of its grants their computer kept from before
+// is handed to its fragment only by an ask it answers; moved after one it
+// did not, the row would be lost, and it would run with all its owner has.
+test("one whose grants their computer's view could not read is not moved, until a load reads them", async () => {
+  const { move, calls, on, computers } = moving();
+  const row = computers[0].agents.find((a) => a.fragment === "clio--a1b2");
+  row.grantsUnread = true;
+  assert.equal(await move("clio--a1b2", "claude"), false);
+  assert.deepEqual(calls, [], "nothing asked while its grants are unread");
+  assert.equal(on("clio--a1b2").computer, "computer:robin");
+  delete row.grantsUnread;
+  assert.equal(await move("clio--a1b2", "claude"), true, "the next load, read");
+  assert.equal(on("clio--a1b2").computer, "computer:clio");
+});
+
 test("each runtime read is told as it lands and at each load after, never read again", async () => {
   const told = [];
   const roster = ["clio--a1b2", "juniper--c3d4", "wren--e5f6"].map((fragment) => ({ fragment, identity: `npub1${fragment}` }));

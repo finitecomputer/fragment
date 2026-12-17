@@ -1680,6 +1680,8 @@ provider's own hosts.
   person through their computer's routes. The computer asks the agent's
   fragment for them at each request it swaps and each read of a view,
   and keeps none: a provider taken away is refused from the next request.
+  A view whose ask went unanswered shows the agent using none, as it
+  does meanwhile, and says so (`grantsUnread`).
   A computer from before held them itself; the rows its agents'
   fragments had not taken when its step 6 dropped them it owes
   (`grants::Owed`): an agent's next ask carries its row, taken whole by a

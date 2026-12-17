@@ -40,13 +40,19 @@ export function ownComputer(runtime) {
 // computer, names it from then (runs_on.rs `subscribe`). Its fragment goes
 // with it (its key, chats, skills, memories, what it may use); what its
 // runtime kept in their computer's `/data` stays there. Answers whether it
-// moved. A retirement: docs/technical-debt-ledger.md, "Agents made before
-// their own computers".
+// moved. Not while their computer's view says its grants went unread
+// (`grantsUnread`): a row of them that computer still kept from before
+// (computers.md, "Who may use what") is handed to its fragment only
+// when it answers, and once it runs elsewhere it would answer that
+// computer no more, so it would run with all its owner has; the next load
+// asks again. A retirement: docs/technical-debt-ledger.md, "Agents made
+// before their own computers".
 export function moveAlone({ computerFor, computerOf, assign, unassign, busy, wake }) {
   const moving = new Set();
   return async (agent, runtime) => {
     const theirs = computerFor(agent);
     if (!ownComputer(runtime) || !theirs || theirs.agentsOwn || moving.has(agent) || busy(agent)) return false;
+    if ((theirs.agents ?? []).some((a) => a.fragment === agent && a.grantsUnread)) return false;
     moving.add(agent);
     try {
       const its = await computerOf(agent);

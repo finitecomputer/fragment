@@ -514,8 +514,9 @@ we have not scheduled, and a move still under way carry no date.
   and the platform's: agent-runtimes.js `ownComputer`) made before
   FIN-1223 runs on its person's own computer. A page of its person's,
   once it has read its runtime, moves it to a computer of its own at a
-  load when none of its chats says it works or waits (agent-runtimes.js
-  `moveAlone`, shell.js `toOwn`): made, assigned there, taken off
+  load when none of its chats says it works or waits and their
+  computer's view read its grants (agent-runtimes.js `moveAlone`,
+  shell.js `toOwn`): made, assigned there, taken off
   theirs, then woken once, so its bridge follows its chats and a
   subscription that names their computer names it ("Wake subscriptions
   that name a computer"). The cell's one-way move onto an agent's own
@@ -527,7 +528,10 @@ we have not scheduled, and a move still under way carry no date.
   Code's install, its sign-in, its sessions' transcripts, its working
   files) stays there: the agent asks to install and sign in again on its
   own computer, as a new one does. One whose person opens no page stays
-  on their computer, working as before.
+  on their computer, working as before. A move cut short after its assign
+  is gone on with at the next load; an agent deleted before then stays a
+  row on their computer (its fragment gone: in their agents and its
+  cap, its guest running it, unable to act).
 - **Delete when:** no agent of a runtime that runs alone is on its
   person's own computer, in preview and production (the bridge's
   `agent.runtime` lines from a person's own computer name none for a
