@@ -40,7 +40,8 @@ export function pairLabel(a, b) {
 export function createThreads({ $, el, patch, api, seg, avatar, data, navigation, rendered }) {
   const { byName, own, chats, titleOf, labelOf, agentFace, ownAgents, current, page } = data;
   const { openChat, leaveSidebar } = navigation;
-  // a pair chat's last read: its row's signature then, and its threads
+  // a pair chat's last read: its row's signature then, its threads, and the
+  // refresh that read it
   const reads = new Map();
   // the asked turns whose answer has come; an asking chat's row's signature
   // when its answers were last looked for
@@ -153,15 +154,18 @@ export function createThreads({ $, el, patch, api, seg, avatar, data, navigation
     const due = pairs.filter((f) => reads.get(f.name)?.signature !== signature(f));
     // read afresh, kept (and so drawn, by whatever draws the list next) only
     // once their answers are looked for: a thread ended and answered is
-    // never drawn meanwhile, its line taking the chat's room for a moment
+    // never drawn meanwhile, its line taking the chat's room for a moment.
+    // Each read is its refresh's (`of`), and never replaces one a later
+    // refresh kept: an earlier one's answers slower to come keeps nothing
+    // older over it (Codex's check of this)
     const fresh = new Map();
     await Promise.all(due.map(async (f) => {
       const sig = signature(f);
       const threads = await threadsOf(f.name).catch(() => null);
-      if (threads) fresh.set(f.name, { signature: sig, threads });
+      if (threads) fresh.set(f.name, { signature: sig, threads, of: mine });
     }));
     await answersCame([...reads.values(), ...fresh.values()]).catch(() => {});
-    for (const [name, read] of fresh) reads.set(name, read);
+    for (const [name, read] of fresh) if ((reads.get(name)?.of ?? 0) < mine) reads.set(name, read);
     if (mine === reading) rendered();
   }
   // Each ended thread's answer, looked for in the chat it was asked from

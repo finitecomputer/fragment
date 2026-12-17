@@ -195,6 +195,41 @@ test("a pair chat read afresh is drawn only once its threads' answers are looked
   }
 });
 
+// Codex's check of the above: two refreshes at once, the earlier one's
+// answers slower to come. The later keeps what it read (the second thread
+// ended and answered); the earlier, done after, keeps nothing older over it.
+test("a refresh done after a later one keeps nothing older over what the later read", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const w = world();
+    const q1 = w.ask("first");
+    w.work(PAIR, BOB, "turn.start", "t1", { cause: { channel: "chat", seq: q1.seq } });
+    w.work(PAIR, BOB, "turn.end", "t1", { outcome: "idle" });
+    w.answer("t1");
+    const q2 = w.ask("second");
+    w.work(PAIR, BOB, "turn.start", "t2", { cause: { channel: "chat", seq: q2.seq } });
+    w.publish(PAIR);
+    w.publish(ASKING);
+    let open;
+    w.gate.tasks = new Promise((resolve) => { open = resolve; });
+    const earlier = w.threads.refresh();
+    for (let i = 0; i < 100 && !w.gate.reached; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(w.gate.reached, "the earlier refresh looks for its answers");
+    w.gate.tasks = null;
+    w.work(PAIR, BOB, "turn.end", "t2", { outcome: "idle" });
+    w.answer("t2");
+    w.publish(PAIR);
+    w.publish(ASKING);
+    assert.deepEqual(await w.lines(), [], "the later refresh: both answered");
+    open();
+    await earlier;
+    w.threads.render();
+    assert.deepEqual([w.strip.hidden, w.strip.children.length], [true, 0], "the earlier one done after: still none");
+  } finally {
+    mock.timers.reset();
+  }
+});
+
 // Alex's review of #1070: a page cut at its bytes holds fewer records than
 // asked. An ask behind 80 large replies is still among the pair chat's
 // newest 100, read page after page, and its line says working; an answer
