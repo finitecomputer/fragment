@@ -23,7 +23,7 @@ use fragment_core::permit::Action;
 use fragment_core::site::{ANON_COOKIE, VIEW_COOKIE};
 use fragment_core::{npub, site};
 use fragment_proto::{valid_repo_path, ErrorCode, OpCall, Role, Visibility};
-use fragment_templates::{blessed, File, ADD_CSS, ADD_JS, CLIENT_CSS, CLIENT_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
+use fragment_templates::{blessed, File, ADD_CSS, ADD_JS, CLIENT_CSS, CLIENT_JS, COMMENTS_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::*;
@@ -521,6 +521,9 @@ impl FragmentCell {
         if path == "__fragment.js" {
             return browser_asset(req, &self.env, &CLIENT_JS, "text/javascript; charset=utf-8").await;
         }
+        if path == "__comments.js" {
+            return browser_asset(req, &self.env, &COMMENTS_JS, "text/javascript; charset=utf-8").await;
+        }
         if path == "__fragment.css" {
             return browser_asset(req, &self.env, &CLIENT_CSS, "text/css; charset=utf-8").await;
         }
@@ -724,10 +727,14 @@ impl FragmentCell {
         // Only a page gets Open Graph tags, so only a page reads `meta`.
         let page = pointer.is_none() && mime.starts_with("text/html") && row.size <= OG_MAX_BYTES;
         let og = if page { self.og()? } else { None };
+        // an app's page carries the comment picker (docs/api.md, Comments)
+        let picker = page && fragment_core::comment::takes_comments(self.kind()?);
         // Revalidation is answered here, before code.storage is asked for
         // anything: the tree row already names the bytes.
+        let joined = if picker { site::COMMENTS_TAG } else { "" };
         let etag = match &og {
-            Some(meta) => site::page_etag(&row.last_commit, live, &site::og_tag(meta.title.as_deref())),
+            Some(meta) => site::page_etag(&row.last_commit, live, &format!("{}{joined}", site::og_tag(meta.title.as_deref()))),
+            None if picker => site::page_etag(&row.last_commit, live, joined),
             None => site::file_etag(&row.last_commit),
         };
         // the fragment's own file, its 304 too: a 304's headers join the
@@ -751,12 +758,18 @@ impl FragmentCell {
         if let Some((sha, _)) = pointer {
             return with_etag(self.stream_blob(&sha, mime, range.as_deref()).await?);
         }
-        if let Some(meta) = og {
+        if og.is_some() || picker {
             let repo = facts.repo.as_deref().expect("a live row is a commit of a repo made");
             if let Some(bytes) = self.cs()?.read(repo, live, &row.path, OG_MAX_BYTES as usize).await? {
                 let html = String::from_utf8_lossy(&bytes);
-                let image = format!("{}__preview.svg", self.cfg.canonical(&caller.url, name));
-                let page = site::inject_og(&html, name, &meta, &image);
+                let canonical = self.cfg.canonical(&caller.url, name);
+                let mut page = match &og {
+                    Some(meta) => site::inject_og(&html, name, meta, &format!("{canonical}__preview.svg")),
+                    None => html.into_owned(),
+                };
+                if picker {
+                    page = site::inject_comments(&page, site::COMMENTS_SRC, &self.cfg.platform());
+                }
                 return with_etag(Response::from_html(page)?.with_headers(headers(mime, cache)?));
             }
         }
@@ -836,10 +849,13 @@ impl FragmentCell {
         let spec = blessed::first_page(template, path).filter(|_| facts.visibility == Visibility::Members);
         let page = mime.starts_with("text/html");
         let og = if page { self.og()? } else { None };
+        // an app's page carries the comment picker (docs/api.md, Comments)
+        let picker = page && fragment_core::comment::takes_comments(self.kind()?);
+        let joined = if picker { site::COMMENTS_TAG } else { "" };
         let live = facts.pin_live.as_deref().unwrap_or("");
         let etag = match &og {
-            Some(meta) => format!("\"b-{release}-{}-{}\"", &live[..live.len().min(12)], site::og_tag(meta.title.as_deref())),
-            None => format!("\"b-{release}\""),
+            Some(meta) => format!("\"b-{release}-{}-{}{joined}\"", &live[..live.len().min(12)], site::og_tag(meta.title.as_deref())),
+            None => format!("\"b-{release}{joined}\""),
         };
         let h = Headers::new();
         h.set("content-type", mime)?;
@@ -860,16 +876,19 @@ impl FragmentCell {
             return Ok(Response::empty()?.with_headers(h));
         }
         let first = if let Some(spec) = spec { self.first_pages(facts, caller, &spec)? } else { None };
-        if og.is_some() || first.is_some() {
+        if og.is_some() || first.is_some() || picker {
             let bytes = assets::read(&self.env, file).await?;
             let mut html = String::from_utf8_lossy(&bytes).into_owned();
+            let canonical = self.cfg.canonical(&caller.url, &facts.name);
             if let Some(meta) = og {
-                let image = format!("{}__preview.svg", self.cfg.canonical(&caller.url, &facts.name));
-                html = site::inject_og(&html, &facts.name, &meta, &image);
+                html = site::inject_og(&html, &facts.name, &meta, &format!("{canonical}__preview.svg"));
             }
             if let Some(script) = first {
                 let at = html.find("</head>").expect("the release page has a head");
                 html.insert_str(at, &script);
+            }
+            if picker {
+                html = site::inject_comments(&html, site::COMMENTS_SRC, &self.cfg.platform());
             }
             return Ok(Response::from_html(html)?.with_headers(h));
         }

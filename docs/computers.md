@@ -11,25 +11,47 @@ between a runtime and the platform is the bridge (docs/bridge.md).
 
 ## What a computer is
 
-- One per person for now (decision 13): `computer:<24 hex>`, its id
+- A person's own computer (decision 13): `computer:<24 hex>`, its id
   derived from its owner, made asleep by `POST /api/computers`. It runs
   one image, pinned per computer (decision 19), at the price book's
   instance (`fragment_core::price::INSTANCE`).
+- An agent's own computer (FIN-1223): the same, its id derived from its
+  agent's key (`fragment_core::computer::default_computer_of`), made
+  asleep by `POST /api/computers {agent}`, the agent fragment's name. Its
+  person owns it and pays for it as for any computer: its awake time
+  too, on a $200 seat, which covers their own computer's alone (decision
+  25). It runs that agent
+  alone (`AGENTS_ON_OWN_MAX`), for the rest of the agent's life: the
+  agent goes to no other computer from it (cell/src/runs_on.rs
+  `for_life`), and no other agent comes to it (`fragment_core::computer::
+  may_run`). An agent on its person's computer may come to its own (one
+  made before its runtime ran alone: agent-runtimes.js `moveAlone`). It
+  is never always-on, a $200 seat's included (`may_be_
+  always_on`): it sleeps when idle and wakes for its agent's work. The
+  platform names no runtime: the shell's Add puts every runtime but
+  Hermes on one (cell/shell/agent-runtimes.js `ownComputer`), so a Hermes
+  agent never shares a computer with another runtime's.
+- A person's computers are listed (`GET /api/computers`) as their own,
+  then each of their agents' own, kept nowhere: read from the registry's
+  agents and their own computer's (cell/src/computer.rs `theirs`). Their
+  notices, their connections' and secrets' changes, their export and a
+  wipe of them reach each.
 - Its agents are fragments of kind `agent` assigned to it (decision 14),
   at most 16. An agent's identity is its agent fragment's npub (decision
   45); the computer signs as an agent only while it is assigned there.
   The guest acts *as* its agents, with at most their grants, never as its
   owner (decision 36). An agent fragment deleted leaves its computer as
-  an unassign does.
+  an unassign does; an agent's own computer ends with it, saves included
+  (cell/src/ended.rs).
 - The Computer DO is the only thing that talks to its container: it
   starts and stops it, saves and restores `/data`, runs its egress
   intercepts, proxies its ports, and wakes it. It never reads what the
   image runs.
 - Its owner's export holds its view, its newest save that restores, and,
   beside it, the newest save set aside, if it keeps one (docs/api.md,
-  Export). It is deleted only with its owner, by an
+  Export). A person's own is deleted only with its owner, by an
   operator's wipe (docs/api.md, "Operators: wiping a person"), saves
-  included. Cloudflare has no delete for a container snapshot: a wiped
+  included; an agent's own with its agent too. Cloudflare has no delete for a container snapshot: a wiped
   computer's is forgotten, never restored, and expires within 30 days.
 
 ## Lifecycle
@@ -1658,6 +1680,9 @@ provider's own hosts.
   person through their computer's routes. The computer asks the agent's
   fragment for them at each request it swaps and each read of a view,
   and keeps none: a provider taken away is refused from the next request.
+  A view whose ask went unanswered shows the agent using none, as it
+  does meanwhile, and says so (`grantsUnread`); a refusal (it runs on
+  another computer now, or is gone) is an answer, and says nothing.
   A computer from before held them itself; the rows its agents'
   fragments had not taken when its step 6 dropped them it owes
   (`grants::Owed`): an agent's next ask carries its row, taken whole by a
@@ -2052,7 +2077,7 @@ gates it.
   directory.
 - **On a disk, its program comes off the disk as the bridge starts**: a
   start with a Claude agent reads the version its link names once, in
-  parts at once and as Hermes' user (`hermes-boot claude-warm`). The
+  parts at once and as Hermes' user (`hermes-boot warm claude`). The
   disk's daemon fetches it ahead into its cache on the container's own
   disk, so the agent's first turn doesn't read it a miss at a time.
 - **Its updates are Anthropic's**: Claude Code updates itself in the
@@ -2083,6 +2108,53 @@ gates it.
   its stored prompts), which none of them waits for: the bridge starts
   then, its ready file naming every agent, Hermes' ready once those are
   done (their turns wait until then).
+
+### Codex in our Hermes image
+
+Paul (2026-12-16, FIN-1224): an agent whose `agent.json` names `codex`
+runs on Codex, signed in with its person's own ChatGPT plan, "just like
+with claude". It is Claude Code's in every way above, but for this:
+
+- **Installed and signed in from the chat**: Install runs OpenAI's own
+  installer into Hermes' home (`.local/bin/codex`, its releases in
+  `.codex/packages`), and signed out, its turn's card links OpenAI's
+  sign-in for the person's own browser, and takes back on the computer
+  alone the address it ends on (docs/bridge.md, "The Codex runtime"),
+  as Claude Code's takes its code. The sign-in lands in
+  `/data/hermes/.codex`, with its threads.
+- **The agent runs that same Codex** (`BRIDGE_CODEX_BIN`,
+  `BRIDGE_CODEX_HOME`), as Hermes' user, each agent in its own work
+  directory. On a disk, its program comes off it as the bridge starts
+  (`hermes-boot warm codex`).
+- **Its updates are its person's**: an install again takes the newest,
+  and OpenAI's installer prunes the releases no link names.
+- **Its self is its fragment's**: the same sync keeps its `SOUL.md` and
+  its own `NOTES.md` in its work directory. Codex keeps no memory of its
+  own in files.
+
+### Antigravity in our Hermes image
+
+Paul (2026-12-16, FIN-1225): an agent whose `agent.json` names
+`antigravity` runs on Antigravity, Google's coding agent, signed in with
+its person's own Google plan, as Codex does above, but for this:
+
+- **Installed and signed in from the chat**: Install runs Google's own
+  installer into Hermes' home (`.local/bin/agy`, one program), and signed
+  out, its turn's card links Google's sign-in for the person's own
+  browser, and takes back on the computer alone the code Google shows
+  once they have signed in (docs/bridge.md, "The Antigravity runtime"),
+  as Claude Code's takes its code. The computer has no keyring, so the
+  sign-in is a file in Hermes' home on `/data`; its conversations are in
+  `/data/hermes/.gemini`.
+- **The agent runs that same Antigravity** (`BRIDGE_ANTIGRAVITY_BIN`,
+  `BRIDGE_ANTIGRAVITY_HOME`), as Hermes' user, each agent in its own work
+  directory. On a disk, its program comes off it as the bridge starts
+  (`hermes-boot warm antigravity`).
+- **Its updates are Google's**: Antigravity updates itself in place, as
+  Claude Code does, and an install again takes the newest.
+- **Its self is its fragment's**, as a Codex agent's: its `SOUL.md` and
+  its own `NOTES.md` in its work directory. Antigravity keeps no memory of
+  its own in files there.
 
 ## Billing
 

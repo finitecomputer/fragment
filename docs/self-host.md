@@ -833,6 +833,8 @@ app's own trust and tailnet).
 |---|---|---|
 | Web push alerts | each fragment's VAPID key; the browsers' push services | Queues work on celld |
 | Claude runtime | the person's own Claude plan | its code-paste sign-in needs nothing inbound |
+| Codex runtime | the person's own ChatGPT plan | its sign-in's address, pasted back to the computer, needs nothing inbound |
+| Antigravity runtime | the person's own Google plan | its code-paste sign-in needs nothing inbound |
 | Own OpenRouter key (`own` provider, PKCE) | a browser redirect to `/api/connections/openrouter/callback` | the tailnet is enough |
 | SimpleX door | simplex-chat in the computer; SMP and XFTP on 443 | needs an always-on computer (seam 2) |
 | code.storage sync | polling | the account itself needs setup (below) |

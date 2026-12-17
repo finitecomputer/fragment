@@ -110,9 +110,16 @@ pub struct Fetch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
     /// The answer's body kept as one of its fragment's blobs (`{keep:
-    /// true}`): its own door's answer alone, as `blob` is.
+    /// true}`): a SimpleX connector's own door's answer, or a hosted
+    /// door's GET of a file its owner sent through it (cell/src/jobs.rs).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// The type a kept file is served as (`{keep: true, type}`), when it
+    /// is passive media (`blob::served_type`): what its owner's message
+    /// said it is, where the answer's own type says nothing (Telegram
+    /// serves every file as `application/octet-stream`).
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kept_type: Option<String>,
 }
 
 /// `job.files.write(path, content, {expect})`: one commit to `main`.
@@ -399,7 +406,9 @@ mod tests {
         let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "post", "headers": {}, "body": "{}" })) else { panic!() };
         assert_eq!((f.method.as_str(), f.body.as_deref(), f.blob, f.keep), ("post", Some("{}"), None, false), "a fetch carries no blob, and keeps nothing, unless it says so");
         let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "PUT", "headers": {}, "blob": "ab", "keep": true })) else { panic!() };
-        assert_eq!((f.blob.as_deref(), f.keep), (Some("ab"), true));
+        assert_eq!((f.blob.as_deref(), f.keep, f.kept_type), (Some("ab"), true, None));
+        let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "GET", "headers": {}, "keep": true, "type": "image/jpeg" })) else { panic!() };
+        assert_eq!((f.keep, f.kept_type.as_deref()), (true, Some("image/jpeg")), "a kept file's type, as its job names it");
         let Ok(Step::AiImage(i)) = step("ai.image", json!({ "prompt": "p", "path": "a.jpg" })) else { panic!() };
         assert_eq!(i.steps, None, "the model's own default unless named");
         // meatproxy's shape: a prompt, a path and a duration, the rest the model's defaults

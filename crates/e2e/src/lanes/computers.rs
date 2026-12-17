@@ -2552,6 +2552,138 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     Ok(())
 }
 
+/// A photo the Telegram connector's lane sends its bot (FIN-1279).
+const RECEIPT_JPEG: &[u8] = include_bytes!("../../fixtures/telegram-receipt.jpg");
+/// And a document.
+const RECEIPT_PDF: &[u8] = include_bytes!("../../fixtures/chat-preview.pdf");
+
+/// Its owner's files from Telegram (FIN-1279): a photo with a caption and
+/// a document with none, each kept as one of the chat's blobs, as a file
+/// attached in the chat is, then attached to the message their agent gets
+/// (the stub names the files it got, downloaded and checked), its reply
+/// going back; the chat shows them, at 1280 and 390, light and dark. The
+/// same update again imports nothing; an intake whose steps' answers were
+/// lost on their way back (its claim, its route, `getFile` and the kept
+/// file), as a crash or restart loses them, asks Telegram nothing more; a
+/// file past Telegram's 20 MB, said so or refused
+/// by `getFile`, is answered so there, nothing fetched or published; a
+/// voice message is answered so.
+fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
+    use fragment_fakes::telegram::Telegram;
+    let hex = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let ran = |r: &crate::api::Reply| super::jobs::settle(api, c.owner, name, r.body["runs"][0].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
+    let sent = |text: &str| tg.sent().into_iter().find(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains(text)));
+    let with_file = |file: &str| records(api, c.owner, name, "chat").into_iter().filter(|r| r["body"]["attachments"][0]["name"] == file && r["body"]["relayed"]["via"] == "telegram").collect::<Vec<_>>();
+    let session = api.sign_in(&Api::email_of(c.owner))?;
+    let site = format!("fragment_site={}", super::signin::site_cookie(api, &session, name)?);
+    let served = |sha: &str| api.page(name, &format!("__blob/{sha}"), Some(&site)).map(|r| (r.status, r.header("content-type").to_string(), hex(&r.bytes))).unwrap_or_default();
+
+    // a photo with a caption: its largest size, kept, its caption the words
+    tg.file("e2e-receipt-s", "photos/file_0.jpg", b"a thumbnail");
+    tg.file("e2e-receipt", "photos/file_1.jpg", RECEIPT_JPEG);
+    let photo = json!({ "photo": [
+        { "file_id": "e2e-receipt-s", "file_unique_id": "rs", "width": 68, "height": 90, "file_size": 11 },
+        { "file_id": "e2e-receipt", "file_unique_id": "r", "width": 360, "height": 480, "file_size": RECEIPT_JPEG.len() },
+    ] });
+    let caption = "what's on this receipt?";
+    let update = Telegram::media(60, paul, "Paul", photo, Some(caption));
+    let run = ran(&deliver(update.clone(), Some(hook))?);
+    let got = format!("{caption} [got 1: photo.jpg]");
+    let answered = s.eventually(wake, || sent(&got).is_some());
+    let kept = with_file("photo.jpg");
+    let a = kept.first().map(|r| r["body"].clone()).unwrap_or_default();
+    let blob = served(a["attachments"][0]["sha256"].as_str().unwrap_or(""));
+    s.ok(
+        "a photo with a caption from the paired account reaches its agent as a file attached in the chat does: kept as one of the chat's blobs (its largest size, served as a JPEG), the message's attachment, its caption the words; the agent gets the file and its reply goes back to Telegram",
+        run["output"]["relayed"] == true && run["output"]["file"] == true && kept.len() == 1
+            && a["text"] == caption && a["relayed"] == json!({ "via": "telegram", "for": c.owner_id, "agent": c.agent }) && a["to"] == json!([c.identity])
+            && a["attachments"] == json!([{ "sha256": hex(RECEIPT_JPEG), "size": RECEIPT_JPEG.len(), "type": "image/jpeg", "name": "photo.jpg" }])
+            && blob == (200, "image/jpeg".to_string(), hex(RECEIPT_JPEG))
+            && answered && tg.file_asks("e2e-receipt") == 1 && tg.file_asks("e2e-receipt-s") == 0,
+        json!({ "run": run, "record": a, "blob": [blob.0, blob.1], "sent": tg.sent(), "asks": tg.file_asks("e2e-receipt"), "downloads": tg.downloads("photos/file_1.jpg") }),
+    );
+    // Telegram's own delivery again: taken once, nothing asked of it
+    let downloads = tg.downloads("photos/file_1.jpg");
+    let twice = ran(&deliver(update, Some(hook))?);
+    s.ok(
+        "the same update again is taken once: its file is not asked of Telegram or attached again",
+        twice["output"]["ignored"] == "taken already" && with_file("photo.jpg").len() == 1 && tg.file_asks("e2e-receipt") == 1 && tg.downloads("photos/file_1.jpg") == downloads,
+        json!({ "run": twice, "asks": tg.file_asks("e2e-receipt"), "downloads": [downloads, tg.downloads("photos/file_1.jpg")] }),
+    );
+
+    // a document with no caption, its first four steps' answers (its
+    // claim, its route, `getFile` and the kept file) lost on their way back
+    // once (as a crash or a restart loses them), each answered again from
+    // what the cell kept: Telegram asked once, its file read twice (its
+    // hash, then its store) and no more
+    tg.file("e2e-receipt-pdf", "documents/file_2.pdf", RECEIPT_PDF);
+    // nothing else of its runs going (the photo's typing ends once its
+    // answer went), so the answers lost are this intake's
+    let typing = super::jobs::settle(api, c.owner, name, run["output"]["typing"].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
+    anyhow::ensure!(typing["status"] == "succeeded", "the photo's typing ended: {typing}");
+    let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "drop-effects", "times": 4 })))?;
+    anyhow::ensure!(lever.status == 200, "the drop-effects lever: {lever}");
+    let doc = json!({ "document": { "file_id": "e2e-receipt-pdf", "file_unique_id": "d", "file_name": "receipt-march.pdf", "mime_type": "application/pdf", "file_size": RECEIPT_PDF.len() } });
+    let run = ran(&deliver(Telegram::media(61, paul, "Paul", doc, None), Some(hook))?);
+    let answered = s.eventually(wake, || sent("[got 1: receipt-march.pdf]").is_some());
+    let kept = with_file("receipt-march.pdf");
+    let d = kept.first().map(|r| r["body"].clone()).unwrap_or_default();
+    let blob = served(d["attachments"][0]["sha256"].as_str().unwrap_or(""));
+    s.ok(
+        "a document with no caption goes as its file alone, named and typed as Telegram says (served as a PDF); with its first four steps' answers lost on their way back, the kept file's among them, as a restart loses them, Telegram is asked for it once and its file read no more than its one keep reads it",
+        run["output"]["relayed"] == true && kept.len() == 1 && d["text"] == ""
+            && d["attachments"] == json!([{ "sha256": hex(RECEIPT_PDF), "size": RECEIPT_PDF.len(), "type": "application/pdf", "name": "receipt-march.pdf" }])
+            && blob == (200, "application/pdf".to_string(), hex(RECEIPT_PDF))
+            && answered && tg.file_asks("e2e-receipt-pdf") == 1 && tg.downloads("documents/file_2.pdf") == 2,
+        json!({ "run": run, "record": d, "blob": [blob.0, blob.1], "asks": tg.file_asks("e2e-receipt-pdf"), "downloads": tg.downloads("documents/file_2.pdf"), "sent": tg.sent() }),
+    );
+
+    // past Telegram's 20 MB: said so, with what to do; nothing fetched or published
+    tg.too_big("e2e-big");
+    let big = json!({ "document": { "file_id": "e2e-big", "file_unique_id": "b", "file_name": "holiday.mov", "mime_type": "video/quicktime", "file_size": 30 * 1024 * 1024 } });
+    let sized = ran(&deliver(Telegram::media(62, paul, "Paul", big, Some("our trip")), Some(hook))?);
+    let unsaid = ran(&deliver(Telegram::media(63, paul, "Paul", json!({ "document": { "file_id": "e2e-big", "file_unique_id": "b", "file_name": "archive.zip" } }), None), Some(hook))?);
+    let told = sent("That file is 30 MB: your agent takes files up to 20 MB from Telegram. Send a smaller one, or attach it in your agent's chat in Finite.").is_some()
+        && sent("That file is too big: your agent takes files up to 20 MB from Telegram.").is_some();
+    s.ok(
+        "a file past Telegram's 20 MB, said so in the message or refused by getFile, is answered so in Telegram with what to do instead, and nothing of it is published",
+        sized["output"]["ignored"] == "too big" && unsaid["output"]["ignored"] == "too big" && told && tg.file_asks("e2e-big") == 1 && with_file("holiday.mov").is_empty() && with_file("archive.zip").is_empty()
+            && !records(api, c.owner, name, "chat").iter().any(|r| r["body"]["text"] == "our trip"),
+        json!({ "sized": sized, "unsaid": unsaid, "asks": tg.file_asks("e2e-big"), "sent": tg.sent() }),
+    );
+    let voice = ran(&deliver(Telegram::media(64, paul, "Paul", json!({ "voice": { "file_id": "e2e-voice", "file_unique_id": "v", "duration": 2, "mime_type": "audio/ogg" } }), None), Some(hook))?);
+    s.ok(
+        "a voice message is answered so in Telegram, and goes nowhere",
+        voice["output"]["ignored"] == "a voice message" && sent("Voice and video messages don't reach your agent from Telegram yet.").is_some() && tg.file_asks("e2e-voice") == 0,
+        json!({ "run": voice, "sent": tg.sent() }),
+    );
+
+    // the files in its owner's chat, as they see it
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the Telegram chat's files (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let shots = s.dir("telegram-files");
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = b.open(&format!("{}/?chat={name}", api.base))?;
+    let site_url = api.site_url(name, "");
+    let shown = "(() => { const img = document.querySelector('.message-attachments .attachment-image img'); const pdf = [...document.querySelectorAll('.message-attachments .attachment-name')].some((a) => a.textContent === 'receipt-march.pdf'); return { image: !!img && img.complete && img.naturalWidth === 360, pdf }; })()";
+    let mut seen = Value::Null;
+    s.eventually(wake, || {
+        seen = b.eval_in_isolated_frame(&site_url, shown).unwrap_or(Value::Null);
+        seen == json!({ "image": true, "pdf": true })
+    });
+    let _ = b.eval_in_isolated_frame(&site_url, "(document.querySelector('.message-attachments .attachment-image')?.scrollIntoView({ block: 'center' }), true)");
+    super::telegram_settings::shoot(&mut b, &page, &shots, "f1-photo-and-file", None)?;
+    b.color_scheme(&page, "dark")?;
+    std::thread::sleep(Duration::from_millis(500));
+    super::telegram_settings::shoot(&mut b, &page, &shots, "f2-photo-and-file-dark", None)?;
+    b.color_scheme(&page, "light")?;
+    s.ok("its owner's chat shows the photo, and the document to open, as files attached there show", seen == json!({ "image": true, "pdf": true }), &seen);
+    b.close(page)?;
+    Ok(())
+}
+
 fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>, wake: Duration) -> Result<usize> {
     use fragment_fakes::telegram::{Telegram, BOT_USERNAME};
     const TOKEN: &str = "7001000:e2e-telegram-bot-token";
@@ -2676,6 +2808,7 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         stranger["output"]["ignored"] == "not its owner's" && twice["output"]["ignored"] == "taken already",
         json!({ "stranger": stranger, "twice": twice }),
     );
+    telegram_files(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
     // set up as its page did before its setup moved to Settings: a release
     // later, it works as it did, and Settings shows it and reconnects it
     // (FIN-393, telegram_settings.rs)

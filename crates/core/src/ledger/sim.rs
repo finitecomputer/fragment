@@ -59,7 +59,7 @@ pub(super) fn apply(ledger: &mut Ledger, store: &mut impl Store, op: &Op, now_ms
             *book = b.clone();
             Ok(Outcome::Done)
         }
-        Op::Meter(m) => ledger.meter(store, m, now_ms, book).map(Outcome::Metered),
+        Op::Meter(m) => ledger.meter(store, &org::Payer::Person(PERSON.into()), m, now_ms, book).map(Outcome::Metered),
         Op::Sweep => Ok(Outcome::Swept(ledger.sweep(store, now_ms))),
     }
 }
@@ -172,6 +172,8 @@ impl Store for Audited {
 
 /// 2026-10-01T00:00:00Z.
 pub(super) const T0: i64 = 1_790_812_800_000;
+/// The person whose ledger every op here applies to.
+pub(super) const PERSON: &str = "npub1paul";
 const FRAGMENTS: [&str; 4] = ["todo.ann", "chat.ann", "site.ann", "juniper.ann"];
 const FLASH: &str = "@cf/zai-org/glm-5.3-flash";
 /// Recent rows and batches kept for duplicates and conflicts.

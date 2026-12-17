@@ -62,6 +62,9 @@ pub struct PrivateHome {
     /// The page's `frame-ancestors`: `'none'`, a shell's own, until the
     /// lane names the node's origin.
     pub framed_by: Arc<Mutex<String>>,
+    /// Another person's home, a real cell (`home_cell`), its port held
+    /// from the run's start so the node lists it from its first boot.
+    pub cell: super::home_places::HomeSeat,
     _front: Server,
     _door: Door,
 }
@@ -109,14 +112,21 @@ impl PrivateHome {
         // client: this run starts no such cell, so its callback goes unused
         let client = Client::with_secret(crate::DOOR_CLIENT, crate::DOOR_KEY, &[format!("{url}/auth/callback").as_str()])?;
         let door = Door::start(Config::with_passkeys(([127, 0, 0, 1], port).into(), &url, DOOR_SECRET.to_vec(), passkeys, vec![client])?)?;
-        Ok(PrivateHome { url, state, inviter, wiped: Keys::generate(), framed_by, _front: front, _door: door })
+        let cell = super::home_places::HomeSeat::new()?;
+        Ok(PrivateHome { url, state, inviter, wiped: Keys::generate(), framed_by, cell, _front: front, _door: door })
     }
 
     /// The node's `FRAGMENT_PRIVATE_HOMES` and key: this home, `operator`'s,
-    /// and the home of the person `wiped_tickets` wipes.
+    /// the home of the person `wiped_tickets` wipes, and the home cell's,
+    /// its owner's.
     pub fn vars(&self, operator: &Keys) -> devstack::PrivateHomesVars {
         let npub = |k: &Keys| fragment_core::npub::encode(k.pubkey_hex());
-        let homes = json!([{ "npub": npub(operator), "door": self.url }, { "npub": npub(&self.wiped), "door": WIPED_DOOR }]).to_string();
+        let homes = json!([
+            { "npub": npub(operator), "door": self.url },
+            { "npub": npub(&self.wiped), "door": WIPED_DOOR },
+            { "npub": npub(&self.cell.owner), "door": self.cell.url },
+        ])
+        .to_string();
         devstack::PrivateHomesVars { homes, key: self.inviter.secret_hex() }
     }
 
@@ -149,7 +159,7 @@ fn to_door(client: &reqwest::blocking::Client, door_at: &str, r: &Request) -> Re
 /// `page` at `w`×`h`, once the page has had the resize: a viewport's
 /// change returns before the page sees it, and the shell lays its sidebars
 /// out again on one. Whether it came.
-fn resize(b: &mut crate::browser::Lease, page: &crate::browser::Page, w: u32, h: u32, mobile: bool) -> Result<bool> {
+pub(super) fn resize(b: &mut crate::browser::Lease, page: &crate::browser::Page, w: u32, h: u32, mobile: bool) -> Result<bool> {
     b.eval(page, "window.__resized = false, window.__hearsResize ||= (addEventListener('resize', () => { window.__resized = true }), true), true")?;
     b.viewport(page, w, h, mobile)?;
     Ok(b.until(page, &format!("window.__resized && innerWidth === {w}"), WAIT))
@@ -633,6 +643,66 @@ fn places(s: &mut Suite, api: &Api, operator: &Keys, session: &str, door: &str) 
         "a place acts with one key: pairing a new one revokes the one before",
         swapped.status == 200 && view["places"] == json!([{ "origin": door, "key": npub(&newest) }]) && revoked && mint(&renewed)?.status == 401,
         json!([swapped.status, view["places"]]),
+    );
+    // at the live bound, a key the pairing would add is refused on the
+    // pairing's page, saying why, and nothing is sent to the place
+    // (registry object.rs `key_room`); their keys revoked after, so later
+    // sections find room
+    let path = "/api/identities/me/keys";
+    let live = |view: &Value| view["keys"].as_array().into_iter().flatten().filter(|k| k["revokedAt"].is_null()).count() as u64;
+    let mut filled = vec![];
+    for _ in live(&me()?)..fragment_proto::limits::KEYS_PER_IDENTITY_MAX {
+        let k = Keys::generate();
+        api.signed(operator, "POST", path, Some(&json!({ "proof": api.proof(&k, "POST", path, operator) })))?;
+        filled.push(k);
+    }
+    let full = pair_page(pair_url(door, &npub(&Keys::generate()), state), Some(format!("fragment_session={session}")))?;
+    let mut cleared = 0;
+    for k in &filled {
+        cleared += usize::from(api.signed(operator, "DELETE", &format!("{path}/{}", npub(k)), None)?.status == 200);
+    }
+    s.ok(
+        "at the live bound, pairing a new key is refused on its page (400), saying why and how to make room, and nothing is sent to the place",
+        full.status == 400 && full.text.contains(&format!("holds {} keys", fragment_proto::limits::KEYS_PER_IDENTITY_MAX)) && full.header("location").is_empty() && cleared == filled.len(),
+        format!("{} / {} filled, {cleared} revoked after", full.status, filled.len()),
+    );
+    // past the kept bound, a revoked key let go of (`key_room`) takes its
+    // pairing tickets with it: one asked while it was theirs never adds
+    // it back (Codex's re-check)
+    let cookie = format!("fragment_session={session}");
+    let held = Keys::generate();
+    let first = ticket_of(&pair_page(pair_url(door, &npub(&held), state), Some(cookie.clone()))?.header("location"), state).unwrap_or_default();
+    let paired = api.signed(&held, "POST", "/api/places/pair", Some(&json!({ "ticket": first })))?;
+    let waiting = ticket_of(&pair_page(pair_url(door, &npub(&held), state), Some(cookie))?.header("location"), state).unwrap_or_default();
+    let revoked = api.signed(operator, "DELETE", &format!("{path}/{}", npub(&held)), None)?;
+    s.ok(
+        "(a home paired with a key, a second pairing asked for it, then its key revoked)",
+        paired.status == 200 && fragment_core::places::ticket_ok(&waiting) && revoked.status == 200,
+        format!("{paired} / {revoked}"),
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    // churned until it is let go of: past the kept bound, as many as are
+    // revoked no later than it
+    let view = me()?;
+    let keys = view["keys"].as_array().cloned().unwrap_or_default();
+    let at = keys.iter().find(|k| k["npub"] == npub(&held).as_str()).and_then(|k| k["revokedAt"].as_i64()).unwrap_or(i64::MAX);
+    let older = keys.iter().filter(|k| k["revokedAt"].as_i64().is_some_and(|r| r <= at)).count() as u64;
+    let churn = fragment_proto::limits::KEYS_KEPT_PER_IDENTITY_MAX.saturating_sub(keys.len() as u64) + older;
+    let mut refused = 0;
+    for _ in 0..churn {
+        let k = Keys::generate();
+        let a = api.signed(operator, "POST", path, Some(&json!({ "proof": api.proof(&k, "POST", path, operator) })))?;
+        let r = api.signed(operator, "DELETE", &format!("{path}/{}", npub(&k)), None)?;
+        refused += usize::from(a.status != 200 || r.status != 200);
+    }
+    let gone = !me()?["keys"].as_array().into_iter().flatten().any(|k| k["npub"] == npub(&held).as_str());
+    let spent = api.signed(&held, "POST", "/api/places/pair", Some(&json!({ "ticket": waiting })))?;
+    let after = me()?;
+    let back = after["keys"].as_array().into_iter().flatten().any(|k| k["npub"] == npub(&held).as_str());
+    s.ok(
+        "a key let go of past the kept bound takes its pairing tickets with it: one asked before its revoke is refused (401), and the key stays gone",
+        refused == 0 && gone && spent.status == 401 && !back,
+        format!("{churn} churned, {refused} refused; let go of: {gone}; {spent}"),
     );
     Ok(())
 }

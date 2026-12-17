@@ -22,9 +22,9 @@ use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAs
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
-    SetDock, SetMicrophone, SetPinned, PairPlace, PlacePaired, WatchTicket,
+    SetDock, SetMicrophone, SetPinned, PairPlace, PlaceKey, PlacePaired, PlaceSign, PlaceSigned, WatchTicket,
 };
-use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
+use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated, UpstreamFailed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -192,6 +192,10 @@ const SIGNED: &[Auth] = &[Auth::Nip98, Auth::Session];
 // (its npub the deployment's `migrations.mover`) or a new agent's; but a
 // person's answers to its offer (`/api/migrations/offers/…`), signed.
 const SIGNATURE: &[Auth] = &[Auth::Nip98];
+// A private home's key for its owner's other place: their shell's session
+// alone, never a signature (an agent's, which acts for its owner capped,
+// never reads a key that acts as them whole).
+const SESSION: &[Auth] = &[Auth::Session];
 // The live list's: signed, or a place's ticket.
 const WATCHER: &[Auth] = &[Auth::Nip98, Auth::Session, Auth::Ticket];
 const VISITOR: &[Auth] = &[Auth::Nip98, Auth::Site, Auth::Frame, Auth::Link, Auth::Anyone];
@@ -261,6 +265,50 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<PairPlace>())),
         answer: Answer::Json(ty::<PlacePaired>()),
         errors: &[Unauthenticated, InvalidRequest, Conflict, RegistryUnavailable],
+    },
+    Route {
+        operation: "places.key",
+        method: Method::Get,
+        path: "/api/places/key",
+        summary: "At a private home, to its owner alone: the platform it is theirs at, and the key it keeps for them there (made the first time), sealed.",
+        auth: SESSION,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<PlaceKey>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, RegistryUnavailable],
+    },
+    Route {
+        operation: "places.keyPair",
+        method: Method::Post,
+        path: "/api/places/key",
+        summary: "At a private home, to its owner alone: the home redeems the ticket its platform sent its page, signed by its key, and keeps that the key is paired.",
+        auth: SESSION,
+        params: &[],
+        request: Some(Body::Json(ty::<PairPlace>())),
+        answer: Answer::Json(ty::<PlaceKey>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, InvalidRequest, Conflict, UpstreamFailed, RegistryUnavailable],
+    },
+    Route {
+        operation: "places.sign",
+        method: Method::Post,
+        path: "/api/places/sign",
+        summary: "At a private home, to its owner alone: one call of their shell's to the home's platform, signed by the home's paired key, which never leaves it.",
+        auth: SESSION,
+        params: &[],
+        request: Some(Body::Json(ty::<PlaceSign>())),
+        answer: Answer::Json(ty::<PlaceSigned>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, InvalidRequest, Conflict, RegistryUnavailable],
+    },
+    Route {
+        operation: "places.keyForget",
+        method: Method::Delete,
+        path: "/api/places/key",
+        summary: "At a private home, to its owner alone: forgets its key for its platform, as one the platform revoked, and answers the next, not yet paired.",
+        auth: SESSION,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<PlaceKey>()),
+        errors: &[Unauthenticated, Forbidden, NotFound, RegistryUnavailable],
     },
     Route {
         operation: "notices.list",
@@ -905,7 +953,8 @@ mod tests {
     /// an `/api/…` route is a signer's alone (`signer`, `signer_for`), the
     /// move's a signature alone (cell/src/migrations.rs), a place's a
     /// signature alone and the live list a place's ticket too
-    /// (cell/src/places.rs, lib.rs `watch_list`), and a fragment's page's
+    /// (cell/src/places.rs, lib.rs `watch_list`), a home's key its
+    /// owner's session alone (`places::key`), and a fragment's page's
     /// (`/f/{name}/…`) a visitor's (`site_credential`).
     #[test]
     fn credentials_are_the_dispatchs() {
@@ -913,6 +962,7 @@ mod tests {
             match r.path {
                 "/api/fragments/watch" => assert_eq!(r.auth, WATCHER, "{}", r.operation),
                 "/api/fragments/watch/ticket" => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
+                "/api/places/key" | "/api/places/sign" => assert_eq!(r.auth, SESSION, "{}", r.operation),
                 p if p.starts_with("/api/places/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),
                 p if p.starts_with("/api/migrations/offers") => assert_eq!(r.auth, SIGNED, "{}", r.operation),
                 p if p.starts_with("/api/migrations/") => assert_eq!(r.auth, SIGNATURE, "{}", r.operation),

@@ -509,6 +509,31 @@ A person's secrets, which their agents use without holding: set and listed by th
 
 A person's other places (their private home): its key paired with them, signed by that key.
 
+#### `places.key`
+
+`GET /api/places/key`: At a private home, to its owner alone: the platform it is theirs at, and the key it keeps for them there (made the first time), sealed.
+
+- Credentials: the shell's session
+- Answer: [`PlaceKey`](#placekey)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `places.keyForget`
+
+`DELETE /api/places/key`: At a private home, to its owner alone: forgets its key for its platform, as one the platform revoked, and answers the next, not yet paired.
+
+- Credentials: the shell's session
+- Answer: [`PlaceKey`](#placekey)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `places.keyPair`
+
+`POST /api/places/key`: At a private home, to its owner alone: the home redeems the ticket its platform sent its page, signed by its key, and keeps that the key is paired.
+
+- Credentials: the shell's session
+- Body: [`PairPlace`](#pairplace)
+- Answer: [`PlaceKey`](#placekey)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 500 `schema_refused`; 502 `upstream_failed`; 503 `deploying`, `registry_unavailable`
+
 #### `places.pair`
 
 `POST /api/places/pair`: A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.
@@ -517,6 +542,15 @@ A person's other places (their private home): its key paired with them, signed b
 - Body: [`PairPlace`](#pairplace)
 - Answer: [`PlacePaired`](#placepaired)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `places.sign`
+
+`POST /api/places/sign`: At a private home, to its owner alone: one call of their shell's to the home's platform, signed by the home's paired key, which never leaves it.
+
+- Credentials: the shell's session
+- Body: [`PlaceSign`](#placesign)
+- Answer: [`PlaceSigned`](#placesigned)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 ## Shapes
 
@@ -1345,6 +1379,18 @@ both, closed. Where a secret goes on a request: one of a header in a format (`{"
 | `query` | `string` or `null` | optional |  |
 | `sign` | `string` or `null` | optional | `nip98`: a NIP-98 signature over the request (kind 27235, its URL, method and body), in `Authorization: Nostr …`. |
 
+### `PlaceKey`
+
+out. `GET /api/places/key`'s answer, at a private home, to its owner's session alone (docs/api.md, "Places"): the platform the home is theirs at (`platform`, its origin), where its fragments are (`fragments`, an origin with `{name}`), whose the home is (`email`, as that platform's account names them), and the key the home keeps for them there, sealed (`key`, its npub), and whether that platform took it (`paired`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `email` | `string` | required |  |
+| `fragments` | `string` | required |  |
+| `key` | `string` | required |  |
+| `paired` | `boolean` | required |  |
+| `platform` | `string` | required |  |
+
 ### `PlacePaired`
 
 out. `POST /api/places/pair`'s answer: whose the key is now, as which place's.
@@ -1353,6 +1399,24 @@ out. `POST /api/places/pair`'s answer: whose the key is now, as which place's.
 | --- | --- | --- | --- |
 | `identity` | `string` | required |  |
 | `origin` | `string` | required |  |
+
+### `PlaceSign`
+
+in, closed. `POST /api/places/sign`'s body: one call of the shell's to the home's platform, to sign with the home's key: its method, its URL in full (on that platform), and its body's SHA-256 (64 hex), when it sends one.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `method` | `string` | required |  |
+| `payload` | `string` or `null` | optional |  |
+| `url` | `string` | required |  |
+
+### `PlaceSigned`
+
+out. `POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98 signature by the home's key, good for a minute.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `authorization` | `string` | required |  |
 
 ### `PostRecord`
 

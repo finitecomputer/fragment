@@ -114,6 +114,12 @@ pub struct Config {
     /// `fragment_core::private_home`). Empty: no one has one, and nothing
     /// of it shows.
     pub private_homes: Vec<fragment_core::private_home::Home>,
+    /// `FRAGMENT_HOME_OF` (a private home's; FIN-1266): the platform this
+    /// cell is its owner's home at, that platform's fragments, and its
+    /// owner's email (`fragment_core::places::HomeOf`). Its shell shows
+    /// that platform's things beside its own, through the key it keeps for
+    /// its owner there (`places::key`). Absent, this cell is no home.
+    pub home_of: Option<fragment_core::places::HomeOf>,
     /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
     /// here is shared beyond its members. Every fragment is served as
     /// members only, whatever its owner set before, a new app is made so,
@@ -416,10 +422,7 @@ impl Computer {
                 assert!(a.parse::<std::net::Ipv4Addr>().is_ok(), "FRAGMENT_COMPUTER_PIN is an IPv4 address, not {a:?}");
                 a
             }),
-            support_url: var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
-                assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
-                u
-            }),
+            support_url: support_url(env),
             changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
@@ -674,6 +677,16 @@ fn host_suffix(env: &Env) -> String {
 
 /// `FRAGMENT_HOST_LABEL_SUFFIX`, lower case: a branch deployment's
 /// fragments share its zone with other branches'.
+/// `FRAGMENT_SUPPORT_URL`: where a person whose computer will not start
+/// gets help (`Computer::support_url`), read by each computer and by the
+/// router's list of them (`crate::computer::listed`).
+pub fn support_url(env: &Env) -> Option<String> {
+    var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
+        assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
+        u
+    })
+}
+
 fn host_label_suffix(env: &Env) -> Option<String> {
     let host_label_suffix = var(env, "FRAGMENT_HOST_LABEL_SUFFIX").map(|s| s.to_ascii_lowercase());
     assert!(
@@ -920,6 +933,7 @@ impl Config {
             egress_local,
             platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
             private_homes: var(env, "FRAGMENT_PRIVATE_HOMES").map_or_else(Vec::new, |l| fragment_core::private_home::parse_homes(&l).unwrap_or_else(|e| panic!("FRAGMENT_PRIVATE_HOMES: {e}"))),
+            home_of: var(env, "FRAGMENT_HOME_OF").map(|h| fragment_core::places::parse_home_of(&h).unwrap_or_else(|e| panic!("FRAGMENT_HOME_OF: {e}"))),
             shareable: fragment_core::permit::Shareable::parse(var(env, "FRAGMENT_SHARING").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),

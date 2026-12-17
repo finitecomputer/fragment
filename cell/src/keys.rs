@@ -165,6 +165,23 @@ pub async fn person_keypair(env: &Env) -> CellResult<(String, String)> {
     Ok((pubkey, sealed))
 }
 
+/// What a connection's key (an MCP client's: registry/object/oauth.rs)
+/// is sealed for: that key alone, so a sealed secret moved to another
+/// key's row does not open.
+#[cfg(feature = "registry")]
+pub fn connection_scope(key: &str) -> String {
+    format!("connection:{key}")
+}
+
+/// A new connection's key: (its public key hex, its secret sealed for it).
+#[cfg(feature = "registry")]
+pub async fn connection_keypair(env: &Env) -> CellResult<(String, String)> {
+    let keys = new_nostr_keys();
+    let pubkey = keys.pubkey_hex().to_string();
+    let sealed = seal(env, &connection_scope(&pubkey), keys.secret_hex().as_bytes()).await?;
+    Ok((pubkey, sealed))
+}
+
 /// A code.storage JWT for the configured org: (token, expiry in ms).
 pub async fn codestorage_token(env: &Env, org: &str, repo: &str, sub: &str, scopes: &[&str], ttl_s: i64) -> CellResult<(String, i64)> {
     assert!((1..=JWT_TTL_MAX_S).contains(&ttl_s), "a code.storage token lives 1..={JWT_TTL_MAX_S} s, not {ttl_s}");

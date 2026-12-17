@@ -697,7 +697,7 @@ pub(crate) fn mail_key_added(ctx: &Context, env: &Env, email: Option<&str>, key:
 /// (`CF-Connecting-IP`, which it sets on every request and a client cannot
 /// keep), bounded: what a limit counts by. A request with none (a local
 /// fleet's test, which names one to be counted apart) counts as `unnamed`.
-fn client_address(req: &Request) -> CellResult<String> {
+pub(crate) fn client_address(req: &Request) -> CellResult<String> {
     let named = req.headers().get("cf-connecting-ip")?.map(|a| a.trim().to_string()).filter(|a| !a.is_empty() && a.len() <= calls::CliBegin::FROM_MAX_BYTES);
     Ok(named.unwrap_or_else(|| "unnamed".to_string()))
 }
@@ -930,6 +930,19 @@ async fn frame(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<
     }
     let (name, back) = fragment_asked(url)?;
     let Some(token) = cookie_of(req, SESSION_COOKIE, secure(url), "/")? else { return frame_note(cfg, &name, &back, Unsigned::SignedOut) };
+    // at a private home, a page of its platform's (`at`): signed in there
+    // by the home's key for its owner (places.rs `frame_at`)
+    if let Some(at) = query(url, "at") {
+        return match crate::places::frame_at(env, cfg, token, &at, &name, &back).await? {
+            crate::places::MintedThere::To(to) => {
+                let mut resp = redirect(&to, &[])?;
+                resp.headers_mut().set("referrer-policy", "no-referrer")?;
+                Ok(resp)
+            }
+            crate::places::MintedThere::Consent => frame_note(cfg, &name, &back, Unsigned::Consent),
+            crate::places::MintedThere::SignedOut => frame_note(cfg, &name, &back, Unsigned::SignedOut),
+        };
+    }
     match mint_for(env, url, Minter::Session(&token), &name, &back, Some(&platform), Asking::Remembered).await? {
         Minting::Redeem(redeem) => {
             let mut resp = to_signin(env, cfg, url, &name, &redeem).await?;

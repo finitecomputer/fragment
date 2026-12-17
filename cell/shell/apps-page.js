@@ -246,7 +246,6 @@ const EMPTY = { mine: "None of your own yet.", any: "Nothing shared with you out
 // brain's card asked 65 times in a session, each a 404).
 export const shoots = (f) => dockable(f) && !(owns(f) && f.sharing?.visibility === "members");
 const seg = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
-const SHELL = { "x-fragment-shell": "1" };
 // how long a preview is waited for here, asked every second
 const SHOT_WAIT_MS = 180_000;
 // a card being generated is read at most this often per row and visit
@@ -269,9 +268,10 @@ const FLASH_MS = 1_200;
 // changes nothing), `shown()` whether the page is open, `rows()` the apps
 // it may show a card for, `draw()` draws the page again. Its own function
 // so its tests (cell/shell-tests/apps-cards.test.mjs) drive it as the page
-// does; `fetch`, `urls` and `timers` are the page's own, looked up as each
-// is used.
-export function createCards({ rows, visit, shown, draw, fetch = (url, options) => globalThis.fetch(url, options), urls = URL, timers = globalThis }) {
+// does; `fetch(path, {headers})` reads an app's card at its place (the
+// shell's `read`, directory.ts), and `urls` and `timers` are the page's
+// own, looked up as each is used.
+export function createCards({ rows, visit, shown, draw, fetch, urls = URL, timers = globalThis }) {
   const cards = new Map();
   const reads = new Map();
   const attempts = new Map();
@@ -290,8 +290,8 @@ export function createCards({ rows, visit, shown, draw, fetch = (url, options) =
     reads.set(name, request);
     const current = () => mine === visit() && reads.get(name) === request;
     const known = cards.get(name);
-    const headers = { ...SHELL, ...(known ? { "if-none-match": known.etag } : {}) };
-    const r = await fetch(`/api/f/${seg(name)}/card`, { headers, credentials: "same-origin" });
+    // asked of the place the app is at (`fetch`: the shell's `read`, directory.ts)
+    const r = await fetch(`/api/f/${seg(name)}/card`, { headers: known ? { "if-none-match": known.etag } : {} });
     if (!current()) return "stale";
     if (r.status === 304) return "same";
     if (r.status === 404) return "none";
@@ -371,6 +371,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     visit: () => asks.now(ask),
     shown: () => shown,
     draw: () => render(),
+    fetch: (path, { headers }) => h.read(path, headers),
   });
   const shots = new Map();
   const addresses = new Map();
@@ -1091,13 +1092,18 @@ export function createAppsPage(page, h, shelf = "apps") {
 
   // Delete's confirm, under its row: what goes, and its name typed back
   // before Delete is pressable
+  // each delete asked, held at its name's place then (`h.held`, the
+  // directory's): its confirm deletes there, or nothing
+  const deleteAt = new Map();
   function askDelete(name) {
     if (confirming.get(name) === "delete") {
       confirming.delete(name);
       typed.delete(name);
+      deleteAt.delete(name);
     } else {
       confirming.set(name, "delete");
       expanded.delete(name);
+      deleteAt.set(name, h.held?.(name) ?? h);
     }
     render();
     page.querySelector(`[data-delete-confirm="${CSS.escape(name)}"] input`)?.focus();
@@ -1147,10 +1153,13 @@ export function createAppsPage(page, h, shelf = "apps") {
 
   // In another site's page, the share sheet grants access and shows in no
   // frame of it: a link to the sheet in this home's own tab (embedded.js)
+  // (and an app at another place is shared there, in a tab of its own)
   function sharingOwnTab(name) {
-    const said = h.el("p", "muted app-sharing-own-tab", "Sharing it works in this home's own tab. ");
-    const tab = h.el("a", "", "Open its sharing in a tab");
-    Object.assign(tab, { href: `/share/${encodeURIComponent(name)}`, target: "_blank", rel: "noopener" });
+    const elsewhere = !!h.elsewhere?.(name);
+    const said = h.el("p", "muted app-sharing-own-tab", elsewhere ? "It's shared where it is. " : "Sharing it works in this home's own tab. ");
+    const tab = h.el("a", "", elsewhere ? "Open its sharing there" : "Open its sharing in a tab");
+    const path = `/share/${encodeURIComponent(name)}`;
+    Object.assign(tab, { href: h.atItsPlace ? h.atItsPlace(name, path) : path, target: "_blank", rel: "noopener" });
     said.append(tab);
     return said;
   }
@@ -1164,7 +1173,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     }
     for (const host of page.querySelectorAll("[data-share-editor]")) {
       const name = host.dataset.shareEditor;
-      if (!sharingFrames.has(name)) sharingFrames.set(name, (h.embedded ?? EMBEDDED) ? sharingOwnTab(name) : sharingFrame(name));
+      if (!sharingFrames.has(name)) sharingFrames.set(name, (h.embedded ?? EMBEDDED) || h.elsewhere?.(name) ? sharingOwnTab(name) : sharingFrame(name));
       const frame = sharingFrames.get(name);
       if (frame.parentElement !== host) host.replaceChildren(frame);
     }
@@ -1392,13 +1401,21 @@ export function createAppsPage(page, h, shelf = "apps") {
     const operation = beginBusy(name, "delete");
     say(name, "");
     render();
+    const at = deleteAt.get(name) ?? h;
     try {
-      await h.api("DELETE", `/api/f/${seg(name)}`);
+      await at.api("DELETE", `/api/f/${seg(name)}`);
       await h.reload();
       confirming.delete(name);
       typed.delete(name);
+      deleteAt.delete(name);
     } catch (e) {
       say(name, e.message);
+      // its name another place's now: the confirm asked of the one before closes
+      if (at.holds && !at.holds()) {
+        confirming.delete(name);
+        typed.delete(name);
+        deleteAt.delete(name);
+      }
     } finally {
       endBusy(name, operation);
       render();

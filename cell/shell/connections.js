@@ -9,7 +9,7 @@ import { closeOnOutsidePress } from "./dialog.js";
 export const providerLabel = (p) => p.name || p.provider;
 
 // Provider/account UI keeps failed removals for the current settings visit.
-export function createConnections({ api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings }) {
+export function createConnections({ api, el, section, named, seg, computerAgents, computerFor, getAgents, computerIs, asks, isOpen, reopenSettings }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
   // offers, one row each: what it is, its state, which of the person's agents
   // may use it (all by default; a list narrows one agent), and this month's
@@ -439,7 +439,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       const payload = clearAll ? { account: null, accounts: null } : { account, accounts: ids };
       let refused = null;
       try {
-        computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
+        computerIs(await api("PUT", `/api/computers/${seg(computerFor(a.fragment).computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
       } catch (e) {
         refused = e;
       } finally {
@@ -490,7 +490,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         const payload = allOn ? { account: null, accounts: null } : { account: nextDefault, accounts: nextIds };
         let refused = null;
         try {
-          computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
+          computerIs(await api("PUT", `/api/computers/${seg(computerFor(a.fragment).computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
         } catch (e) {
           refused = e;
         } finally {
@@ -540,7 +540,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       return s;
     }
     s.append(el("p", "muted", "Your agents use these to act, but can't see the credentials."));
-    const agents = computer()?.agents ?? [];
+    // every agent of theirs, on whichever computer of theirs runs it
+    const agents = computerAgents();
     const month = monthName(uses?.month);
     const groups = [
       ["Your accounts", null, offered.filter((p) => p.kind !== "operator")],
@@ -811,7 +812,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           const list = all.every((x) => next.includes(x)) ? null : next;
           let refused = null;
           try {
-            computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/connections`, { connections: list }));
+            computerIs(await api("PUT", `/api/computers/${seg(computerFor(a.fragment).computer)}/agents/${seg(a.fragment)}/connections`, { connections: list }));
           } catch (e) {
             refused = e;
           }
@@ -1291,7 +1292,7 @@ export const SIMPLEX = {
   tall: true,
 };
 
-export function createConnectors({ api, el, section, actionLine, named, seg, computer, fragments, listed, own, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {} }) {
+export function createConnectors({ api, el, section, actionLine, named, seg, computerAgents, fragments, listed, own, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {} }) {
   // each read connector's door by its name ({door, agent}, or null), as the
   // latest read says; null while it has not answered whole
   let doors = null;
@@ -1301,7 +1302,7 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
   let asked = "";
   // each Set up under way: its door and its agent
   const making = new Set();
-  const agentsNow = () => computer()?.agents ?? [];
+  const agentsNow = () => computerAgents();
   const reaching = () => [...new Set([...fragments().filter((f) => own(f) && f.kind === "chat" && f.sharing?.reach === true).map((f) => f.name), ...bound])].sort();
   // Its doors read now; whether that read answered whole (and is the latest).
   async function readDoors() {

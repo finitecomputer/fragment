@@ -6,7 +6,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claudeSet, claudeSettings, createAgentSettings, CLAUDE_MODELS, CLAUDE_EFFORTS, NEW_AGENT_RUNTIMES } from "../shell/agent-settings.js";
+import { claudeSet, claudeSettings, createAgentSettings, CLAUDE_MODELS, CLAUDE_EFFORTS, NEW_AGENT_RUNTIMES, OPERATOR_RUNTIMES } from "../shell/agent-settings.js";
 
 test("a model set keeps its thinking; Claude's default takes the field away, and `claude` with its last", () => {
   const j = { runtime: "claude", claude: { effort: "high" } };
@@ -73,4 +73,12 @@ test("a new agent is made on Hermes alone for now: Claude Code is left out of Ad
   const j = { runtime: "claude", claude: { model: "haiku" } };
   assert.equal(claudeSet(j, "effort", "low"), true, "its Model and Thinking still set");
   assert.deepEqual(j.claude, { model: "haiku", effort: "low" });
+});
+
+// An operator may make an agent on Codex or Antigravity, signed in with
+// its person's own ChatGPT or Google plan (decision 60), as on Claude
+// Code; a person not yet.
+test("an operator's Runs on offers Codex and Antigravity beside Claude Code; a person's Hermes alone", () => {
+  assert.deepEqual(OPERATOR_RUNTIMES.map(([v]) => v), ["hermes", "claude", "codex", "antigravity", "finite"]);
+  assert.deepEqual(NEW_AGENT_RUNTIMES.map(([v]) => v), ["hermes"]);
 });

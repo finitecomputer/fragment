@@ -90,8 +90,8 @@ we have not scheduled, and a move still under way carry no date.
 
 ## The root lock's ws is newer than miniflare asks for
 
-- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
-  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Shortcut:** `pnpm-workspace.yaml`'s `overrides` holds `ws` at 8.23.0
+  under wrangler's miniflare, which pins it to exactly 8.21.0.
 - **Why:** 8.21.0 has a memory-exhaustion denial of service through
   automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
   and miniflare's newest release still pins 8.21.0, so no wrangler bump
@@ -507,6 +507,41 @@ we have not scheduled, and a move still under way carry no date.
   `legacy-visibility` lever.
 - **Retire by:** 2027-01-31: the operators narrow the ones `fragment
   operator reach` lists.
+
+## Agents made before their own computers
+
+- **Shortcut:** an agent whose runtime runs alone (every one but Hermes
+  and the platform's: agent-runtimes.js `ownComputer`) made before
+  FIN-1223 runs on its person's own computer. A page of its person's,
+  once it has read its runtime, moves it to a computer of its own at a
+  load when none of its chats says it works or waits and their
+  computer's view read its grants (agent-runtimes.js `moveAlone`,
+  shell.js `toOwn`): made, assigned there, taken off
+  theirs, then woken once, so its bridge follows its chats and a
+  subscription that names their computer names it ("Wake subscriptions
+  that name a computer"). The cell's one-way move onto an agent's own
+  computer (runs_on.rs `for_life`) is the rule and stays.
+- **Why:** Paul (2026-12-16) wanted every existing Claude agent on a
+  computer of its own; its key, chats, skills, memories and grants are
+  its fragment's, so they go with it.
+- **Risk:** what its runtime kept in their computer's `/data` (Claude
+  Code's install, its sign-in, its sessions' transcripts, its working
+  files) stays there: the agent asks to install and sign in again on its
+  own computer, as a new one does. One whose person opens no page stays
+  on their computer, working as before. A move cut short after its assign
+  is gone on with at the next load; an agent deleted before then stays a
+  row on their computer (its fragment gone: in their agents and its
+  cap, its guest running it, unable to act). A turn begun in the seconds
+  before its chats say so is dropped as it leaves. A chat whose wake
+  subscription still names their computer wakes its own only once that
+  has started and followed it: the move wakes it once, and a refused
+  wake leaves it to its next start (its chat opened, another chat's
+  record).
+- **Delete when:** no agent of a runtime that runs alone is on its
+  person's own computer, in preview and production (the bridge's
+  `agent.runtime` lines from a person's own computer name none for a
+  week). Then drop `moveAlone`, `createRuntimes`' `read` and their tests.
+- **Retire by:** 2027-02-28.
 
 ## An app facet's subrequests are the account's, for the facet's life
 
@@ -1895,3 +1930,16 @@ we have not scheduled, and a move still under way carry no date.
   worker (`alerts-sw.js`, a classic script) and `vendor/`, and
   `checkJs` has nothing to check.
 - **Retire by:** 2027-06-30.
+
+## A chat page tells a shell twice what it held at its hello
+
+- **Shortcut:** a chat page whose hello (`agents?`) says it holds
+  something (`busy`) tells `busy` again right after it
+  (templates/chat/site/chat.js, the hello).
+- **Why:** a shell of an older release takes every hello as a page that
+  holds nothing, and would reload over a file chosen before the page's
+  first frame; a shell open across a deploy can frame a newer page.
+- **Risk:** none past one more message per hello that holds something.
+- **Delete when:** production has served a hello's `busy` for a week:
+  every shell open then has reloaded into a release that reads it.
+- **Retire by:** 2027-01-31.

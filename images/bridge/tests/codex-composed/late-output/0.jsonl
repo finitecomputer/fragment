@@ -1,0 +1,21 @@
+{"args":["app-server"]}
+{"in":{"method":"initialize"}}
+{"in":{"method":"initialized"}}
+{"in":{"method":"thread/start"}}
+{"out":{"id":1,"result":{"platformFamily":"unix","platformOs":"linux"}}}
+{"out":{"id":2,"result":{"thread":{"id":"thread-late"}}}}
+{"in":{"method":"turn/start"}}
+{"out":{"id":3,"result":{"turn":{"id":"turn-late-a","status":"inProgress","items":[],"error":null}}}}
+{"out":{"method":"turn/started","params":{"threadId":"thread-late","turn":{"id":"turn-late-a","status":"inProgress","items":[],"error":null}}}}
+{"out":{"method":"item/started","params":{"threadId":"thread-late","turnId":"turn-late-a","item":{"type":"commandExecution","id":"exec-late-a","command":"/usr/bin/bash -lc 'python3 slow.py'","commandActions":[{"type":"unknown","command":"python3 slow.py"}],"cwd":"/data/work/juniper--k3x9","status":"inProgress"}}}}
+{"in":{"method":"turn/interrupt"}}
+{"sleep_ms":500}
+{"out":{"id":4,"result":{}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread-late","turnId":"turn-late-a","item":{"type":"commandExecution","id":"exec-late-a","command":"/usr/bin/bash -lc 'python3 slow.py'","commandActions":[{"type":"unknown","command":"python3 slow.py"}],"cwd":"/data/work/juniper--k3x9","status":"failed","exitCode":null}}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread-late","turnId":"turn-late-a","item":{"type":"agentMessage","id":"msg-late-a","text":"The let-go turn's late words","phase":"final_answer"}}}}
+{"out":{"method":"turn/completed","params":{"threadId":"thread-late","turn":{"id":"turn-late-a","status":"interrupted","items":[],"error":null}}}}
+{"in":{"method":"turn/start"}}
+{"out":{"id":5,"result":{"turn":{"id":"turn-late-b","status":"inProgress","items":[],"error":null}}}}
+{"out":{"method":"turn/started","params":{"threadId":"thread-late","turn":{"id":"turn-late-b","status":"inProgress","items":[],"error":null}}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread-late","turnId":"turn-late-b","item":{"type":"agentMessage","id":"msg-late-b","text":"The next turn's own words.","phase":"final_answer"}}}}
+{"out":{"method":"turn/completed","params":{"threadId":"thread-late","turn":{"id":"turn-late-b","status":"completed","items":[],"error":null}}}}

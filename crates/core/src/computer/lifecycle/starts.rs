@@ -675,6 +675,29 @@ mod tests {
         assert_eq!(unplanned_start(&l, &Saves::default()), None, "awake");
     }
 
+    /// Goal: a computer ended awake (its agent's delete wipes it) owes its
+    /// owner its awake time up to its end, once. Invalid: metered again,
+    /// or metered asleep (its last life's time already paid).
+    #[test]
+    fn an_end_meters_its_awake_time_once() {
+        let mut l = Lifecycle::new();
+        let g = started(&mut l, T);
+        assert_eq!(l.metered_to_end(T + 90_000), vec![(T + 3_000, T + 90_000)]);
+        assert_eq!(l.metered_to_end(T + 90_000), vec![], "once");
+        assert_eq!(l.metered_to_end(T + 95_000), vec![(T + 90_000, T + 95_000)], "only the time since");
+        let s = l.apply(Event::Exited { generation: g, no_room: false }, T + IDLE_MS + 1);
+        assert!(s.actions.iter().any(|a| matches!(a, Action::Meter { from_ms, .. } if *from_ms == T + 95_000)), "its exit meters from its end's meter on: {s:?}");
+        assert_eq!(l.metered_to_end(T + IDLE_MS + 60_000), vec![], "asleep, nothing");
+        assert_eq!(Lifecycle::new().metered_to_end(T), vec![], "never started, nothing");
+        // its end heard past its silence (`ALARM_LATE_MS`, its alarms
+        // missed): metered to the last moment it was shown up, none since
+        let mut l = Lifecycle::new();
+        started(&mut l, T);
+        assert_eq!(l.metered_to_end(T + 60_000), vec![(T + 3_000, T + 60_000)]);
+        assert_eq!(l.metered_to_end(T + 60_000 + ALARM_LATE_MS + 1), vec![], "none of its silence");
+        assert_eq!(l.metered_to_end(T + 60_000 + ALARM_LATE_MS + 2), vec![(T + 60_000 + ALARM_LATE_MS + 1, T + 60_000 + ALARM_LATE_MS + 2)], "heard again in time, from then on");
+    }
+
     /// Goal: a container that stops on its own is started again while it
     /// is wanted, and metered up to its stop.
     #[test]
@@ -974,7 +997,7 @@ mod tests {
             }
             let Phase::Failed { why, .. } = &l.phase else { panic!("it won't wake: {:?}", l.phase) };
             assert_eq!(why.contains(NO_ROOM), no_room, "{why}");
-            let f = said::Facts { computer: "computer:0123456789abcdef01234567", generation: l.generation(), always_on: false, support: None, changelog: None, now_ms: at };
+            let f = said::Facts { computer: "computer:0123456789abcdef01234567", generation: l.generation(), always_on: false, support: None, changelog: None, now_ms: at, agents_own: false };
             let told = said::said(&[ComputerNotice::WontWake { why: why.clone() }], &f);
             assert_eq!(told[0].text.as_deref(), Some(format!("{text}{it}").as_str()));
             assert!(told[0].detail.as_deref().is_some_and(|d| !d.contains("[429]") && !d.contains("MiB")), "none of the runtime's words: {:?}", told[0].detail);

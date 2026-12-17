@@ -110,7 +110,7 @@ function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { f
       else node.setAttribute(attr, val);
       return node;
     },
-    computer: () => ({ agents }),
+    computerAgents: () => agents,
     apps: () => apps,
     asks,
     isOpen: () => true,

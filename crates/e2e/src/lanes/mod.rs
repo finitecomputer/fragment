@@ -2,6 +2,7 @@
 
 mod admin;
 mod agent_app;
+mod agent_own;
 mod agent_ask;
 mod agent_restart;
 mod agent_sharing;
@@ -38,6 +39,7 @@ mod door;
 mod embed;
 mod passkeys;
 mod private_agent;
+mod home_places;
 pub(crate) use private_agent::PrivateHome;
 mod finite_private;
 mod search;
@@ -57,6 +59,7 @@ mod keys;
 mod levers;
 mod ledger;
 mod limits;
+mod mcp_connect;
 mod members;
 mod members_only;
 mod migrations;
@@ -116,10 +119,12 @@ const LANES: &[Lane] = &[
     public_inbox::public_inbox,
     identities::identities,
     signin::signin,
+    mcp_connect::mcp_connect,
     door::door,
     passkeys::passkeys,
     embed::embed,
     private_agent::private_agent,
+    home_places::home_places,
     native::native,
     connections::connections,
     vault::vault,
@@ -204,6 +209,7 @@ const LANES: &[Lane] = &[
     computers::computers,
     computers::computer_room,
     computers::computer_damage,
+    agent_own::agent_own,
     awake::awake,
     disks::disks,
     box_connections::box_connections,
@@ -259,7 +265,7 @@ const LANES: &[Lane] = &[
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
     &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
-    &["shell-ui", "export", "computer-room", "computer-damage", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
+    &["shell-ui", "export", "computer-room", "computer-damage", "agent-own", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
@@ -268,13 +274,14 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
         "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "home-places",
         "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox", "platform-agents", "box-prices", "members-only",
+        "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
     ],
 ];
 
