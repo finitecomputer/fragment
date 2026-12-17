@@ -1,7 +1,7 @@
 //! Telegram's Bot API, for the Telegram connector's lane (templates/telegram):
-//! `getMe`, `setWebhook`, `sendMessage`, `sendChatAction` and `getFile` at
-//! `/bot<token>/<method>`, and a file's bytes at `/file/bot<token>/<path>`,
-//! each refused (401) for any token but its bot's. It keeps the webhook its
+//! `getMe`, `setWebhook`, `sendMessage`, `sendRichMessage`, `sendChatAction`
+//! and `getFile` at `/bot<token>/<method>`, and a file's bytes at
+//! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
 //! bot was given (its URL and `secret_token`: a lane delivers updates there
 //! as Telegram would, the secret in its header), and records each message
 //! the bot sent and each chat action, with how many messages it had sent
@@ -82,6 +82,13 @@ impl Telegram {
                 }
                 "sendMessage" => {
                     let sent = json!({ "chat_id": body["chat_id"], "text": body["text"] });
+                    let mut world = w.lock().expect("telegram");
+                    world.sent.push(sent);
+                    answer(json!({ "message_id": world.sent.len() }))
+                }
+                "sendRichMessage" => {
+                    let text = body["rich_message"]["markdown"].clone();
+                    let sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"] });
                     let mut world = w.lock().expect("telegram");
                     world.sent.push(sent);
                     answer(json!({ "message_id": world.sent.len() }))

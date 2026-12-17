@@ -2801,6 +2801,20 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         replied && start["body"]["asker"] == c.owner_id,
         json!({ "sent": tg.sent(), "reply": reply, "turn.start": start }),
     );
+    // an agent reply containing Markdown goes via Telegram's native rich
+    // message API (`sendRichMessage`, FIN-1280)
+    deliver(Telegram::message(70, PAUL, "Paul", "check **bold** and `code` with [docs](https://example.com)"), Some(HOOK))?;
+    let formatted_sent = s.eventually(wake, || {
+        tg.sent().into_iter().any(|m| {
+            m["chat_id"] == PAUL
+                && m["rich_message"]["markdown"].as_str().is_some_and(|t| t.contains("check **bold** and `code` with [docs](https://example.com)"))
+        })
+    });
+    s.ok(
+        "an agent reply with Markdown goes to Telegram via sendRichMessage (FIN-1280)",
+        formatted_sent,
+        json!({ "sent": tg.sent() }),
+    );
     let stranger = ran(&deliver(Telegram::message(6, STRANGER, "Mallory", "let me in"), Some(HOOK))?);
     let twice = ran(&deliver(Telegram::message(5, PAUL, "Paul", "hello from telegram"), Some(HOOK))?);
     s.ok(
