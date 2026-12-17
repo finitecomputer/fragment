@@ -623,10 +623,11 @@ enum Came {
 /// account, as Claude Code's (FIN-353): its app server starts OpenAI's
 /// sign-in in a browser, whose page the card links for its person's own
 /// browser on any device. Signed in there, their browser goes back to its
-/// login on this computer (`localhost`), which theirs can't reach: that
+/// login on this computer (`127.0.0.1`), which theirs can't reach: that
 /// address goes back on the card, to this computer alone
 /// (`SIGN_IN_OPTION`), and to its login here, as their browser would have
-/// taken it (`hand_back`). Signed in once its app server says the sign-in
+/// taken it (`ask_login`), then on to the page its login sends it to, where
+/// its login ends. Signed in once its app server says the sign-in
 /// completed and `codex login status` agrees; an address its login refuses
 /// (another sign-in's) is asked again, at most `SIGN_IN_TRIES_MAX` times.
 /// Its verifier never leaves its login (PKCE), no key or token passes the
@@ -719,8 +720,17 @@ async fn sign_in(wire: &CodexWire, cfg: &CliConfig, turn: &str, rx: &mut mpsc::R
         // completed, or refuses it
         let came = uncut(turn, rx, async {
             tokio::time::timeout(Duration::from_millis(SIGN_IN_SAYS_MS), async {
-                match hand_back(&authority, port, query).await {
-                    Ok(status) if (400..500).contains(&status) => return Came::Invalid,
+                match ask_login(&authority, port, &format!("/auth/callback?{query}")).await {
+                    Ok((status, _)) if (400..500).contains(&status) => return Came::Invalid,
+                    // signed in, it sends the browser on to its own page on
+                    // this computer, where its login ends: that page, as the
+                    // browser would go on to it (its query no part: the
+                    // page asks only for its path)
+                    Ok((_, Some(next))) => {
+                        if let Some(path) = success_path(&next, port) {
+                            let _ = ask_login(&authority, port, path).await;
+                        }
+                    }
                     Ok(_) => {}
                     Err(e) => return Came::Failed(format!("its sign-in on this computer didn't answer: {e}")),
                 }
@@ -830,24 +840,41 @@ pub fn callback_query(pasted: &str) -> Option<&str> {
     (has("code") && has("state")).then_some(query)
 }
 
-/// The address its person's browser ended on, handed to its login on this
-/// computer as their browser would have (`GET`, named by their `Host`):
-/// the status it answered (below 400: taken; 4xx: not this sign-in's).
-async fn hand_back(authority: &str, port: u16, query: &str) -> std::io::Result<u16> {
+/// The page its login sends its person's browser on to (`next`, its
+/// `Location`), if one of its own on this computer (`port`): its path,
+/// with no query.
+pub fn success_path(next: &str, port: u16) -> Option<&str> {
+    let rest = ["http://127.0.0.1", "http://localhost"].iter().find_map(|h| next.strip_prefix(h)?.strip_prefix(':')?.strip_prefix(port.to_string().as_str()))?;
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    (path.starts_with('/') && path.len() <= 256 && path.bytes().all(|b| b.is_ascii_graphic())).then_some(path)
+}
+
+/// One request of its person's browser's, made to its login on this
+/// computer as their browser would make it (`GET target`, named by their
+/// `Host`): the status it answered, and where it sends the browser next
+/// (its `Location`), if anywhere. Of its answer, its head alone is read.
+async fn ask_login(authority: &str, port: u16, target: &str) -> std::io::Result<(u16, Option<String>)> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
-    s.write_all(format!("GET /auth/callback?{query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+    s.write_all(format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
     let mut head = Vec::new();
-    let mut buf = [0u8; 256];
-    // bounded by its status line's bound, or its answer's end
-    while !head.windows(2).any(|w| w == b"\r\n") && head.len() < 1024 {
+    let mut buf = [0u8; 1024];
+    // bounded by its head's bound, or its answer's end
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < LOGIN_HEAD_MAX_BYTES {
         let n = s.read(&mut buf).await?;
         if n == 0 {
             break;
         }
         head.extend_from_slice(&buf[..n]);
     }
-    String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| std::io::Error::other("it gave no status"))
+    let head = String::from_utf8_lossy(&head);
+    let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| std::io::Error::other("it gave no status"))?;
+    let next = head.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case("location")).map(|(_, v)| v.trim().to_string()));
+    Ok((status, next))
 }
+
+/// The most of its login's answer's head read: its success page's address
+/// carries its sign-in's id token.
+const LOGIN_HEAD_MAX_BYTES: usize = 32 * 1024;
 
 /// What of `SOUL.md` its `AGENTS.md` carries, at most: well within the
 /// project instructions Codex reads (32 KiB by default).
@@ -946,6 +973,18 @@ mod tests {
         assert_eq!(callback_of("https://auth.openai.com/oauth/authorize?state=abc"), None, "no redirect");
         assert_eq!(unescape("a%20b+c%2F"), Some("a b c/".into()));
         assert_eq!(unescape("%+1"), None, "no escape");
+    }
+
+    /// Goal: signed in, its login's own page on this computer is followed
+    /// by its path alone (its id token no part). Invalid: another host or
+    /// port, or no path.
+    #[test]
+    fn its_logins_own_page_is_followed_by_its_path() {
+        assert_eq!(success_path("http://127.0.0.1:1455/success?id_token=eyJ.a.b&needs_setup=false", 1455), Some("/success"));
+        assert_eq!(success_path("http://localhost:1455/success", 1455), Some("/success"));
+        for invalid in ["http://127.0.0.1:1456/success", "http://127.0.0.1:14550/success", "https://chatgpt.com/codex?source=login", "http://evil.example:1455/success", "http://127.0.0.1:1455", "/success"] {
+            assert_eq!(success_path(invalid, 1455), None, "{invalid}");
+        }
     }
 
     /// Goal: of what its person pastes, its login gets the query of the

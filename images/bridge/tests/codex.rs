@@ -434,14 +434,14 @@ async fn a_turn_asks_to_install_codex_and_runs_once_it_is() {
 }
 
 /// The address a person's browser ends on, signed in on a sign-in card's
-/// page: its login's `localhost` address (the link's `redirect_uri`),
+/// page: its login's address on this computer (the link's `redirect_uri`),
 /// with `code` and the link's own state, as OpenAI sends it back.
 fn came_back(card: &Value, code: &str) -> String {
     let text = card["text"].as_str().expect("its words");
     let link = text.split("](").nth(1).and_then(|r| r.split(')').next()).expect("its link");
     let param = |k: &str| link.split(['?', '&']).find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or_else(|| panic!("{k} in {link}"));
-    let port = param("redirect_uri").strip_prefix("http%3A%2F%2Flocalhost%3A").and_then(|r| r.split("%2F").next()).expect("a port of localhost's");
-    format!("http://localhost:{port}/auth/callback?code={code}&scope=openid+profile+email&state={}", param("state"))
+    let port = param("redirect_uri").strip_prefix("http%3A%2F%2F127.0.0.1%3A").and_then(|r| r.split("%2F").next()).expect("a port of this computer's");
+    format!("http://127.0.0.1:{port}/auth/callback?code={code}&scope=openid+profile+email&state={}", param("state"))
 }
 
 /// Goal (Paul, 2026-12-16: "their own plan pays. sign-in, just like with

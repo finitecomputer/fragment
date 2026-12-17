@@ -883,15 +883,18 @@ same core as Claude's: what is above holds for it too, but for this. No
   OpenAI's sign-in (`account/login/start`, `chatgpt`), whose page the card
   links for their own browser on any device (`sign_in_ask`). Signed in
   there, their browser goes to the login's address on the computer
-  (`localhost`), which it can't reach; they paste that address on the
+  (`127.0.0.1`), which it can't reach; they paste that address on the
   card, an answer for the computer alone (`SIGN_IN_OPTION`, never a
   record), and the bridge hands its query to the login as their browser
-  would have (`hand_back`). The login's verifier never leaves it (PKCE).
+  would have, then follows the login on to its own page there, where it
+  ends (`ask_login`). The login's verifier never leaves it (PKCE).
   Signed in once the app server says so and `codex login status` agrees;
   an address the login refuses is asked again, three times at most. A
   Stop, a let-go or the card expiring ends it, its process group killed.
-  A code shown on a card instead (OpenAI's device sign-in) would sign in
-  whoever saw it first, and a chat's cards are its members'.
+  Codex holds one sign-in per computer (its login's port): one started
+  from another chat ends the first, whose turn says so. A code shown on a
+  card instead (OpenAI's device sign-in) would sign in whoever saw it
+  first, and a chat's cards are its members'.
 - **A thread per agent and chat**, and per room and `/new`: the id Codex
   gives it is kept in its home (`fragment-threads.json`) and resumed
   (`thread/resume`) by the next process, which opens it before it is told

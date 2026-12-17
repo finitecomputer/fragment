@@ -1703,13 +1703,13 @@ const CODEX_SIGN_IN_AGAIN: &str = "That address didn't work.";
 const CODEX_SIGN_IN_CODE: &str = "FAKE-1234";
 
 /// The address a person's browser ends on once signed in on a Codex
-/// sign-in card's page (`link`): its login's `localhost` address (the
+/// sign-in card's page (`link`): its login's address on this computer (the
 /// link's `redirect_uri`), with `code` and `state`, as OpenAI sends it
 /// back. None unless the link names both.
 fn codex_came_back(link: &str, code: &str, state: Option<&str>) -> Option<String> {
     let param = |k: &str| link.split(['?', '&']).find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=')));
-    let port = param("redirect_uri")?.strip_prefix("http%3A%2F%2Flocalhost%3A")?.split("%2F").next()?;
-    Some(format!("http://localhost:{port}/auth/callback?code={code}&scope=openid+profile+email&state={}", state.or(param("state"))?))
+    let port = param("redirect_uri")?.strip_prefix("http%3A%2F%2F127.0.0.1%3A")?.split("%2F").next()?;
+    Some(format!("http://127.0.0.1:{port}/auth/callback?code={code}&scope=openid+profile+email&state={}", state.or(param("state"))?))
 }
 
 /// FIN-1224: a Codex agent's chat, in the shell, its computer with no

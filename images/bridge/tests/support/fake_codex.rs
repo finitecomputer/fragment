@@ -30,15 +30,16 @@
 //! process first appends its arguments there (`{"args": [...]}`).
 //!
 //! An app server whose first request is `account/login/start` is a
-//! ChatGPT sign-in in a browser, in any mode, as the real one's: its login
-//! listens on this computer (`127.0.0.1`, a port of its own), and its
-//! address (`authUrl`) goes back there (`redirect_uri`, named `localhost`)
-//! with its `state`, `SIGN_IN_STATE`. Its login takes
-//! `/auth/callback?code=SIGN_IN_CODE&state=SIGN_IN_STATE`, writing
-//! `$CODEX_HOME/auth.json`, and says its sign-in completed; another state,
-//! or none, it refuses (400, as the real one's "State mismatch") and waits
-//! on; another code fails the sign-in (500, and its completion says so),
-//! as a code OpenAI refused. `codex login status` is signed in unless its
+//! ChatGPT sign-in in a browser, in any mode, as the real one's (codex
+//! 0.177.3, `codex-rs/login/src/server.rs`): its login listens on this
+//! computer (`127.0.0.1`, a port of its own), and its address (`authUrl`)
+//! goes back there (`redirect_uri`) with its `state`, `SIGN_IN_STATE`. Its
+//! login takes `/auth/callback?code=SIGN_IN_CODE&state=SIGN_IN_STATE`,
+//! writing `$CODEX_HOME/auth.json`, and sends the browser on to its own
+//! page (302, `/success?id_token=…`), where its sign-in completes. Another
+//! state it refuses (400, "State mismatch") and waits on; another code
+//! fails the sign-in (200, its error page, and its completion says so), as
+//! a code OpenAI refused. `codex login status` is signed in unless its
 //! config says `"signed_out": true` and no sign-in completed.
 
 use std::collections::VecDeque;
@@ -146,20 +147,20 @@ fn login(home: &Path, mut input: Input) {
                 assert_eq!(v["params"]["type"], "chatgpt", "fake-codex: a sign-in in a browser");
                 let server = std::net::TcpListener::bind("127.0.0.1:0").expect("its login's port");
                 let port = server.local_addr().expect("its port").port();
-                let url = format!("https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_fake&redirect_uri=http%3A%2F%2Flocalhost%3A{port}%2Fauth%2Fcallback&scope=openid%20profile%20email&code_challenge=fake&code_challenge_method=S256&state={SIGN_IN_STATE}&originator=codex_cli_rs");
+                let url = format!("https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_fake&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback&scope=openid%20profile%20email&code_challenge=fake&code_challenge_method=S256&state={SIGN_IN_STATE}&originator=codex_cli_rs");
                 say(&out, json!({ "id": v["id"], "result": { "type": "chatgpt", "loginId": "fake-login", "authUrl": url } }));
                 let (out, home) = (out.clone(), home.to_path_buf());
-                std::thread::spawn(move || callbacks(&server, &home, &out));
+                std::thread::spawn(move || callbacks(&server, port, &home, &out));
             }
             _ => {}
         }
     }
 }
 
-/// Its login: each browser that comes back answered, until one with its
-/// state ends it.
-fn callbacks(server: &std::net::TcpListener, home: &Path, out: &Mutex<std::io::Stdout>) {
-    // bounded by its sign-in: it ends at the first address of its own
+/// Its login: each request of a browser's answered, until its own page
+/// (or a code refused) ends it.
+fn callbacks(server: &std::net::TcpListener, port: u16, home: &Path, out: &Mutex<std::io::Stdout>) {
+    // bounded by its sign-in: it ends at its own page, or a code refused
     for conn in server.incoming() {
         let Ok(conn) = conn else { continue };
         let mut reader = std::io::BufReader::new(&conn);
@@ -170,25 +171,31 @@ fn callbacks(server: &std::net::TcpListener, home: &Path, out: &Mutex<std::io::S
         while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
             header.clear();
         }
-        let query = request.split_whitespace().nth(1).and_then(|p| p.strip_prefix("/auth/callback?")).unwrap_or("");
+        let target = request.split_whitespace().nth(1).unwrap_or("");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k).and_then(|r| r.strip_prefix('=')));
-        let answer = |status: &str, body: &str| {
-            let _ = (&conn).write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        let answer = |status: &str, headers: &str, body: &str| {
+            let _ = (&conn).write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
         };
-        if param("state") != Some(SIGN_IN_STATE) || param("code").is_none_or(str::is_empty) {
-            answer("400 Bad Request", "State mismatch");
-            continue;
+        match path {
+            "/auth/callback" if param("state") != Some(SIGN_IN_STATE) => answer("400 Bad Request", "", "State mismatch"),
+            "/auth/callback" if param("code") == Some(SIGN_IN_CODE) => {
+                std::fs::create_dir_all(home).expect("its home");
+                std::fs::write(home.join("auth.json"), b"{}").expect("its login");
+                answer("302 Found", &format!("Location: http://127.0.0.1:{port}/success?id_token=fake.id.token&needs_setup=false\r\n"), "");
+            }
+            "/auth/callback" => {
+                answer("200 OK", "", "Token exchange failed");
+                say(out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": false, "error": "Token exchange failed" } }));
+                return;
+            }
+            "/success" => {
+                answer("200 OK", "", "Signed in to Codex");
+                say(out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": true, "error": null } }));
+                return;
+            }
+            _ => answer("404 Not Found", "", "Not Found"),
         }
-        if param("code") == Some(SIGN_IN_CODE) {
-            std::fs::create_dir_all(home).expect("its home");
-            std::fs::write(home.join("auth.json"), b"{}").expect("its login");
-            answer("302 Found", "");
-            say(out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": true, "error": null } }));
-        } else {
-            answer("500 Internal Server Error", "Token exchange failed");
-            say(out, json!({ "method": "account/login/completed", "params": { "loginId": "fake-login", "success": false, "error": "Token exchange failed" } }));
-        }
-        return;
     }
 }
 
