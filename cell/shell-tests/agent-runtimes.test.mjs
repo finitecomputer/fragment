@@ -12,9 +12,9 @@ import { createRuntimes, ownComputer, RUNTIME_OFFERS } from "../shell/agent-runt
 // Robin's agents on their computer, each agent.json as the platform answers
 // it (`null`: a read that fails; absent: none, 404), and Sam's agent, which
 // Robin's list holds as another's.
-const HELD = { "clio--a1b2": { runtime: "claude" }, "juniper--c3d4": { tier: "cheap" }, "wren--e5f6": null, "quill--g7h8": { runtime: "a-runtime-from-later" }, "hazel--p5q6": { runtime: "codex" } };
+const HELD = { "clio--a1b2": { runtime: "claude" }, "juniper--c3d4": { tier: "cheap" }, "wren--e5f6": null, "quill--g7h8": { runtime: "a-runtime-from-later" }, "hazel--p5q6": { runtime: "codex" }, "ash--r7s8": { runtime: "antigravity" } };
 function world() {
-  const roster = ["clio--a1b2", "juniper--c3d4", "wren--e5f6", "quill--g7h8", "hazel--p5q6", "rook--j9k2", "sams--m3n4"].map((fragment) => ({ fragment, identity: `npub1${fragment}` }));
+  const roster = ["clio--a1b2", "juniper--c3d4", "wren--e5f6", "quill--g7h8", "hazel--p5q6", "ash--r7s8", "rook--j9k2", "sams--m3n4"].map((fragment) => ({ fragment, identity: `npub1${fragment}` }));
   const asked = [];
   const agentJson = async (agent) => {
     asked.push(agent);
@@ -31,11 +31,12 @@ function world() {
 const ALL = ["profile", "screen", "skills", "doors"];
 const offered = (r, agent) => ALL.filter((what) => r.offers(agent, what));
 
-test("a Claude or Codex agent offers a door, but neither its profile nor its screen; a Hermes one all; none named is Hermes", async () => {
+test("a Claude, Codex or Antigravity agent offers a door, but neither its profile nor its screen; a Hermes one all; none named is Hermes", async () => {
   const { runtimes } = world();
   await runtimes.loadRuntimes();
   assert.deepEqual(offered(runtimes, "clio--a1b2"), ["doors"]);
   assert.deepEqual(offered(runtimes, "hazel--p5q6"), ["doors"], "Codex");
+  assert.deepEqual(offered(runtimes, "ash--r7s8"), ["doors"], "Antigravity");
   assert.deepEqual(offered(runtimes, "juniper--c3d4"), ALL);
   assert.deepEqual(offered(runtimes, "rook--j9k2"), ALL, "no agent.json (404): Hermes");
 });
@@ -54,7 +55,7 @@ test("each of the person's agents is read once a page, another's never", async (
   await runtimes.loadRuntimes(); // its reads begun already: none again
   await first;
   await runtimes.loadRuntimes();
-  assert.deepEqual(asked.filter((a) => a !== "wren--e5f6").sort(), ["clio--a1b2", "hazel--p5q6", "juniper--c3d4", "quill--g7h8", "rook--j9k2"]);
+  assert.deepEqual(asked.filter((a) => a !== "wren--e5f6").sort(), ["ash--r7s8", "clio--a1b2", "hazel--p5q6", "juniper--c3d4", "quill--g7h8", "rook--j9k2"]);
   assert.ok(!asked.includes("sams--m3n4"), "not theirs");
 });
 
@@ -98,8 +99,8 @@ test("a section of them (Settings' Telegram) with none shown goes, and its link 
   assert.deepEqual([both.hidden, links["settings-both"].hidden], [false, false], "a Hermes agent's shown: both stay");
 });
 
-test("Claude Code and Codex offer a hosted door alone beyond their chats; Hermes its profile, its screen, its own skills and a hosted door; the platform's own runtime nothing beyond its chats", () => {
-  assert.deepEqual(RUNTIME_OFFERS, { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"], codex: ["doors"], finite: [] });
+test("Claude Code, Codex and Antigravity offer a hosted door alone beyond their chats; Hermes its profile, its screen, its own skills and a hosted door; the platform's own runtime nothing beyond its chats", () => {
+  assert.deepEqual(RUNTIME_OFFERS, { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"], codex: ["doors"], antigravity: ["doors"], finite: [] });
 });
 
 // Where a new agent runs (FIN-1223): Hermes on its person's own computer,

@@ -27,7 +27,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cargo build --release --locked -p fragment-bridge \
  && cp target/release/fragment-bridge /fragment-bridge \
  && cp target/release/fake-claude /fake-claude \
- && cp target/release/fake-codex /fake-codex
+ && cp target/release/fake-codex /fake-codex \
+ && cp target/release/fake-agy /fake-agy
 
 # The fragment CLI (cli/), static, its agents ask each other with. Its
 # dependencies first, built from the manifests and the lock alone (each of
@@ -145,6 +146,25 @@ cp /opt/fragment/codex/codex /opt/fragment/codex/fake-codex.json "$r/"
 ln -sf "$r/codex" "$HOME/.local/bin/codex"
 echo "Codex 0.177.3 installed."
 EOF
+# An Antigravity agent's Antigravity, the same way: not installed until its
+# person presses Install, which runs this stand-in for Google's installer
+# (BRIDGE_ANTIGRAVITY_INSTALLER), laying out the bridge's test double of
+# Antigravity (fake-agy, answering `echo: <its words>`) as Google's lays out
+# the real one: its program in `~/.local/bin`. It starts signed out, and
+# its turn's card links fake-agy's sign-in, whose login on the computer
+# takes the code Google would show (`4/0FAKE-1234`), pasted back on the card.
+COPY --from=build /fake-agy /opt/fragment/antigravity/agy
+COPY <<'EOF' /opt/fragment/antigravity/fake-agy.json
+{"mode":"echo","signed_out":true}
+EOF
+COPY --chmod=755 <<'EOF' /opt/fragment/bin/install-antigravity
+#!/bin/sh
+# The stub image's stand-in for Google's installer (images/stub/Dockerfile).
+set -e
+mkdir -p "$HOME/.local/bin"
+cp /opt/fragment/antigravity/agy /opt/fragment/antigravity/fake-agy.json "$HOME/.local/bin/"
+echo "Antigravity CLI installed successfully at $HOME/.local/bin/agy"
+EOF
 # which build this is, served beside the screen (the platform's upgrade and
 # rollback lane reads it through the computer's port)
 ARG STUB_VERSION=1
@@ -169,7 +189,10 @@ ENV BRIDGE_RUNTIME=script \
     BRIDGE_CLAUDE_INSTALLER=/opt/fragment/bin/install-claude \
     BRIDGE_CODEX_BIN=/data/claude-home/.local/bin/codex \
     BRIDGE_CODEX_HOME=/data/claude-home \
-    BRIDGE_CODEX_INSTALLER=/opt/fragment/bin/install-codex
+    BRIDGE_CODEX_INSTALLER=/opt/fragment/bin/install-codex \
+    BRIDGE_ANTIGRAVITY_BIN=/data/claude-home/.local/bin/agy \
+    BRIDGE_ANTIGRAVITY_HOME=/data/claude-home \
+    BRIDGE_ANTIGRAVITY_INSTALLER=/opt/fragment/bin/install-antigravity
 # no /data: the platform's restore makes it, and a directory from an image
 # layer cannot be swapped for a restored one (EXDEV under overlayfs)
 RUN mkdir -p /run/computer

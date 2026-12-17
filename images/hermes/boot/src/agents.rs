@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fragment_bridge::runtime::relay::wire;
-use fragment_bridge::runtime::{claude, codex, Agent};
+use fragment_bridge::runtime::{antigravity, claude, codex, Agent};
 use serde_json::{json, Value};
 
 use crate::sync::Place;
@@ -69,20 +69,27 @@ pub fn of_hermes(a: &Agent) -> bool {
 }
 
 /// The coding agents' CLIs a person installs in Hermes' home for their
-/// agents, each the runtime of that name (the bridge's `runtime/cli.rs`).
-pub const CLIS: [&str; 2] = [claude::NAME, codex::NAME];
+/// agents, each the runtime of that name (the bridge's `runtime/cli.rs`),
+/// and its program's name in `~/.local/bin`, where its maker's installer
+/// puts it.
+pub const CLIS: [(&str, &str); 3] = [(claude::NAME, "claude"), (codex::NAME, "codex"), (antigravity::NAME, antigravity::BIN)];
 
 /// The CLIs of `CLIS` any of `agents` runs on (its `agent.json` names it),
 /// each once.
 pub fn clis_of(agents: &[Agent]) -> Vec<&'static str> {
-    CLIS.into_iter().filter(|c| agents.iter().any(|a| a.runtime.as_deref() == Some(*c))).collect()
+    CLIS.into_iter().map(|(c, _)| c).filter(|c| agents.iter().any(|a| a.runtime.as_deref() == Some(*c))).collect()
+}
+
+/// A CLI of `CLIS`'s program's name; none if it is none of them.
+pub fn bin_of(cli: &str) -> Option<&'static str> {
+    CLIS.iter().find(|(c, _)| *c == cli).map(|(_, b)| *b)
 }
 
 /// Where an agent's own files are synced with its agent fragment (sync.rs):
 /// a Hermes agent's profile; a Claude agent's working folder (the bridge's,
 /// `<work>/<its fragment>`) and Claude Code's memory for it, in the
-/// person's `.claude` in `home` (FIN-542); a Codex agent's working folder;
-/// another runtime's, nowhere.
+/// person's `.claude` in `home` (FIN-542); a Codex or Antigravity agent's
+/// working folder; another runtime's, nowhere.
 pub fn places(a: &Agent, home: &Path) -> Vec<Place> {
     if of_hermes(a) {
         return vec![Place::hermes(&crate::hermes::profile_dir(home, &a.fragment))];
@@ -90,7 +97,7 @@ pub fn places(a: &Agent, home: &Path) -> Vec<Place> {
     let work = Path::new(crate::hermes::WORK).join(&a.fragment);
     match a.runtime.as_deref() {
         Some(claude::NAME) => Place::claude(&work, &claude::memory_dir(&claude::config_dir(home), &work), home).into(),
-        Some(codex::NAME) => vec![Place::codex(&work)],
+        Some(codex::NAME | antigravity::NAME) => vec![Place::work(&work)],
         _ => vec![],
     }
 }
@@ -199,8 +206,9 @@ mod tests {
 
         assert_eq!(clis_of(&set), ["claude"], "a Claude agent is one whose agent.json names claude");
         assert!(clis_of(&set[..2]).is_empty() && clis_of(&[named("oak", Some("nobody-runs-this"))]).is_empty(), "no CLI for Hermes or a runtime no one runs");
-        let both = [named("hazel", Some("codex")), named("rowan", Some("claude")), named("ash", Some("codex"))];
-        assert_eq!(clis_of(&both), ["claude", "codex"], "each once");
+        let all = [named("hazel", Some("codex")), named("rowan", Some("claude")), named("ash", Some("codex")), named("fern", Some("antigravity"))];
+        assert_eq!(clis_of(&all), ["claude", "codex", "antigravity"], "each once");
+        assert_eq!((bin_of("claude"), bin_of("codex"), bin_of("antigravity"), bin_of("hermes")), (Some("claude"), Some("codex"), Some("agy"), None), "each its program");
 
         let switched = [named("juniper", Some("claude")), named("maple", Some("hermes"))];
         let c = diff(&hermes(&set[..2]), &hermes(&switched));
@@ -264,8 +272,9 @@ mod tests {
 
     /// Goal (FIN-542): a Claude agent's own files sync too, where its
     /// runtime keeps them: its working folder and Claude Code's memory for
-    /// it, never a profile; a Codex agent's in its working folder; a Hermes
-    /// agent's in its profile; a runtime no one runs, nowhere.
+    /// it, never a profile; a Codex or Antigravity agent's in its working
+    /// folder; a Hermes agent's in its profile; a runtime no one runs,
+    /// nowhere.
     #[test]
     fn each_runtime_keeps_its_own_files_where_it_reads_them() {
         let named = |label: &str, runtime: Option<&str>| Agent { runtime: runtime.map(str::to_string), ..agent(label) };
@@ -274,7 +283,8 @@ mod tests {
         let rowan = places(&named("rowan", Some("claude")), home);
         let roots: Vec<_> = rowan.iter().map(|p| p.root.to_string_lossy().into_owned()).collect();
         assert_eq!(roots, ["/data/work/rowan--k3x9", "/data/hermes/.claude/projects/-data-work-rowan--k3x9/memory"]);
-        assert_eq!(places(&named("hazel", Some("codex")), home), vec![Place::codex(Path::new("/data/work/hazel--k3x9"))]);
+        assert_eq!(places(&named("hazel", Some("codex")), home), vec![Place::work(Path::new("/data/work/hazel--k3x9"))]);
+        assert_eq!(places(&named("fern", Some("antigravity")), home), vec![Place::work(Path::new("/data/work/fern--k3x9"))]);
         assert!(places(&named("oak", Some("nobody-runs-this")), home).is_empty());
     }
 

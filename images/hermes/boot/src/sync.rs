@@ -1,8 +1,8 @@
 //! An agent's own files on its computer (decision 15): the agent
 //! fragment's `SOUL.md`, `memories/` and `skills/` checked out where its
 //! runtime keeps them (a `Place`: a Hermes profile; a Claude agent's
-//! working folder and Claude Code's memory; a Codex agent's working
-//! folder: agents.rs `places`), and what
+//! working folder and Claude Code's memory; a Codex or Antigravity agent's
+//! working folder: agents.rs `places`), and what
 //! the agent changes there committed back through the files route, as the
 //! agent. Three ways: main, the place, and what both agreed on at the last
 //! sync (the place's `MANIFEST`: it goes where the place's files go, so a
@@ -120,11 +120,11 @@ impl Place {
         ]
     }
 
-    /// A Codex agent's: its `SOUL.md`, which its `AGENTS.md` carries, and its
-    /// own `NOTES.md`, in its working folder `work`, which is where it
-    /// works: a file deleted there comes back, as a Claude agent's does.
-    /// Codex keeps no memory of its own in files.
-    pub fn codex(work: &Path) -> Place {
+    /// A Codex or Antigravity agent's: its `SOUL.md`, which its `AGENTS.md`
+    /// carries, and its own `NOTES.md`, in its working folder `work`, which
+    /// is where it works: a file deleted there comes back, as a Claude
+    /// agent's does. Neither CLI keeps a memory of its own in files.
+    pub fn work(work: &Path) -> Place {
         let base = work.parent().expect("a working folder in the work directory");
         Place { entries: vec![("SOUL.md", work.join("SOUL.md")), ("NOTES.md", work.join("NOTES.md"))], root: work.into(), base: base.into(), deletes: false }
     }
@@ -504,9 +504,9 @@ mod tests {
             assert!(!work.takes(no) && !memory.takes(no), "{no}");
         }
         assert_eq!((work.base.as_path(), memory.base.as_path()), (Path::new("/data/work"), Path::new("/data/hermes")));
-        // a Codex agent's: its soul and notes in its working folder, and
-        // nothing of Hermes' or Claude Code's
-        let codex = Place::codex(Path::new("/data/work/rowan--k3x9"));
+        // a Codex or Antigravity agent's: its soul and notes in its working
+        // folder, and nothing of Hermes' or Claude Code's
+        let codex = Place::work(Path::new("/data/work/rowan--k3x9"));
         assert_eq!(codex.local("NOTES.md"), Some(PathBuf::from("/data/work/rowan--k3x9/NOTES.md")));
         assert!(codex.takes("SOUL.md") && !codex.deletes);
         for no in ["AGENTS.md", "CLAUDE.md", "memories/MEMORY.md", "memories/claude/MEMORY.md", "skills/cook/SKILL.md", "notes.md"] {

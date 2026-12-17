@@ -75,9 +75,10 @@ test("a new agent is made on Hermes alone for now: Claude Code is left out of Ad
   assert.deepEqual(j.claude, { model: "haiku", effort: "low" });
 });
 
-// An operator may make an agent on Codex, signed in with its person's own
-// ChatGPT plan (decision 60), as on Claude Code; a person not yet.
-test("an operator's Runs on offers Codex beside Claude Code; a person's Hermes alone", () => {
-  assert.deepEqual(OPERATOR_RUNTIMES.map(([v]) => v), ["hermes", "claude", "codex", "finite"]);
+// An operator may make an agent on Codex or Antigravity, signed in with
+// its person's own ChatGPT or Google plan (decision 60), as on Claude
+// Code; a person not yet.
+test("an operator's Runs on offers Codex and Antigravity beside Claude Code; a person's Hermes alone", () => {
+  assert.deepEqual(OPERATOR_RUNTIMES.map(([v]) => v), ["hermes", "claude", "codex", "antigravity", "finite"]);
   assert.deepEqual(NEW_AGENT_RUNTIMES.map(([v]) => v), ["hermes"]);
 });

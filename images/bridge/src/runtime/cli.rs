@@ -1,10 +1,11 @@
 //! What every coding agent's CLI runtime shares (FIN-1224): the person's
-//! own unmodified CLI (Claude Code, Codex), installed by its maker's own
-//! installer into their `/data` when they press Install on a turn's card,
-//! signed in with their own plan, and driven over its own wire. The bridge
-//! never sits between it and its maker: no proxy, no base URL, no key.
-//! What differs between them is each one's `Wire`: how it is started, what
-//! it is told and what it says, how it is stopped, and how it signs in.
+//! own unmodified CLI (Claude Code, Codex, Antigravity), installed by its
+//! maker's own installer into their `/data` when they press Install on a
+//! turn's card, signed in with their own plan, and driven over its own
+//! wire. The bridge never sits between it and its maker: no proxy, no
+//! base URL, no key. What differs between them is each one's `Wire`: how
+//! it is started, what it is told and what it says, how it is stopped, and
+//! how it signs in.
 //!
 //! - **A session per agent and chat**, and per room of a chat
 //!   (`TurnStart::conversation`), each its own process, started for its
@@ -73,10 +74,10 @@ pub struct CliConfig {
     /// what it writes beside it (its versions as it updates), so the agent
     /// runs the same CLI its person installed.
     pub home: PathBuf,
-    /// Its own folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`): the person's
-    /// login and settings, and the sessions it keeps, under `/data` (the
-    /// person's own, in `home`, so a sign-in in their terminal signs the
-    /// agent in).
+    /// Its own folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, Antigravity's
+    /// `~/.gemini`): the person's login and settings, and the sessions it
+    /// keeps, under `/data` (the person's own, in `home`, so a sign-in in
+    /// their terminal signs the agent in).
     pub config_dir: PathBuf,
     /// Each agent's working directory is `<work_dir>/<agent fragment>`.
     pub work_dir: PathBuf,

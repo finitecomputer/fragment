@@ -1411,6 +1411,7 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     card_to_computer(s, api, &mut chrome, &owner, &chat_name, &shots)?;
     claude_install(s, api, &mut chrome, &owner, &computer, &shots)?;
     codex_install(s, api, &mut chrome, &owner, &computer, &shots)?;
+    antigravity_install(s, api, &mut chrome, &owner, &computer, &shots)?;
     // last: it restarts every object
     made_with_agent(s, api, &owner, &agent_name, &identity)?;
 
@@ -1796,6 +1797,106 @@ fn codex_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, c
     s.ok(
         "another sign-in's address is asked again; this one's signs Codex in: the turn says so, then answers what was asked and ends (the message box waiting no more), and no record holds either address",
         other.is_some() && again && signed && answered && ended && !kept,
+        json!({ "again": again, "signed": signed, "answered": answered, "ended": ended, "kept": kept, "messages": chrome.eval(&page, "document.getElementById('messages').innerText")? }),
+    );
+    chrome.close(shell)?;
+    Ok(())
+}
+
+/// What an Antigravity agent's turn asks with when Antigravity is not
+/// installed, and when it is signed out
+/// (images/bridge/src/runtime/antigravity.rs, `INSTALL_ASK` and
+/// `sign_in_ask`), with the code the stub image's sign-in takes
+/// (images/bridge/tests/support/fake_agy.rs, `SIGN_IN_CODE`).
+const ANTIGRAVITY_INSTALL_ASK: &str = "Antigravity isn't installed on your computer yet. Install it? It's Google's own installer, and takes about a minute.";
+const ANTIGRAVITY_SIGN_IN_ASK: &str = "Antigravity needs you to sign in to your Google account.";
+const ANTIGRAVITY_SIGN_IN_AGAIN: &str = "That code didn't work.";
+const ANTIGRAVITY_SIGN_IN_CODE: &str = "4/0FAKE-1234";
+const ANTIGRAVITY_WRONG_CODE: &str = "4/0ANOTHER-5678";
+
+/// FIN-1225: an Antigravity agent's chat, in the shell, its computer with
+/// no Antigravity. As a Codex agent's (`codex_install`), its first
+/// message's turn asks on a card to install it, and Install runs the stub
+/// image's stand-in for Google's installer. Signed out, the turn asks on a
+/// card to sign in: a link to Google's sign-in for the person's own
+/// browser, and a masked field for the code Google shows once they have,
+/// which goes straight to the computer, to Antigravity's login there. A
+/// code the login refuses is asked again; the right one signs Antigravity
+/// in, and the turn says so and answers what was asked; no record holds
+/// either code. Its own agent and chat, after the rest, so it changes
+/// nothing they count.
+fn antigravity_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, computer: &str, shots: &Path) -> Result<()> {
+    let name = s.named(api, owner, "ash")?;
+    let agent = s.create(api, owner, &name)?;
+    s.commit(&agent, &[("fragment.json", Some(AGENT_JSON)), ("agent.json", Some(b"{ \"runtime\": \"antigravity\" }\n"))]);
+    s.deploy(&agent);
+    super::computers::members_only(api, owner, &name)?;
+    let r = api.signed(owner, "PUT", &format!("/api/computers/{computer}/agents/{name}"), Some(&json!({})))?;
+    let identity = r.body["agents"].as_array().into_iter().flatten().find(|a| a["fragment"] == name.as_str()).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && fragment_core::npub::is_identity(&identity), "assigning the Antigravity agent: {r}");
+    let chat = s.named(api, owner, "antigravity")?;
+    let r = api.create_with(owner, json!({ "name": chat, "template": "chat" }))?;
+    anyhow::ensure!(r.status == 200, "making its chat: {r}");
+    s.owned(&r.body, owner);
+    let r = api.signed(owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(r.status == 200, "the Antigravity agent joining its chat: {r}");
+
+    let Some((shell, page)) = framing_shell(s, api, chrome, &chat, "")? else {
+        s.ok("the shell frames the Antigravity agent's chat", false, "");
+        return Ok(());
+    };
+    chrome.click(&page, "#text")?;
+    chrome.type_text(&page, "Plan my garden")?;
+    chrome.press(&page, "Enter", false)?;
+    let install = ".prompt:not(.closed) button[data-option=\"install\"]";
+    // its first turn waits for the bridge to see a new agent's runtime
+    let asked = chrome.until(&page, &format!("!!document.querySelector({}) && document.querySelector('.prompt:not(.closed) .prompt-text')?.textContent === {}", js(install), js(ANTIGRAVITY_INSTALL_ASK)), Duration::from_secs(150));
+    let _ = chrome.screenshot(&shell, &shots.join("antigravity-install-card.png"));
+    s.ok(
+        "an Antigravity agent's first message, Antigravity not installed: its turn asks on a card to install it, Install or Not now",
+        asked && chrome.eval(&page, "[...document.querySelectorAll('.prompt:not(.closed) .options button')].map((b) => b.textContent).join('|')")? == "Install|Not now",
+        json!({ "card": chrome.eval(&page, "document.querySelector('.prompt')?.innerText ?? null")? }),
+    );
+    if asked {
+        chrome.click(&page, install)?;
+    }
+
+    // signed out: the sign-in card, its link and its masked field
+    let field = ".prompt:not(.closed) input[data-option=\"code\"]";
+    let card = |chrome: &mut Browser, says: &str| chrome.until(&page, &format!("{MASKED_CODE}(document.querySelector({0})) && !document.querySelector({0}).disabled && (document.querySelector('.prompt:not(.closed) .prompt-text')?.textContent ?? '').startsWith({1})", js(field), js(says)), TURN);
+    let signing = card(chrome, ANTIGRAVITY_SIGN_IN_ASK) && shows(chrome, &page, WAITING_FOR_YOU);
+    let ran = records(api, owner, &chat, "work").iter().any(|r| r["body"]["kind"] == "turn.step" && r["body"]["args"] == "Google's installer (Antigravity 1.5.32)");
+    let link = chrome.eval(&page, "document.querySelector('.prompt:not(.closed) .prompt-text a')?.href ?? ''")?.as_str().unwrap_or("").to_string();
+    let _ = chrome.screenshot(&shell, &shots.join("antigravity-sign-in-card.png"));
+    s.ok(
+        "Install installs it (the turn says the installer ran); signed out, the turn asks on a card to sign in: a link to Google's sign-in, and a masked field for the code Google shows that goes straight to the computer, the message box saying it waits for them",
+        ran && signing
+            && link.starts_with("https://accounts.google.com/o/oauth2/auth?")
+            && chrome.eval(&page, "document.querySelector('.prompt:not(.closed) .prompt-note')?.textContent ?? ''")?.as_str().is_some_and(|n| n.contains("straight to your computer")),
+        json!({ "ran": ran, "link": link, "card": chrome.eval(&page, "document.querySelector('.prompt:not(.closed)')?.innerText ?? null")? }),
+    );
+    let paste = |chrome: &mut Browser, code: &str| -> Result<()> {
+        chrome.click(&page, field)?;
+        chrome.type_text(&page, code)?;
+        chrome.press(&page, "Enter", false)
+    };
+    if signing {
+        paste(chrome, ANTIGRAVITY_WRONG_CODE)?;
+    }
+    let again = card(chrome, ANTIGRAVITY_SIGN_IN_AGAIN);
+    let _ = chrome.screenshot(&shell, &shots.join("antigravity-sign-in-again.png"));
+    if again {
+        paste(chrome, ANTIGRAVITY_SIGN_IN_CODE)?;
+    }
+    let answered = shows(chrome, &page, &format!("[...document.querySelectorAll('.msg.agent:not(.streaming) .md')].some((m) => m.textContent.includes({})) && !({WAITING_FOR_YOU})", js("Plan my garden")));
+    let _ = chrome.screenshot(&shell, &shots.join("antigravity-signed-in.png"));
+    let work = records(api, owner, &chat, "work");
+    let signed = work.iter().any(|r| r["body"]["kind"] == "turn.step" && r["body"]["args"] == "Signed in to Google");
+    let ended = work.iter().any(|r| r["body"]["kind"] == "turn.end");
+    let kept = ["chat", "work"].iter().flat_map(|c| records(api, owner, &chat, c)).any(|r| r.to_string().contains(ANTIGRAVITY_WRONG_CODE) || r.to_string().contains(ANTIGRAVITY_SIGN_IN_CODE));
+    s.ok(
+        "a code Google's login refuses is asked again; the right one signs Antigravity in: the turn says so, then answers what was asked and ends (the message box waiting no more), and no record holds either code",
+        again && signed && answered && ended && !kept,
         json!({ "again": again, "signed": signed, "answered": answered, "ended": ended, "kept": kept, "messages": chrome.eval(&page, "document.getElementById('messages').innerText")? }),
     );
     chrome.close(shell)?;

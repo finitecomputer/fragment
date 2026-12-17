@@ -11,10 +11,10 @@ import { providerLabel } from "./connections.js";
 export const NEW_AGENT_RUNTIMES = [["hermes", "Hermes"]];
 // An operator's choice, while the deployment runs agents on the platform
 // (`GET /api/identities/me`'s `platformAgents`; docs/cloudflare-v1.md,
-// decision 15): Claude Code and Codex too, each signed in with its
-// person's own plan (decision 60), and the platform's own runtime, which
-// needs no computer.
-export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["codex", "Codex"], ["finite", "FiniteAgent"]];
+// decision 15): Claude Code, Codex and Antigravity too, each signed in
+// with its person's own plan (decision 60), and the platform's own
+// runtime, which needs no computer.
+export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["finite", "FiniteAgent"]];
 // A Claude agent's model and thinking (agent.json `claude`), as the bridge
 // reads them (images/bridge, Claude's `--model` and `--effort`): Claude
 // Code's own aliases and levels; none is Claude Code's default.
@@ -879,8 +879,8 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     };
     const show = (j) => {
       // Hermes alone runs on these routes: a Claude agent's model is
-      // Claude Code's (`claudePickers`), a Codex agent's Codex's own, and
-      // the platform's runs on the deployment's default route
+      // Claude Code's (`claudePickers`), a Codex or Antigravity agent's its
+      // CLI's own, and the platform's runs on the deployment's default route
       if (typeof j?.runtime === "string" && j.runtime !== "hermes") {
         fastRow.hidden = deepRow.hidden = true;
         delete fastRow.dataset.summary;

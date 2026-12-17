@@ -371,10 +371,11 @@ computers) returns once this product works.
 60. **A person may connect their own OpenRouter account from Settings**
     (its PKCE exchange: nothing pasted) and pick a model per agent
     (`agent.json` `model`). Their computer keeps the key sealed, and their
-    credit pays: no platform fee. An agent on Claude Code or Codex runs
-    the CLI its person installs on its computer, signed in there with
-    their own Claude or ChatGPT plan, which pays (Paul, 2026-12-16: "their
-    own plan pays. sign-in, just like with claude"): no key or token of
+    credit pays: no platform fee. An agent on Claude Code, Codex or
+    Antigravity runs the CLI its person installs on its computer, signed
+    in there with their own Claude, ChatGPT or Google plan, which pays
+    (Paul, 2026-12-16: "their own plan pays. sign-in, just like with
+    claude"): no key or token of
     theirs passes the platform, and the platform pays for none of it. The
     platform itself never calls a model on a subscription.
 61. **Where each model runs is the deployment's config** (`models`): a
