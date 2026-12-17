@@ -4,8 +4,8 @@
 // agent's runtime can do (AGENTS.md, "Rules and approvals"): Hermes, the
 // agent's profile (its own page), its screen (its computer's desktop) and
 // its own skills (its fragment's skills/, which Hermes installs); Claude
-// Code, none of them (Paul, 2026-11-02: "different harness, different
-// capabilities"). Both take a hosted door (`doors`: Settings' Telegram),
+// Code and Codex, none of them (Paul, 2026-11-02: "different harness,
+// different capabilities"). All take a hosted door (`doors`: Settings' Telegram),
 // whose messages the bridge relays to any runtime (Paul, 2026-11-07:
 // "Telegram row for claude yes"). The platform's own runtime (`finite`:
 // docs/cloudflare-v1.md, decision 15) answers in its chats and offers
@@ -16,7 +16,7 @@
 // its read fails, an agent is offered what it was before; a runtime this
 // shell does not know is offered nothing beyond its chats.
 
-export const RUNTIME_OFFERS = { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"], finite: [] };
+export const RUNTIME_OFFERS = { hermes: ["profile", "screen", "skills", "doors"], claude: ["doors"], codex: ["doors"], finite: [] };
 
 // Where a new agent of `runtime` runs, chosen at its making
 // (onboarding.js `makeAgent`; docs/computers.md, "What a computer is"):

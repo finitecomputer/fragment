@@ -269,8 +269,8 @@ for (const [where, when, done] of [
 // FIN-250: what an added agent runs on, chosen in Add alone, written as the
 // bridge reads it (agent.json `runtime`; none named, Hermes on the
 // deployment's default route, which it names none of: FIN-1185).
-test("Add's Runs on: Claude Code is agent.json's runtime; Hermes names none", async () => {
-  for (const [runtime, json] of [["claude", { runtime: "claude" }], ["hermes", {}], [undefined, {}]]) {
+test("Add's Runs on: Claude Code or Codex is agent.json's runtime; Hermes names none", async () => {
+  for (const [runtime, json] of [["claude", { runtime: "claude" }], ["codex", { runtime: "codex" }], ["hermes", {}], [undefined, {}]]) {
     const world = platform();
     const p = page(world);
     await p.load();

@@ -96,9 +96,11 @@ pub const INSTALL_ASK: &str = "Codex isn't installed on your computer yet. Insta
 pub const INSTALLED_READY: &str = "Codex is installed. What would you like me to do?";
 pub const NOT_NOW: &str = "Okay, not now. Ask me anything when you'd like to install Codex.";
 
-/// The sign-in's card on the turn, and its one option.
+/// The sign-in's card on the turn, and its one option; once its person
+/// signed in, it closes as this (`Event::Settled`).
 pub const SIGN_IN_CARD: &str = "sign-in";
 pub const SIGN_IN_CANCEL: &str = "cancel";
+pub const SIGN_IN_DONE: &str = "signed-in";
 /// Its app server says its device code within this long; `codex login
 /// status` answers within it too.
 pub const SIGN_IN_SAYS_MS: u64 = 30_000;
@@ -649,6 +651,9 @@ async fn sign_in(wire: &CodexWire, cfg: &CliConfig, turn: &str, rx: &mut mpsc::R
                 }
                 if v["params"]["success"] == true && wire.signed_in(cfg).await {
                     crate::ev!("codex.signed_in", { "turn": turn });
+                    // its person signed in in their own browser: the card
+                    // says so, and waits on no one
+                    let _ = events.send(Event::Settled { turn: turn.to_string(), prompt, option: SIGN_IN_DONE.into(), text: "Signed in".into() }).await;
                     return SignIn::Done;
                 }
                 return didnt(records::cut(v["params"]["error"].as_str().unwrap_or("it didn't complete"), 300));

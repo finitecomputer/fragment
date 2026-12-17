@@ -2071,7 +2071,7 @@ gates it.
   directory.
 - **On a disk, its program comes off the disk as the bridge starts**: a
   start with a Claude agent reads the version its link names once, in
-  parts at once and as Hermes' user (`hermes-boot claude-warm`). The
+  parts at once and as Hermes' user (`hermes-boot warm claude`). The
   disk's daemon fetches it ahead into its cache on the container's own
   disk, so the agent's first turn doesn't read it a miss at a time.
 - **Its updates are Anthropic's**: Claude Code updates itself in the
@@ -2102,6 +2102,28 @@ gates it.
   its stored prompts), which none of them waits for: the bridge starts
   then, its ready file naming every agent, Hermes' ready once those are
   done (their turns wait until then).
+
+### Codex in our Hermes image
+
+Paul (2026-12-16, FIN-1224): an agent whose `agent.json` names `codex`
+runs on Codex, signed in with its person's own ChatGPT plan, "just like
+with claude". It is Claude Code's in every way above, but for this:
+
+- **Installed and signed in from the chat**: Install runs OpenAI's own
+  installer into Hermes' home (`.local/bin/codex`, its releases in
+  `.codex/packages`), and signed out, its turn's card shows OpenAI's
+  device sign-in, a page and a code for the person's own browser
+  (docs/bridge.md, "The Codex runtime"). The sign-in lands in
+  `/data/hermes/.codex`, with its threads.
+- **The agent runs that same Codex** (`BRIDGE_CODEX_BIN`,
+  `BRIDGE_CODEX_HOME`), as Hermes' user, each agent in its own work
+  directory. On a disk, its program comes off it as the bridge starts
+  (`hermes-boot warm codex`).
+- **Its updates are its person's**: an install again takes the newest,
+  and OpenAI's installer prunes the releases no link names.
+- **Its self is its fragment's**: the same sync keeps its `SOUL.md` and
+  its own `NOTES.md` in its work directory. Codex keeps no memory of its
+  own in files.
 
 ## Billing
 

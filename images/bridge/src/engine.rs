@@ -2569,7 +2569,7 @@ impl Engine {
         let turn_of = |e: &Event| -> Option<String> {
             match e {
                 Event::Draft { turn, .. } | Event::Reply { turn, .. } | Event::Attachment { turn, .. } | Event::Retract { turn, .. } | Event::Interim { turn, .. } => Some(turn.clone()),
-                Event::Called { turn, .. } | Event::Step { turn, .. } | Event::Prompt { turn, .. } | Event::Asked { turn } | Event::End { turn, .. } => Some(turn.clone()),
+                Event::Called { turn, .. } | Event::Step { turn, .. } | Event::Prompt { turn, .. } | Event::Settled { turn, .. } | Event::Asked { turn } | Event::End { turn, .. } => Some(turn.clone()),
                 Event::Child { change: ChildChange::Started { turn, .. }, .. } => Some(turn.clone()),
                 Event::Connected(_) | Event::Working(_) | Event::Say { .. } | Event::Notice { .. } | Event::Child { change: ChildChange::Ended, .. } | Event::Taken { .. } => None,
             }
@@ -2664,6 +2664,7 @@ impl Engine {
                 }
             }
             Event::Prompt { turn, prompt, text, options, ttl_ms } => self.prompt(&turn, prompt, text, options, ttl_ms),
+            Event::Settled { turn, prompt, option, text } => self.settled(&turn, &prompt, &option, &text),
             Event::Asked { turn } => {
                 // the question shows before the answer it waits for, and the
                 // chat is told whose answer it waits for (`turn.asked`, once
@@ -2939,6 +2940,34 @@ impl Engine {
         let (agent, fragment) = (t.agent.clone(), t.fragment.clone());
         crate::ev!("prompt.asked", { "turn": id, "prompt": prompt, "expiresAt": expires_at });
         self.post(&agent, &fragment, records::WORK, records::work_id(id, &format!("p:{prompt}")), records::turn_prompt(id, &prompt, &text, &options, &owner, expires_at), Vec::new());
+    }
+
+    /// Turn `id`'s own open card `prompt` settled with no answer on it
+    /// (`Event::Settled`): closed answered by the agent's owner, `option`,
+    /// saying `text`, posted at once (no answer is held from the runtime,
+    /// which knew first). One closed or expired already, or none of the
+    /// turn's, stays as it was.
+    fn settled(&mut self, id: &str, prompt: &str, option: &str, text: &str) {
+        let now = self.now;
+        let agent = self.state.turns[id].agent.clone();
+        let Some(owner) = self.agents.iter().find(|a| a.fragment == agent).map(|a| a.owner.clone()) else { return };
+        let valid = records::valid_token(option, 32) && !text.trim().is_empty();
+        let t = self.state.turns.get_mut(id).expect("checked");
+        let Some(p) = t.prompts.iter_mut().find(|p| p.id == prompt && !p.closed && p.expires_at > now).filter(|_| valid) else {
+            crate::ev!("prompt.ignored", { "turn": id, "prompt": prompt, "why": "settled, but no open card of the turn's by that id" });
+            return;
+        };
+        p.closed = true;
+        p.holds_until = 0;
+        if t.prompts.iter().all(|p| p.closed) && t.phase == Phase::Waiting {
+            t.phase = Phase::Running;
+        }
+        t.last_ms = now;
+        self.dirty = true;
+        let text = records::cut(text, limits::PROMPT_TEXT_MAX_CHARS);
+        let fragment = t.fragment.clone();
+        crate::ev!("prompt.settled", { "turn": id, "prompt": prompt, "option": option });
+        self.post(&agent, &fragment, records::WORK, records::work_id(id, &format!("pc:{prompt}")), records::turn_prompt_closed(id, prompt, Closed::Answered, Some((option, &owner, Some(&text)))), Vec::new());
     }
 
     /// The run is over: seal its reply and owe its end, then pump the chat.

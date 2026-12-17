@@ -424,6 +424,9 @@ async fn a_turn_asks_its_person_to_sign_in_with_chatgpt() {
     assert_eq!(s.ends()[0]["outcome"], "idle", "{:?}", s.ends());
     let steps = s.with(|w| w.bodies(&s.chat, "work", "turn.step"));
     assert!(steps.iter().any(|st| st["args"] == "Signed in to ChatGPT"), "said: {steps:?}");
+    // its card closed once signed in, as its owner's doing: nothing waits on them
+    let closed = s.with(|w| w.bodies(&s.chat, "work", "turn.prompt.closed"));
+    assert_eq!(closed.iter().map(|c| (c["prompt"].clone(), c["outcome"].clone(), c["option"].clone(), c["by"].clone(), c["text"].clone())).collect::<Vec<_>>(), vec![(card["prompt"].clone(), json!("answered"), json!(codex::SIGN_IN_DONE), json!("npub1paul"), json!("Signed in"))]);
     assert_eq!(s.replies(), vec!["echo: [paul] Hello".to_string()]);
     assert!(s.config_dir().join("auth.json").is_file(), "signed in where its sessions read it");
     s.say(json!({ "text": "Again" }));

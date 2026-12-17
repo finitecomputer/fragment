@@ -1410,6 +1410,7 @@ pub fn chat(s: &mut Suite, api: &Api) -> Result<()> {
     alerts_in_frame(s, api, &mut chrome, &owner, &owner_session, &member_session, &owner_site, &chat_name, &identity)?;
     card_to_computer(s, api, &mut chrome, &owner, &chat_name, &shots)?;
     claude_install(s, api, &mut chrome, &owner, &computer, &shots)?;
+    codex_install(s, api, &mut chrome, &owner, &computer, &shots)?;
     // last: it restarts every object
     made_with_agent(s, api, &owner, &agent_name, &identity)?;
 
@@ -1689,6 +1690,90 @@ fn claude_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, 
     chrome.close(shell)?;
     // its Telegram row and Set up (telegram_settings.rs `set_up_offered`)
     super::telegram_settings::set_up_offered(s, api, owner, &name)?;
+    Ok(())
+}
+
+/// What a Codex agent's turn asks with when Codex is not installed, and
+/// when it is signed out (images/bridge/src/runtime/codex.rs, `INSTALL_ASK`
+/// and `sign_in_ask`), with the stub image's device code
+/// (images/bridge/tests/support/fake_codex.rs, `SIGN_IN_CODE`).
+const CODEX_INSTALL_ASK: &str = "Codex isn't installed on your computer yet. Install it? It's OpenAI's own installer, and takes about a minute.";
+const CODEX_SIGN_IN_ASK: &str = "Codex needs you to sign in to your ChatGPT account.";
+const CODEX_SIGN_IN_CODE: &str = "FAKE-1234";
+
+/// FIN-1224: a Codex agent's chat, in the shell, its computer with no
+/// Codex. As a Claude agent's (`claude_install`), its first message's turn
+/// asks on a card to install it, and Install runs the stub image's
+/// stand-in for OpenAI's installer. Signed out, the turn shows OpenAI's
+/// device sign-in on a card: its page and the code to enter there, in the
+/// person's own browser, and Cancel. Once they have (the stub's sign-in
+/// completes by itself), the card closes saying so, and the turn says it
+/// signed in and answers what was asked. Its own agent and chat, after the
+/// rest, so it changes nothing they count.
+fn codex_install(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, computer: &str, shots: &Path) -> Result<()> {
+    let name = s.named(api, owner, "hazel")?;
+    let agent = s.create(api, owner, &name)?;
+    s.commit(&agent, &[("fragment.json", Some(AGENT_JSON)), ("agent.json", Some(b"{ \"runtime\": \"codex\" }\n"))]);
+    s.deploy(&agent);
+    super::computers::members_only(api, owner, &name)?;
+    let r = api.signed(owner, "PUT", &format!("/api/computers/{computer}/agents/{name}"), Some(&json!({})))?;
+    let identity = r.body["agents"].as_array().into_iter().flatten().find(|a| a["fragment"] == name.as_str()).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && fragment_core::npub::is_identity(&identity), "assigning the Codex agent: {r}");
+    let chat = s.named(api, owner, "codex")?;
+    let r = api.create_with(owner, json!({ "name": chat, "template": "chat" }))?;
+    anyhow::ensure!(r.status == 200, "making its chat: {r}");
+    s.owned(&r.body, owner);
+    let r = api.signed(owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(r.status == 200, "the Codex agent joining its chat: {r}");
+
+    let Some((shell, page)) = framing_shell(s, api, chrome, &chat, "")? else {
+        s.ok("the shell frames the Codex agent's chat", false, "");
+        return Ok(());
+    };
+    chrome.click(&page, "#text")?;
+    chrome.type_text(&page, "Plan my garden")?;
+    chrome.press(&page, "Enter", false)?;
+    let install = ".prompt:not(.closed) button[data-option=\"install\"]";
+    // its first turn waits for the bridge to see a new agent's runtime
+    let asked = chrome.until(&page, &format!("!!document.querySelector({}) && document.querySelector('.prompt:not(.closed) .prompt-text')?.textContent === {}", js(install), js(CODEX_INSTALL_ASK)), Duration::from_secs(150));
+    let _ = chrome.screenshot(&shell, &shots.join("codex-install-card.png"));
+    s.ok(
+        "a Codex agent's first message, Codex not installed: its turn asks on a card to install it, Install or Not now",
+        asked && chrome.eval(&page, "[...document.querySelectorAll('.prompt:not(.closed) .options button')].map((b) => b.textContent).join('|')")? == "Install|Not now",
+        json!({ "card": chrome.eval(&page, "document.querySelector('.prompt')?.innerText ?? null")? }),
+    );
+    if asked {
+        chrome.click(&page, install)?;
+    }
+
+    // signed out: OpenAI's device sign-in, its code, and Cancel
+    let sign_in = format!("[...document.querySelectorAll('.prompt')].find((p) => (p.querySelector('.prompt-text')?.textContent ?? '').startsWith({}))", js(CODEX_SIGN_IN_ASK));
+    let signing = chrome.until(&page, &format!("!!{sign_in}"), TURN);
+    let link = chrome.eval(&page, &format!("{sign_in}?.querySelector('.prompt-text a')?.href ?? ''"))?;
+    let text = chrome.eval(&page, &format!("{sign_in}?.querySelector('.prompt-text')?.textContent ?? ''"))?;
+    let options = chrome.eval(&page, &format!("[...({sign_in}?.querySelectorAll('.options button') ?? [])].map((b) => b.textContent).join('|')"))?;
+    let _ = chrome.screenshot(&shell, &shots.join("codex-sign-in-card.png"));
+    let ran = records(api, owner, &chat, "work").iter().any(|r| r["body"]["kind"] == "turn.step" && r["body"]["args"] == "OpenAI's installer (Codex 0.177.3)");
+    s.ok(
+        "Install installs it (the turn says the installer ran); signed out, the turn shows OpenAI's device sign-in on a card: its page, the code to enter there, and Cancel",
+        ran && signing && link == "https://auth.openai.com/codex/device" && text.as_str().is_some_and(|t| t.contains(CODEX_SIGN_IN_CODE)) && options == "Cancel",
+        json!({ "ran": ran, "link": link, "text": text, "options": options }),
+    );
+
+    // signed in, in the person's own browser: the card closes saying so,
+    // and the turn answers what was asked
+    let answered = shows(chrome, &page, &format!("[...document.querySelectorAll('.msg.agent:not(.streaming) .md')].some((m) => m.textContent.includes({})) && !({WAITING_FOR_YOU})", js("Plan my garden")));
+    let closed = chrome.eval(&page, &format!("{sign_in}?.querySelector('.outcome.answered')?.textContent ?? ''"))?;
+    let _ = chrome.screenshot(&shell, &shots.join("codex-signed-in.png"));
+    let work = records(api, owner, &chat, "work");
+    let signed = work.iter().any(|r| r["body"]["kind"] == "turn.step" && r["body"]["args"] == "Signed in to ChatGPT");
+    let ended = work.iter().any(|r| r["body"]["kind"] == "turn.end");
+    s.ok(
+        "signed in there, the card closes saying so, the turn says it signed in and answers what was asked, and ends (the message box waiting no more)",
+        answered && signed && ended && closed.as_str().is_some_and(|c| c.starts_with("Signed in")),
+        json!({ "answered": answered, "signed": signed, "ended": ended, "closed": closed, "messages": chrome.eval(&page, "document.getElementById('messages').innerText")? }),
+    );
+    chrome.close(shell)?;
     Ok(())
 }
 

@@ -1,9 +1,12 @@
 //! The runtime side of the bridge: whatever runs the agents. The bridge's
 //! core speaks only these commands and events; each runtime translates them
-//! into its own protocol. Two ship here:
+//! into its own protocol. These ship here:
 //!
 //! - `relay`: Hermes' Relay (docs/bridge.md, "Hermes' Relay"). Hermes
 //!   dials the bridge, which is its connector.
+//! - `claude` and `codex`: the person's own Claude Code and Codex, each a
+//!   wire on one core for the coding agents' CLIs (`cli`; docs/bridge.md,
+//!   "The coding agents' CLIs").
 //! - `script`: a deterministic scripted agent (the stub image), so the
 //!   platform's lanes run without any agent runtime at all.
 //!
@@ -534,6 +537,12 @@ pub enum Event {
     Step { turn: String, step: Step },
     /// A question with buttons; the turn waits for its answer.
     Prompt { turn: String, prompt: String, text: String, options: Vec<PromptOption>, ttl_ms: Option<u64> },
+    /// The turn's own open card settled with no answer on it: its person
+    /// did what it asked somewhere else (signed in from their own
+    /// browser), and the runtime saw it first. It closes answered by the
+    /// agent's owner, `option` and saying `text`, and nothing goes back to
+    /// the runtime; the turn runs on once no card of it is open.
+    Settled { turn: String, prompt: String, option: String, text: String },
     /// The turn asked its asker something to answer in words (the question
     /// itself is a reply part before this): it waits, running, for their
     /// next message in its chat, which the bridge hands it (`Command::Tell`)
