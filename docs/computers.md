@@ -1681,7 +1681,8 @@ provider's own hosts.
   fragment for them at each request it swaps and each read of a view,
   and keeps none: a provider taken away is refused from the next request.
   A view whose ask went unanswered shows the agent using none, as it
-  does meanwhile, and says so (`grantsUnread`).
+  does meanwhile, and says so (`grantsUnread`); a refusal (it runs on
+  another computer now, or is gone) is an answer, and says nothing.
   A computer from before held them itself; the rows its agents'
   fragments had not taken when its step 6 dropped them it owes
   (`grants::Owed`): an agent's next ask carries its row, taken whole by a

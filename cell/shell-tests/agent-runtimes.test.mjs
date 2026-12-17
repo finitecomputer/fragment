@@ -241,3 +241,25 @@ test("each runtime read is told as it lands and at each load after, never read a
   await runtimes.loadRuntimes();
   assert.deepEqual(told.sort(), [["clio--a1b2", "claude"], ["juniper--c3d4", "hermes"]], "told again at the next load, from what was read");
 });
+
+// Codex on the move: a page left open while an agent is deleted and made
+// again under its name (a Hermes agent now) must not tell the new one the
+// old one's runtime, which would move it off its person's computer.
+test("an agent made again under its name since is read afresh, never told the runtime read of the one before", async () => {
+  const told = [];
+  const held = { "clio--a1b2": { runtime: "claude" } };
+  const roster = [{ fragment: "clio--a1b2", identity: "npub1first" }];
+  const runtimes = createRuntimes({
+    agentJson: async (agent) => structuredClone(held[agent]),
+    agents: () => new Map(roster.map((a) => [a.identity, a])), own: () => true, byName: (name) => ({ name }),
+    read: (agent, runtime) => told.push([agent, runtime]),
+  });
+  await runtimes.loadRuntimes();
+  assert.deepEqual(told, [["clio--a1b2", "claude"]]);
+  told.length = 0;
+  roster[0] = { fragment: "clio--a1b2", identity: "npub1again" };
+  held["clio--a1b2"] = {};
+  await runtimes.loadRuntimes();
+  assert.deepEqual(told, [["clio--a1b2", "hermes"]], "the one made again, read afresh: Hermes");
+  assert.equal(runtimes.offers("clio--a1b2", "profile"), true, "it offers what Hermes does");
+});

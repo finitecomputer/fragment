@@ -45,8 +45,9 @@ export function ownComputer(runtime) {
 // (computers.md, "Who may use what") is handed to its fragment only
 // when it answers, and once it runs elsewhere it would answer that
 // computer no more, so it would run with all its owner has; the next load
-// asks again. A retirement: docs/technical-debt-ledger.md, "Agents made
-// before their own computers".
+// asks again. One whose move was cut short after its assign is refused
+// there (an answer, not unread) and goes on. A retirement:
+// docs/technical-debt-ledger.md, "Agents made before their own computers".
 export function moveAlone({ computerFor, computerOf, assign, unassign, busy, wake }) {
   const moving = new Set();
   return async (agent, runtime) => {
@@ -69,35 +70,45 @@ export function moveAlone({ computerFor, computerOf, assign, unassign, busy, wak
 }
 
 export function createRuntimes({ agentJson, agents, own, byName, read = () => {} }) {
+  // agent fragment → {identity, runtime}: what was read of the agent that
+  // had its name then
   const runtimes = new Map();
   const reading = new Set();
+  const identityOf = (agent) => [...agents().values()].find((a) => a.fragment === agent)?.identity;
   // Reads the runtime of each of the person's agents not read yet; each read
   // that lands shows or hides what it offers (`renderOffers`). Each agent
   // whose runtime is read is told (`read`) as its read lands and at each
-  // load after. Answers once the reads it began have landed (none begun:
-  // at once).
+  // load after, while the agent of its name is the one read: one made
+  // again under it since is another, read afresh. Answers once the reads
+  // it began have landed (none begun: at once).
   function loadRuntimes() {
     const reads = [];
-    for (const [agent, runtime] of runtimes) read(agent, runtime);
+    for (const [agent, was] of runtimes) {
+      const identity = identityOf(agent);
+      if (identity === undefined) continue;
+      if (identity === was.identity) read(agent, was.runtime);
+      else runtimes.delete(agent);
+    }
     for (const a of agents().values()) {
       const agent = a.fragment;
       if (!agent || runtimes.has(agent) || reading.has(agent) || !own(byName(agent) ?? {})) continue;
       reading.add(agent);
+      const identity = a.identity;
       reads.push(agentJson(agent)
         .catch((e) => (e.status === 404 ? {} : null))
         .then((j) => {
           reading.delete(agent);
-          if (!j) return;
-          runtimes.set(agent, typeof j.runtime === "string" ? j.runtime : "hermes");
+          if (!j || identityOf(agent) !== identity) return;
+          runtimes.set(agent, { identity, runtime: typeof j.runtime === "string" ? j.runtime : "hermes" });
           renderOffers();
-          read(agent, runtimes.get(agent));
+          read(agent, runtimes.get(agent).runtime);
         }));
     }
     return Promise.all(reads);
   }
   // Whether `agent` offers `what` ("profile", "screen").
   function offers(agent, what) {
-    const runtime = runtimes.get(agent);
+    const runtime = runtimes.get(agent)?.runtime;
     return runtime === undefined || (RUNTIME_OFFERS[runtime] ?? []).includes(what);
   }
   // A control of what `agent` offers, drawn now and shown or hidden as its

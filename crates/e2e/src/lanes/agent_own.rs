@@ -239,11 +239,17 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
     let its = own_computer(api, &mover, &birch)?;
     let birchs = its.body["computer"].as_str().unwrap_or("").to_string();
     let moved = assign(api, &mover, &birchs, &birch)?;
+    // a move cut short here goes on at a page's next load, which reads
+    // their computer first: its fragment refuses that computer now (it runs
+    // on its own), an answer, so nothing there is unread
+    // (agent-runtimes.js `moveAlone` waits out `grantsUnread`)
+    let (_, between) = view(api, &mover, &theirs);
+    let unread = between["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == birch.as_str())).map(|a| a["grantsUnread"].clone());
     let off = api.signed(&mover, "DELETE", &format!("/api/computers/{theirs}/agents/{birch}"), None)?;
     let list = listed(api, &mover);
     let (_, left) = view(api, &mover, &theirs);
     s.ok(
-        "an agent that ran on its person's own computer goes to its own: made by its name, assigned there, then taken off theirs; their list holds both, theirs with no agent",
+        "an agent that ran on its person's own computer goes to its own: made by its name, assigned there (theirs then reading nothing of it unread), then taken off theirs; their list holds both, theirs with no agent",
         before.status == 200
             && ran
             && slept
@@ -251,10 +257,11 @@ pub fn agent_own(s: &mut Suite, api: &Api) -> Result<()> {
             && birchs == fragment_core::computer::default_computer_of(&birch_id)
             && moved.status == 200
             && moved.body["agents"].as_array().map(|a| a.iter().map(|x| x["identity"].clone()).collect::<Vec<_>>()) == Some(vec![json!(birch_id)])
+            && unread == Some(Value::Null)
             && off.status == 200
             && list == vec![(theirs.clone(), false), (birchs.clone(), true)]
             && left["agents"].as_array().is_some_and(Vec::is_empty),
-        json!({ "before": before.status, "ran": ran, "slept": slept, "made": its.to_string(), "moved": moved.to_string(), "off": off.to_string(), "list": list, "theirs": left["agents"] }),
+        json!({ "before": before.status, "ran": ran, "slept": slept, "made": its.to_string(), "moved": moved.to_string(), "unread": unread, "off": off.to_string(), "list": list, "theirs": left["agents"] }),
     );
     let said = api.signed(&mover, "POST", &format!("/api/f/{birch_chat}/channels/chat"), Some(&json!({ "id": "moved-1", "body": { "text": "hello from your new computer" } })))?;
     let answered = said.status == 200 && s.eventually(WAKE, || agent_replies(&records(api, &mover, &birch_chat, "chat"), &birch_id).len() >= 2);

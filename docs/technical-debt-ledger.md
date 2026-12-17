@@ -531,7 +531,12 @@ we have not scheduled, and a move still under way carry no date.
   on their computer, working as before. A move cut short after its assign
   is gone on with at the next load; an agent deleted before then stays a
   row on their computer (its fragment gone: in their agents and its
-  cap, its guest running it, unable to act).
+  cap, its guest running it, unable to act). A turn begun in the seconds
+  before its chats say so is dropped as it leaves. A chat whose wake
+  subscription still names their computer wakes its own only once that
+  has started and followed it: the move wakes it once, and a refused
+  wake leaves it to its next start (its chat opened, another chat's
+  record).
 - **Delete when:** no agent of a runtime that runs alone is on its
   person's own computer, in preview and production (the bridge's
   `agent.runtime` lines from a person's own computer name none for a

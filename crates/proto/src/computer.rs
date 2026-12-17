@@ -89,10 +89,11 @@ pub struct ComputerAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Its fragment did not answer what it may use when this view was
-    /// made: `connections`, `accounts` and `account_sets` show none, as it
-    /// runs meanwhile, not what it was granted. Nothing that would carry
-    /// its grants elsewhere (a move to its own computer) acts on such a
-    /// view; a later one asks again.
+    /// made (a failure that may pass; a refusal, it running elsewhere now
+    /// or gone, is an answer): `connections`, `accounts` and `account_sets`
+    /// show none, as it runs meanwhile, not what it was granted. Nothing
+    /// that would carry its grants elsewhere (a move to its own computer)
+    /// acts on such a view; a later one asks again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grants_unread: bool,
 }

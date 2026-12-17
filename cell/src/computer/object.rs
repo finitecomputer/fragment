@@ -3746,8 +3746,9 @@ impl ComputerCell {
 
     /// The view, each agent's grants asked of its fragment (`grants_of`):
     /// one that does not answer is logged, and shown as it is used
-    /// meanwhile, with no provider, marked `grants_unread` so no one takes
-    /// that for what it was granted. Whose models each may run is read from
+    /// meanwhile, with no provider; one that did not answer at all (no
+    /// refusal) is marked `grants_unread`, so no one takes that for what it
+    /// was granted. Whose models each may run is read from
     /// its owner's own keys: their Vault's (`own_names`), asked beside the
     /// grants, and any this computer still owes it from before the move. It
     /// hands none over: a view answers lifecycle and guest requests too
@@ -3760,7 +3761,10 @@ impl ComputerCell {
         for (agent, grants) in view.agents.iter_mut().zip(asked) {
             let grants = grants.unwrap_or_else(|e| {
                 self.say_failed(json!({ "computer": id, "agent": agent.fragment, "grants": "unasked", "error": e.code }), json!({ "message": e.message }));
-                agent.grants_unread = true;
+                // a refusal is its fragment's answer: it runs elsewhere now
+                // (its move cut short), or is gone or made again, and takes
+                // no row from here later; a failure that may pass is unread
+                agent.grants_unread = !matches!(e.code, ErrorCode::Forbidden | ErrorCode::NotFound);
                 Grants::none()
             });
             agent.model_providers = self.cfg.providers.model_providers(&own, grants.connections.as_deref());
