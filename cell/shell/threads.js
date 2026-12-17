@@ -151,12 +151,17 @@ export function createThreads({ $, el, patch, api, seg, avatar, data, navigation
     for (const name of [...reads.keys()]) if (!pairs.some((f) => f.name === name)) reads.delete(name);
     for (const name of [...tails.keys()]) if (!byName(name)) tails.delete(name);
     const due = pairs.filter((f) => reads.get(f.name)?.signature !== signature(f));
+    // read afresh, kept (and so drawn, by whatever draws the list next) only
+    // once their answers are looked for: a thread ended and answered is
+    // never drawn meanwhile, its line taking the chat's room for a moment
+    const fresh = new Map();
     await Promise.all(due.map(async (f) => {
       const sig = signature(f);
       const threads = await threadsOf(f.name).catch(() => null);
-      if (threads) reads.set(f.name, { signature: sig, threads });
+      if (threads) fresh.set(f.name, { signature: sig, threads });
     }));
-    await answersCame().catch(() => {});
+    await answersCame([...reads.values(), ...fresh.values()]).catch(() => {});
+    for (const [name, read] of fresh) reads.set(name, read);
     if (mine === reading) rendered();
   }
   // Each ended thread's answer, looked for in the chat it was asked from
@@ -165,8 +170,8 @@ export function createThreads({ $, el, patch, api, seg, avatar, data, navigation
   // its answer on its asker's `tasks` (`an:<asked turn>`,
   // docs/chat-records.md), then the asker's turn of that record in the
   // asking chat, ended.
-  async function answersCame() {
-    const waiting = [...reads.values()].flatMap((r) => r.threads).filter((t) => t.end && !answeredTurns.has(t.turn));
+  async function answersCame(read) {
+    const waiting = read.flatMap((r) => r.threads).filter((t) => t.end && !answeredTurns.has(t.turn));
     const checkOf = (name) => JSON.stringify([signature(byName(name)), waiting.filter((t) => t.returnTo === name).map((t) => t.turn).sort()]);
     const chatsOf = [...new Set(waiting.map((t) => t.returnTo))].filter((name) => byName(name) && answerChecks.get(name) !== checkOf(name));
     await Promise.all(chatsOf.map(async (name) => {
