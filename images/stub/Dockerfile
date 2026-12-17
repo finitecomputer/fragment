@@ -26,7 +26,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && find bridge -type f -exec touch {} + \
  && cargo build --release --locked -p fragment-bridge \
  && cp target/release/fragment-bridge /fragment-bridge \
- && cp target/release/fake-claude /fake-claude
+ && cp target/release/fake-claude /fake-claude \
+ && cp target/release/fake-codex /fake-codex
 
 # The fragment CLI (cli/), static, its agents ask each other with. Its
 # dependencies first, built from the manifests and the lock alone (each of
@@ -122,6 +123,28 @@ cp /opt/fragment/claude/fake-claude.json "$(dirname "$v")/fake-claude.json"
 ln -sf "$v" "$HOME/.local/bin/claude"
 echo "Claude Code successfully installed!"
 EOF
+# A Codex agent's Codex, the same way: not installed until its person
+# presses Install, which runs this stand-in for OpenAI's installer
+# (BRIDGE_CODEX_INSTALLER), laying out the bridge's test double of Codex
+# (fake-codex, answering `echo: <its words>`) as OpenAI's lays out the real
+# one: a release in Codex's home, a link to it. It starts signed out, and
+# its turn's card links fake-codex's sign-in, whose login on the computer
+# takes the address a browser would end on (its code `FAKE-1234`, its
+# state the link's), pasted back on the card.
+COPY --from=build /fake-codex /opt/fragment/codex/codex
+COPY <<'EOF' /opt/fragment/codex/fake-codex.json
+{"mode":"echo","signed_out":true}
+EOF
+COPY --chmod=755 <<'EOF' /opt/fragment/bin/install-codex
+#!/bin/sh
+# The stub image's stand-in for OpenAI's installer (images/stub/Dockerfile).
+set -e
+r="$HOME/.codex/packages/standalone/releases/0.177.3"
+mkdir -p "$r" "$HOME/.local/bin"
+cp /opt/fragment/codex/codex /opt/fragment/codex/fake-codex.json "$r/"
+ln -sf "$r/codex" "$HOME/.local/bin/codex"
+echo "Codex 0.177.3 installed."
+EOF
 # which build this is, served beside the screen (the platform's upgrade and
 # rollback lane reads it through the computer's port)
 ARG STUB_VERSION=1
@@ -143,7 +166,10 @@ ENV BRIDGE_RUNTIME=script \
     BRIDGE_SCREEN_DIR=/opt/fragment/screen \
     BRIDGE_CLAUDE_BIN=/data/claude-home/.local/bin/claude \
     BRIDGE_CLAUDE_HOME=/data/claude-home \
-    BRIDGE_CLAUDE_INSTALLER=/opt/fragment/bin/install-claude
+    BRIDGE_CLAUDE_INSTALLER=/opt/fragment/bin/install-claude \
+    BRIDGE_CODEX_BIN=/data/claude-home/.local/bin/codex \
+    BRIDGE_CODEX_HOME=/data/claude-home \
+    BRIDGE_CODEX_INSTALLER=/opt/fragment/bin/install-codex
 # no /data: the platform's restore makes it, and a directory from an image
 # layer cannot be swapped for a restored one (EXDEV under overlayfs)
 RUN mkdir -p /run/computer

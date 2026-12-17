@@ -246,7 +246,7 @@ missing everywhere else. Before you call it done, say which of these
 applied:
 
 - **Clients:** the web shell (`cell/shell/`), the iOS app and the CLI.
-- **Runtimes:** Hermes and Claude. Each offers only what it supports
+- **Runtimes:** Hermes, Claude and Codex. Each offers only what it supports
   (`cell/shell/agent-runtimes.js`), so decide for each one, even when the
   answer is "not here".
 - **The agent:** can an agent do it too (a skill, the CLI), or only a

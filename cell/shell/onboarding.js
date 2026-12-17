@@ -555,10 +555,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       if (typeof read.json?.runtime === "string") setupChanged({ runtime: read.json.runtime });
     } else {
       const owner = person().email || "your person";
-      // what it runs on, as the bridge reads it (docs/bridge.md): Claude
-      // Code named, else Hermes (none named) on the deployment's default
-      // route (none named); or the platform's own runtime, named
-      const runs = setup.runtime === "claude" || setup.runtime === "finite" ? { runtime: setup.runtime } : {};
+      // what it runs on, as the bridge reads it (docs/bridge.md): another
+      // runtime named (Claude Code, Codex, the platform's own), else Hermes
+      // (none named) on the deployment's default route (none named)
+      const runs = setup.runtime && setup.runtime !== "hermes" ? { runtime: setup.runtime } : {};
       if (setup.from) runs.from = setup.from;
       const files = [{ path: "SOUL.md", text: job(owner) }, { path: "agent.json", text: JSON.stringify(runs, null, 2) + "\n" }];
       // its role, beside its name in its face, before its job (whose file

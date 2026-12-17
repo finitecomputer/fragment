@@ -1,9 +1,12 @@
 //! The runtime side of the bridge: whatever runs the agents. The bridge's
 //! core speaks only these commands and events; each runtime translates them
-//! into its own protocol. Two ship here:
+//! into its own protocol. These ship here:
 //!
 //! - `relay`: Hermes' Relay (docs/bridge.md, "Hermes' Relay"). Hermes
 //!   dials the bridge, which is its connector.
+//! - `claude` and `codex`: the person's own Claude Code and Codex, each a
+//!   wire on one core for the coding agents' CLIs (`cli`; docs/bridge.md,
+//!   "The coding agents' CLIs").
 //! - `script`: a deterministic scripted agent (the stub image), so the
 //!   platform's lanes run without any agent runtime at all.
 //!
@@ -24,6 +27,8 @@
 //! commands (docs/bridge.md, "Which runtime runs an agent").
 
 pub mod claude;
+pub mod cli;
+pub mod codex;
 pub mod relay;
 pub mod script;
 

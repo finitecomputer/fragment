@@ -144,6 +144,11 @@ with its default. What an image sets:
   (docs/computers.md, "Claude Code"). Unset, an agent whose `agent.json`
   names `claude` has its turns refused, saying so; set but not installed
   yet, each turn ends saying how to install it (`NOT_INSTALLED`).
+- `BRIDGE_CODEX_BIN`: the person's own unmodified `codex` (below, "The
+  Codex runtime"), the same way: `BRIDGE_CODEX_USER`, `BRIDGE_CODEX_HOME`
+  and its config that home's `.codex` (`CODEX_HOME`). Our Hermes image
+  sets them to the person's install in `/data` (docs/computers.md,
+  "Codex in our Hermes image").
 
 ## State, and what it never does twice
 
@@ -763,6 +768,15 @@ never reaches another agent's core.
   ledger, "SimpleX retains the computer's root trust and rewindable
   state").
 
+## The coding agents' CLIs
+
+Claude Code and Codex are one runtime each, on one core (`runtime/cli.rs`,
+One Right Way): a session per agent and chat, its process and its
+eviction, the install card, the sign-in gate, turns and their drafts,
+Stop, the drain of a turn let go, holds, and the menu. Each CLI's own
+wire (`cli::Wire`: its arguments, its lines, its interrupt, its sign-in)
+is its file. A third CLI is a third file.
+
 ## The Claude runtime
 
 `runtime/claude.rs`: the person's own unmodified `claude`, signed in with
@@ -851,6 +865,58 @@ reaches it (`withheld`).
   stopped as it ends; the next turn resumes the session. Each runtime is
   told the hold (`RuntimeIo::held`) and counts what of its own the answer
   waits on (`RuntimeIo::unquiet`).
+
+## The Codex runtime
+
+`runtime/codex.rs`: the person's own unmodified `codex`, signed in with
+their own ChatGPT plan (docs/cloudflare-v1.md, decision 60), driven over
+its app server (`codex app-server`, JSON-RPC a line at a time) on the
+same core as Claude's: what is above holds for it too, but for this. No
+`OPENAI_*`, `CODEX_*` or `AZURE_OPENAI_*` variable of anyone's reaches it
+(`withheld`).
+
+- **Not installed**, Install runs OpenAI's installer (`INSTALLER`), which
+  puts its link in its person's `.local/bin` and its releases in their
+  `.codex`, pruning the old.
+- **Signed out** (`codex login status`), a turn asks its person on a
+  card to sign in, as Claude Code's: a short-lived app server starts
+  OpenAI's sign-in (`account/login/start`, `chatgpt`), whose page the card
+  links for their own browser on any device (`sign_in_ask`). Signed in
+  there, their browser goes to the login's address on the computer
+  (`127.0.0.1`), which it can't reach; they paste that address on the
+  card, an answer for the computer alone (`SIGN_IN_OPTION`, never a
+  record), and the bridge hands its query to the login as their browser
+  would have, then follows the login on to its own page there, where it
+  ends (`ask_login`). The login's verifier never leaves it (PKCE).
+  Signed in once the app server says so and `codex login status` agrees;
+  an address the login refuses is asked again, three times at most. A
+  Stop, a let-go or the card expiring ends it, its process group killed.
+  Codex holds one sign-in per computer (its login's port): one started
+  from another chat ends the first, whose turn says so. A code shown on a
+  card instead (OpenAI's device sign-in) would sign in whoever saw it
+  first, and a chat's cards are its members'.
+- **A thread per agent and chat**, and per room and `/new`: the id Codex
+  gives it is kept in its home (`fragment-threads.json`) and resumed
+  (`thread/resume`) by the next process, which opens it before it is told
+  the turn. One Codex no longer has ("no rollout found") is started anew;
+  any other refusal ends the turn saying to send `/new`, and keeps the
+  thread for the next turn to try.
+- **A question it asks as secret** (`isSecret`) is answered on the
+  computer alone, as a sign-in's address is.
+- **Its folder**: an `AGENTS.md` the bridge writes, carrying its
+  `SOUL.md` whole (Codex imports no file), and its own `NOTES.md`. The
+  boot syncs `SOUL.md` and `NOTES.md` with its agent fragment.
+- **A turn** is a `turn/start`: an agent message's deltas the draft, each
+  agent message a reply part, each command, file change or tool call its
+  call (`item/started`) and its step (`item/completed`), and
+  `turn/completed` its end. Codex says nothing of a command until it
+  ends, so a long one shows no call while it runs.
+- **No technical approvals:** `approvalPolicy` `never` and full access,
+  and a request for an approval is declined. `requestUserInput` alone
+  asks, each question a card.
+- **Stop** is `turn/interrupt`.
+- **Its model** is `BRIDGE_CODEX_MODEL`, else the account's default; an
+  agent has none of its own yet.
 
 ## Hermes' Relay
 
