@@ -574,5 +574,8 @@ export function createChatList({ api, ui, data, selection, menus, navigation, li
     ]);
   }
   const askedAgent = () => askedAgentOf({ open: current() && !page() ? byName(current()) : null, own, agentsOf, mine: ownAgents(), main: primaryAgent() });
-  return { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain: updateSidebarEdge };
+  // What agent `identity` is doing in any chat of theirs (`doingIn`); not
+  // known (null) while the list is not live
+  const doingOf = (identity) => (listLive() ? chats().flatMap((f) => doingIn(f, [identity])) : null);
+  return { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain: updateSidebarEdge, doingOf };
 }

@@ -4,7 +4,8 @@
 // before; a runtime the shell does not know, nothing. The controls drawn
 // for it (Settings' Open, its Screens) are hidden as its runtime is read.
 // One that runs alone, on its person's own computer still (made before
-// FIN-1223), goes to a computer of its own (`moveAlone`).
+// FIN-1223), goes to a computer of its own (`moveAlone`) while it does
+// nothing, which is woken once after.
 // Run by `cargo xtask check` on the pinned Node (xtask/src/js_syntax.rs).
 
 import { test } from "node:test";
@@ -113,9 +114,9 @@ test("a Hermes agent runs on its person's computer; every other runtime with one
 });
 
 // An agent made before its runtime ran alone (FIN-1223), on its person's
-// own computer, goes to its own once a page reads its runtime
-// (`moveAlone`): made, assigned there, then taken off theirs.
-function moving({ failAssign = 0 } = {}) {
+// own computer, goes to its own at a load when it does nothing
+// (`moveAlone`): made, assigned there, taken off theirs, then woken.
+function moving({ failAssign = 0, failWake = false } = {}) {
   // Robin's own computer runs clio (Claude), juniper (Hermes) and quill (a
   // runtime from later); wren's own computer runs wren already
   const computers = [
@@ -123,6 +124,8 @@ function moving({ failAssign = 0 } = {}) {
     { computer: "computer:wren", agentsOwn: true, agents: [{ fragment: "wren--e5f6" }] },
   ];
   const calls = [];
+  // what its chats say each is doing (`busy`)
+  const busy = new Set();
   const on = (agent) => computers.find((c) => c.agents.some((a) => a.fragment === agent)) ?? null;
   const move = moveAlone({
     computerFor: on,
@@ -143,14 +146,19 @@ function moving({ failAssign = 0 } = {}) {
       const c = computers.find((x) => x.computer === id);
       c.agents = c.agents.filter((a) => a.fragment !== agent);
     },
+    busy: (agent) => busy.has(agent),
+    wake: async (id) => {
+      calls.push(["wake", id]);
+      if (failWake) throw new Error("no room");
+    },
   });
-  return { move, calls, computers, on };
+  return { move, calls, computers, on, busy };
 }
 
-test("an agent that runs alone, on its person's computer, goes to its own: made, assigned there, then taken off theirs", async () => {
+test("an agent that runs alone, on its person's computer, goes to its own: made, assigned there, taken off theirs, then its own woken (its bridge follows its chats)", async () => {
   const { move, calls, on } = moving();
   assert.equal(await move("clio--a1b2", "claude"), true);
-  assert.deepEqual(calls, [["make", "clio--a1b2"], ["assign", "computer:clio", "clio--a1b2"], ["unassign", "computer:robin", "clio--a1b2"]]);
+  assert.deepEqual(calls, [["make", "clio--a1b2"], ["assign", "computer:clio", "clio--a1b2"], ["unassign", "computer:robin", "clio--a1b2"], ["wake", "computer:clio"]]);
   assert.equal(on("clio--a1b2").computer, "computer:clio");
   assert.equal(await move("quill--g7h8", "codex"), true, "a runtime from later runs alone too");
 });
@@ -164,7 +172,7 @@ test("a Hermes agent, the platform's, one on its own computer already, or one on
   assert.deepEqual(calls, []);
 });
 
-test("a move cut short leaves it on their computer, and the next page goes on with it; one under way is not begun again", async () => {
+test("a move cut short leaves it on their computer, and the next load goes on with it; one under way is not begun again", async () => {
   const { move, calls, on } = moving({ failAssign: 1 });
   await assert.rejects(move("clio--a1b2", "claude"));
   assert.equal(on("clio--a1b2").computer, "computer:robin", "not taken off theirs before its own runs it");
@@ -174,7 +182,34 @@ test("a move cut short leaves it on their computer, and the next page goes on wi
   assert.equal(on("clio--a1b2").computer, "computer:clio");
 });
 
-test("each runtime read is told, once a page", async () => {
+// Codex on the move: its bridge on their computer drops a turn under way
+// as it leaves, so it goes only while its chats say it does nothing; a
+// wake refused (no room) leaves it moved, its next start following its chats.
+test("one working or waiting in a chat (or not known: the list not live) is not moved, until a load finds it doing nothing", async () => {
+  const { move, calls, on, busy } = moving();
+  busy.add("clio--a1b2");
+  assert.equal(await move("clio--a1b2", "claude"), false);
+  assert.deepEqual(calls, [], "nothing asked while it works");
+  assert.equal(on("clio--a1b2").computer, "computer:robin");
+  busy.delete("clio--a1b2");
+  assert.equal(await move("clio--a1b2", "claude"), true, "the next load, it done");
+  assert.equal(on("clio--a1b2").computer, "computer:clio");
+});
+
+test("its own computer's wake refused, it is moved all the same", async () => {
+  const { move, calls, on } = moving({ failWake: true });
+  const said = console.error;
+  console.error = () => {};
+  try {
+    assert.equal(await move("clio--a1b2", "claude"), true);
+  } finally {
+    console.error = said;
+  }
+  assert.deepEqual(calls.at(-1), ["wake", "computer:clio"]);
+  assert.equal(on("clio--a1b2").computer, "computer:clio");
+});
+
+test("each runtime read is told as it lands and at each load after, never read again", async () => {
   const told = [];
   const roster = ["clio--a1b2", "juniper--c3d4", "wren--e5f6"].map((fragment) => ({ fragment, identity: `npub1${fragment}` }));
   const runtimes = createRuntimes({
@@ -186,6 +221,8 @@ test("each runtime read is told, once a page", async () => {
     read: (agent, runtime) => told.push([agent, runtime]),
   });
   await runtimes.loadRuntimes();
-  await runtimes.loadRuntimes();
   assert.deepEqual(told.sort(), [["clio--a1b2", "claude"], ["juniper--c3d4", "hermes"]], "a failed read is told nothing");
+  told.length = 0;
+  await runtimes.loadRuntimes();
+  assert.deepEqual(told.sort(), [["clio--a1b2", "claude"], ["juniper--c3d4", "hermes"]], "told again at the next load, from what was read");
 });

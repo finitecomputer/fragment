@@ -512,11 +512,14 @@ we have not scheduled, and a move still under way carry no date.
 
 - **Shortcut:** an agent whose runtime runs alone (every one but Hermes
   and the platform's: agent-runtimes.js `ownComputer`) made before
-  FIN-1223 runs on its person's own computer. Each page of its person's
-  moves it to a computer of its own once it reads its runtime
-  (agent-runtimes.js `moveAlone`, shell.js `toOwn`): made, assigned
-  there, then taken off theirs. The cell's one-way move onto an agent's
-  own computer (runs_on.rs `for_life`) is the rule and stays.
+  FIN-1223 runs on its person's own computer. A page of its person's,
+  once it has read its runtime, moves it to a computer of its own at a
+  load when none of its chats says it works or waits (agent-runtimes.js
+  `moveAlone`, shell.js `toOwn`): made, assigned there, taken off
+  theirs, then woken once, so its bridge follows its chats and a
+  subscription that names their computer names it ("Wake subscriptions
+  that name a computer"). The cell's one-way move onto an agent's own
+  computer (runs_on.rs `for_life`) is the rule and stays.
 - **Why:** Paul (2026-12-16) wanted every existing Claude agent on a
   computer of its own; its key, chats, skills, memories and grants are
   its fragment's, so they go with it.

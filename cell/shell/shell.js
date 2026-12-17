@@ -1136,7 +1136,7 @@ addEventListener("resize", () => closeMenu(true));
 
 const watching = { on: false, socket: null, wait: 1000, timer: null, settle: null };
 const listLive = () => watching.socket?.readyState === WebSocket.OPEN;
-const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain } = createChatList({
+const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownAgents, markSeen, edgeAgain, doingOf } = createChatList({
   api, ui: { $, el, patch, agentFace, mark, notice },
   data: { byName, own, chats, shown, titleOf, chatTitle: (name) => (byName(name)?.kind === "sessions" ? sessionArchive.title() : chatTitle(name)), homeMark: (f) => homeMark(f), isGroup, agentOfChat: (name) => agentOfChat(name), agentsOf,
     agents: () => state.agents, allFragments: () => state.fragments, computerFor, isGuest: () => state.guest, personId: () => state.me?.id,
@@ -1197,12 +1197,19 @@ const { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentF
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it; one read that runs alone, on
-// their own computer still, goes to its own (`moveAlone`), and failed is
-// tried again by the next page
+// their own computer still, goes to its own (`moveAlone`) at a load when
+// none of its chats says it works or waits (none known while the list is
+// not live), and one put off or failed is tried again at the next load
 const toOwn = moveAlone({
   computerFor, computerOf: (agent) => computerOf(agent),
   assign: async (id, agent) => computerIs(await api("PUT", `/api/computers/${seg(id)}/agents/${seg(agent)}`, {})),
   unassign: async (id, agent) => computerIs(await api("DELETE", `/api/computers/${seg(id)}/agents/${seg(agent)}`)),
+  busy: (agent) => {
+    const identity = [...state.agents.values()].find((a) => a.fragment === agent)?.identity;
+    const doing = identity ? doingOf(identity) : null;
+    return doing === null || doing.length > 0;
+  },
+  wake: async (id) => computerIs(await api("POST", `/api/computers/${seg(id)}/wake`, {})),
 });
 const { loadRuntimes, offers, markOffer } = createRuntimes({
   agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName,
