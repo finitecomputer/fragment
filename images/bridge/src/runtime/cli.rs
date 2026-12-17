@@ -1321,16 +1321,9 @@ impl Kept {
     }
 }
 
-/// What a JSON line names its output as, for the log: its kind.
-pub fn kind(v: &Value) -> String {
-    let k = v["type"].as_str().or_else(|| v["method"].as_str()).unwrap_or("");
-    records::cut(k, 64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     /// Goal: what a turn's file is the speaker's line, and a name with
     /// brackets or breaks keeps to one label.
@@ -1338,6 +1331,5 @@ mod tests {
     fn a_speaker_keeps_to_one_label() {
         assert_eq!(speaker("[ann]\nbo"), "ann bo");
         assert_eq!(speaker(" "), "someone");
-        assert_eq!(json!(kind(&json!({ "method": "turn/completed" }))), json!("turn/completed"));
     }
 }

@@ -25,6 +25,7 @@
 
 pub mod claude;
 pub mod cli;
+pub mod codex;
 pub mod relay;
 pub mod script;
 

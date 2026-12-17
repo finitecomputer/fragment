@@ -20,6 +20,13 @@ path = "tests/support/fake_claude.rs"
 test = false
 doc = false
 
+# Test-only: Codex's app server wire, recorded and replayed (tests/codex.rs).
+[[bin]]
+name = "fake-codex"
+path = "tests/support/fake_codex.rs"
+test = false
+doc = false
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
