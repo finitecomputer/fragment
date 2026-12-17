@@ -410,11 +410,14 @@ again. Step 3 below shows the release and commit the backup names.
      libraries that [Upgrades](#upgrades) step 4 kept, and check that
      commit out again, so later backups name it. `<commit>` is its first
      9 characters. On each Mac you added, put back its own the same way,
-     in its VM. Step 5 restarts the engines on them.
+     in its VM. Step 5 restarts the engines on them. The engine is still
+     running here, so `--remove-destination` replaces each program
+     instead of writing into it (a running program can't be written:
+     "Text file busy"); the restart picks up the old ones.
 
      ```sh
-     cp -a /opt/sandcastle/previous-<commit>/bin/. /opt/sandcastle/bin/
-     cp -a /opt/sandcastle/previous-<commit>/lib/. /opt/sandcastle/lib/
+     cp -a --remove-destination /opt/sandcastle/previous-<commit>/bin/. /opt/sandcastle/bin/
+     cp -a --remove-destination /opt/sandcastle/previous-<commit>/lib/. /opt/sandcastle/lib/
      sudo -u fragment git -C /home/fragment.guest/src/sandcastle checkout <commit>
      ```
 
