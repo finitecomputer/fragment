@@ -1258,6 +1258,13 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
 // it is set up; bound to another meanwhile (its owner, elsewhere), kept as
 // theirs; not bound, deleted; unreadable, kept (its row finds it once its
 // door reads). So a press never deletes one it could not account for.
+// Each is offered only where the deployment offers it (`messengers`: the
+// person's own `GET /api/identities/me`, the connectors its policy allows,
+// SimpleX's where it runs doors); a release before it names none, and all
+// three are. One it does not offer has no Set up: an agent whose connector
+// was set up before keeps its row, Off on this platform, and Open, its
+// chat, which is kept and silent, and works again once it is offered
+// (cell/src/doors.rs `open_binding`).
 
 // Each connector: its door (its template's), its name, its section's line,
 // what it is (a tag each, beside "Experimental": Paul, 2026-10-31,
@@ -1292,7 +1299,7 @@ export const SIMPLEX = {
   tall: true,
 };
 
-export function createConnectors({ api, el, section, actionLine, named, seg, computerAgents, fragments, listed, own, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {} }) {
+export function createConnectors({ api, el, section, actionLine, named, seg, computerAgents, fragments, listed, own, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {}, messengers = () => undefined }) {
   // each read connector's door by its name ({door, agent}, or null), as the
   // latest read says; null while it has not answered whole
   let doors = null;
@@ -1435,26 +1442,45 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     fill(kind, s);
     return s;
   }
-  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making], kind === SIMPLEX ? computerKey() : ""]);
+  // whether the deployment offers it (`messengers`), as their view says
+  const offered = (kind) => {
+    const m = messengers();
+    return !Array.isArray(m) || m.includes(kind.door);
+  };
+  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making], kind === SIMPLEX ? computerKey() : "", offered(kind)]);
+  // an agent's connector set up before it was turned off here: Open alone
+  function offRow(kind, a, connector) {
+    const said = el("span", "settings-off", "Off on this platform");
+    said.dataset[`${kind.door}Off`] = a.fragment;
+    const open = el("button", "row", "Open");
+    open.type = "button";
+    open.dataset[`${kind.door}Open`] = connector;
+    open.onclick = () => openChat(connector);
+    return markOffer(actionLine(named(el("span"), a.fragment), said, open), a.fragment, "doors");
+  }
   function fill(kind, s) {
     s.replaceChildren(...s.querySelectorAll(":scope > h2"));
     s.dataset.key = keyOf(kind);
+    const on = offered(kind);
     const tags = el("div", "connector-tags");
     const what = el("span", "role-tag connector-tag", kind.tag[0]);
     what.title = kind.tag[1];
     tags.append(el("span", "role-tag connector-tag", "Experimental"), what);
-    s.append(tags, el("p", "muted", doors ? kind.said : `Couldn't read your ${kind.title} chats.`));
     // every chat with reach the list holds now read whole: a connector is
     // labelled as its computer's SimpleX chat is, and is no link there, so
     // until its binding is read (its read failed, or under way: another
     // tab made it) no agent's row is its computer's
     const read = !!doors && reaching().every((name) => doors.has(name));
+    // off here, said so beside a chat set up before (a link its computer
+    // keeps is its computer's, and says nothing of it)
+    let off = false;
     const rows = agentsNow().map((a) => {
       // an agent whose SimpleX is a connector's (its computer's moved into
       // one: docs/bridge.md, "SimpleX") has that connector's row
       const its = kind === SIMPLEX && read && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
       if (its) return its;
       const connector = boundOf(kind.door, a.fragment);
+      if (!on) return connector ? ((off = true), offRow(kind, a, connector)) : null;
       const busy = making.has(`${kind.door} ${a.fragment}`);
       const go = el("button", "row", busy ? "Setting up…" : doors ? "Set up" : "Try again");
       go.type = "button";
@@ -1470,8 +1496,9 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
         actions.unshift(open);
       }
       return markOffer(actionLine(named(el("span"), a.fragment), ...actions), a.fragment, "doors");
-    });
-    s.append(...rows);
+    }).filter(Boolean);
+    const said = !doors ? `Couldn't read your ${kind.title} chats.` : off ? `${kind.title} is off on this platform. Your chats are kept, and work again if it's turned back on.` : kind.said;
+    s.append(tags, el("p", "muted", said), ...rows);
     s.hidden = !rows.some((r) => !r.hidden);
     const jump = document.querySelector(`.settings-nav-link[data-section="${sectionId(kind)}"]`);
     if (jump) jump.hidden = s.hidden;

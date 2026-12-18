@@ -836,7 +836,7 @@ app's own trust and tailnet).
 | Codex runtime | the person's own ChatGPT plan | its sign-in's address, pasted back to the computer, needs nothing inbound |
 | Antigravity runtime | the person's own Google plan | its code-paste sign-in needs nothing inbound |
 | Own OpenRouter key (`own` provider, PKCE) | a browser redirect to `/api/connections/openrouter/callback` | the tailnet is enough |
-| SimpleX door | simplex-chat in the computer; SMP and XFTP on 443 | needs an always-on computer (seam 2) |
+| SimpleX | the platform's SimpleX door (a container); SMP and XFTP on 443 | **not on a box yet:** in its `messengers` by default (`celld::messengers`), but a box runs no doors (its plan's `doors`, so its cell's `FRAGMENT_DOORS=off`), so the person's own view (`messengers` on `GET /api/identities/me`) names no SimpleX and Settings offers none; `check` says so. A link an agent's computer made before FIN-947 (an always-on computer, seam 2) is its computer's, and `messengers` don't reach it |
 | code.storage sync | polling | the account itself needs setup (below) |
 | Jobs' `fetch` to public hosts | outbound | |
 | CLI approval at `/cli` | nothing | its "asked from city/country" line is blank (no `request.cf`) |
@@ -868,8 +868,8 @@ app's own trust and tailnet).
 | Feature | Inbound need | Alternative |
 |---|---|---|
 | A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | **the public inbox, opt in** (FIN-1068): the box's config names `public_inbox`, and `fragment-box` listens on `<state_dir>/public-inbox.sock` for Tailscale Funnel on a tailnet node of the box's own. Its proxy (crates/devstack/src/public_inbox.rs) forwards that route alone, every other path refused before the platform sees it; the `public-inbox` e2e section proves it on both runtimes |
-| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` keeps Slack in its connectors (`celld::connectors(true)`) and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, off, as Telegram's is (below) |
-| Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
+| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` offers Slack unless its `messengers` leave it out, and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, `messengers` naming `slack` is refused, and Slack is off |
+| Telegram connector | its webhook into the chat's inbox | **off on self-host:** a box's `messengers` refuse `telegram` (until FIN-1071), so its connectors (`FRAGMENT_CONNECTORS`) never name it: Settings doesn't offer it and its door is refused. `getUpdates` long-polling from the computer is not built |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |
 
@@ -913,7 +913,9 @@ browser, so the tailnet is enough.
    sized for the computers awake at once (6 GiB each); the Hermes image
    built (with `FRAGMENT_HOST`) and loaded into it (seam 2).
 10. Providers: rows dropped or keys brought; an OAuth client for Google.
-11. Connectors: SimpleX alone, for now.
+11. Messengers: `messengers` names those people may use (operate.md,
+    "Messengers"): today Slack, with the public inbox; SimpleX once a box
+    runs doors; no Telegram.
 12. Left out: `stripe`, `mail_from`, `ai_gateway`, `observability_read`,
     `migrations`, `test_secret_file`.
 13. Devices: the tailnet joined; the CLI's `--host`; the iOS server field.

@@ -18,7 +18,11 @@
 //!   door key, and its owner's words relay;
 //! - a new SimpleX link is a door (FIN-947): its door closed and its
 //!   SimpleX chat gone, on that always-on computer that does SimpleX, its
-//!   row is its connector's Set up alone, and on a computer let sleep too.
+//!   row is its connector's Set up alone, and on a computer let sleep too;
+//! - on a stack that runs no doors, Settings offers no SimpleX (FIN-1289):
+//!   no connector's Set up, and a connector bound before is Off on this
+//!   platform, with Open, its chat kept; a link its computer keeps is its
+//!   computer's as before.
 //!
 //! The page is the stub's own (images/bridge `simplex/page.html`), as is
 //! every ticket (the platform's, asked through Settings). The stub runs no
@@ -308,13 +312,25 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>, fetched: &dyn Fn(&
     let bound = api.signed(c.owner, "POST", &format!("/api/f/{connector}/door"), Some(&json!({ "act": "link", "agent": c.agent })))?;
     anyhow::ensure!(bound.status == 200, "bound as its door: {bound}");
     b.eval(&page, &format!("(location.assign({:?}), true)", format!("{}/settings", api.base)))?;
-    let line = format!("(() => {{ const go = document.querySelector('#settings-simplex [data-simplex-for={a}]'); const l = go?.closest('.settings-line'); return go && l && {{ computer: 'simplexComputer' in go.dataset, open: l.querySelector('[data-simplex-open]')?.dataset.simplexOpen ?? null }}; }})()", a = json!(c.agent));
+    // its row's, Set up's or, on a stack that runs no doors, where Settings
+    // offers no SimpleX (FIN-1289), its Off on this platform's
+    let line = format!("(() => {{ const go = document.querySelector('#settings-simplex [data-simplex-for={a}], #settings-simplex [data-simplex-off={a}]'); const l = go?.closest('.settings-line'); return go && l && {{ computer: 'simplexComputer' in go.dataset, open: l.querySelector('[data-simplex-open]')?.dataset.simplexOpen ?? null, buttons: [...l.querySelectorAll('button')].map((x) => x.textContent), off: l.querySelector('.settings-off')?.textContent ?? null, said: document.querySelector('#settings-simplex > p')?.textContent ?? null }}; }})()", a = json!(c.agent));
     let mut seen = Value::Null;
     s.eventually(WAIT, || {
         seen = b.eval(&page, &line).unwrap_or(Value::Null);
         seen["open"] == connector.as_str()
     });
-    s.ok("its SimpleX moved into a connector bound as its door, Settings' row is that connector's (Open, its chat), not its computer's", seen["computer"] == false && seen["open"] == connector.as_str(), &seen);
+    let doors = s.runs_doors();
+    let (buttons, off) = if doors { (json!(["Open", "Set up"]), Value::Null) } else { (json!(["Open"]), json!("Off on this platform")) };
+    s.ok(
+        if doors {
+            "its SimpleX moved into a connector bound as its door, Settings' row is that connector's (Open, its chat, and Set up), not its computer's"
+        } else {
+            "its SimpleX moved into a connector bound as its door, on a stack that runs no doors: Settings' row is that connector's, Off on this platform, with Open (its chat, kept) and no Set up, never its computer's (FIN-1289)"
+        },
+        seen["computer"] == false && seen["open"] == connector.as_str() && seen["buttons"] == buttons && seen["off"] == off && (doors || seen["said"] == "SimpleX is off on this platform. Your chats are kept, and work again if it's turned back on."),
+        &seen,
+    );
     shoot_both(&mut b, &page, &shots, "a7-moved-row", Some("#settings-simplex"))?;
     let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{connector}"), None)?;
     anyhow::ensure!(gone.status == 200, "that connector deleted: {gone}");
@@ -327,7 +343,8 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>, fetched: &dyn Fn(&
     let rows = |a: &str| format!("(() => {{ const go = document.querySelector('#settings-simplex:not([hidden]) [data-simplex-for={a}]'); const l = go?.closest('.settings-line'); return go && l && {{ computer: 'simplexComputer' in go.dataset, buttons: [...l.querySelectorAll('button')].map((x) => x.textContent) }}; }})()", a = json!(a));
     let line = rows(c.agent);
     let computer_row = json!({ "computer": true, "buttons": ["Open", "Set up"] });
-    let door_row = json!({ "computer": false, "buttons": ["Set up"] });
+    // with no doors to run one, Settings offers no connector's Set up: none
+    let door_row = if doors { json!({ "computer": false, "buttons": ["Set up"] }) } else { Value::Null };
     let mut was = Value::Null;
     s.eventually(WAIT, || {
         was = b.eval(&page, &line).unwrap_or(Value::Null);
@@ -345,7 +362,11 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>, fetched: &dyn Fn(&
     std::thread::sleep(Duration::from_millis(1500));
     let still = b.eval(&page, &line)?;
     s.ok(
-        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's link page",
+        if doors {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's link page"
+        } else {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is never offered its computer's link page, and on a stack that runs no doors, no connector's Set up either: no row"
+        },
         was == computer_row && seen == door_row && still == door_row,
         json!({ "was": was, "seen": seen, "still": still }),
     );
@@ -358,7 +379,7 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>, fetched: &dyn Fn(&
         asleep = b.eval(&page, &line).unwrap_or(Value::Null);
         asleep == door_row
     });
-    s.ok("and on a computer let sleep, its connector's Set up alone too", asleep == door_row, &asleep);
+    s.ok(if doors { "and on a computer let sleep, its connector's Set up alone too" } else { "and on a computer let sleep, no row too" }, asleep == door_row, &asleep);
     shoot_both(&mut b, &page, &shots, "a9-sleeping-new-link", Some("#settings-simplex"))?;
     b.close(page)?;
 

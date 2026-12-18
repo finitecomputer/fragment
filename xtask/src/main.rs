@@ -512,8 +512,12 @@ fn dev(args: &[String]) -> Result<()> {
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
         connection_tokens: None,
         swap_upstream: None,
-        // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-        connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
+        // celld's: a self-hosted deployment's messengers as a box names
+        // none, so no Telegram (no inbound webhooks)
+        connectors: match &celld {
+            Some(_) => Some(devstack::celld::connectors(&devstack::celld::messengers(None, false)?)),
+            None => None,
+        },
         // wrangler's local store under cell/.wrangler/state; on celld, its
         // node's backend: a file of their values, or OpenBao (seam 12)
         secrets: match (&celld, &openbao) {

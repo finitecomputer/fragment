@@ -106,6 +106,17 @@ impl Policy {
         self.0.iter().flat_map(|c| &c.relay_targets)
     }
 
+    /// The messengers a person may set up for their agents here (Settings'
+    /// sections; `IdentityView::messengers`): each of `templates` (the
+    /// blessed connector templates) the policy allows a link through, in
+    /// that order, and SimpleX's only where the deployment runs doors
+    /// (`doors`): a SimpleX connector's door is the platform's
+    /// (cell/door.mjs), which elsewhere answers `no_doors`. Telegram's and
+    /// Slack's run in their connectors alone.
+    pub fn offered(&self, templates: &[&str], doors: bool) -> Vec<String> {
+        templates.iter().filter(|t| (doors || **t != crate::door::SIMPLEX) && self.0.iter().any(|c| c.id == **t)).map(|t| (*t).to_string()).collect()
+    }
+
     /// Whether `owner`'s `agent` may do `action` through `connector`: the
     /// one decision every door and relay asks. An unlink is always allowed,
     /// so an owner can close a door the deployment no longer allows.
@@ -179,6 +190,24 @@ mod tests {
         }
         for id in ["simplex", "telegram", "other-2", &"a".repeat(32)] {
             assert!(id_ok(id), "{id:?}");
+        }
+    }
+
+    /// Goal: Settings offers a messenger only where a person could set it
+    /// up: allowed by the policy, and SimpleX's only with doors to run it.
+    /// Valid: the default with doors, all three; a policy of some, those.
+    /// Invalid: SimpleX without doors, and an id no template has (a
+    /// relay's alone), are never offered. Replay: asked again, the same.
+    #[test]
+    fn only_what_a_person_could_set_up_is_offered() {
+        let templates = ["simplex", "telegram", "slack"];
+        for _ in 0..2 {
+            assert_eq!(Policy::default().offered(&templates, true), ["simplex", "telegram", "slack"]);
+            assert_eq!(Policy::default().offered(&templates, false), ["telegram", "slack"], "no doors, no SimpleX");
+            let some = Policy::parse(r#"[{"id":"slack"},{"id":"simplex"},{"id":"other-2"}]"#).unwrap();
+            assert_eq!(some.offered(&templates, true), ["simplex", "slack"], "in the templates' order, a relay's own id never");
+            assert_eq!(some.offered(&templates, false), ["slack"]);
+            assert!(Policy::parse("[]").unwrap().offered(&templates, true).is_empty(), "none allowed, none offered");
         }
     }
 

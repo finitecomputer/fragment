@@ -109,7 +109,7 @@ enum Shape {
     Disks,
     /// As `Plain`, with a self-hosted box's public inbox
     /// (`PUBLIC_INBOX_ORIGIN`: `FRAGMENT_INBOX_URL`), so on celld its
-    /// connectors keep Slack (`devstack::celld::connectors`).
+    /// connectors keep Slack (`devstack::celld::messengers`).
     PublicInbox,
     /// As `Plain`, priced as a self-hosted box (`FRAGMENT_PRICES=list`,
     /// FIN-1238): its book has no credits fee and no margin.
@@ -1298,9 +1298,13 @@ impl Suite {
             // (FIN-883), with no Pipes behind its door
             connection_tokens: (self.shape == Shape::Door).then(|| "vault".into()),
             swap_upstream: Some(self.upstream.node().url.clone()),
-            // celld's: a self-hosted deployment links no Telegram, and Slack
-            // only with its public inbox (Slack's one way in)
-            connectors: self.on_celld().then(|| devstack::celld::connectors(self.shape == Shape::PublicInbox)),
+            // celld's: a self-hosted deployment's messengers as a box names
+            // none, so no Telegram, and Slack only with its public inbox
+            // (Slack's one way in)
+            connectors: match self.on_celld() {
+                true => Some(devstack::celld::connectors(&devstack::celld::messengers(None, self.shape == Shape::PublicInbox)?)),
+                false => None,
+            },
             // wrangler's local store, or celld's backend: a file of the
             // values, or OpenBao (`secrets_of`; seam 12)
             secrets: match &self.openbao {

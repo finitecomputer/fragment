@@ -1570,19 +1570,38 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && has("#settings-page form[method=post][action='/auth/logout'] button"),
         &text[..text.len().min(600)],
     );
-    // SimpleX: its connector's on any seat (D3), and its computer's where an
+    // SimpleX: its connector's on any seat (D3) where the stack runs doors
+    // (a SimpleX connector's door is the platform's: on one that runs none,
+    // Settings offers no SimpleX, FIN-1289), and its computer's where an
     // always-on computer whose image does it keeps a link made there before
     // (until it moves to a door: D4; a new link is a door, FIN-947); the
     // stub's bridge never says its image does
     const CONNECTOR_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for]:not([data-simplex-computer])";
     const COMPUTER_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for][data-simplex-computer]";
+    let doors = s.runs_doors();
     let computers = shell(api, &session, "GET", "/api/computers", None, &[])?;
     let said = computers.body["computers"][0].get("simplex").cloned();
     let simplex_id = computers.body["computers"][0]["computer"].as_str().unwrap_or("").to_string();
+    // what their own view says the deployment offers: the e2e's policy is
+    // the default (all three), a self-hosted stack's SimpleX alone
+    // (devstack's `celld::messengers`, with no public inbox here), and
+    // SimpleX's only with doors
+    let messengers = shell(api, &session, "GET", "/api/identities/me", None, &[])?.body["messengers"].clone();
+    let offered = match (s.on_celld(), doors) {
+        (true, true) => json!(["simplex"]),
+        (true, false) => json!([]),
+        (false, true) => json!(["simplex", "telegram", "slack"]),
+        (false, false) => json!(["telegram", "slack"]),
+    };
+    let nav_shown = has(".settings-nav-link[data-section=settings-simplex]:not([hidden])");
     s.ok(
-        "settings offer SimpleX's connector on a computer whose image does not do it (the stub's, as every agent's own computer's): its section and nav link shown, each agent's Set up its connector's, and the computer's view says nothing of SimpleX",
-        computers.status == 200 && said.is_none() && has(CONNECTOR_ROW) && !has(COMPUTER_ROW) && has(".settings-nav-link[data-section=settings-simplex]:not([hidden])"),
-        json!({ "simplex": said, "settings": &text[..text.len().min(600)] }),
+        if doors {
+            "settings offer SimpleX's connector on a computer whose image does not do it (the stub's, as every agent's own computer's), on a stack that runs doors: its section and nav link shown, each agent's Set up its connector's, and the computer's view says nothing of SimpleX"
+        } else {
+            "settings offer no SimpleX on a stack that runs no doors, where a connector's door could never start: their view's messengers leave it out, and its section and nav link are hidden, no agent's Set up shown (FIN-1289)"
+        },
+        computers.status == 200 && said.is_none() && messengers == offered && !has(COMPUTER_ROW) && if doors { has(CONNECTOR_ROW) && nav_shown } else { !has(CONNECTOR_ROW) && !has("#settings-simplex:not([hidden])") && !nav_shown },
+        json!({ "simplex": said, "messengers": messengers, "doors": doors, "settings": &text[..text.len().min(600)] }),
     );
     // marked what it is, a word each (Paul, 2026-10-31), its nav link still
     // its name alone
@@ -1615,19 +1634,25 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // the first agent's row, the connector's or its computer's
     let its = |row: &str| format!("document.querySelector({})", js(&format!("{row}[data-simplex-for={}]", js(&first_agent))));
     let row_is = |which: &str| format!("(!!{} && !{})", its(which), its(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }));
+    // its connector's Set up where the stack runs doors; else no row at all
+    let door_row = || if doors { row_is(CONNECTOR_ROW) } else { format!("(!{} && !{})", its(CONNECTOR_ROW), its(COMPUTER_ROW)) };
     let opens = format!("{}?.closest('.settings-line')?.querySelector('[data-simplex-open]')?.dataset.simplexOpen === {}", its(COMPUTER_ROW), js(&sx));
     let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {} && {opens}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
-    let sleeps = b.until(&page, &row_is(CONNECTOR_ROW), std::time::Duration::from_secs(30));
+    let sleeps = b.until(&page, &door_row(), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
     let back = b.until(&page, &row_is(COMPUTER_ROW), std::time::Duration::from_secs(30));
     b.eval(&page, "(document.getElementById('build-prompt').value += 'kept as typed', true)")?;
     let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;
-    let followed = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    let followed = b.until(&page, &door_row(), wait);
     let kept = b.eval(&page, "location.pathname === '/settings' && document.getElementById('build-prompt').value.endsWith('kept as typed')")?;
     b.eval(&page, "(document.getElementById('build-prompt').value = document.getElementById('build-prompt').value.replace('kept as typed', ''), true)")?;
     s.ok(
-        "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
+        if doors {
+            "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn"
+        } else {
+            "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up, though the stack runs no doors; let sleep from Billing with Settings left open, no row (no connector's Set up without doors); kept on again, its computer's; its image no longer doing it, none, with nothing else on the page redrawn"
+        },
         on.status == 200 && comped.status == 200 && kept_on && sleeps && back && off.status == 200 && off.body["simplex"] == false && followed && kept == json!(true),
         json!({ "on": on.body, "comped": comped.status, "keptOn": kept_on, "sleeps": sleeps, "back": back, "off": off.body, "followed": followed, "kept": kept, "simplex": b.eval(&page, "document.getElementById('settings-simplex')?.innerText ?? ''")? }),
     );
@@ -1639,12 +1664,17 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let again = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
     let seen_on = b.until(&page, &format!("!({box_}).checked && {}", row_is(COMPUTER_ROW)), wait);
     let gone = shell(api, &session, "DELETE", &format!("/api/f/{sx}"), None, &[])?;
-    let door = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    let door = b.until(&page, &door_row(), wait);
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), row_is(CONNECTOR_ROW)))?;
+    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), door_row()))?;
+    let buttons = if doors { json!(["Set up"]) } else { json!([]) };
     s.ok(
-        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's",
-        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": ["Set up"] }),
+        if doors {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's"
+        } else {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is never offered its computer's, and with no doors to run one, no connector's Set up either"
+        },
+        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": buttons }),
         json!({ "again": again.body, "seenOn": seen_on, "gone": gone.status, "door": door, "row": row }),
     );
     let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;

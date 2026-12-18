@@ -43,7 +43,8 @@ const DOORS = { "maple-telegram--e5f6": { door: "telegram", agent: "maple--a1b2"
 // `link(name, body, doors)`: the binding's answer (its default binds it)
 // `vault`: the person's Vault as its list answers it (none: its read fails)
 // `computerRow`: SimpleX's row on an agent's computer, where it keeps one
-function world({ refuse = new Set(), listed = true, link = (name, body, doors) => (doors[name] = { door: name.includes("-simplex--") ? "simplex" : "telegram", agent: body.agent }), vault, computerRow } = {}) {
+// `messengers`: what the deployment offers, as their view names it (none: a release before it)
+function world({ refuse = new Set(), listed = true, link = (name, body, doors) => (doors[name] = { door: name.includes("-simplex--") ? "simplex" : "telegram", agent: body.agent }), vault, computerRow, messengers } = {}) {
   const doors = { ...DOORS };
   // the person's list as the platform holds it, and as this page last read it
   const server = listOf();
@@ -53,7 +54,7 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
   const bodies = [];
   const opened = [];
   const notices = [];
-  const at = { listed, loads: 0, made: 0 };
+  const at = { listed, loads: 0, made: 0, messengers };
   const api = async (method, path, body) => {
     asked.push(`${method} ${path}`);
     if (method !== "GET") bodies.push(body);
@@ -122,7 +123,7 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
     computerAgents: () => AGENTS, fragments: () => list, listed: () => at.listed, own: (f) => f.role === "owner",
     connectorLabel: (agent, door) => `${agent.split("--")[0]}-${door}`, markOffer: (node, agent, what) => Object.assign(node, { offer: [agent, what] }),
     framed: (name, path) => `/auth/frame?name=${name}&return=${path}`, frameOf, originAt, pressSetup: () => 1, openSetup: (o) => opened.push(o), openChat: () => {},
-    titleOf: (agent) => `${agent[0].toUpperCase()}${agent.slice(1).split("--")[0]}`, computerRow, computerKey: () => "",
+    titleOf: (agent) => `${agent[0].toUpperCase()}${agent.slice(1).split("--")[0]}`, computerRow, computerKey: () => "", messengers: () => at.messengers,
     notice: (...n) => notices.push(n), load: async () => {
       at.loads++;
       if (at.listFails) {
@@ -441,4 +442,57 @@ test("nor while a chat with reach the list holds now is unread (another tab's co
   await w.telegram.readConnectors();
   w.draw("simplex");
   assert.equal(w.rows()[0], kept, "read, and bound to no agent: its computer's again");
+});
+
+// FIN-1289: the deployment's admin turned some off (a box's `messengers`), or
+// it runs no doors (SimpleX's): Settings offers what it allows, and nothing
+// else; a chat set up before is kept, Off on this platform, and Open.
+test("one the deployment offers is drawn as before; a release that names none offers all three", async () => {
+  for (const messengers of [undefined, ["telegram"], ["simplex", "telegram", "slack"]]) {
+    const w = world({ messengers });
+    await w.telegram.readConnectors();
+    w.draw();
+    assert.deepEqual(w.shown(), [["Open", "Set up"], ["Set up"]], JSON.stringify(messengers));
+    assert.equal(w.said(), "Message your agents from Telegram.");
+  }
+});
+
+test("one it does not offer has no Set up: an agent's chat set up before keeps its row, Off on this platform, with Open; none other is drawn", async () => {
+  for (const messengers of [[], ["slack", "simplex"]]) {
+    const w = world({ messengers });
+    await w.telegram.readConnectors();
+    const s = w.draw();
+    assert.deepEqual(w.shown(), [["Open"]], "maple's alone, its chat to open");
+    const off = all(w.rows()[0]).find((n) => n.className === "settings-off");
+    assert.equal(off?.textContent, "Off on this platform");
+    assert.equal(off.dataset.telegramOff, "maple--a1b2");
+    assert.equal(buttons(w.rows()[0])[0].dataset.telegramOpen, "maple-telegram--e5f6");
+    assert.deepEqual(w.rows()[0].offer, ["maple--a1b2", "doors"], "still shown only for a runtime with doors");
+    assert.equal(w.said(), "Telegram is off on this platform. Your chats are kept, and work again if it's turned back on.");
+    assert.equal(s.hidden, false);
+    assert.ok(!w.asked.some((a) => !a.startsWith("GET")), "nothing made or bound");
+  }
+});
+
+test("off with no chat set up before, the section is hidden, nav link and all; turned back on, it is drawn again with Set up", async () => {
+  const w = world({ messengers: ["telegram"] });
+  delete w.doors["maple-telegram--e5f6"];
+  w.list.splice(0, 1);
+  await w.telegram.readConnectors();
+  const s = w.draw("simplex");
+  assert.deepEqual(w.rows(), []);
+  assert.equal(s.hidden, true, "SimpleX not offered and set up by no one: hidden");
+  w.at.messengers = ["telegram", "simplex"];
+  await w.telegram.refreshConnectors();
+  assert.deepEqual(w.shown(), [["Set up"], ["Set up"]], "offered again: drawn again, as its view now says");
+  assert.equal(s.hidden, false);
+});
+
+test("SimpleX not offered (no doors) keeps an agent's link on its computer as it was: its computer's row, never Off", async () => {
+  const kept = { tag: "div", className: "settings-line its-computer", textContent: "", children: [], dataset: {}, hidden: false };
+  const w = world({ messengers: ["telegram", "slack"], computerRow: (a) => (a.fragment === "maple--a1b2" ? kept : null) });
+  await w.telegram.readConnectors();
+  w.draw("simplex");
+  assert.deepEqual(w.rows(), [kept], "its computer's, and no Set up for the other");
+  assert.equal(w.said(), "Message your agents from SimpleX Chat.", "nothing said of off beside it");
 });
