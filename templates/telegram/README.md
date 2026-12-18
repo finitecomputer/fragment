@@ -59,13 +59,26 @@ where that frame can't sign in, in a tab.
   New token, and the token pasted again. The webhook's secret is kept, so
   Telegram's deliveries still come in while a token it refused is put
   right; the same bot keeps its account paired, another forgets it.
-- **Pairing:** `pair` makes a link that opens the bot (`/start <nonce>`,
-  single-use, ten minutes); the account that answers is proposed, and its
-  owner confirms it on the setup page (`confirm`, an owner's operation). Two
-  accounts answering one link (a member who read its nonce in the inbox,
-  racing the owner's own `/start`) propose no one, and the owner pairs
-  again. Its numeric user and chat ids are bound; its name is only shown.
-  Another bot's token forgets the account, and the updates it took.
+- **Pairing:** `pair` makes one pairing, single-use, for ten minutes, and
+  the setup page offers both ways to answer it at once (Paul, 2026-12-18,
+  FIN-1286): on a phone, its link, which opens the bot (`/start <nonce>`);
+  on a computer, while their Telegram is on their phone, its six-digit
+  code, which they send the bot (spaced or dashed as it is typed). Either
+  way `propose` decides: the account that answers is proposed, and its
+  owner confirms it on the setup page ("Yes, it's me": `confirm`, an
+  owner's operation); No forgets it (`unpair`), and nothing is paired.
+  Two accounts answering one pairing (a member who read its nonce or code
+  in the inbox, racing the owner's own answer) propose no one, and the
+  owner pairs again. A code can be guessed, so five wrong codes, from
+  anyone, end the pairing; a link that isn't this pairing's is an earlier
+  one's, and costs nothing. Telegram tells each answer what happened and
+  what to do (confirm on the page; the code didn't match; too many tries;
+  the code or link has expired), and a `/start` without the link (no
+  Start shows in a chat its owner has had with the bot) where the code
+  is. Only their own words answer a pairing: a forwarded link or code is
+  someone else's. Anything else from an account not paired gets no answer,
+  as before. Its numeric user and chat ids are bound; its name is only
+  shown. Another bot's token forgets the account, and the updates it took.
 - **The door:** Settings binds it to its agent as it makes it (`POST
   /api/f/{name}/door`: its owner, in person), which makes the agent a
   viewer here; its setup page reads `__door` only to say so when it is

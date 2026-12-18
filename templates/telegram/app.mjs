@@ -6,10 +6,12 @@
 //   token (getMe) and points the bot's webhook at this chat's inbox, which
 //   takes a delivery only with that secret in Telegram's header
 //   (fragment.json `inbox`).
-// - `pair` makes a single-use link (`/start <nonce>`, ten minutes); the
-//   Telegram account that answers it is proposed, and its owner confirms
-//   it on the page (`confirm`): its numeric user and chat ids are bound,
-//   its name only shown.
+// - `pair` makes one pairing, for ten minutes, answered either way: its
+//   single-use link (`/start <nonce>`), which a phone with Telegram opens,
+//   or its six-digit code, which its owner sends the bot from their phone
+//   while they set it up on a computer. The Telegram account that answers
+//   it is proposed, and its owner confirms it on the page (`confirm`): its
+//   numeric user and chat ids are bound, its name only shown.
 // - `intake` (the inbox's trigger alone) takes a direct message from that
 //   account and publishes it here as its owner's words to their agent
 //   (`job.door`'s `relayed`, `to` that agent), which the platform takes
@@ -43,6 +45,25 @@ import { asked } from "./applib/question.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
+// A pairing's code is typed on a phone, so it is short enough to guess: a
+// pairing takes at most MISSES_MAX wrong codes, from anyone, then ends,
+// and its owner pairs again. "Yes, it's me", under the account's name, is
+// still what pairs.
+const CODE_DIGITS = 6;
+const MISSES_MAX = 5;
+// A message is a code as a person types one (its digits, spaced or
+// dashed) only up to this long.
+const CODE_TEXT_MAX = 32;
+// What Telegram is told of each answer to a pairing, and what to do next.
+const PROPOSED = "Almost there: confirm it's you on the page where you started.";
+const TWO_ACCOUNTS = "Two accounts answered this pairing, so it was cancelled. Start again from the page.";
+const CODE_WRONG = "That code didn't match. Check it on the page where you started, and send it again.";
+const CODE_ENDED = "Too many wrong codes, so pairing was cancelled. Start again from the page.";
+const CODE_EXPIRED = "That code has expired. Start again from the page.";
+const LINK_EXPIRED = "That link has expired. Start again from the page.";
+// Telegram's Start with no link (the bot opened from search, say), from an
+// account not paired: where the code is.
+const HOW_TO_PAIR = `To pair this Telegram, send the ${CODE_DIGITS}-digit code shown in Finite's Telegram setup.`;
 // Telegram's limit on one plain `sendMessage` and one `sendRichMessage`.
 const TEXT_MAX = 4096;
 const RICH_TEXT_MAX = 32_768;
@@ -88,6 +109,27 @@ const FILES_OUT_MAX = 8;
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+// CODE_DIGITS random digits; the modulo's bias (2^32 is no multiple of
+// 10^6) is under one part in four thousand, nothing a guess can use
+const newCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 10 ** CODE_DIGITS).padStart(CODE_DIGITS, "0");
+// a message's text as a code, if it is one as a person types one: decimal
+// digits of any script (a Persian or an Arabic keyboard types its own),
+// spaced or dashed, and nothing else, each read as its value; else null
+function codeOf(text) {
+  if (text.length > CODE_TEXT_MAX) return null;
+  const typed = [...text.replace(/[\s-]/g, "")];
+  return typed.length > 0 && typed.every((c) => DIGIT.test(c)) ? typed.map(digitOf).join("") : null;
+}
+const DIGIT = /^\p{Nd}$/u;
+// A decimal digit's value. Unicode keeps each script's digits in one run,
+// zero to nine (some runs abut: a mathematical font's five), so a digit's
+// value is how far it sits from the start of its run, ten to a run
+function digitOf(c) {
+  const at = c.codePointAt(0);
+  let start = at;
+  while (DIGIT.test(String.fromCodePoint(start - 1))) start -= 1;
+  return String((at - start) % 10);
+}
 const nameOf = (from) => [from?.first_name, from?.last_name].filter((s) => typeof s === "string" && s).join(" ").slice(0, 64) || (from?.username ? `@${from.username}` : "someone");
 
 // Whose words a message carries. A relayed record is its owner's own
@@ -372,6 +414,16 @@ async function tell(job, api, chat, text) {
   } catch {}
 }
 
+/// A pairing answered from Telegram by message `m`'s account, its
+/// `answer` the nonce its link's `/start` carried or the code it sent
+/// (`propose` decides), and Telegram told how it went, in plain words.
+async function answerPairing(job, api, m, answer) {
+  const { proposed, conflict, why } = await job.call("propose", { ...answer, user: m.from.id, chat: m.chat.id, name: nameOf(m.from) });
+  const said = proposed ? PROPOSED : conflict ? TWO_ACCOUNTS : why === "wrong" ? CODE_WRONG : why === "ended" ? CODE_ENDED : answer.nonce !== undefined ? LINK_EXPIRED : CODE_EXPIRED;
+  await send(job, api, m.chat.id, said);
+  return { proposed, conflict: conflict === true, ...(why ? { why } : {}) };
+}
+
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -393,7 +445,8 @@ export class App extends DurableObject {
     const bot = this.get("bot");
     const paired = this.get("paired");
     const p = this.get("pairing");
-    const pairing = p && Date.now() <= p.expires ? { link: p.link, expires: p.expires, candidate: p.candidate ? { user: p.candidate.user, name: p.candidate.name } : null } : null;
+    // its code null for a pairing a release before made (its link alone)
+    const pairing = p && Date.now() <= p.expires ? { link: p.link, code: p.code ?? null, expires: p.expires, candidate: p.candidate ? { user: p.candidate.user, name: p.candidate.name } : null } : null;
     // `answered`: the attempts `connect` answered lately (each a page's own
     // word), so a page that asked sees its own answer come, the same bot's
     // token again included, whatever other connects answered meanwhile
@@ -457,21 +510,34 @@ export class App extends DurableObject {
     const bot = this.get("bot");
     if (!bot) throw new Error("connect the bot first");
     const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const code = newCode();
     const expires = Date.now() + PAIRING_MS;
     const link = `https://t.me/${encodeURIComponent(bot.username)}?start=${nonce}`;
-    this.put("pairing", { nonce, expires, link, candidate: null });
-    return { link, expires };
+    this.put("pairing", { nonce, code, expires, link, candidate: null, misses: 0 });
+    return { link, code, expires };
   }
 
-  // the inbox's run, with the nonce a `/start` carried: the account that
-  // answers the pairing link, while it holds, is proposed, never bound. Its
-  // inbox's records are its members' to read, so a member who saw the
-  // nonce could call this with an account of its own choosing: the owner's
-  // own `/start` always comes too, so two accounts answering one link
-  // propose no one, and its owner pairs again.
-  propose({ nonce, user, chat, name }) {
+  // the inbox's run, with how an account answered the pairing: the nonce
+  // its link's `/start` carried, or the code it sent. The account that
+  // answers, while it holds, is proposed, never bound. Its inbox's records
+  // are its members' to read, so a member who saw either could call this
+  // with an account of its own choosing: the owner's own answer always
+  // comes too, so two accounts answering one pairing propose no one, and
+  // its owner pairs again. A code can be guessed, so each wrong one counts,
+  // from anyone, and the MISSES_MAX-th ends the pairing; a link that is
+  // not this pairing's is an earlier one's, no guess. `why` none was
+  // proposed: `expired` (no pairing holds: past its ten minutes,
+  // confirmed, let go or ended), `wrong` (not its code), `ended` (the
+  // wrong code that ended it).
+  propose({ nonce, code, user, chat, name }) {
     const p = this.get("pairing");
-    if (!p || p.nonce !== nonce || Date.now() > p.expires) return { proposed: false };
+    if (!p || Date.now() > p.expires) return { proposed: false, why: "expired" };
+    if (nonce !== undefined ? nonce !== p.nonce : typeof p.code !== "string" || code !== p.code) {
+      if (nonce !== undefined) return { proposed: false, why: "expired" };
+      const misses = (p.misses ?? 0) + 1;
+      this.put("pairing", misses < MISSES_MAX ? { ...p, misses } : null);
+      return { proposed: false, why: misses < MISSES_MAX ? "wrong" : "ended" };
+    }
     if (p.candidate) {
       if (p.candidate.user === user && p.candidate.chat === chat) return { proposed: true };
       this.put("pairing", null);
@@ -540,17 +606,24 @@ export class App extends DurableObject {
     const { api, paired } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption
     const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
-    // its owner's own `/start` alone: a forwarded one is someone else's
-    const theirs = forwarded(m) === null && !m.via_bot;
-    const start = theirs && typeof m.text === "string" ? /^\/start(?:@\w+)?\s+([0-9a-f]{32})$/.exec(text) : null;
-    if (start) {
-      const { proposed, conflict } = await job.call("propose", { nonce: start[1], user: m.from.id, chat: m.chat.id, name: nameOf(m.from) });
-      if (proposed) await send(job, api, m.chat.id, "Almost there: confirm it's you on the page where you started.");
-      if (conflict) await send(job, api, m.chat.id, "Two accounts answered that link, so it was cancelled. Start again from the page.");
-      return { proposed, conflict: conflict === true };
+    // a pairing's answers are their own words alone: a forwarded `/start`
+    // or code is someone else's
+    const own = forwarded(m) === null && !m.via_bot && typeof m.text === "string" ? text : null;
+    const start = own === null ? null : /^\/start(?:@\w+)?\s+([0-9a-f]{32})$/.exec(own);
+    if (start) return answerPairing(job, api, m, { nonce: start[1] });
+    // anyone but the account its owner confirmed is no one here, but for
+    // how they answer a pairing: its code, or Telegram's Start without its
+    // link (no Start shows at all in a chat they have had with the bot),
+    // told where the code is. Nothing else of theirs is answered.
+    if (!paired || paired.user !== m.from.id || paired.chat !== m.chat.id) {
+      const code = own === null ? null : codeOf(own);
+      if (code !== null) return answerPairing(job, api, m, { code });
+      if (own !== null && /^\/start(?:@\w+)?(?:\s|$)/.test(own)) {
+        await send(job, api, m.chat.id, HOW_TO_PAIR);
+        return { ignored: "not its owner's", told: "how to pair" };
+      }
+      return { ignored: "not its owner's" };
     }
-    // anyone but the account its owner confirmed is no one here
-    if (!paired || paired.user !== m.from.id || paired.chat !== m.chat.id) return { ignored: "not its owner's" };
     // a voice or video message is not carried, its caption with it, so
     // nothing of it is half heard
     if (m.voice != null || m.video_note != null) {
