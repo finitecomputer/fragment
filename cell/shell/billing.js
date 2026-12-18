@@ -41,9 +41,9 @@ const seatOffered = (mine) => mine.offered.some((o) => o.kind);
 // Express the sold seat's monthly credit at its subscription price.
 // Packs and debt keep their face value. A deployment without an offer
 // or a different grant keeps the ledger's amounts.
-export function monthlyCredit(ledger, seat, offer) {
+export function monthlyCredit(ledger, offer) {
   const grant = ledger.includedGrantedMicros ?? 0;
-  const sold = grant > 0 && grant === offer?.includedMicros && seat?.kind === offer.kind;
+  const sold = grant > 0 && grant === offer?.includedMicros;
   const limit = sold ? offer.seatMicros : grant;
   const included = ledger.includedMicros ?? 0;
   const left = sold ? Math.round(included * (limit / grant)) : included;
@@ -378,8 +378,9 @@ export async function billingSections(helpers, ledger, mine, back) {
     : null;
   const alone = org?.members?.length === 1;
   const seat = mine.seat;
+  const priced = seat && !mine.invoiced && !seat.comped && seat.kind === offer?.kind;
   if (seat) {
-    const kind = KIND[seat.kind] + (mine.invoiced ? `, ${BY_INVOICE.toLowerCase()}` : seat.comped ? " (given)" : seat.kind === offer?.kind ? `, ${price(offer.seatMicros)} a month` : "");
+    const kind = KIND[seat.kind] + (mine.invoiced ? `, ${BY_INVOICE.toLowerCase()}` : seat.comped ? " (given)" : priced ? `, ${price(offer.seatMicros)} a month` : "");
     billing.append(line("Seat", kind));
     // a seat's holder who is no admin leaves by their own yes, as they joined
     const leave = seat.admin
@@ -479,7 +480,7 @@ export async function billingSections(helpers, ledger, mine, back) {
             plainly(e, { no_seat: "Credit is for a seat's holder, and you don't hold one now. Open Settings again to see why." }, CHECKOUT_FAILED),
           )
         : null;
-    const { limit, used, balance } = monthlyCredit(ledger, seat, offer);
+    const { limit, used, balance } = monthlyCredit(ledger, priced ? offer : null);
     const credit = line("Credit this month", balance < 0 ? `${usd(-balance)} owed` : `${usd(balance)} left`, topUp);
     credit.dataset.credit = "";
     // a bar of this month's included credit, filling as it is used: a
