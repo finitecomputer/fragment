@@ -951,3 +951,268 @@ async fn finish(req: &Request, env: &Env, cfg: &Config, url: &Url, provider: &st
     Ok(Ok(()))
 }
 
+/// Resolves and validates the live connected account `conn` belongs to `person`
+/// when approving a Vault connection entry (`PUT /api/vault/{name}`), returning
+/// a `ConnectionConsent` snapshot free of cosmetic labels or timestamps.
+/// `granted_at` is anchored before reading live account state so a disconnect
+/// racing approval always invalidates the grant.
+pub(crate) async fn resolve_consent_for_grant(
+    env: &Env,
+    cfg: &Config,
+    person: &str,
+    conn: &fragment_proto::vault::ConnectionRef,
+) -> CellResult<fragment_core::vault::ConnectionConsent> {
+    let provider = cfg
+        .providers
+        .named(&conn.provider, true)
+        .ok_or_else(|| CellError::invalid(format!("{:?} is not a connected-account provider this deployment offers", conn.provider)))?;
+    let issuer = crate::keys::workos(env, cfg).await?.issuer();
+    let auth = crate::ask_registry(
+        env,
+        &crate::registry::calls::ConnectionAuth {
+            identity: person.into(),
+            issuer,
+            provider: conn.provider.clone(),
+            account: conn.account.clone(),
+            identifier: None,
+        },
+    )
+    .await?;
+    if auth.importing {
+        return Err(CellError::new(ErrorCode::RateLimited, format!("a connect of your {} account is finishing now: try again in a moment", provider.title())));
+    }
+    if auth.fenced {
+        return Err(CellError::new(ErrorCode::NotConnected, format!("connect {} in Settings → Connections before lending it", provider.title())));
+    }
+    let granted_at = crate::js::now_ms().max(auth.disconnected_at.map_or(0, |at| at.saturating_add(1)));
+    let mut listed = ListedAccounts::default();
+    connection_states(env, cfg, person, async { Ok(auth.subject.clone()) }, Some(&mut listed)).await?;
+    let theirs = listed.accounts.get(&conn.provider).map(Vec::as_slice).unwrap_or_default();
+    let chosen = match (provider.several(), conn.account.as_deref()) {
+        (true, Some(id)) => theirs.iter().find(|a| !a.fenced && a.id.as_deref() == Some(id)),
+        (true, None) => return Err(CellError::invalid(format!("{} takes several accounts: name the connected account id to lend", conn.provider))),
+        (false, None) => theirs.iter().find(|a| !a.fenced),
+        (false, Some(_)) => return Err(CellError::invalid(format!("{} connects one account here: omit account", conn.provider))),
+    };
+    let Some(account) = chosen else {
+        return Err(CellError::new(ErrorCode::NotConnected, format!("connect {} in Settings → Connections before lending it", provider.title())));
+    };
+    match account.state {
+        ProviderState::Connected => Ok(fragment_core::vault::ConnectionConsent {
+            granted_at,
+            identifier: account.identifier.clone(),
+            scopes: fragment_core::vault::normalized_scopes(account.scopes.as_deref()),
+        }),
+        ProviderState::NeedsReauthorization => Err(CellError::new(
+            ErrorCode::NotConnected,
+            format!("reconnect {} in Settings → Connections before lending it", provider.title()),
+        )),
+        _ => Err(CellError::new(ErrorCode::NotConnected, format!("connect {} in Settings → Connections before lending it", provider.title()))),
+    }
+}
+
+/// Derives live `ConnectionState` for each Vault connection entry on read
+/// (`GET /api/vault`), using the same `check_connection_consent` rule as the
+/// fetch path. Never stores status in Vault storage.
+pub(crate) async fn derive_connection_states(
+    env: &Env,
+    cfg: &Config,
+    person: &str,
+    entries: &[(String, fragment_proto::vault::ConnectionRef, Option<fragment_core::vault::ConnectionConsent>)],
+) -> BTreeMap<String, fragment_proto::vault::ConnectionState> {
+    use fragment_proto::vault::ConnectionState;
+    let mut out = BTreeMap::new();
+    if entries.is_empty() {
+        return out;
+    }
+    let issuer = match crate::keys::workos(env, cfg).await {
+        Ok(w) => w.issuer(),
+        Err(_) => {
+            for (name, _, _) in entries {
+                out.insert(name.clone(), ConnectionState::Unavailable);
+            }
+            return out;
+        }
+    };
+    let mut listed = ListedAccounts::default();
+    let user = match workos_user(env, cfg, person).await {
+        Ok(u) => u,
+        Err(_) => {
+            for (name, _, _) in entries {
+                out.insert(name.clone(), ConnectionState::Unavailable);
+            }
+            return out;
+        }
+    };
+    let list_ok = connection_states(env, cfg, person, async { Ok(user.clone()) }, Some(&mut listed)).await.is_ok();
+    for (name, conn, consent) in entries {
+        let Some(provider) = cfg.providers.named(&conn.provider, true) else {
+            out.insert(name.clone(), ConnectionState::ProviderUnavailable);
+            continue;
+        };
+        let Some(consent) = consent else {
+            out.insert(name.clone(), ConnectionState::Review);
+            continue;
+        };
+        if !list_ok {
+            out.insert(name.clone(), ConnectionState::Unavailable);
+            continue;
+        }
+        let auth = match crate::ask_registry(
+            env,
+            &crate::registry::calls::ConnectionAuth {
+                identity: person.into(),
+                issuer: issuer.clone(),
+                provider: conn.provider.clone(),
+                account: conn.account.clone(),
+                identifier: consent.identifier.clone(),
+            },
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(_) => {
+                out.insert(name.clone(), ConnectionState::Unavailable);
+                continue;
+            }
+        };
+        let theirs = listed.accounts.get(&conn.provider).map(Vec::as_slice).unwrap_or_default();
+        let chosen = match (provider.several(), conn.account.as_deref()) {
+            (true, Some(id)) => theirs.iter().find(|a| !a.fenced && a.id.as_deref() == Some(id)),
+            (false, None) => theirs.iter().find(|a| !a.fenced),
+            _ => None,
+        };
+        let Some(account) = chosen else {
+            out.insert(name.clone(), ConnectionState::Review);
+            continue;
+        };
+        let state = fragment_core::vault::check_connection_consent(
+            consent,
+            auth.fenced,
+            auth.disconnected_at,
+            account.state,
+            Some(account.identifier.as_deref()),
+            account.scopes.as_deref(),
+        );
+        out.insert(name.clone(), state);
+    }
+    out
+}
+
+/// Vends an access token for a Vault connection lent to an app (`step_fetch`),
+/// using the single `custody::access_token` seam and the same consent rule as
+/// `derive_connection_states`. Fast path: one custody vend plus Registry auth
+/// checks before and after the vend so a concurrent disconnect always wins.
+pub(crate) async fn vend_for_app(
+    env: &Env,
+    cfg: &Config,
+    owner: &str,
+    key: &str,
+    conn: &fragment_proto::vault::ConnectionRef,
+    consent: &fragment_core::vault::ConnectionConsent,
+    host: &str,
+) -> CellResult<String> {
+    use fragment_proto::vault::ConnectionState;
+    let provider = cfg
+        .providers
+        .named(&conn.provider, true)
+        .ok_or_else(|| CellError::new(ErrorCode::Forbidden, format!("{} is no longer offered on this deployment", conn.provider)))?;
+    let title = provider.title();
+    let revoked_err = || {
+        CellError::new(
+            ErrorCode::Forbidden,
+            format!("{title} access for {key} was revoked or changed. Open Settings → Secrets to grant access again."),
+        )
+    };
+    let reauth_err = || {
+        CellError::new(
+            ErrorCode::Forbidden,
+            format!("{title} needs reconnecting before {key} can be used. Open Settings → Connections to reconnect."),
+        )
+    };
+    let scopes_err = || {
+        CellError::new(
+            ErrorCode::Forbidden,
+            format!("{title} permissions for {key} changed. Open Settings → Secrets to review and approve access."),
+        )
+    };
+    if provider.takes(host).is_none() {
+        return Err(CellError::new(ErrorCode::Forbidden, format!("{key} is lent toward other hosts than this fetch's")));
+    }
+    let issuer = crate::keys::workos(env, cfg).await?.issuer();
+    let ask_auth = || crate::registry::calls::ConnectionAuth {
+        identity: owner.into(),
+        issuer: issuer.clone(),
+        provider: conn.provider.clone(),
+        account: conn.account.clone(),
+        identifier: consent.identifier.clone(),
+    };
+    let auth = crate::ask_registry(env, &ask_auth()).await?;
+    if auth.importing {
+        return Err(CellError::new(ErrorCode::RateLimited, format!("{title} is still connecting: retrying")));
+    }
+    if auth.fenced || auth.disconnected_at.is_some_and(|at| at >= consent.granted_at) {
+        return Err(revoked_err());
+    }
+    let in_vaults = crate::custody::in_vaults(cfg)?;
+    let user = match (auth.subject.as_deref(), in_vaults) {
+        (Some(u), _) => u,
+        (None, true) => "",
+        (None, false) => return Err(revoked_err()),
+    };
+    let whose = crate::custody::Whose { person: owner, user };
+    let at = provider.account_host.as_ref().map(|a| (a, host));
+    let mut inactive_state = None;
+    let vended = match crate::custody::access_token(env, cfg, &conn.provider, whose, conn.account.as_deref(), at, |s| inactive_state = Some(s)).await {
+        Ok(v) => v,
+        Err(e) if e.code == ErrorCode::NotConnected => {
+            return Err(match inactive_state {
+                Some(ProviderState::NeedsReauthorization) => reauth_err(),
+                _ => revoked_err(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    // Verify scopes directly from the single vend answer when present; fall back
+    // to a targeted account read only if custody omitted scopes on vend.
+    if let Some(scopes) = vended.scopes.as_deref() {
+        if fragment_core::vault::check_connection_consent(consent, false, None, ProviderState::Connected, None, Some(scopes)) != ConnectionState::Active {
+            return Err(scopes_err());
+        }
+    } else if consent.scopes.is_some() || consent.identifier.is_some() {
+        let api = &cfg.workos()?.api;
+        let account = match (provider.several(), conn.account.as_deref()) {
+            (true, Some(id)) => {
+                let raw = crate::custody::accounts(env, cfg, api, whose).await?;
+                let list = accounts::listed(&raw, &conn.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
+                list.into_iter().find(|a| a.id.as_deref() == Some(id))
+            }
+            (false, None) => Some(crate::custody::state(env, cfg, api, &conn.provider, whose).await?).filter(|a| a.state != ProviderState::NotConnected),
+            _ => None,
+        };
+        let Some(account) = account else { return Err(revoked_err()) };
+        match fragment_core::vault::check_connection_consent(
+            consent,
+            false,
+            None,
+            account.state,
+            Some(account.identifier.as_deref()),
+            account.scopes.as_deref(),
+        ) {
+            ConnectionState::Active => {}
+            ConnectionState::NeedsReauthorization => return Err(reauth_err()),
+            _ => return Err(scopes_err()),
+        }
+    }
+    // Final race check after async custody I/O: a disconnect or replacement
+    // that landed while the token was vended stops the request before dispatch.
+    let after = crate::ask_registry(env, &ask_auth()).await?;
+    if after.importing {
+        return Err(CellError::new(ErrorCode::RateLimited, format!("{title} is still connecting: retrying")));
+    }
+    if after.fenced || after.disconnected_at.is_some_and(|at| at >= consent.granted_at) {
+        return Err(revoked_err());
+    }
+    Ok(vended.token)
+}
+

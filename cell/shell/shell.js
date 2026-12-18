@@ -3055,6 +3055,7 @@ const { connectionsSection } = createConnections({
 
 const { secretsSection, secretsChanged } = createSecrets({
   api, el, section, named, computerAgents,
+  apps: () => apps().filter((f) => own(f)),
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
 

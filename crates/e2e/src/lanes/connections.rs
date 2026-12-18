@@ -5,6 +5,7 @@ use fragment_nip98::Keys;
 use serde_json::json;
 use crate::{Suite, Need, api::{Api, Call, Reply}};
 
+mod lends;
 mod several;
 
 const PROVIDER: &str = "e2e-oauth";
@@ -486,5 +487,6 @@ pub fn connections(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("pending attempts are bounded without exchanging or importing", statuses[..8] == [200; 8] && statuses[8] == 429 && s.workos.connection_counts() == counts, format!("{statuses:?}"));
     basic_client(s, &api)?;
     slack_shaped(s, &api)?;
-    several::several(s, &api)
+    several::several(s, &api)?;
+    lends::lends(s, &api)
 }

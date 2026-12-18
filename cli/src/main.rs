@@ -1456,13 +1456,22 @@ enum VaultCmd {
         #[arg(value_parser = vault_name)]
         name: String,
         /// An agent that may use it, by its fragment's name (repeat for more)
-        #[arg(long = "agent", required_unless_present = "apps", value_name = "AGENT")]
+        #[arg(long = "agent", required_unless_present_any = ["apps", "connection"], conflicts_with = "connection", value_name = "AGENT")]
         agents: Vec<String>,
         /// An app of yours that may use it, as `<fragment>=<KEY>`: its code
         /// fills it as `{{KEY}}` where it holds no secret of its own by that
         /// name (repeat for more)
         #[arg(long = "app", value_name = "APP=KEY", value_parser = app_use)]
         apps: Vec<fragment_proto::vault::AppUse>,
+        /// Lend one of your connected accounts (e.g. `google`, `linear`) to
+        /// `--app` instead of saving a pasted secret value; its provider's
+        /// catalog row sets the allowed hosts and placements
+        #[arg(long, value_name = "PROVIDER", requires = "apps", conflicts_with_all = ["agents", "hosts", "header", "format", "query", "basic", "sign", "keep_value"])]
+        connection: Option<String>,
+        /// Connected account id for a multi-account `--connection` provider
+        /// (from `fragment connection list`)
+        #[arg(long, value_name = "ACCOUNT_ID", requires = "connection")]
+        account: Option<String>,
         /// A host it may be sent to (repeat for more): `api.example.com`,
         /// no scheme, port, or path. None: kept, and sent nowhere
         #[arg(long = "to", value_name = "HOST")]
@@ -3458,29 +3467,66 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Vault { sub } => match sub {
-            VaultCmd::Set { name, agents, apps, hosts, header, format, query, basic, sign, keep_value } => {
-                use fragment_proto::vault::{Place, PutSecret as PutVault, Secret};
-                let place = Place { header, format, query, basic, sign };
-                let value = if keep_value { None } else { Some(vault_value(&name)?) };
-                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents, apps, held: None, renew: vec![] })?)?;
+            VaultCmd::Set { name, agents, apps, connection, account, hosts, header, format, query, basic, sign, keep_value } => {
+                use fragment_proto::vault::{ConnectionRef, Place, PutSecret as PutVault, Secret};
+                let (value, place, conn) = match connection {
+                    Some(provider) => (None, Place::default(), Some(ConnectionRef { provider, account })),
+                    None => {
+                        let place = Place { header, format, query, basic, sign };
+                        let value = if keep_value { None } else { Some(vault_value(&name)?) };
+                        (value, place, None)
+                    }
+                };
+                let is_conn = conn.is_some();
+                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents, apps, connection: conn, held: None, renew: vec![] })?)?;
                 // what was set, never the value
                 json_exit(j, &set);
-                let kept = if keep_value { ", its value kept" } else { "" };
                 let users = set.agents.iter().cloned().chain(set.apps.iter().map(|a| format!("{} as {}", a.app, a.key))).collect::<Vec<_>>().join(", ");
-                match set.hosts.is_empty() {
-                    true => println!("secret {name} set for {users}{kept}: parked, sent to no host"),
-                    false => println!("secret {name} set for {users}{kept}, toward {}", set.hosts.join(", ")),
+                if let Some(ref conn) = set.connection {
+                    let which = match &conn.account {
+                        Some(id) => format!("{} ({id})", conn.provider),
+                        None => conn.provider.clone(),
+                    };
+                    println!("connection {name} ({which}) lent to {users}");
+                } else {
+                    let kept = if keep_value { ", its value kept" } else { "" };
+                    match set.hosts.is_empty() {
+                        true => println!("secret {name} set for {users}{kept}: parked, sent to no host"),
+                        false => println!("secret {name} set for {users}{kept}, toward {}", set.hosts.join(", ")),
+                    }
                 }
-                // an app's code is its editors' (SHIP IT, 2026-11-26: say so where it is bound)
+                // an app's code is its editors', and anyone shared with can run its operations (FIN-1277)
                 for a in &set.apps {
-                    println!("Anyone who can edit {} can make it use this key.", a.app);
+                    if is_conn {
+                        println!("Anyone with access to {} can run its operations using this lent account, and editors can change its code.", a.app);
+                    } else {
+                        println!("Anyone who can edit {} can make it use this key.", a.app);
+                    }
                 }
             }
             VaultCmd::List => {
+                use fragment_proto::vault::ConnectionState;
                 let v: fragment_proto::vault::SecretList = c.call_as(c.get("/api/vault")?)?;
                 json_exit(j, &v);
                 for s in &v.secrets {
-                    let to = if s.hosts.is_empty() { "(parked)".to_string() } else { s.hosts.join(" ") };
+                    let to = if let Some(ref conn) = s.connection {
+                        let which = match &conn.account {
+                            Some(id) => format!("connection:{}/{id}", conn.provider),
+                            None => format!("connection:{}", conn.provider),
+                        };
+                        let status = match s.connection_state {
+                            Some(ConnectionState::Active) => "active",
+                            Some(ConnectionState::NeedsReauthorization) => "reconnect needed",
+                            Some(ConnectionState::Review) => "review needed",
+                            Some(ConnectionState::ProviderUnavailable) => "provider unavailable",
+                            Some(ConnectionState::Unavailable) | None => "status unavailable",
+                        };
+                        format!("{which} ({status})")
+                    } else if s.hosts.is_empty() {
+                        "(parked)".to_string()
+                    } else {
+                        s.hosts.join(" ")
+                    };
                     let users = s.agents.iter().cloned().chain(s.apps.iter().map(|a| format!("{}={}", a.app, a.key))).collect::<Vec<_>>().join(" ");
                     println!("{}  {}  for {}", s.name, to, users);
                 }

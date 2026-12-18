@@ -383,7 +383,10 @@ impl RegistryCell {
             SigninsHook::ExpireConnectionIn { state, ms } => {
                 self.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", vec![SqlStorageValue::Integer(js::now_ms() + ms.clamp(0, 600_000)), sha(&state).into()])?;
             }
-            SigninsHook::ForgetUncertainImports => self.deciding.borrow_mut().forget_uncertain(),
+            SigninsHook::ForgetUncertainImports => {
+                self.deciding.borrow_mut().forget_uncertain();
+                self.exec("DELETE FROM connection_imports", vec![])?;
+            }
             SigninsHook::AsBeforeLives(fragment) => {
                 for table in ["sessions", "redemptions", "consents"] {
                     self.exec(&format!("UPDATE {table} SET life = NULL WHERE fragment = ?"), vec![fragment.as_str().into()])?;
