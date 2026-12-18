@@ -245,8 +245,9 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
-  MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
-  and apps, and 2 GiB of it for the system. `fragment-box check` shows
+  MiB ([prepare.md](prepare.md#hardware)). Agents' computers and SimpleX
+  doors share it. The rest is for chats, pages and apps, and 2 GiB of it
+  for the system. `fragment-box check` shows
   this split, and refuses a budget that leaves chats and pages less than
   2 GiB. Take the box's memory as Linux in the box counts it, which is
   about 2% less than the VM was given in `box.yaml`, and print the
@@ -258,6 +259,10 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 
   On a large VM, a budget worked out from `box.yaml`'s memory leaves
   chats and pages too little, and `check` refuses it.
+- `vms_max`: how many VMs the engine runs at once. Each awake agent's
+  computer is one, and so is each person's SimpleX door, which is always
+  on. Set 16, as sandcastle's guide does, plus one for each person who may
+  link SimpleX (66 for 50 people), so doors never take an agent's place.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:
