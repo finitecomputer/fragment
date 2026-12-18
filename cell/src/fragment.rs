@@ -557,6 +557,10 @@ pub(crate) enum MetaKey {
     /// members only between their look at it and their page's load, as an
     /// owner restricting it then makes it (`members-while-shot`).
     TestMembersWhileShot,
+    /// Test fleets only: how many more fetches that send one of its blobs
+    /// find its door unlinked between their read of the blob and their
+    /// request, as its owner unlinking it then makes it (`unlink-while-read`).
+    TestUnlinkWhileRead,
     /// Test fleets only: how many more calls into its search index fail
     /// before they are sent (`fail-search-index`): the index out of reach.
     TestFailSearchIndex,
@@ -661,6 +665,7 @@ impl MetaKey {
             MetaKey::Cards => "cards",
             MetaKey::TestFailCards => "test_fail_cards",
             MetaKey::TestMembersWhileShot => "test_members_while_shot",
+            MetaKey::TestUnlinkWhileRead => "test_unlink_while_read",
             MetaKey::TestFailSearchIndex => "test_fail_search_index",
             MetaKey::TestFailSigninVisibility => "test_fail_signin_visibility",
             MetaKey::TestConnectors => "test_connectors",

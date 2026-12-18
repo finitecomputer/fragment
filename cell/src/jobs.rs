@@ -1357,6 +1357,10 @@ impl FragmentCell {
                     false => None,
                 };
                 let found = found.ok_or_else(|| permanent(format!("{} is none of its blobs", sha.chars().take(64).collect::<String>())))?;
+                // test fleets: its owner unlinks it while its blob was read
+                if self.test_countdown(MetaKey::TestUnlinkWhileRead, "unlinked while its blob was read").is_err() {
+                    self.unbind_door("unlinked while its blob was read (a test hook)").map_err(|e| StepFail::Retry(e.public_message()))?;
+                }
                 match form {
                     Some((kind, before, after)) => {
                         headers.set("content-type", &kind).map_err(|e| permanent(e.to_string()))?;
