@@ -112,12 +112,23 @@ const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).jo
 // CODE_DIGITS random digits; the modulo's bias (2^32 is no multiple of
 // 10^6) is under one part in four thousand, nothing a guess can use
 const newCode = () => String(crypto.getRandomValues(new Uint32Array(1))[0] % 10 ** CODE_DIGITS).padStart(CODE_DIGITS, "0");
-// a message's text as a code, if it is one as a person types one: digits,
-// spaced or dashed, and nothing else; else null
+// a message's text as a code, if it is one as a person types one: decimal
+// digits of any script (a Persian or an Arabic keyboard types its own),
+// spaced or dashed, and nothing else, each read as its value; else null
 function codeOf(text) {
   if (text.length > CODE_TEXT_MAX) return null;
-  const digits = text.replace(/[\s-]/g, "");
-  return /^\d+$/.test(digits) ? digits : null;
+  const typed = [...text.replace(/[\s-]/g, "")];
+  return typed.length > 0 && typed.every((c) => DIGIT.test(c)) ? typed.map(digitOf).join("") : null;
+}
+const DIGIT = /^\p{Nd}$/u;
+// A decimal digit's value. Unicode keeps each script's digits in one run,
+// zero to nine (some runs abut: a mathematical font's five), so a digit's
+// value is how far it sits from the start of its run, ten to a run
+function digitOf(c) {
+  const at = c.codePointAt(0);
+  let start = at;
+  while (DIGIT.test(String.fromCodePoint(start - 1))) start -= 1;
+  return String((at - start) % 10);
 }
 const nameOf = (from) => [from?.first_name, from?.last_name].filter((s) => typeof s === "string" && s).join(" ").slice(0, 64) || (from?.username ? `@${from.username}` : "someone");
 

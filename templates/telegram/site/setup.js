@@ -17,7 +17,8 @@
 // 2. the account: `pair`'s pairing, answered either way at once (its link
 //    opened in Telegram, on a phone; its code sent to the bot from a phone,
 //    on a computer), the account that answers it shown as it comes, its
-//    owner confirming it (`confirm`);
+//    owner confirming it (`confirm`), the step drawn again as it changes,
+//    here or in another tab;
 // 3. done: the bot and the account, with New token and Unpair.
 // Each step is the same three parts (its tags, one line, its controls:
 // setup-page.js, SimpleX's too), a failure said in its line, so it fits
@@ -53,9 +54,15 @@ export async function setup(root) {
   const me = await signedIn();
   const platform = me.platform;
 
+  // the `state` answer the view on screen is drawn from
   let state = null;
   let error = "";
+  // each view drawn its own number: an answer asked for an older one (a
+  // press's, a poll's) is dropped, never drawn
+  let view = 0;
   let polling = null;
+  // whether Settings bound it as its agent's door, as last read
+  let bound;
   // the token step again, from a connected bot (New token)
   let replacing = false;
   // the Vault's bot (named here, or taken already: `held`) is offered
@@ -74,12 +81,19 @@ export async function setup(root) {
     }
     await draw();
   };
-  // drawn again once `done` says so (a pairing answered, or let go)
-  const pollUntil = (done) => {
+  // The pairing step, which Telegram (an account answering) or another tab
+  // (its Pair, its No, its Yes) can change: `state` asked each beat, and
+  // the view drawn again from that same answer once it differs from the
+  // one it was drawn from. One poll a view, its answers dropped once
+  // another view is drawn; an ask that fails is asked again next beat
+  const watch = (mine, drawn) => {
     clearTimeout(polling);
     polling = setTimeout(async () => {
-      if (!(await done().catch(() => false))) pollUntil(done);
-      else await draw();
+      const s = await fragment.call("state").catch(() => null);
+      if (mine !== view) return;
+      if (s === null || JSON.stringify(s) === drawn) return watch(mine, drawn);
+      error = "";
+      show(s);
     }, POLL_MS * 2);
   };
 
@@ -133,12 +147,32 @@ export async function setup(root) {
     throw new Error("Telegram didn't answer. Try again.");
   }
 
+  // drawn from `state` asked again, and its door; the latest draw's answer
+  // alone is drawn. An ask that fails draws the view it had, what failed
+  // said in its line (and its watch going on); with no view yet, it throws
   async function draw() {
+    const mine = ++view;
     clearTimeout(polling);
     // its door unread is no word of it either way
     const door = platformJson("./__door").then((d) => d.bound, () => undefined);
-    state = await fragment.call("state");
-    const bound = await door;
+    let s;
+    try {
+      s = await fragment.call("state");
+    } catch (e) {
+      if (!state) throw e;
+      if (!error) error = e?.message || String(e);
+      s = state;
+    }
+    const known = await door;
+    if (mine !== view) return;
+    bound = known;
+    show(s);
+  }
+
+  // the view `s` says, drawn now: no request of its own
+  function show(s) {
+    const mine = ++view;
+    state = s;
     const bot = state.bot ? `@${state.bot.username}` : "";
     if (state.error && !error) error = state.error;
     // 1: the bot, or another token for it (a token Telegram refused asks again)
@@ -184,8 +218,10 @@ export async function setup(root) {
       // no Cancel: the dialog's Done (or the tab's way back) leaves it be
       return say(el("p", null, "Make a bot with @BotFather, then paste its token."), row(input, go));
     }
-    // 2: the account, paired and confirmed here
+    // 2: the account, paired and confirmed here, watched till then (paired,
+    // there is nothing left to wait for)
     if (!state.paired) {
+      watch(mine, JSON.stringify(s));
       const p = state.pairing;
       if (p?.candidate) {
         return say(
@@ -198,13 +234,6 @@ export async function setup(root) {
         open.href = p.link;
         open.target = "_blank";
         open.rel = "noopener";
-        // drawn again once it is answered or let go, or another Pair (in
-        // another tab, say) made a pairing in its place: its link, each
-        // pairing's own, is how this view knows its pairing still waits
-        pollUntil(async () => {
-          const s = await fragment.call("state");
-          return !s.pairing || !!s.pairing.candidate || s.pairing.link !== p.link;
-        });
         // a pairing a release before made has its link alone
         if (!p.code) return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start.`), row(open));
         // its code, read off a computer's screen and typed on a phone: big,

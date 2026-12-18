@@ -445,6 +445,27 @@ test("the account that sends its code, spaced or dashed as it is typed, is propo
   assert.deepEqual([app.state().paired, app.state().pairing], [{ name: "Robin" }, null]);
 });
 
+test("a code typed in another script's digits (a Persian or Arabic keyboard's, Devanagari, fullwidth, a mathematical font's) is the same code, each digit read as its value; numerals that are no decimal digits are no code (FIN-1286, Paul 12-18)", async () => {
+  // each script's zero: its digit d is that zero plus d
+  for (const zero of [0x06f0, 0x0660, 0x0966, 0xff10, 0x1d7d8]) {
+    const { app, deliver, sent, made } = pairing();
+    const typed = (code) => [...code].map((d) => String.fromCodePoint(zero + Number(d)));
+    const right = typed(made.code);
+    // a wrong code in those digits is a wrong code, a miss as any
+    assert.deepEqual(await deliver({ text: typed(another(made.code)).join("") }), { proposed: false, conflict: false, why: "wrong" }, zero.toString(16));
+    assert.deepEqual(await deliver({ text: `${right.slice(0, 3).join("")} ${right.slice(3).join("")}` }), { proposed: true, conflict: false }, zero.toString(16));
+    assert.deepEqual([app.state().pairing.candidate, app.get("pairing").misses], [{ user: OWNER.id, name: "Robin" }, 1]);
+    assert.deepEqual(told(sent).map(([, text]) => text), ["That code didn't match. Check it on the page where you started, and send it again.", ALMOST]);
+  }
+  // circled digits and superscripts are numerals, not decimal digits:
+  // no code, no miss, no answer
+  const { app, deliver, sent } = pairing();
+  for (const text of ["①②③④⑤⑥", "¹²³⁴⁵⁶"]) {
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text }), { ignored: "not its owner's" }, text);
+  }
+  assert.deepEqual([app.state().pairing.candidate, app.get("pairing").misses, told(sent)], [null, 0, []]);
+});
+
 test("its link pairs as before: the account whose /start carries it is proposed, the page's question the same", async () => {
   const { app, deliver, sent, made } = pairing();
   assert.deepEqual(await deliver({ text: `/start ${nonceOf(made)}` }), { proposed: true, conflict: false });
