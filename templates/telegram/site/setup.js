@@ -198,9 +198,12 @@ export async function setup(root) {
         open.href = p.link;
         open.target = "_blank";
         open.rel = "noopener";
+        // drawn again once it is answered or let go, or another Pair (in
+        // another tab, say) made a pairing in its place: its link, each
+        // pairing's own, is how this view knows its pairing still waits
         pollUntil(async () => {
           const s = await fragment.call("state");
-          return !s.pairing || !!s.pairing.candidate;
+          return !s.pairing || !!s.pairing.candidate || s.pairing.link !== p.link;
         });
         // a pairing a release before made has its link alone
         if (!p.code) return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start.`), row(open));

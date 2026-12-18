@@ -121,3 +121,36 @@ test("its pairing step offers both ways at once: Open in Telegram, for a phone, 
     mock.timers.reset();
   }
 });
+
+test("a pairing made again elsewhere (another tab's Pair, or a second press here) replaces the one a view shows: its poll draws the new link and code, never the old (FIN-1286, review)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const expires = Date.now() + 60_000;
+    const first = { link: `https://t.me/maple_bot?start=${"a".repeat(32)}`, code: "048213", expires, candidate: null };
+    const second = { link: `https://t.me/maple_bot?start=${"b".repeat(32)}`, code: "731906", expires, candidate: null };
+    let pairing = first;
+    globalThis.fetch = async () => new Response(JSON.stringify({ bound: { door: "telegram" } }), { status: 200 });
+    globalThis.__fragment = {
+      me: async () => ({ role: "owner", platform: "https://platform.example" }),
+      call: async (op) => (op === "state" ? { bot: { username: "maple_bot" }, paired: null, pairing, answered: [] } : {}),
+    };
+    const root = new El("main");
+    await setup(root);
+    await settled();
+    const shown = () => (root.children.find((n) => n.className === "setup-row")?.children ?? []).map((n) => n.href ?? n.textContent);
+    assert.deepEqual(shown(), [first.link, "048 213"]);
+    // the same pairing still waiting: drawn as it was
+    mock.timers.tick(2000);
+    await settled();
+    await settled();
+    assert.deepEqual(shown(), [first.link, "048 213"]);
+    // replaced by another Pair: the next poll draws the pairing `propose` takes
+    pairing = second;
+    mock.timers.tick(2000);
+    await settled();
+    await settled();
+    assert.deepEqual(shown(), [second.link, "731 906"]);
+  } finally {
+    mock.timers.reset();
+  }
+});
