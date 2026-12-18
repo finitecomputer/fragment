@@ -3032,7 +3032,7 @@ const settings = createSettings({
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
-  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, firstAgentOffer, renderAgentFaces, paintHomes },
+  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, firstAgentOffer, firstAgentOffered: () => onboarding.offered(), renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   // their skills fragment is this place's own, as its computers pick it
   allFragments: () => hereFragments(), own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
@@ -3068,17 +3068,19 @@ const onboarding = createOnboarding({
   computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
   navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
+  // "Set up your agent" offered or taken away (`firstAgentOffer`)
+  offerChanged: () => { renderChats(); settingsAgentsChanged(); },
 });
 const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent } = onboarding;
 
-// A seat with no chats has its first agent made by a page that starts at
-// home (`start`: `owesFirstAgent`, then `creatingAgent`); a page that
-// starts anywhere else opens as asked and starts nothing, and with no chat
-// there is no row that goes home. So the sidebar's empty row and
-// Settings' Agents offer the way there, a page started at home, which
-// makes it (FIN-1287). Not while one is being made.
+// A first agent owed is made by a page that starts at home (`start`:
+// `owesFirstAgent`, then `creatingAgent`); a page that starts anywhere else
+// opens as asked and starts nothing, and with no chat there is no row that
+// goes home. So the sidebar's empty row and Settings' Agents offer the way
+// there, a page started at home, which makes it (FIN-1287): exactly while
+// the decider says owed and nothing is making it (onboarding.js `offered`).
 function firstAgentOffer(cls) {
-  if (state.guest || chats().length || onboarding.making()) return [];
+  if (!onboarding.offered()) return [];
   const go = el("a", cls, "Set up your agent");
   go.href = "/";
   return [go];
@@ -3237,6 +3239,8 @@ async function load(changed = false) {
   // answered, it goes on with what a failure put off, whoever asked
   if (computers && unknown) reopenSettings().catch(() => {});
   if (list && computers && onboarding.putOff()) resumeFirstRun();
+  // else asked again all the same, so what offers it is the decider's word now
+  else if (list && computers) onboarding.offerAgain();
   const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name) !== JSON.stringify(f)).map((f) => f.name)) : null;
   cardsLoad.wait = 0;
   loadCards(touched).catch(() => {});
@@ -3392,7 +3396,8 @@ async function start(open) {
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
-  setGuest(!!mine?.guest);
+  // their seat unread: unknown, not a seat (`owesFirstAgent` asks it again)
+  setGuest(mine ? !!mine.guest : null);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();
   // the first agent is made at home; settings open as asked, chats or not;
@@ -3405,8 +3410,9 @@ async function start(open) {
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
   // owed, the first run is made at home; a page that starts away from home
   // (a reload at Apps while it went on) starts nothing there, and their way
-  // home goes on with it (`resumeFirstRun`), as after a failed read
-  if (!open && await owesFirstAgent()) {
+  // home goes on with it (`resumeFirstRun`), as after a failed read; unknown,
+  // it is put off until a read answers
+  if (!open && (await owesFirstAgent()) === "owed") {
     if (!settings) return creatingAgent(mine?.seat ? {} : null);
     onboarding.putOffFirstRun();
   }

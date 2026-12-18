@@ -50,7 +50,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
   const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
-  const { getComputer, getComputers = () => [], getAgents, faceControls, agentSettings, addAgentForm, firstAgentOffer = () => [], renderAgentFaces, paintHomes } = agents;
+  const { getComputer, getComputers = () => [], getAgents, faceControls, agentSettings, addAgentForm, firstAgentOffer = () => [], firstAgentOffered = () => false, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
   // The CLI's one-line install, for macOS and Linux, from the exact release
@@ -386,7 +386,8 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   // roster that changes while settings are shown is drawn again in place
   // (`agentsChanged`)
   let drawnAgents = null;
-  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ");
+  // and whether the first agent is offered (`firstAgentOffer`), drawn under "None yet."
+  const rosterOf = () => [...[...getAgents().values()].map((a) => a.fragment), firstAgentOffered() ? "+first" : ""].join(" ");
   // An agent's card in Settings' Agents (its summary a box of one size:
   // agent-settings.js `SETTINGS_READ_MS`), and the line its picture and
   // name say what came of a change on: [card, said].
