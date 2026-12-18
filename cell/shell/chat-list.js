@@ -58,7 +58,7 @@ export const foldsOf = (saved) => new Set(Array.isArray(saved) ? saved.filter((k
 
 export function createChatList({ api, ui, data, selection, menus, navigation, listLive, load, store }) {
   const { $, el, patch, agentFace, notice } = ui;
-  const { byName, own, chats, shown, titleOf, chatTitle, homeMark, isGroup, agentOfChat, agentsOf, agents, allFragments, computerFor, isGuest, personId, isThread, waitingOn, renderThreads, offers } = data;
+  const { byName, own, chats, shown, titleOf, chatTitle, homeMark, isGroup, agentOfChat, agentsOf, agents, allFragments, computerFor, isGuest, personId, isThread, waitingOn, renderThreads, offers, firstAgentOffer } = data;
   // `onScreen`: the chat whose row is active (making.js `shownChat`);
   // `reading`: the chat whose messages are on screen (`readChat`), the one
   // alone marked seen and counted nothing unread (a chat being made's room
@@ -464,7 +464,12 @@ export function createChatList({ api, ui, data, selection, menus, navigation, li
       head.dataset.key = "head:shared";
       rows.push(head, ...sectionRows("shared", shared, rowOf, busy));
     }
-    if (!rows.some((r) => r.dataset.key.startsWith("chat:"))) rows.push(el("div", "empty-row", chats().length ? "Every chat is archived" : isGuest() ? "Chats shared with you show here" : "Your chats will appear here"));
+    if (!rows.some((r) => r.dataset.key.startsWith("chat:"))) {
+      const empty = el("div", "empty-row", chats().length ? "Every chat is archived" : isGuest() ? "Chats shared with you show here" : "Your chats will appear here");
+      // a seat with no chats, away from the page that makes its first agent
+      empty.append(...firstAgentOffer("quiet first-agent-offer"));
+      rows.push(empty);
+    }
     doingAgain(seen);
     agoAgain(next);
     patch($("chats"), rows);
