@@ -347,6 +347,15 @@
           "channel": {
             "type": "string"
           },
+          "dueAt": {
+            "default": null,
+            "description": "The scheduled minute (Unix ms, UTC) this firing was due for (FIN-1099).\nAbsent on any other record.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "kind": {
             "type": "string"
           },

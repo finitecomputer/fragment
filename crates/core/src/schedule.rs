@@ -283,6 +283,20 @@ pub fn fire_key(id: i64, due: i64) -> String {
     format!("schedule:{id}:{due}")
 }
 
+/// The schedule id and due minute encoded by `fire_key`, or `None` for any
+/// other record key (`post:…`, `<ledger>#<run>`, or a manual fire). Used when
+/// exposing the scheduled due minute on authorized channel reads (FIN-1099).
+pub fn fired_from(op: &str) -> Option<(i64, i64)> {
+    let rest = op.strip_prefix("schedule:")?;
+    let (id, due) = rest.split_once(':')?;
+    if due.contains(':') {
+        return None;
+    }
+    let id: i64 = id.parse().ok().filter(|&n| n > 0)?;
+    let due: i64 = due.parse().ok().filter(|&n| n > 0)?;
+    Some((id, due))
+}
+
 /// The key a manual fire (`POST /api/f/{name}/schedules/{id}/fire`) appends
 /// under: unique per trigger so it never collides with a scheduled tick's key.
 pub fn manual_fire_key(id: i64, now_ms: i64, nonce: u64) -> String {
@@ -579,6 +593,15 @@ mod tests {
         assert!(!shown(Role::Editor, Some(Role::Owner)), "an editor sees no schedule of an owner's channel");
         assert!(shown(Role::Viewer, Some(Role::Viewer)), "a viewer sees one of a viewers' channel");
         assert!(shown(Role::Owner, None) && !shown(Role::Editor, None) && !shown(Role::Viewer, None), "a channel no longer declared: its owner alone");
+    }
+
+    #[test]
+    fn fired_from_round_trips_fire_key_and_rejects_other_keys() {
+        assert_eq!(fired_from(&fire_key(7, 1_790_000_000_000)), Some((7, 1_790_000_000_000)));
+        assert_eq!(fired_from(&fire_key(1, 60_000)), Some((1, 60_000)));
+        for other in ["", "post:npub1a/1", "npub1a/op#2", "schedule:0:60000", "schedule:1:0", "schedule:-1:60000", "schedule:1:60000:extra", "schedule:abc:60000", "schedule:1"] {
+            assert_eq!(fired_from(other), None, "{other:?}");
+        }
     }
 
     #[test]
