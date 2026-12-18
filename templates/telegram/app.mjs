@@ -315,20 +315,32 @@ function outgoing(a) {
   return { sha256: a.sha256, size: a.size, name, type: MEDIA_TYPE.test(said) && said.length <= FILE_TYPE_MAX_BYTES ? said : "application/octet-stream" };
 }
 
+// Whether the account a run began sending to is still the one paired, read
+// again as a step of its own (a run reads each step's answer back as it
+// was): one its owner unpaired, or another paired in its place, meanwhile
+// is sent nothing more of it.
+async function stillPaired(job, paired) {
+  const now = (await job.call("route", {})).paired;
+  return now?.user === paired.user && now?.chat === paired.chat;
+}
+
 /// One of a reply's files, sent to the paired chat from this chat's blobs:
 /// an image within a photo's bound as a photo, anything else (or a photo
 /// Telegram will not show: too wide, say) as a document, its name and
-/// type kept. Null once it went, else why not (`big`: past what a bot
-/// sends; `lost`: anything else, Telegram's refusal or a step that failed).
-async function sendFile(job, api, chat, f) {
+/// type kept, each send after a look that its account is still paired.
+/// Null once it went, else why not (`big`: past what a bot sends;
+/// `unpaired`: its account no longer the one paired; `lost`: anything
+/// else, Telegram's refusal or a step that failed).
+async function sendFile(job, api, paired, f) {
   if (f.size > SEND_MAX) return "big";
   const file = { blob: f.sha256, name: f.name, type: f.type };
   const photo = PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX;
   // bounded: at most a photo, then a document
   for (const [method, field] of photo ? [["sendPhoto", "photo"], ["sendDocument", "document"]] : [["sendDocument", "document"]]) {
+    if (!(await stillPaired(job, paired))) return "unpaired";
     let sent;
     try {
-      sent = await telegram(job, api, method, { form: { chat_id: String(chat), [field]: file } });
+      sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), [field]: file } });
     } catch {
       return "lost";
     }
@@ -634,15 +646,19 @@ export class App extends DurableObject {
     let sent = text ? await sendRich(job, api, paired.chat, text) : 0;
     let carried = 0;
     const missed = [];
+    // its account unpaired, or another paired, meanwhile: nothing more goes
+    const gone = () => ({ sent: sent + carried, files: carried, why: "no longer paired" });
     // bounded: FILES_OUT_MAX files, each at most two sends
     for (const a of files.slice(0, FILES_OUT_MAX)) {
       const f = outgoing(a);
-      const why = f ? await sendFile(job, api, paired.chat, f) : "lost";
+      const why = f ? await sendFile(job, api, paired, f) : "lost";
+      if (why === "unpaired") return gone();
       if (why) missed.push(NOT_SENT(f, why));
       else carried += 1;
     }
     if (files.length > FILES_OUT_MAX) missed.push(MORE_FILES(files.length - FILES_OUT_MAX));
     if (missed.length) {
+      if (!(await stillPaired(job, paired))) return gone();
       await send(job, api, paired.chat, missed.join("\n"));
       sent += 1;
     }

@@ -332,6 +332,35 @@ test("at most as many files as one message carries go, the rest said so; a name 
   assert.deepEqual(m.sent.map((s) => [s.form.document.name, s.form.document.type]), [["line break .txt", "text/plain"], ["\u00e9".repeat(100), "application/octet-stream"], ["file", "text/plain"]]);
 });
 
+test("an account unpaired, or another paired, while a reply's files go gets nothing more of it: no file after, no photo sent again as a document, no note (FIN-1279)", async () => {
+  const refuse = (description) => ({ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description }) });
+  const OTHER = { user: 456, chat: 456, name: "Someone", bot: 7 };
+  // unpaired, or another account paired, as its first file goes
+  for (const meanwhile of [(app) => app.unpair({}, { agent: null }), (app) => app.put("paired", OTHER)]) {
+    const m = mirroring(undefined, (method) => {
+      if (method === "sendDocument") meanwhile(m.app);
+      return null;
+    });
+    assert.deepEqual(await replying(m, "Here.", { attachments: [PDF, PNG] }), { sent: 2, files: 1, why: "no longer paired" });
+    assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendDocument"], "its first file went before; nothing after it, to either account");
+  }
+  // unpaired as Telegram refuses a photo: not sent again as a document
+  const photo = mirroring(undefined, (method) => {
+    if (method !== "sendPhoto") return null;
+    photo.app.unpair({}, { agent: null });
+    return refuse("Bad Request: PHOTO_INVALID_DIMENSIONS");
+  });
+  assert.deepEqual(await replying(photo, "", { attachments: [PNG] }), { sent: 0, files: 0, why: "no longer paired" });
+  assert.deepEqual(photo.sent.map((s) => s.method), ["sendPhoto"]);
+  // unpaired as its only file is refused: no note of it after
+  const noted = mirroring(undefined, () => {
+    noted.app.unpair({}, { agent: null });
+    return refuse("Bad Request: wrong file identifier/HTTP URL specified");
+  });
+  assert.deepEqual(await replying(noted, "", { attachments: [PDF] }), { sent: 0, files: 0, why: "no longer paired" });
+  assert.deepEqual(noted.sent.map((s) => s.method), ["sendDocument"]);
+});
+
 test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-format refusal (FIN-1280)", async () => {
   const runWith = (onRich) => {
     const { app } = world(BOTS);
