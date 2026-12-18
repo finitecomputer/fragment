@@ -168,6 +168,8 @@ function page(world, { at = null, atHere, guest = false } = {}) {
   let here = at;
   let guestNow = guest;
   let action = null;
+  // the notice shown (its ask: shell.js `asks`), which a chat opened takes away
+  let told = 0;
   const load = async () => {
     state.fragments = world.rows();
     state.computer = world.computer();
@@ -179,7 +181,7 @@ function page(world, { at = null, atHere, guest = false } = {}) {
   const titleOf = (name) => state.fragments.find((f) => f.name === name)?.title || labelOf(name);
   const onboarding = createOnboarding({
     api: world.api,
-    ui: { $: node, el: node, notice: (title, text, act) => { action = act ?? null; return notices.push(title); }, hideNotice() {}, noticeCurrent: () => false },
+    ui: { $: node, el: node, notice: (title, text, act) => { action = act ?? null; notices.push(title); return ++told; }, hideNotice: () => { told++; }, noticeCurrent: (ask) => ask === told },
     account: { person: () => ({ email: "kim@e2e.test" }), isGuest: () => guestNow, setGuest: (g) => { guestNow = g; }, hasInvites: () => 0 },
     fragments: {
       // shell.js's: the page's own place's rows
@@ -205,7 +207,7 @@ function page(world, { at = null, atHere, guest = false } = {}) {
       seg: (s) => encodeURIComponent(s),
     },
     computer: { computerView: () => state.computer, computerFailed: () => false, agents: () => state.agents, computerOf: async () => state.computer, computerIs() {} },
-    navigation: { start() {}, openChat: (name) => state.frames.add(name), atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome" },
+    navigation: { start() {}, openChat: (name) => { told++; state.frames.add(name); }, atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome" },
     reads: () => ({ listFailed: false, updating: false }),
     load,
     skillsFragment: async () => ({}),
@@ -231,7 +233,7 @@ function page(world, { at = null, atHere, guest = false } = {}) {
   const go = (where) => { here = where; };
   // the last notice's action pressed (Try again)
   const press = () => action?.onclick();
-  return { onboarding, opened, home, go, press, load, notices };
+  return { onboarding, opened, home, go, press, load, notices, frames: () => [...state.frames] };
 }
 
 // Wren made whole: one agent of that name with its role and job, on the
@@ -652,6 +654,23 @@ test("two tabs: one making the first agent, the other arriving home meanwhile ma
   firstRunMade(world);
   assert.equal(await b.onboarding.owesFirstAgent(), "not owed");
   assert.equal(b.onboarding.offered(), false, "nothing offered once it is made");
+});
+
+test("two tabs opened at home at once: one makes the first agent, the other opens its chat", async () => {
+  const world = platform({ first: false });
+  world.hold((method, path, body) => method === "POST" && path === "/api/fragments" && body.template === "agent");
+  const a = page(world);
+  const making = a.opened();
+  await until(() => world.holding() === 1);
+  const b = page(world);
+  const waiting = b.opened();
+  await new Promise((r) => setTimeout(r, 20));
+  world.release();
+  await Promise.all([making, waiting]);
+  await world.quiet();
+  firstRunMade(world);
+  const chat = world.rows().find((f) => f.kind === "chat").name;
+  assert.deepEqual(b.frames(), [chat], "the other tab shows its chat, not an empty home");
 });
 
 test("Try again after another tab made the first agent makes no second agent or chat", async () => {

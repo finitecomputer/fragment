@@ -648,17 +648,26 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       // an earlier try chose: two tabs, or a Try again after another tab
       // made it, make one agent and one chat (FIN-1287). Not owed (made
       // meanwhile) or unknown (put off: `owesFirstAgent`), nothing is made.
+      let owed = OWED;
       const made = await oneAtATime(async () => {
         if (!setup?.added) {
           await load();
-          if ((await owesFirstAgent()) !== OWED) return null;
+          owed = await owesFirstAgent();
+          if (owed !== OWED) return null;
           setup = null;
         }
         return defaultAgent();
       });
       if (!made) {
         setup = null;
-        if (noticeCurrent(makingSaid)) hideNotice();
+        // made meanwhile (another tab), and "Making your agent…" still all
+        // that is shown: its chat opens, as a page at home opens one
+        if (noticeCurrent(makingSaid)) {
+          hideNotice();
+          const agent = owed === NOT_OWED && atHome() ? primaryAgent() : null;
+          const itsChat = agent && agentsOwnChat(agent.fragment);
+          if (itsChat) openChat(itsChat.name);
+        }
         rosterChanged();
         return null;
       }
