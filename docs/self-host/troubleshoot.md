@@ -637,6 +637,22 @@ second.
 themselves and free their memory. If this happens at your busiest times,
 the box needs more memory ([prepare.md](prepare.md#hardware)).
 
+### SimpleX's setup says "Couldn't reach SimpleX"
+
+**Cause:** each person who links SimpleX gets a small VM that stays on:
+256 MB of the computers' budget and one of the engine's `vms_max`. Its
+first start sets up its databases, which takes about a minute on a Mac.
+When the budget or `vms_max` is full, it can't start at all.
+
+**Fix:** press **Try again** once, since a first link on a busy box can
+outlast the first try. If it fails again, check in the box that
+`/etc/sandcastle/engine.json` leaves room for it: `memory_mib_max` and
+`vms_max` as [install.md](install.md) sizes them for your people. Then:
+
+```sh
+sudo systemctl restart sandcastle-engine
+```
+
 ### Agents can't reach a service on your network
 
 **Cause:** by default, agents' apps and jobs reach only public internet
