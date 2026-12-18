@@ -3390,7 +3390,13 @@ async function start(open) {
   // after it is given: its first run waits for it (`seatFirst`)
   // settings or the Apps page, as the address asks
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
-  if (!open && !settings && await owesFirstAgent()) return creatingAgent(mine?.seat ? {} : null);
+  // owed, the first run is made at home; a page that starts away from home
+  // (a reload at Apps while it went on) starts nothing there, and their way
+  // home goes on with it (`resumeFirstRun`), as after a failed read
+  if (!open && await owesFirstAgent()) {
+    if (!settings) return creatingAgent(mine?.seat ? {} : null);
+    onboarding.putOffFirstRun();
+  }
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();
   const askMatch = !open ? location.pathname.match(ASK_PATH) : null;

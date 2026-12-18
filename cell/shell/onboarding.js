@@ -369,7 +369,8 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     return !!members && !(members.members ?? []).some((m) => m.principal === id);
   }
   // The first run's question, put off while their computer could not be read
-  // (`owesFirstAgent`), is asked again by each read that answers (`load`:
+  // (`owesFirstAgent`), or owed as a page started away from home (shell.js
+  // `start`), is asked again by each read that answers (`load`:
   // Try again's, or the list's socket's) and each arrival home (`openChat`,
   // the one way there), while the person is at home, and after it too (they
   // may have gone to Settings meanwhile: then their way back asks it). Owed,
@@ -691,5 +692,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       if (await helloDue(from, id)) await hello(agent, chat, from);
     },
     putOff: () => firstRunPutOff,
+    // owed as a page starts away from home (shell.js `start`)
+    putOffFirstRun: () => { firstRunPutOff = true; },
   };
 }
