@@ -1262,9 +1262,12 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
 // person's own `GET /api/identities/me`, the connectors its policy allows,
 // SimpleX's where it runs doors); a release before it names none, and all
 // three are. One it does not offer has no Set up: an agent whose connector
-// was set up before keeps its row, Off on this platform, and Open, its
-// chat, which is kept and silent, and works again once it is offered
-// (cell/src/doors.rs `open_binding`).
+// was set up before keeps its row, Off on this platform: Open, its chat,
+// which is kept and silent, and works again once it is offered
+// (cell/src/doors.rs `open_binding`); and Manage, its setup page, where its
+// owner undoes it (Unpair, Unlink: always theirs). That row is drawn from
+// each of their chats whose door answered, whatever another's did; a read
+// that failed says so beside it, with Try again, and is asked again.
 
 // Each connector: its door (its template's), its name, its section's line,
 // what it is (a tag each, beside "Experimental": Paul, 2026-10-31,
@@ -1303,6 +1306,10 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
   // each read connector's door by its name ({door, agent}, or null), as the
   // latest read says; null while it has not answered whole
   let doors = null;
+  // each that answered the latest read, whole or not: what an agent's chat
+  // set up before is, while its way in is off here (its Off row), whatever
+  // another chat's read answered
+  let known = new Map();
   let reads = 0;
   const bound = new Set();
   // the chats with reach the last read asked about
@@ -1325,13 +1332,15 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     const answers = await Promise.all(names.map((name) => api("GET", `/api/f/${seg(name)}/door`).then((r) => [name, r.bound ?? null], (e) => [name, e.status === 404 ? null : undefined])));
     if (mine !== reads) return false;
     const whole = answers.every(([, b]) => b !== undefined);
-    doors = whole ? new Map(answers) : null;
+    known = new Map(answers.filter(([, b]) => b !== undefined));
+    doors = whole ? known : null;
     // what reads a binding (an agent's SimpleX home) reads it again
     doorsRead();
     return whole;
   }
-  // the connector bound as `agent`'s `door`, if any
-  const boundOf = (door, agent) => [...(doors ?? [])].find(([, b]) => b?.door === door && b.agent === agent)?.[0] ?? null;
+  // the connector bound as `agent`'s `door`, if any (`from`: a read whole,
+  // unless what answered is enough)
+  const boundOf = (door, agent, from = doors) => [...(from ?? [])].find(([, b]) => b?.door === door && b.agent === agent)?.[0] ?? null;
   // its setup page, offering the bot token its owner's Vault holds for
   // `agent` where its kind takes one (Telegram's, a bot moved from
   // finite.computer, FIN-463 F11): a secret bound to it toward that host
@@ -1414,6 +1423,7 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       reads++;
       doors = new Map(doors ?? []);
       doors.set(made.name, { door: door.door, agent: door.agent });
+      known = doors;
       // the list read first, so its chat is under its agent as its setup opens
       await load().catch(() => {});
       await openConnector(kind, pressed, made.name, agent);
@@ -1447,8 +1457,20 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     const m = messengers();
     return !Array.isArray(m) || m.includes(kind.door);
   };
-  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making], kind === SIMPLEX ? computerKey() : "", offered(kind)]);
-  // an agent's connector set up before it was turned off here: Open alone
+  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...known], [...making], kind === SIMPLEX ? computerKey() : "", offered(kind)]);
+  // its setup page, from an Off row: the one its Set up opens while it is
+  // offered, where its owner undoes it (Unpair, Unlink), which is always
+  // theirs; it makes and binds nothing
+  async function manage(kind, connector, agent) {
+    const pressed = pressSetup();
+    try {
+      await openConnector(kind, pressed, connector, agent);
+    } catch (e) {
+      notice(`${kind.title} didn't open`, e.message);
+    }
+  }
+  // an agent's connector set up before it was turned off here: its chat,
+  // and its setup page, to undo it
   function offRow(kind, a, connector) {
     const said = el("span", "settings-off", "Off on this platform");
     said.dataset[`${kind.door}Off`] = a.fragment;
@@ -1456,7 +1478,11 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     open.type = "button";
     open.dataset[`${kind.door}Open`] = connector;
     open.onclick = () => openChat(connector);
-    return markOffer(actionLine(named(el("span"), a.fragment), said, open), a.fragment, "doors");
+    const page = el("button", "row", "Manage");
+    page.type = "button";
+    page.dataset[`${kind.door}Manage`] = connector;
+    page.onclick = () => manage(kind, connector, a.fragment);
+    return markOffer(actionLine(named(el("span"), a.fragment), said, open, page), a.fragment, "doors");
   }
   function fill(kind, s) {
     s.replaceChildren(...s.querySelectorAll(":scope > h2"));
@@ -1479,8 +1505,14 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       // one: docs/bridge.md, "SimpleX") has that connector's row
       const its = kind === SIMPLEX && read && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
       if (its) return its;
+      if (!on) {
+        // set up before it was turned off here: Off, as what answered says
+        const was = boundOf(kind.door, a.fragment, known);
+        if (was) return (off = true), offRow(kind, a, was);
+        // none: nothing to draw, unless the read failed (Try again, below)
+        if (doors) return null;
+      }
       const connector = boundOf(kind.door, a.fragment);
-      if (!on) return connector ? ((off = true), offRow(kind, a, connector)) : null;
       const busy = making.has(`${kind.door} ${a.fragment}`);
       const go = el("button", "row", busy ? "Setting up…" : doors ? "Set up" : "Try again");
       go.type = "button";
@@ -1504,12 +1536,13 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     if (jump) jump.hidden = s.hidden;
   }
   // The sections drawn again as their view and doors now say, while
-  // Settings show them; the doors read first when asked (`read`) or when
-  // the list's chats with reach changed since they were.
+  // Settings show them; the doors read first when asked (`read`), when the
+  // list's chats with reach changed since they were, or when their last
+  // read did not answer whole (so a door that failed is asked again).
   async function refreshConnectors(read = false) {
     const shown = [TELEGRAM, SLACK, SIMPLEX].filter((kind) => document.getElementById(sectionId(kind)));
     if (!shown.length) return;
-    if (read || (listed() && JSON.stringify(reaching()) !== asked)) await readDoors();
+    if (read || (listed() && (doors === null || JSON.stringify(reaching()) !== asked))) await readDoors();
     for (const kind of shown) {
       const s = document.getElementById(sectionId(kind));
       if (s && s.dataset.key !== keyOf(kind)) fill(kind, s);

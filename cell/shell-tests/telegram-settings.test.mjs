@@ -139,7 +139,7 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
   globalThis.document = { getElementById: (id) => sections[id] ?? null, querySelector: () => null };
   // `kind`: which connector's section (Telegram's, unless SimpleX's)
   const draw = (kind = "telegram") => {
-    drawn = kind === "simplex" ? telegram.simplexSection() : telegram.telegramSection();
+    drawn = kind === "simplex" ? telegram.simplexSection() : kind === "slack" ? telegram.slackSection() : telegram.telegramSection();
     sections = { [`settings-${kind}`]: drawn };
     return drawn;
   };
@@ -457,12 +457,12 @@ test("one the deployment offers is drawn as before; a release that names none of
   }
 });
 
-test("one it does not offer has no Set up: an agent's chat set up before keeps its row, Off on this platform, with Open; none other is drawn", async () => {
+test("one it does not offer has no Set up: an agent's chat set up before keeps its row, Off on this platform, with Open and Manage; none other is drawn", async () => {
   for (const messengers of [[], ["slack", "simplex"]]) {
     const w = world({ messengers });
     await w.telegram.readConnectors();
     const s = w.draw();
-    assert.deepEqual(w.shown(), [["Open"]], "maple's alone, its chat to open");
+    assert.deepEqual(w.shown(), [["Open", "Manage"]], "maple's alone, its chat to open and its setup page");
     const off = all(w.rows()[0]).find((n) => n.className === "settings-off");
     assert.equal(off?.textContent, "Off on this platform");
     assert.equal(off.dataset.telegramOff, "maple--a1b2");
@@ -495,4 +495,56 @@ test("SimpleX not offered (no doors) keeps an agent's link on its computer as it
   w.draw("simplex");
   assert.deepEqual(w.rows(), [kept], "its computer's, and no Set up for the other");
   assert.equal(w.said(), "Message your agents from SimpleX Chat.", "nothing said of off beside it");
+});
+
+// Review round 1 (Codex, #1932): its admin turned Slack off after its owner
+// paired it. Every way in has a way out: its row still reaches its setup
+// page, where Unpair is; and the row comes from their own chats, whatever
+// another chat's door read answers.
+// Slack's connector of maple's, set up and paired before it went off
+function withSlack(w) {
+  const name = "maple-slack--s5t6";
+  w.server.push({ name, kind: "chat", role: "owner", sharing: { reach: true } });
+  w.list.push({ name, kind: "chat", role: "owner", sharing: { reach: true } });
+  w.doors[name] = { door: "slack", agent: "maple--a1b2" };
+  return name;
+}
+
+test("off, a chat set up before still reaches its setup page (Unpair there), from its row: Manage, never a new Set up", async () => {
+  for (const [kind, title] of [["slack", "Slack"], ["telegram", "Telegram"]]) {
+    const w = world({ messengers: ["simplex"] });
+    const slack = withSlack(w);
+    const name = kind === "slack" ? slack : "maple-telegram--e5f6";
+    await w.telegram.readConnectors();
+    w.draw(kind);
+    assert.deepEqual(w.shown(), [["Open", "Manage"]], `${kind}: maple's, its chat and its setup page`);
+    assert.equal(buttons(w.rows()[0])[1].dataset[`${kind}Manage`], name);
+    await w.press(0, "Manage");
+    assert.equal(w.opened.length, 1, `${kind}: its setup page opened`);
+    assert.equal(w.opened[0].name, name);
+    assert.equal(w.opened[0].agent, "maple--a1b2");
+    assert.equal(w.opened[0].title, title);
+    assert.match(w.opened[0].src, new RegExp(`^/auth/frame\\?name=${name}&return=/setup\\.html`));
+    assert.ok(!w.asked.some((a) => !a.startsWith("GET")), `${kind}: nothing made or bound`);
+  }
+});
+
+test("off, a door read that fails keeps a chat set up before Off, and says the read failed with Try again; the next refresh, its read answered, draws it whole", async () => {
+  // another chat of theirs unread, or this one itself
+  for (const failing of ["keyed-chat--j9k2", "maple-slack--s5t6"]) {
+    const w = world({ messengers: ["simplex", "telegram"] });
+    withSlack(w);
+    w.refuse.add(failing);
+    await w.telegram.readConnectors();
+    const s = w.draw("slack");
+    assert.equal(s.hidden, false, `${failing}: shown, not hidden`);
+    assert.equal(w.said(), "Couldn't read your Slack chats.");
+    const own = failing === "keyed-chat--j9k2";
+    assert.deepEqual(w.shown(), own ? [["Open", "Manage"], ["Try again"]] : [["Try again"], ["Try again"]], `${failing}: what is known Off, Try again for the rest`);
+    w.refuse.clear();
+    await w.telegram.refreshConnectors();
+    assert.deepEqual(w.shown(), [["Open", "Manage"]], `${failing}: the next refresh reads again, and draws it`);
+    assert.equal(w.said(), "Slack is off on this platform. Your chats are kept, and work again if it's turned back on.");
+    assert.equal(s.hidden, false);
+  }
 });

@@ -14,7 +14,8 @@
 //!   owner's same ask does, and its model call goes;
 //! - a teammate's DM is a room of its own;
 //! - a delivery not signed by its secret is refused, and one Slack sends
-//!   again is taken once.
+//!   again is taken once;
+//! - turned off after it was paired (FIN-1289), its owner still unpairs it.
 //!
 //! A self-hosted stack without its public inbox allows no Slack (its
 //! platform is not on the internet): its door is refused, and the rest
@@ -204,6 +205,24 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
         "a teammate's DM is heard in a room of its own, and answered in that DM",
         run["output"]["heard"] == true && rec["body"]["room"] == json!({ "id": format!("D{MAPLE}"), "name": "DM" }) && answered,
         json!({ "run": run, "record": rec, "sent": slack.sent() }),
+    );
+
+    // its admin turns Slack off after its owner paired it (the lever, on
+    // this connector alone, stands in for the deployment's `messengers`,
+    // FIN-1289): what its setup page reads still says it is paired and
+    // bound, so the page offers Unpair, and its owner's Unpair goes, no
+    // account left paired; every way in has a way out (#1932's review)
+    let lever = |p: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "connectors", "policy": p })));
+    anyhow::ensure!(lever(json!([{ "id": "simplex" }]))?.status == 200, "the connectors lever");
+    let before = state();
+    let door = api.signed(c.owner, "GET", &format!("/api/f/{name}/door"), None)?;
+    let r = api.op(c.owner, &name, "unpair", "unpair-off", json!({}))?;
+    let after = state();
+    anyhow::ensure!(lever(Value::Null)?.status == 200, "the connectors lever");
+    s.ok(
+        "Slack turned off after its owner paired it: its setup page's reads still say paired and bound (so it offers Unpair), and its owner's Unpair goes, leaving no account paired",
+        before["paired"]["name"] == "Paul" && door.status == 200 && door.body["bound"] == json!({ "door": "slack", "agent": c.agent }) && r.status == 200 && after["paired"].is_null(),
+        json!({ "before": before, "door": door.body, "unpair": r.body, "after": after }),
     );
     Ok(())
 }

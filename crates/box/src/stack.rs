@@ -361,7 +361,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         images: vec![(COMPUTER_IMAGE.into(), computer_image(release, config)?)],
         computer_snapshots: false,
         computers: true,
-        doors: DOORS,
+        doors: runs_doors(release)?,
         computer_internet: true,
         door_internet: true,
         // the krun engine answers each intercepted name itself, at an
@@ -748,7 +748,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         (Some(p), None) => println!("  inbox:     public at {} did not start (above): outside senders are refused", p.url),
         (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
     }
-    println!("  {}", messengers_said(config));
+    println!("  {}", messengers_said(config, runs_doors(release)?));
     println!("  node log:  {}", node.log.display());
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
@@ -814,15 +814,20 @@ fn engine_lines(config: &Config, health: Option<serde_json::Value>) -> Vec<Strin
     }
 }
 
-/// Whether the box runs SimpleX doors: not yet (its release leaves the
-/// door's class out: xtask's box_pack `stage_cell`), so its cell offers no
-/// SimpleX, whatever its messengers allow (`messengers_said`).
-const DOORS: bool = false;
+/// Whether the box runs SimpleX doors: as its release's cell config says,
+/// which names the doors' class only where its packaging kept it (xtask's
+/// box_pack `stage_cell` leaves it out of every box release today). Without
+/// it, its cell offers no SimpleX, whatever its messengers allow
+/// (`messengers_said`).
+pub fn runs_doors(release: &Release) -> Result<bool> {
+    let config = devstack::read_config(&release.cell())?;
+    Ok(config["containers"].as_array().is_some_and(|c| c.iter().any(|c| c["class_name"] == devstack::DOOR_CLASS)))
+}
 
 /// What `check` and the ready lines say of the messengers its people may
 /// use: those its config allows (`Config::messengers`), those it leaves
-/// off, and one allowed that this release can't run.
-fn messengers_said(config: &Config) -> String {
+/// off, and one allowed that this release can't run (no `doors`).
+fn messengers_said(config: &Config, doors: bool) -> String {
     let name = |id: &str| match id {
         "simplex" => "SimpleX",
         "slack" => "Slack",
@@ -838,7 +843,7 @@ fn messengers_said(config: &Config) -> String {
     if !off.is_empty() {
         said.push_str(&format!("; off: {}", list(off)));
     }
-    if !DOORS && config.messengers.iter().any(|m| m == fragment_core::door::SIMPLEX) {
+    if !doors && config.messengers.iter().any(|m| m == fragment_core::door::SIMPLEX) {
         said.push_str("; SimpleX: not on this release yet, so Settings doesn't offer it");
     }
     said
@@ -1049,7 +1054,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
             true => "connections: none".to_string(),
             false => format!("connections: {}", config.connections.iter().map(|c| c.row.as_str()).collect::<Vec<_>>().join(", ")),
         },
-        messengers_said(config),
+        messengers_said(config, runs_doors(release)?),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
     if let Some(list) = list {
@@ -1106,6 +1111,8 @@ mod tests {
         let repo = devstack::cell_dir();
         let mut config = devstack::read_config(&repo).unwrap();
         config.as_object_mut().unwrap().remove("build");
+        // as xtask's box_pack stages it: no SimpleX doors' class
+        config["containers"].as_array_mut().unwrap().retain(|c| c["class_name"] != devstack::DOOR_CLASS);
         fs::write(cell.join("wrangler.jsonc"), config.to_string()).unwrap();
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
         fs::copy(repo.join(devstack::CLEANER_CONFIG), cell.join(devstack::CLEANER_CONFIG)).unwrap();
@@ -1582,12 +1589,23 @@ mod tests {
             assert_eq!((with.inbox_url.as_deref(), ids(&with)), (Some("https://inbox.tailnet.ts.net"), vec!["simplex".to_string(), "slack".to_string()]));
             assert_eq!(ids(&plan(&slack_alone, &release, &state).unwrap().fleet), ["slack"]);
             assert!(ids(&plan(&none, &release, &state).unwrap().fleet).is_empty(), "none: `[]`");
-            assert!(!with.doors, "no doors on a box yet");
+            assert!(!with.doors, "no doors: its release's packaging left their class out");
         }
-        assert_eq!(messengers_said(&off), "messengers: SimpleX; off: Telegram, Slack; SimpleX: not on this release yet, so Settings doesn't offer it");
-        assert_eq!(messengers_said(&on), "messengers: SimpleX, Slack; off: Telegram; SimpleX: not on this release yet, so Settings doesn't offer it");
-        assert_eq!(messengers_said(&slack_alone), "messengers: Slack; off: SimpleX, Telegram");
-        assert_eq!(messengers_said(&none), "messengers: none; off: SimpleX, Telegram, Slack");
+        assert!(!runs_doors(&release).unwrap());
+        assert_eq!(messengers_said(&off, false), "messengers: SimpleX; off: Telegram, Slack; SimpleX: not on this release yet, so Settings doesn't offer it");
+        assert_eq!(messengers_said(&on, false), "messengers: SimpleX, Slack; off: Telegram; SimpleX: not on this release yet, so Settings doesn't offer it");
+        assert_eq!(messengers_said(&slack_alone, false), "messengers: Slack; off: SimpleX, Telegram");
+        assert_eq!(messengers_said(&none, false), "messengers: none; off: SimpleX, Telegram, Slack");
+        // a release whose packaging kept the doors' class runs them: one fact,
+        // its packaging's, and SimpleX said as on
+        let cell = release.cell();
+        let mut kept = devstack::read_config(&cell).unwrap();
+        kept["containers"].as_array_mut().unwrap().push(json!({ "class_name": devstack::DOOR_CLASS, "image": "door" }));
+        fs::write(cell.join("wrangler.jsonc"), kept.to_string()).unwrap();
+        assert!(runs_doors(&release).unwrap());
+        assert_eq!(messengers_said(&on, true), "messengers: SimpleX, Slack; off: Telegram");
+        kept["containers"].as_array_mut().unwrap().retain(|c| c["class_name"] != devstack::DOOR_CLASS);
+        fs::write(cell.join("wrangler.jsonc"), kept.to_string()).unwrap();
         // the cell's variables say it
         let mut fleet = plan(&on, &release, &state).unwrap().fleet;
         write_project(&release, &state.node()).unwrap();
