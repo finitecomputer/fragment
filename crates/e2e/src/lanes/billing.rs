@@ -1860,10 +1860,10 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
         shots_at(&mut b, &page, &shots, &format!("5-billing-{scheme}"), Some("document.querySelector('[data-credit]')?.scrollIntoView({ block: 'center' })"))?;
     }
     b.color_scheme(&page, "light")?;
-    let bar = b.eval(&page, "document.querySelector('[data-credit] [role=progressbar]')?.getAttribute('aria-valuemax')")?;
+    let bar = b.eval(&page, "Number(document.querySelector('[data-credit] [role=progressbar]')?.getAttribute('aria-valuemax'))")?;
     s.ok(
         "Billing shows the seat price as the monthly limit while the ledger keeps the included grant",
-        bar == offer.seat_micros.to_string() && ledger(api, &gus)["includedGrantedMicros"] == offer.included_micros,
+        bar == offer.seat_micros && ledger(api, &gus)["includedGrantedMicros"] == offer.included_micros,
         json!({ "limit": bar, "shown": text(&mut b, &page) }),
     );
     let shown = text(&mut b, &page);
