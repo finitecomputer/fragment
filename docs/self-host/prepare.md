@@ -124,17 +124,16 @@ and how.
     browser is open;
   - plan for one person in three having an agent awake at the busiest
     time;
-  - each person who links SimpleX to their agent gets a SimpleX door: a
-    small VM that holds their SimpleX connection, always on, whether or
+  - each person who sets up SimpleX for their agent gets a SimpleX door:
+    a small VM that holds their SimpleX connection, always on, whether or
     not their agent is awake. The engine counts each as 256 MB against the
     same budget.
 
-  For example, a Mac Studio with 128 GB leaves the box 112 GB. The budget
-  is then 104 GB, room for 17 agents awake at once. But the engine's
-  settings from [Step 4](install.md#step-4-the-sandcastle-engine) let it
-  run at most 16 computers at a time, so 16: enough for about 50 people.
-  If all 50 link SimpleX, their doors take 12.5 GB of the budget, which
-  leaves room for 15 agents awake at once.
+  For example, a Mac Studio with 128 GB leaves the box 112 GB. Linux in
+  the box sees about 2% less, so the budget is about 102 GB, room for 16
+  agents awake at once: enough for about 50 people. If all 50 set up
+  SimpleX, their doors take 12.5 GB of the budget, which leaves room for
+  14 agents awake at once.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
 

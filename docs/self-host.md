@@ -946,7 +946,8 @@ CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box \
   CODESTORAGE_PRIVATE_KEY_FILE=… cargo xtask dev --runtime celld --codestore external
 MACROFICHE_BIN=… FRAGMENT_E2E_CODESTORE=macrofiche cargo xtask e2e --only codestore,create,…
 # a box's release, then the box (self-host/install.md)
-cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:…
+cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:… \
+  --door-image <registry>/fragment-door@sha256:…
 <prefix>/releases/<version>/bin/fragment-box activate
 <prefix>/current/bin/fragment-box run --config box.jsonc
 ```

@@ -261,8 +261,10 @@ no secrets, and `fragment-box check` reads it as `fragment`.
   chats and pages too little, and `check` refuses it.
 - `vms_max`: how many VMs the engine runs at once. Each awake agent's
   computer is one, and so is each person's SimpleX door, which is always
-  on. Set 16, as sandcastle's guide does, plus one for each person who may
-  link SimpleX (66 for 50 people), so doors never take an agent's place.
+  on from the moment they set SimpleX up. Set 16, as sandcastle's guide
+  does, plus one for each person who may set up SimpleX (66 for 50
+  people), so doors never take an agent's place. The memory budget then
+  limits how many agents are awake at once.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:

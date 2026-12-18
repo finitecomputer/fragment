@@ -639,7 +639,7 @@ the box needs more memory ([prepare.md](prepare.md#hardware)).
 
 ### SimpleX's setup says "Couldn't reach SimpleX"
 
-**Cause:** each person who links SimpleX gets a small VM that stays on:
+**Cause:** each person who sets up SimpleX gets a small VM that stays on:
 256 MB of the computers' budget and one of the engine's `vms_max`. Its
 first start sets up its databases, which takes about a minute on a Mac.
 When the budget or `vms_max` is full, it can't start at all.
@@ -647,10 +647,30 @@ When the budget or `vms_max` is full, it can't start at all.
 **Fix:** press **Try again** once, since a first link on a busy box can
 outlast the first try. If it fails again, check in the box that
 `/etc/sandcastle/engine.json` leaves room for it: `memory_mib_max` and
-`vms_max` as [install.md](install.md) sizes them for your people. Then:
+`vms_max` as [install.md](install.md) sizes them for your people.
+
+Change nothing if they already do. Restarting the engine ends every
+awake agent's computer, each back from its last save, so if you raise
+them, do it at a quiet hour. Check that the file still reads as JSON
+before you stop anything:
 
 ```sh
+sudo jq -e . /etc/sandcastle/engine.json >/dev/null && echo valid
+```
+
+Once it prints `valid`, stop Fragment and restart the engine:
+
+```sh
+sudo systemctl stop fragment-box
 sudo systemctl restart sandcastle-engine
+journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep 'serving on'
+```
+
+Once the last line prints `serving on`, start Fragment again. If it
+prints nothing, run it again a few seconds later.
+
+```sh
+sudo systemctl start fragment-box
 ```
 
 ### Agents can't reach a service on your network
