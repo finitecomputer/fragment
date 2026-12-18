@@ -183,16 +183,24 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let maples = said_to(&theirs);
     let owners_ask = whoami("owner-private");
     ran(&deliver(&Slack::dm(PAUL, &owners_ask, "1790000007.000100"), SIGNING.as_bytes())?);
-    let owners = said_to(&owners_ask);
+    // The stub appends the bridge's audience note after the fetched JSON.
+    // Check both parts so a missing private marker cannot pass unnoticed.
+    let owner_reply = said_to(&owners_ask);
+    let (owners, note) = owner_reply.split_once("\n\n(told: ").unwrap_or((&owner_reply, ""));
     // and its model call, which its owner's account pays (their own key too)
     let decide = "decide kale chips";
     ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, decide, "1790000008.000100"), SIGNING.as_bytes())?);
     let decided = said_to(decide);
+    s.ok(
+        "only the paired DM gets the private Slack audience note",
+        note.starts_with("This turn is a private Slack DM with your paired owner.") && maples.contains("a room others share") && !maples.contains("a private Slack DM"),
+        &owner_reply,
+    );
     let (in_app, in_chat) = maples.split_once(" then ").unwrap_or((maples.as_str(), ""));
     let whose = |said: &str| serde_json::from_str::<Value>(said.strip_prefix("fetched 200: ").unwrap_or("")).map(|v| v["result"].clone()).unwrap_or(Value::Null);
     s.ok(
         "on a teammate's ask the agent acts for its owner, as if they had asked: its call to its owner's private app (the agent an editor there) goes as its owner's same ask does, its call in the chat goes, and its model call goes",
-        in_app.starts_with("fetched 200") && whose(in_app) == whose(&owners) && whose(&owners)["role"] == "editor" && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
+        in_app.starts_with("fetched 200") && whose(in_app) == whose(owners) && whose(owners)["role"] == "editor" && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
         json!({ "maple": maples, "owner": owners, "decided": decided }),
     );
 
