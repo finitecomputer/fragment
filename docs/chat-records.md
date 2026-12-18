@@ -208,12 +208,6 @@ message is:
   agent keeps a conversation (its runtime's session) per room of a chat:
   one room's talk never sits in another's. Its owner's own words in a
   room are a relayed message with a `room`.
-- `ownerDm: true` on a door-stamped relay for this agent and owner says
-  the reply goes to the paired owner's private DM. It supplies an audience
-  note without changing the chat's session. If the member list does not
-  show just this agent and its owner, the turn gets a warning about other
-  readers instead. A record with any `room`
-  never gets this note. An absent marker makes no claim about privacy.
 - `context`: what was said in the room just before, oldest first, each
   `{name, text, at?}`. The bridge reads the newest 20, each text cut to
   640 bytes, and tells them before the message.

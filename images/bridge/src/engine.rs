@@ -1364,11 +1364,6 @@ impl Engine {
             return None;
         }
         if let Value::Object(o) = &mut record.body {
-            // Only a stamped relay for this owner and agent can attest to
-            // private delivery. A room, even an unreadable one, rules it out.
-            if !(door && relayed) || o.contains_key("room") {
-                o.remove("ownerDm");
-            }
             if !(door && (relayed || heard.is_some())) {
                 o.remove("room");
                 o.remove("context");
@@ -1414,7 +1409,8 @@ impl Engine {
                     let cause = Cause { fragment: fragment.to_string(), channel: record.channel.clone(), seq: record.seq };
                     let id = records::turn_id(&agent.fragment, &cause.fragment, &cause.channel, cause.seq);
                     self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &m, hop, if code { Ask::Code } else { Ask::Message });
-                    // The door's audience note follows the turn through the queue.
+                    // said in a room (its room the message's: `admit`): told
+                    // where, once handed, after this
                     if let (Some((line, before)), Some(t)) = (place, self.state.turns.get_mut(&id)) {
                         t.place = Some(line);
                         t.before = before;
@@ -1429,8 +1425,8 @@ impl Engine {
     }
 
     /// What a message's asker is called (`whose` said whose it is), and,
-    /// through a door, what its turn is told about the audience.
-    /// App code's words are no one's, and in no room.
+    /// said in a room of the agent's door, what its turn is told of it
+    /// (note.rs, `place`). App code's words are no one's, and in no room.
     fn speaker(&self, agent: &Agent, view: &ChatView, record: &Record, m: &Message) -> (String, Option<(String, Option<String>)>) {
         if record.by_code() {
             return (records::CODE_SAYS.to_string(), None);
@@ -1442,7 +1438,6 @@ impl Engine {
                 let place = crate::note::place(&name, record.principal == agent.owner, &via, room);
                 (crate::note::speaker(&name, &via, room), Some((place, crate::note::said_before(room))))
             }
-            (None, Some(via)) if record.body["ownerDm"] == true => (name, Some((crate::note::owner_dm(&via), None))),
             _ => (name, None),
         }
     }
@@ -2219,17 +2214,6 @@ impl Engine {
             _ => None,
         };
         let t = self.state.turns.get_mut(id).expect("checked");
-        // A private delivery at the door does not make a shared Fragment
-        // chat private. Use the latest view when handing a queued turn.
-        let place = t.place.as_ref().map(|line| {
-            if t.room.is_none() && !self.views.get(&t.fragment).is_some_and(|v| v.people == [a.owner.as_str()] && v.agents == [a.identity.as_str()]) {
-                return crate::note::SHARED_CHAT.into();
-            }
-            match &t.before {
-                Some(before) => format!("{line}\n{before}"),
-                None => line.clone(),
-            }
-        });
         let start = TurnStart {
             turn: id.to_string(),
             agent: a,
@@ -2254,7 +2238,10 @@ impl Engine {
             simplex,
             continues,
             room: t.room.clone(),
-            place,
+            place: t.place.as_ref().map(|line| match &t.before {
+                Some(before) => format!("{line}\n{before}"),
+                None => line.clone(),
+            }),
         };
         crate::ev!("turn.handed", { "turn": id, "agent": agent, "fragment": t.fragment, "command": t.command, "runtime": runtime });
         self.handed.insert(id.to_string(), runtime.clone());

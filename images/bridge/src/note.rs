@@ -384,15 +384,6 @@ fn door(via: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// The DM's audience does not cover the chat's own readers. Use the
-/// same room rule if the latest membership is shared or unavailable.
-pub const SHARED_CHAT: &str = "Treat this Fragment chat as a room others share. Even a DM from your owner is recorded here, including your work and reply. Read your team-rooms skill first. Do not look up or share private information here. Ask the owner to use a private chat in Fragment.";
-
-/// Delivery for this turn, independent of the runtime's session type.
-pub fn owner_dm(via: &str) -> String {
-    format!("This turn is a private {} DM with your paired owner. Slack delivers your reply to the owner alone, even if the session is labeled group.", door(via))
-}
-
 /// Who asks a turn in a room, as its runtime calls them: their name (as a
 /// recap names a sayer, `sayer`: no one outside reads as the agent or its
 /// owner), the door and the room (`Maple · Slack · #deploys`).
