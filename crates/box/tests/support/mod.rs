@@ -73,8 +73,8 @@ pub fn engine(socket: &Path, computer: String) -> Arc<Mutex<Vec<String>>> {
     asked
 }
 
-/// A release at `root`: its manifest, its cell's config, and a celld that
-/// takes the box's settings and knows each it relies on (tests/egress.rs).
+/// A release at `root`: its manifest, and a celld that takes the box's
+/// settings and knows each it relies on (tests/egress.rs).
 pub fn release(root: &Path) -> Release {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = root.join("releases/r1");
@@ -89,10 +89,6 @@ pub fn release(root: &Path) -> Release {
     )
     .unwrap();
     fs::set_permissions(&celld, fs::Permissions::from_mode(0o755)).unwrap();
-    // its cell's config, as a box release's: no doors' class
-    // (`stack::runs_doors`, which a start reads before its door)
-    fs::create_dir_all(dir.join("cell")).unwrap();
-    fs::write(dir.join("cell/wrangler.jsonc"), r#"{ "containers": [] }"#).unwrap();
     let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], cli: None, files: Default::default() };
     fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
     Release::at(&dir).unwrap()
