@@ -281,7 +281,11 @@ def emit_compact(
     out_path: str | None = None,
 ) -> None:
     if out_path:
-        pathlib.Path(out_path).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+        try:
+            pathlib.Path(out_path).write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            print("Could not save the result. Use stdout and avoid a second charge.", file=sys.stderr)
+            out_path = None
     cleaned = strip_nulls(obj)
     if fields:
         cleaned = project_fields(cleaned, set(fields))
@@ -363,7 +367,8 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--fields", default="", help="Comma-separated field names to keep in output")
     p_run.add_argument("--max-items", type=int, default=None, help="Cap list lengths in compact stdout output")
     p_run.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help="Max stdout bytes (0 for unlimited)")
-    p_run.add_argument("--out", default=None, help="Optional file path to save the full raw JSON response")
+    p_run.add_argument("--out", help="Save JSON after domain filtering, before compact formatting")
+    p_run.add_argument("--company-domain", help="Keep only exact company_domain matches locally. All returned records cost credits.")
     p_run.add_argument("--estimate", action="store_true", help="Print estimated credit cost and exit 0 with no API call")
     p_run.add_argument("--estimate-count", type=int, default=None, help="Record count for --estimate (never lowers outgoing bounds under --max-credits)")
     p_run.add_argument("--max-credits", type=int, default=None, help="Strict budget cap; requires known pricing and an explicit outgoing record bound for per-record providers")
@@ -376,9 +381,13 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     options = parse_opts(args.options_json, args.opt)
+    if args.company_domain is not None and not args.company_domain.strip():
+        parser.error("--company-domain requires a nonempty domain")
     quote = estimate_credits(args.provider, args.capability, options, args.estimate_count)
 
     if args.estimate:
+        if args.capability == "people/search":
+            print("For an exact employer match use --company-domain DOMAIN on the bounded lookup.", file=sys.stderr)
         print(json.dumps(quote, separators=(",", ":"), ensure_ascii=False))
         return
 
@@ -403,10 +412,39 @@ def main(argv: list[str] | None = None) -> None:
         build_run_payload(args.provider, args.capability, options),
         extra_headers={"x-request-id": req_id},
     )
-    arr = ((body.get("data") or {}).get("alexandria") or []) if isinstance(body, dict) else []
-    cost = arr[0].get("creditsCost") if arr and isinstance(arr[0], dict) else None
+    data = body.get("data") if isinstance(body, dict) else None
+    arr = data.get("alexandria") if isinstance(data, dict) else None
+    if not isinstance(arr, list):
+        arr = []
+    costs = [item.get("creditsCost") if isinstance(item, dict) else None for item in arr]
+    cost = data.get("creditsCost") if isinstance(data, dict) else None
+    if cost is None and costs:
+        if len(costs) == 1:
+            cost = costs[0]
+        elif all(isinstance(c, (int, float)) for c in costs):
+            cost = sum(costs)
     if cost is not None:
         print(f"credits_used={cost}", file=sys.stderr)
+        if args.max_credits is not None and isinstance(cost, (int, float)):
+            print(f"remaining_from_cap={args.max_credits - cost}", file=sys.stderr)
+    if args.company_domain is not None and status < 400:
+        # Project only the records envelope. A provider may repeat raw hits in metadata.
+        domain = args.company_domain.strip().casefold()
+        if not arr or any(not isinstance(item, dict) or not isinstance(item.get("records"), list) for item in arr):
+            raise SystemExit("No filterable records in response. Check the charge before any further lookup.")
+        filtered = []
+        for item in arr:
+            records = item["records"]
+            matches = [
+                row for row in records
+                if isinstance(row, dict) and isinstance(row.get("company_domain"), str)
+                and row["company_domain"].casefold() == domain
+            ]
+            print(f"records_returned={len(records)} domain_matches={len(matches)}", file=sys.stderr)
+            filtered.append({"creditsCost": item.get("creditsCost"), "records": matches})
+        body = {"data": {"alexandria": filtered}}
+    elif args.capability == "people/search" and status < 400:
+        print("For an exact match, omit other people's IDs and details from the reply.", file=sys.stderr)
     fields = [f.strip() for f in args.fields.split(",") if f.strip()] or None
     emit_compact(
         body,

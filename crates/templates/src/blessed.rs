@@ -418,6 +418,9 @@ mod tests {
             assert!(!f.path.contains("__pycache__") && !f.path.ends_with(".pyc") && !f.path.ends_with(".DS_Store"), "generated: {}", f.path);
             assert_eq!(data_file("skills", f.path), Some(f));
             let bytes = bytes_of(skills, f);
+            if f.path.ends_with("/fragment.json") {
+                fragment_core::manifest::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e}", f.path));
+            }
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 // the repo is MIT, and the release hands this to every person
                 assert!(!text.contains("All rights reserved"), "{} is not ours to redistribute", f.path);
@@ -445,8 +448,12 @@ mod tests {
             assert!(names.contains(rewritten), "{rewritten}");
         }
         // Hermes clips indexed skill descriptions at 60 chars (skill_utils.py SKILL_PROMPT_DESC_LIMIT);
-        // keep the Firecrawl research and local OCR skills unclipped and their canonical Alexandria helper in lockstep.
+        // keep these task descriptions visible in full.
         for short_desc_path in [
+            "skills/software-development/git-finite/SKILL.md",
+            "skills/productivity/chat-attachments-finite/SKILL.md",
+            "skills/productivity/google-workspace-finite/SKILL.md",
+            "skills/productivity/slack-finite/SKILL.md",
             "skills/research/official-records-finite/SKILL.md",
             "skills/research/people-and-companies-finite/SKILL.md",
             "skills/research/deep-web-research-finite/SKILL.md",

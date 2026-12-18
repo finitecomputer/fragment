@@ -13,6 +13,11 @@ metadata:
 
 # Box
 
+**Keep folder IDs and file IDs separate.** Never try a folder ID on
+`/files/`, even to check it. Given folder 123 and a filename, list
+`/folders/123/items` first. Find the entry with `type` equal to `file`
+and the exact name. Use that entry's ID for downloads and sharing.
+
 Your owner's Box account: its files and folders, their comments and shared
 links. Your computer holds no Box credential:
 `fragment connection call box` sends the connection's placeholder for you,
@@ -58,9 +63,9 @@ have; go on reading.
 ## Reading
 
 ```bash
-# a folder's items (0 is All Files), a page at a time
-fragment connection call box GET $BOX/folders/0/items --param fields=type,id,name,size,modified_at --param usemarker=true --param limit=100
-# one item's details (folders/<id> for a folder); --param fields=shared_link for its shared link
+# list folder 123 (use 0 for All Files)
+fragment connection call box GET $BOX/folders/123/items --param fields=type,id,name,size,modified_at --param usemarker=true --param limit=100
+# if the matching file's ID is 456, read its details here
 fragment connection call box GET $BOX/files/456
 # names, descriptions, contents, comments and tags; every --param but query is optional
 fragment connection call box GET $BOX/search --param 'query=quarterly plan' --param type=file --param file_extensions=pdf,docx \
@@ -68,8 +73,9 @@ fragment connection call box GET $BOX/search --param 'query=quarterly plan' --pa
 fragment connection call box GET $BOX/files/456/comments --param fields=message,created_by,created_at --param limit=100 --param offset=0
 ```
 
-- Box names every file, folder and comment by a number; `0` is the
-  person's All Files. Find one by search, or by listing its folder.
+- When searching for a file in a specific folder, check the result's
+  `parent.id` before using it. A matching name can occur in other folders.
+- To check a shared link, add `--param fields=shared_link` to the file lookup.
 - A folder's items page by marker: add `--param marker=<next_marker>` from
   the last answer, until it names none. Search (at most 200 a page) and a
   file's comments page by offset: the next is `offset` plus `limit`, while

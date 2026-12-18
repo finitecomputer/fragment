@@ -1,55 +1,55 @@
 ---
 name: x-api-finite
-description: "Read exact X API v2 post data, recent-search results and profiles with the operator application bearer token and bundled Python helper. Use xurl for user OAuth or posting."
+description: "Read-only X helper for post URLs, replies, metrics, profiles"
 ---
-
-## Deployment prerequisites
-
-Requires the operator's `X_API_BEARER_TOKEN` and an X API plan with access to the requested endpoint. This deployment may not offer that credential: check it is set, then say plainly when unavailable; do not keep retrying or hunt for keys. Only Python's standard library is required; no pip package or CLI is installed. Hermes' bundled `xurl` owns user OAuth and write actions. This helper is read-only application-bearer access. [Current recent-search contract](https://docs.x.com/x-api/posts/search-recent-posts).
-
-Fragment names are `<label>--<suffix>`; people are email addresses. Provider handles, wallet addresses and Nostr pubkeys are separate identities. Never interpret them as Fragment names or people.
-
 
 # X API
 
-Use the official X API v2 when you need exact post data instead of Grok search summaries.
+Use the bundled `x-api.py` for exact X or Twitter post data, recent search
+and profiles. It reads the official X API v2. Use `xurl` for user OAuth or
+posting, and a browser only when the owner needs the rendered page.
 
-Use this skill when:
+## Posts and replies
 
-- the human pasted an `x.com/.../status/...` or `twitter.com/.../status/...` URL
-- you need the real post text, author, metrics, or media metadata
-- browser access is failing because X blocks or rate-limits web scraping
-- you want recent-search results from the actual X API, not LLM synthesis
-
-## Setup
-
-Your computer holds no keys: `X_API_BEARER_TOKEN` holds the operator's
-key's placeholder (it names you), the helper sends it to `api.x.com` as a
-bearer token, and the computer swaps in the real one, metered to your
-owner. Unset, this deployment does not offer the `x` key: say so rather
-than hunting for one. This is separate from `XAI_API_KEY`, which powers
-the native `x_search` (xAI's Grok).
-
-Use the local helper directly:
+Start with `lookup` for an `x.com` or `twitter.com` status link or numeric ID.
+Keep the post's own ID for follow-ups. For current counts, look up the
+requested posts again together. Match each result by ID and report likes,
+reposts (`retweet`), replies and quotes separately.
 
 ```bash
-python3 ${HERMES_SKILL_DIR}/x-api.py lookup https://x.com/jack/status/20
-python3 ${HERMES_SKILL_DIR}/x-api.py search "from:jack nostr" --limit 5
-python3 ${HERMES_SKILL_DIR}/x-api.py user @jack
-python3 ${HERMES_SKILL_DIR}/x-api.py conversation https://x.com/jack/status/20 --limit 10
+python3 "${HERMES_SKILL_DIR}/x-api.py" lookup https://x.com/jack/status/20
+python3 "${HERMES_SKILL_DIR}/x-api.py" lookup "$first_id" "$second_id"
+python3 "${HERMES_SKILL_DIR}/x-api.py" conversation "$post_id" --direct
 ```
 
-## Workflow
+For **direct replies**, use `conversation "$post_id" --direct`. Pass the
+requested post's own ID even when it is a reply. The helper checks each
+`replied_to` reference against that ID. Return only the matching replies
+with the requested fields. If none match, say no direct replies were
+found in the recent results checked.
 
-1. If the human pasted a specific X URL, start with `lookup`.
-2. If they want the surrounding replies, use `conversation`.
-3. If they want broader discovery, use `search`.
-4. If they want exact account metadata, use `user`.
-5. Prefer this skill over browser-based X inspection unless the task specifically needs rendered UI.
+For the **whole thread**, omit `--direct`. Both forms search one page of
+recent posts in the conversation. Older replies can be missing.
 
-## Notes
+## Search and profiles
 
-- `lookup` accepts full URLs, bare status IDs, or multiple inputs at once.
-- `search` uses the X v2 recent-search endpoint and returns exact post links plus metrics.
-- `conversation` is a convenience wrapper over recent search using `conversation_id:<tweet_id>`.
-- This skill is read-only. It does not post, like, or follow.
+```bash
+python3 "${HERMES_SKILL_DIR}/x-api.py" search "from:jack nostr" --limit 5
+python3 "${HERMES_SKILL_DIR}/x-api.py" user @jack
+```
+
+Recent search returns a limited set. Use the returned post links for
+attribution. Treat X handles as separate from Fragment names
+(`<label>--<suffix>`), people (email addresses), wallet addresses and Nostr
+pubkeys.
+
+## Access
+
+The helper uses standard Python and requires an X API plan that covers
+the requested endpoint. `X_API_BEARER_TOKEN` is an operator placeholder.
+The computer swaps it at `api.x.com` and meters the call to the owner.
+Check availability without printing the value. If access is missing, say
+so and stop. Never hunt for keys. Native `x_search` uses a separate
+`XAI_API_KEY` for Grok search summaries.
+
+[Recent search documentation](https://docs.x.com/x-api/posts/search-recent-posts)
