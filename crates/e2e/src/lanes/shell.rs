@@ -4647,10 +4647,13 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     b.click(&page, "#chats .chat-row")?;
     let on = b.until(&page, "location.pathname === '/' && window.__makingSaid === true && window.__makes > 0", wait);
     let carded = card(s, b, &page);
+    // its card says what is made: "Making your agent…" said as it went on
+    // is taken back, not left over the chat
+    let unsaid = b.until(&page, "document.getElementById('notice').hidden", wait);
     let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps-home.png"));
     s.ok(
-        "with only that chat and every read answering, a page started at Apps starts nothing there and lists the chat; opened from the sidebar, the first run goes on in it (its card)",
-        listed && there["makingSaid"] == false && there["makes"] == 0 && on && carded,
+        "with only that chat and every read answering, a page started at Apps starts nothing there and lists the chat; opened from the sidebar, the first run goes on in it (its card, and no \"Making your agent…\" left over it)",
+        listed && there["makingSaid"] == false && there["makes"] == 0 && on && carded && unsaid,
         json!({ "there": there, "home": b.eval(&page, MADE)? }),
     );
     b.close(page)?;

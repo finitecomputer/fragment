@@ -3059,7 +3059,7 @@ const { secretsSection, secretsChanged } = createSecrets({
 });
 
 const onboarding = createOnboarding({
-  api, ui: { $, el, notice },
+  api, ui: { $, el, notice, hideNotice, noticeCurrent: (gen) => asks.current(gen) },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   // a first run makes its agent and chat here, and finds them here
   fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },

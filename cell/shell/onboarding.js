@@ -3,7 +3,7 @@ import { ownComputer } from "./agent-runtimes.js";
 import { PHASE } from "./computer.js";
 
 export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged, platformHosted = () => {} }) {
-  const { $, el, notice } = ui;
+  const { $, el, notice, hideNotice, noticeCurrent } = ui;
   const { person, isGuest, setGuest, told } = account;
   const { allFragments, chats: listedChats, own, labelOf, titleOf, primaryAgent: mainOf, agentsOwnChat: ownChatOf, freeLabel, slug, seg, atHere = () => true } = fragments;
   const { computerView, computerFor = () => null, computerFailed, agents: allAgents, computerOf, computerIs } = computer;
@@ -305,6 +305,8 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // joined, ready, error }; null otherwise
   let setup = null;
   let setupRun = null;
+  // the "Making your agent…" notice the making said (its ask), if any
+  let makingSaid = null;
   // What the first run's chat shows of it (the roster's `setup`, to that
   // chat's frame alone): each step done, being done, not yet, or failed,
   // and what failed.
@@ -496,6 +498,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     setupChanged({ chat: chatName });
     await load();
     if (!setup.quiet && !hasFrame(chatName)) openChat(chatName);
+    // its chat open already (they opened it, and the first run went on
+    // from there): its card says what is made, and "Making your agent…"
+    // goes, if nothing has been said since
+    else if (noticeCurrent(makingSaid)) hideNotice();
 
     // These can run together once the chat is on screen. The computer is
     // assigned before it wakes, with the agent's configuration deployed. An
@@ -600,7 +606,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     showLayout();
     if (!page()) {
       history.replaceState(null, "", "/");
-      if (!setup?.chat || !hasFrame(setup.chat)) notice("Making your agent…");
+      if (!setup?.chat || !hasFrame(setup.chat)) makingSaid = notice("Making your agent…");
     }
     setupRun = (async () => {
       const made = await defaultAgent();

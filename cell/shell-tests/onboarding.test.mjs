@@ -149,7 +149,7 @@ function page(world, { at = null, atHere } = {}) {
   const titleOf = (name) => state.fragments.find((f) => f.name === name)?.title || labelOf(name);
   const onboarding = createOnboarding({
     api: world.api,
-    ui: { $: node, el: node, notice: (title) => notices.push(title) },
+    ui: { $: node, el: node, notice: (title) => notices.push(title), hideNotice() {}, noticeCurrent: () => false },
     account: { person: () => ({ email: "kim@e2e.test" }), isGuest: () => false, setGuest() {}, hasInvites: () => 0 },
     fragments: {
       // shell.js's: the page's own place's rows
