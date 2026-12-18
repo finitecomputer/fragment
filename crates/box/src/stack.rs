@@ -910,7 +910,7 @@ pub const ENGINE_CONFIG: &str = "/etc/sandcastle/engine.json";
 
 /// What a nested build costs: why the engine must trust the release's
 /// images.
-const SLOW: &str = "each first start of a new agents' image builds it in a nested VM, about half an hour on a Mac";
+const SLOW: &str = "each first start of a new image the release names (the agents', the SimpleX doors') builds it in a nested VM, about half an hour on a Mac for the agents'";
 
 /// The engine's settings a box can't run without (install.md Step 4), read
 /// from its config: a front door, so computers reach the box's own names,
@@ -992,7 +992,7 @@ pub fn trust_warnings(release: &Release, list: &Path) -> Vec<String> {
         Some(l) => {
             let missing: Vec<&str> = ids.iter().filter(|id| !l.images.contains(id)).map(|s| s.as_str()).collect();
             if !missing.is_empty() {
-                said.push(format!("{} does not name this release's image ({}): {rewrite}, or {slow}", list.display(), missing.join(", ")));
+                said.push(format!("{} does not name this release's images ({}): {rewrite}, or {slow}", list.display(), missing.join(", ")));
             }
         }
     }

@@ -281,8 +281,9 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 
   The engine won't start with a `front_door` that breaks these rules.
 - `trusted_images`: `"/etc/sandcastle/release-images.json"`, the file
-  where each Fragment release lists the agents' system image it names
-  (Step 6 writes it). The engine then prepares that image on the box
+  where each Fragment release lists the system images it names, the
+  agents' and the SimpleX doors' (Step 6 writes it). The engine then
+  prepares each image on the box
   itself, in a few minutes, rather than in a virtual machine of its own,
   which on a Mac runs nested and takes about half an hour. It reads the
   file only while it is root's and writable by root alone, as Step 6
@@ -389,8 +390,9 @@ same name ending `.sha256`. Its notes name the sandcastle commit to build
 ([Step 4](#step-4-the-sandcastle-engine)) and the macrofiche commit
 (below). A release holds everything Fragment runs: Fragment
 itself, celld, OpenBao (which keeps Fragment's own secrets) and the
-name of the agents' system image, which Finite builds for your box's
-architecture and the box downloads at its first start. It holds none of
+names of the agents' system image and the SimpleX doors' (a small one),
+which Finite builds for your box's architecture and the box downloads at
+its first start. It holds none of
 your data.
 
 In the box, download both files into `~/fragment-box/`, with the
@@ -1072,7 +1074,8 @@ journalctl -fu fragment-box      # follow the first start
 ```
 
 The first start downloads the agents' system image the release names (a
-few GB), once, and the engine prepares it on the box: a few minutes.
+few GB) and the SimpleX doors' (a small one), once, and the engine
+prepares them on the box: a few minutes.
 Nothing is built from source on the box. `fragment-box check` stops if
 `engine.json` names no `trusted_images` or `front_door` (Step 4), and
 warns if the engine would still prepare the image in its own virtual

@@ -249,7 +249,8 @@ allow-list of hosts, isn't supported. The box reaches:
 
 - GitHub, Debian's package mirrors, and Rust's servers
   (`static.rust-lang.org`, `crates.io`), to install and upgrade;
-- the registry Finite publishes the agents' system image to (`ghcr.io`),
+- the registry Finite publishes the system images to (`ghcr.io`): the
+  agents' and the SimpleX doors',
   at the first start and after an upgrade;
 - Let's Encrypt and your DNS host's API, for the certificate;
 - your off-site backups' storage service;
