@@ -2847,7 +2847,7 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
             && blob.text.contains("a drawing for")
             && sent("draw me something").is_some()
             && up.as_ref().is_some_and(|u| u.method == "sendDocument" && u.chat_id == PAUL.to_string() && u.field == "document" && u.content_type.as_deref() == Some("text/plain") && u.bytes == blob.bytes && u.with_length)
-            && !tg.sent().iter().any(|m| m["text"].as_str().is_some_and(|t| t.contains("in your agent's chat in Finite")))
+            && !tg.sent().iter().any(|m| m["text"].as_str().is_some_and(|t| ["didn't come through here", "a Telegram bot can send", "too big for Telegram", "open the chat to see it"].iter().any(|said| t.contains(said))))
             && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
         json!({ "sent": tg.sent(), "upload": up.map(|u| json!({ "method": u.method, "chat_id": u.chat_id, "field": u.field, "name": u.name, "type": u.content_type, "bytes": String::from_utf8_lossy(&u.bytes), "with_length": u.with_length })), "reply": drawn, "blob": blob.status }),
     );
