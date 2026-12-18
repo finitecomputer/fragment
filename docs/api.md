@@ -2379,7 +2379,9 @@ steps:
   door (a SimpleX connector's, An agent's doors), or with the internet
   while it is an open hosted door (its vendor: Telegram's), and no other
   app's, since an open door's code is the platform's template and only
-  its owner edits it. Out, one of its blobs (`blob: <sha256>`; none such
+  its owner edits it. Its door is read again in the turn its request
+  goes: a connector unlinked, linked to another agent or shut while its
+  step waited sends nothing, and the step fails. Out, one of its blobs (`blob: <sha256>`; none such
   fails the step) goes as its body, streamed with its length, or as the
   one file of a multipart form (`form: {<field>: <text>, <field>: {blob,
   name, type}}`: its text fields, at most 15 and `FETCH_BODY_MAX_BYTES`

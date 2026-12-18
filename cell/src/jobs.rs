@@ -1230,10 +1230,16 @@ impl FragmentCell {
         // agent's reply's file). Never another app's: an open door's code is
         // the platform's template, unforked, and only its owner edits it
         // (doors.rs), so which of its files go where is the platform's
-        // code's choice, toward the hosts its owner's secrets name.
-        if (f.blob.is_some() || f.keep) && !to_door && self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))?.is_none() {
-            return Err(permanent("a fetch moves one of its blobs (sends it, or keeps its answer as one) to or from its own door, or as an open connector's, and no other way"));
-        }
+        // code's choice, toward the hosts its owner's secrets name. The
+        // open door's agent is read again in the turn it is sent (below).
+        let moves = (f.blob.is_some() || f.keep) && !to_door;
+        let opened = match moves {
+            true => match self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))? {
+                Some(open) => Some(open.agent),
+                None => return Err(permanent("a fetch moves one of its blobs (sends it, or keeps its answer as one) to or from its own door, or as an open connector's, and no other way")),
+            },
+            false => None,
+        };
         // its shapes: a kept answer from elsewhere is asked for twice
         // (`keep_sent`), so a GET's alone; a body is one thing
         if f.keep && !to_door && !f.method.eq_ignore_ascii_case("GET") {
@@ -1395,6 +1401,16 @@ impl FragmentCell {
         }
         let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
         same_life("before its fetch was sent")?;
+        // its door, as it was when this step began, read again in the turn
+        // it is sent: its secrets were filled and its blob read meanwhile,
+        // each a wait, and a connector shut, unlinked or linked to another
+        // agent since sends nothing (its owner's unlink is the last word)
+        if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.public_message()))? {
+            return Err(permanent(why));
+        }
+        if moves && self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))?.map(|open| open.agent) != opened {
+            return Err(permanent("its connector was unlinked, or linked to another agent, while this fetch was made: nothing was sent"));
+        }
         // a lent key goes only while it may (`permit::may_use`), decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
