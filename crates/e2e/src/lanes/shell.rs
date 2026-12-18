@@ -2574,7 +2574,9 @@ const NO_SEAT_FITS: &str = "(() => { const d = document.documentElement; const p
 /// browser, it ends that session and this one, as the signin section's
 /// switch does; Sign in then asks who is signing in, and `seat_email`
 /// signs in to their seat, whose home and settings say nothing a guest is
-/// told.
+/// told. With an invite waiting, their home is a guest's, drawn so too when
+/// its first read of their seat fails (the first run's decider reads it
+/// again).
 fn guest_ui(s: &mut Suite, api: &Api, b: &mut Browser, seat_email: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     // a guest: the e2e's people are seats, so the operator makes one a guest
@@ -2642,6 +2644,23 @@ fn guest_ui(s: &mut Suite, api: &Api, b: &mut Browser, seat_email: &str, shots: 
     answer_must(b, &page, "Decline")?;
     let gone = b.until(&page, &format!("!document.getElementById('must-answer').open && {welcome}"), wait);
     s.ok("a guest is asked too: the notice that must be answered over their welcome, which is there once it is answered", shown && seen["covers"] == json!(true) && gone, &seen);
+    // an invite waiting, their home is a guest's; its page's first read of
+    // their seat fails and the first run's decider reads it again: the home
+    // is drawn from that answer (FIN-1287, Codex round 2: it threw, and the
+    // page said "This page did not load")
+    let asked = format!("invite:{}", invite_must(s, api, &api.person()?, &guest, "h")?);
+    let home = b.open_with_script(&format!("{}/", api.base), SEAT_FAILS_ONCE)?;
+    b.viewport(&home, 1280, 800, false)?;
+    let drawn = b.until(
+        &home,
+        &format!("window.__seatFailed === true && document.getElementById('must-answer').dataset.id === {} && /You're a guest/.test(document.getElementById('notice').innerText)", js(&asked)),
+        wait,
+    );
+    let seen = b.eval(&home, "({ path: location.pathname, seatFailed: window.__seatFailed === true, notice: document.getElementById('notice').innerText.slice(0, 200) })")?;
+    let _ = b.screenshot(&home, &shots.join("guest-home-seat-read-again.png"));
+    answer_must(b, &home, "Decline")?;
+    s.ok("a guest whose home's first read of their seat fails, an invite waiting: their home is a guest's, drawn from the seat read again", drawn, &seen);
+    b.close(home)?;
     // settings: Billing's guest state, then Account
     let still = "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)";
     let settled = go(b, "/settings", &format!("{settings} && {still}"))?;
@@ -4122,6 +4141,13 @@ const FAIL_COMPUTERS: &str = "(() => { if (window !== window.top || window.__com
       return real(url, o); }; \
     new MutationObserver(() => { if (!window.__makingSaid && document.getElementById('notice')?.textContent.includes('Making your agent')) Object.assign(window, { __makingSaid: true, __makingAt: window.__computerReads }); }) \
       .observe(document, { subtree: true, childList: true, characterData: true }); \
+    return true; })()";
+/// The page's first read of their seat fails, as a lost connection does
+/// (`__seatFailed`); every other read answers.
+const SEAT_FAILS_ONCE: &str = "(() => { if (window !== window.top || window.__seatFailed !== undefined) return true; \
+    const real = window.fetch.bind(window); window.__seatFailed = false; \
+    window.fetch = async (url, o) => { if (url === '/api/seat' && (o?.method ?? 'GET') === 'GET' && !window.__seatFailed) { window.__seatFailed = true; throw new TypeError('Failed to fetch'); } \
+      return real(url, o); }; \
     return true; })()";
 /// Every make `FAIL_COMPUTERS` holds answered with the platform's refusal.
 const REFUSE_MAKES: &str = "((window.__heldMakes || []).splice(0).forEach((r) => r('refused for the e2e')), true)";

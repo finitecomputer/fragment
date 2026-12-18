@@ -190,9 +190,13 @@ function page(world, { at = null, atHere, guest = false } = {}) {
       own,
       labelOf,
       titleOf,
+      // shell.js's: their first agent on a computer, else, before one took
+      // it, their agent fragment
       primaryAgent: (where = () => true) => {
         const first = [...state.agents.values()].find((a) => where(a.fragment));
-        return first ? { fragment: first.fragment, identity: first.identity } : null;
+        if (first) return { fragment: first.fragment, identity: first.identity };
+        const f = state.fragments.find((x) => x.kind === "agent" && own(x) && where(x.name) && (!atHere || atHere(x.name)));
+        return f ? { fragment: f.name, identity: null } : null;
       },
       agentsOwnChat: (agent, where = () => true) => chats().find((f) => own(f) && where(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null,
       atHere,
@@ -220,8 +224,14 @@ function page(world, { at = null, atHere, guest = false } = {}) {
     if ((await onboarding.owesFirstAgent()) === "owed") {
       if (!here) await onboarding.creatingAgent();
       else onboarding.putOffFirstRun();
-    } else await onboarding.resumeFirstRun();
+    } else if (!here) await onboarding.resumeFirstRun();
     await load();
+  };
+  // a read of their list and computer that answered, on any page (shell.js `load`)
+  const refreshed = async () => {
+    await load();
+    if (onboarding.putOff()) await onboarding.resumeFirstRun();
+    else await onboarding.offerAgain();
   };
   // home from a page (a chat's row: shell.js `openChat`), and on with what was put off
   const home = async (chat = null) => {
@@ -233,7 +243,7 @@ function page(world, { at = null, atHere, guest = false } = {}) {
   const go = (where) => { here = where; };
   // the last notice's action pressed (Try again)
   const press = () => action?.onclick();
-  return { onboarding, opened, home, go, press, load, notices, frames: () => [...state.frames] };
+  return { onboarding, opened, refreshed, home, go, press, load, notices, frames: () => [...state.frames] };
 }
 
 // Wren made whole: one agent of that name with its role and job, on the
@@ -735,4 +745,54 @@ test("an agent of theirs on their computer and no chats: no first agent owed, no
   await page(world).opened();
   await world.quiet();
   assert.deepEqual(world.writes(), []);
+});
+
+// Codex round 2 on 614a328f9 (FIN-1287).
+// A new person on Settings whose seat read failed: unknown, nothing offered;
+// a read that answers later, still on Settings, offers it there.
+test("their seat unread on Settings, then a read that answers: the first agent offered there, nothing made", async () => {
+  const world = platform({ first: false });
+  const p = page(world, { at: "settings", guest: null });
+  world.cut(at(/^\/api\/seat$/, "GET"));
+  await p.opened();
+  assert.equal(p.onboarding.offered(), false, "unknown: nothing offered yet");
+  await p.refreshed();
+  assert.equal(p.onboarding.offered(), true, "owed: offered on Settings");
+  assert.deepEqual(world.rows(), [], "nothing made away from home");
+});
+
+// The first run's agent made and in its chat, a step after it lost (its
+// joining's answer, or its hello): Try again finishes what is left.
+for (const [what, when, done] of [
+  ["its joining's answer was lost", at(/\/members\/npub1[^/]*$/, "PUT"), true],
+  ["its hello failed", at(/^\/api\/f\/[^/]+\/channels\/tasks$/, "POST"), false],
+]) {
+  test(`a first run cut short once ${what}: Try again finishes it, its hello said in its chat`, async () => {
+    const world = platform({ first: false });
+    const p = page(world);
+    world.cut(when, done);
+    await p.opened();
+    const chat = p.onboarding.setupChat();
+    assert.ok(chat && p.onboarding.setupFor(chat).error, "its chat says what failed");
+    p.onboarding.retrySetup(chat);
+    await p.onboarding.creatingAgent();
+    await world.quiet();
+    firstRunMade(world);
+    const agent = world.rows().find((f) => f.kind === "agent").name;
+    assert.equal(world.tasks(agent)?.get("hello")?.chat, chat, "its hello, in its chat");
+  });
+}
+
+// A move cut short once its agent was written, before its chat (their
+// first agent here): on no computer, it is not set up, and the page opened
+// next makes it whole, saying no hello (its Yes never sent).
+test("a move cut short before its chat, their first here: the page opened next makes its agent whole", async () => {
+  const world = platform({ first: false });
+  const first = page(world, { at: "move" });
+  await first.load();
+  world.cut(create("wren-chat"));
+  await assert.rejects(moving(first));
+  await page(world).opened();
+  await world.quiet();
+  madeWhole(world, { said: false });
 });

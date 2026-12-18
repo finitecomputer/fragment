@@ -3239,7 +3239,7 @@ async function load(changed = false) {
   // answered, it goes on with what a failure put off, whoever asked
   if (computers && unknown) reopenSettings().catch(() => {});
   if (list && computers && onboarding.putOff()) resumeFirstRun();
-  // else asked again all the same, so what offers it is the decider's word now
+  // else asked again all the same, on any page, so what offers it is the decider's word now
   else if (list && computers) onboarding.offerAgain();
   const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name) !== JSON.stringify(f)).map((f) => f.name)) : null;
   cardsLoad.wait = 0;
@@ -3412,8 +3412,10 @@ async function start(open) {
   // (a reload at Apps while it went on) starts nothing there, and their way
   // home goes on with it (`resumeFirstRun`), as after a failed read; unknown,
   // it is put off until a read answers
+  // their seat: as first read, else as the decider read it again
+  const seat = () => mine ?? onboarding.seat();
   if (!open && (await owesFirstAgent()) === "owed") {
-    if (!settings) return creatingAgent(mine?.seat ? {} : null);
+    if (!settings) return creatingAgent(seat()?.seat ? {} : null);
     onboarding.putOffFirstRun();
   }
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
@@ -3434,7 +3436,7 @@ async function start(open) {
   // awake then, and for the idle wait after (computer.js `prewake`).
   // an ask's link keeps its path until the ask is answered or gone
   else if (pick) openChat(pick, !state.focusAsk);
-  else if (state.guest) guestHome(mine.offer);
+  else if (state.guest) guestHome(seat()?.offer);
   else if (!state.focusAsk) notice("No chats yet", "Make an agent to start.");
   if (state.focusAsk) renderComputer();
   // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
