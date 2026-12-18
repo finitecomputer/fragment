@@ -1141,7 +1141,7 @@ const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownA
   data: { byName, own, chats, shown, titleOf, chatTitle: (name) => (byName(name)?.kind === "sessions" ? sessionArchive.title() : chatTitle(name)), homeMark: (f) => homeMark(f), isGroup, agentOfChat: (name) => agentOfChat(name), agentsOf,
     agents: () => state.agents, allFragments: () => state.fragments, computerFor, isGuest: () => state.guest, personId: () => state.me?.id,
     isThread: (f) => threads.isPair(f), waitingOn: (name) => threads.waitingOn(name), renderThreads: () => threads.render(),
-    offers: (agent, what) => offers(agent, what) },
+    offers: (agent, what) => offers(agent, what), firstAgentOffer },
   selection: { current: () => state.current, page: () => state.page, getFrame: (name) => state.frames.get(name), making: () => state.making,
     onScreen: () => making.shownChat(state.making, state.current, state.page),
     reading: () => making.readChat(state.making, state.current, state.page) },
@@ -3032,7 +3032,7 @@ const settings = createSettings({
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
-  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
+  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, firstAgentOffer, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   // their skills fragment is this place's own, as its computers pick it
   allFragments: () => hereFragments(), own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
@@ -3070,6 +3070,19 @@ const onboarding = createOnboarding({
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
 });
 const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent } = onboarding;
+
+// A seat with no chats has its first agent made by a page that starts at
+// home (`start`: `owesFirstAgent`, then `creatingAgent`); a page that
+// starts anywhere else opens as asked and starts nothing, and with no chat
+// there is no row that goes home. So the sidebar's empty row and
+// Settings' Agents offer the way there, a page started at home, which
+// makes it (FIN-1287). Not while one is being made.
+function firstAgentOffer(cls) {
+  if (state.guest || chats().length || onboarding.making()) return [];
+  const go = el("a", cls, "Set up your agent");
+  go.href = "/";
+  return [go];
+}
 
 // ---- the person's things, read again whenever they may have changed ----
 // One read of their list is the sidebar: each chat's row names its agents

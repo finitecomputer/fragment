@@ -597,9 +597,11 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // At home, the middle column says what is being made until its chat is;
   // a page open (Settings' Add, a reload there going on with one) stays as
   // it is until the chat is made and opens, nothing said over it (Paul,
-  // 11-01: "Making your agent…" over Settings). Answers a failure before
-  // its chat that nothing said (a page was open: the asker's to say), its
-  // making let go so an Add goes on with what was made.
+  // 11-01: "Making your agent…" over Settings). An Add's failure before
+  // its chat, a page open, is answered (its asker's to say: its dialog, the
+  // move's page), its making let go so an Add goes on with what was made;
+  // the first run's is said there, with Try again (FIN-1287: it was said
+  // nowhere, and nothing made it again).
   function creatingAgent(seat = null) {
     if (seat) return seatFirst(seat);
     if (setupRun) return setupRun;
@@ -636,7 +638,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       if (setup) setupChanged({ error: err.message || "It did not answer." });
       // its chat says it (its steps)
       if (setup?.chat && hasFrame(setup.chat)) return null;
-      if (page()) {
+      if (page() && setup?.added) {
         setup = null;
         return err.message || "It did not answer.";
       }
@@ -698,6 +700,8 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       if (await helloDue(from, id)) await hello(agent, chat, from);
     },
     putOff: () => firstRunPutOff,
+    // a making under way (the first run's, or an Add's)
+    making: () => !!setupRun,
     // owed as a page starts away from home (shell.js `start`)
     putOffFirstRun: () => { firstRunPutOff = true; },
   };
