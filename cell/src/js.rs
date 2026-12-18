@@ -591,6 +591,18 @@ pub fn passed_on(body: JsValue) -> JsValue {
     body.unchecked_ref::<Passed>().pipe_through(&PassThrough::new())
 }
 
+/// `before`, a stream of `size` bytes, then `after`, as one body of their
+/// whole length (a `FixedLengthStream`, which a fetch sends with its
+/// `content-length`): a form around a file too big to hold
+/// (`multipart::around`; cell/src/jobs.rs), its chunks handed on as they
+/// are read. A stream of another length fails the request.
+pub fn between(before: Vec<u8>, body: ReadableStream, size: u64, after: Vec<u8>) -> JsValue {
+    use futures_util::StreamExt;
+    let length = before.len() as u64 + size + after.len() as u64;
+    let parts = futures_util::stream::iter([Ok(before)]).chain(worker::ByteStream::from(body)).chain(futures_util::stream::iter([Ok(after)]));
+    worker::Data::from(worker::FixedLengthStream::wrap(parts, length)).into()
+}
+
 /// The SHA-256 (hex) and CRC-32 of a stream's bytes, read to its end:
 /// each chunk summed here for its CRC-32 (a zip's own check of a file,
 /// which nothing native computes), then handed to `crypto.DigestStream`,

@@ -2830,19 +2830,46 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     super::telegram_settings::after_a_release(s, api, &settings, &name, HOOK)?;
     // its words before a tool call stay in the chat; a reply's file, which
     // its agent (a viewer there) uploads as the connector's own agent, is
-    // the chat's, and Telegram is told so with its words
+    // the chat's, and goes to Telegram after its words (FIN-1279)
     deliver(Telegram::message(12, PAUL, "Paul", "tool please"), Some(HOOK))?;
     let tooled = s.eventually(wake, || sent("tool please").is_some());
     s.ok("its agent's interim words are not sent to Telegram, its answer is", tooled && sent("Let me look.").is_none(), json!(tg.sent()));
     deliver(Telegram::message(13, PAUL, "Paul", "draw me something"), Some(HOOK))?;
-    let named = s.eventually(wake, || sent("open the chat to see it").is_some());
+    let drawing = || tg.uploads().into_iter().find(|u| u.name.as_deref() == Some("drawing.txt"));
+    let uploaded = s.eventually(wake, || drawing().is_some());
     let drawn = agent_replies(&records(api, c.owner, &name, "chat"), c.identity).into_iter().find(|r| r["body"]["attachments"][0]["sha256"].is_string()).unwrap_or_default();
     let blob = api.signed(c.owner, "GET", &format!("/api/f/{name}/blobs/{}", drawn["body"]["attachments"][0]["sha256"].as_str().unwrap_or("")), None)?;
+    let up = drawing();
     s.ok(
-        "its agent's reply's file is in the connector's chat (its agent, a viewer there, uploads it), and Telegram is told so with its words",
-        named && blob.status == 200 && blob.text.contains("a drawing for") && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
-        json!({ "sent": tg.sent(), "reply": drawn, "blob": blob.status }),
+        "its agent's reply's file is in the connector's chat (its agent, a viewer there, uploads it), and reaches Telegram after its words as a Bot API upload: a document, its name and type kept, its bytes the chat's blob's, sent with their length (FIN-1279)",
+        uploaded
+            && blob.status == 200
+            && blob.text.contains("a drawing for")
+            && sent("draw me something").is_some()
+            && up.as_ref().is_some_and(|u| u.method == "sendDocument" && u.chat_id == PAUL.to_string() && u.field == "document" && u.content_type.as_deref() == Some("text/plain") && u.bytes == blob.bytes && u.with_length)
+            && !tg.sent().iter().any(|m| m["text"].as_str().is_some_and(|t| ["didn't come through here", "a Telegram bot can send", "too big for Telegram", "open the chat to see it"].iter().any(|said| t.contains(said))))
+            && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
+        json!({ "sent": tg.sent(), "upload": up.map(|u| json!({ "method": u.method, "chat_id": u.chat_id, "field": u.field, "name": u.name, "type": u.content_type, "bytes": String::from_utf8_lossy(&u.bytes), "with_length": u.with_length })), "reply": drawn, "blob": blob.status }),
     );
+    // its owner unlinks it while a reply's file is read for its upload (the
+    // lever stands in for R2's read, the step's last wait): its door, read
+    // again in the turn the request would go, is closed, and nothing goes
+    let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "unlink-while-read", "times": 1 })))?;
+    anyhow::ensure!(lever.status == 200, "the unlink-while-read lever: {lever}");
+    let drawings = || agent_replies(&records(api, c.owner, &name, "chat"), c.identity).into_iter().filter(|r| r["body"]["attachments"][0]["sha256"].is_string()).count();
+    let drawn_before = drawings();
+    deliver(Telegram::message(18, PAUL, "Paul", "draw me something"), Some(HOOK))?;
+    let unbound = s.eventually(wake, || api.signed(c.owner, "GET", &format!("/api/f/{name}/door"), None).is_ok_and(|r| r.status == 200 && r.body["bound"].is_null()));
+    let mirrors = || ["queued", "running"].iter().map(|st| super::jobs::runs(api, c.owner, &name, &format!("&op=mirror&status={st}")).len()).sum::<usize>();
+    let settled = unbound && s.eventually(wake, || mirrors() == 0);
+    let uploads: Vec<String> = tg.uploads().into_iter().filter_map(|u| u.name).collect();
+    s.ok(
+        "unlinked while its reply's file is read for Telegram, the upload is refused in the turn it would go: nothing more of it reaches Telegram (FIN-1279)",
+        settled && drawings() == drawn_before + 1 && uploads.iter().filter(|n| *n == "drawing.txt").count() == 1,
+        json!({ "unbound": unbound, "settled": settled, "drawings": [drawn_before, drawings()], "uploads": uploads, "mirrors": super::jobs::runs(api, c.owner, &name, "&op=mirror").iter().take(4).map(|r| json!({ "id": r["id"], "status": r["status"], "error": r["error"] })).collect::<Vec<_>>() }),
+    );
+    let r = api.signed(c.owner, "POST", &format!("/api/f/{name}/door"), Some(&json!({ "act": "link", "agent": c.agent })))?;
+    anyhow::ensure!(r.status == 200, "linked again, for what follows: {r}");
     // while its agent works on a message from Telegram (a slow tool call),
     // Telegram shows the bot typing, and no longer once its answer went
     let relay = ran(&deliver(Telegram::message(14, PAUL, "Paul", "tool please, slowly"), Some(HOOK))?);

@@ -96,14 +96,23 @@ where that frame can't sign in, in a tab.
   file past Telegram's 20 MB (the most its Bot API hands a bot, below
   what a person may attach in the chat) is answered so in Telegram, with
   what to do instead, as is a voice or video message, a sticker, and
-  anything else that is neither words nor a file; none of it goes on. `mirror` sends
-  each reply an agent posts here (not its interim words) via Telegram's
-  native Markdown (`sendRichMessage`, falling back once to plain
-  `sendMessage` if Telegram rejects the rich payload), and each question
-  it asks its owner (a card on `work`, worded literally by
-  `applib/question.mjs`, the SimpleX connector's), to the paired chat,
-  while the door is open. Their next message
-  answers a question that takes words; one that needs a button says so. While the agent works on a message relayed from Telegram,
+  anything else that is neither words nor a file; none of it goes on.
+- **Replies and files out:** `mirror` sends each reply an agent posts
+  here (not its interim words) via Telegram's native Markdown
+  (`sendRichMessage`, falling back once to plain `sendMessage` if
+  Telegram rejects the rich payload), and each question it asks its
+  owner (a card on `work`, worded literally by `applib/question.mjs`, the
+  SimpleX connector's), to the paired chat, while the door is open. A
+  reply's files follow its words, each from this chat's blobs (its agent
+  uploads them here) as the file of a Bot API upload (`job.fetch`'s
+  `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
+  image up to 10 MB as a photo (`sendPhoto`, which Telegram compresses
+  as it shows it), anything else, or an image Telegram will not take as
+  a photo, as a document with its name and type (`sendDocument`). At most
+  8 go, as many as one message carries. A file past what a bot may send
+  (50 MB), or one Telegram refuses, is named in a line after them, which
+  says it is in the agent's chat in Finite. Their next message answers a
+  question that takes words; one that needs a button says so. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
   until `mirror` sends the agent's answer, a newer message takes over, or
@@ -116,9 +125,8 @@ where that frame can't sign in, in a tab.
   2026-10-31), the latter literally: Telegram's servers read its messages,
   where SimpleX's (tagged "Secure" in Settings) are end to end.
 - **What it is not:** end-to-end encrypted (Telegram's servers, and the
-  platform, carry its words and files), a group bot, a carrier of voice
-  or video messages, or a way for the agent to send files: its replies'
-  files stay in the chat (Telegram is told so with its words). An album
-  of photos arrives as that many messages, each its own turn. Telegram
+  platform, carry its words and files), a group bot, or a carrier of
+  voice or video messages. An album of photos arrives as that many
+  messages, each its own turn. Telegram
   topics, several chats per connector, come later: each connector chat is
   its own door.
