@@ -14,8 +14,10 @@
 //    bot's webhook at this chat's inbox. Again (New token: the bot stopped,
 //    or another bot), the webhook's secret is kept: Telegram's deliveries
 //    still come in while a token it refuses is put right;
-// 2. the account: `pair`'s link opened in Telegram, the account that
-//    answers it shown as it comes, its owner confirming it (`confirm`);
+// 2. the account: `pair`'s pairing, answered either way at once (its link
+//    opened in Telegram, on a phone; its code sent to the bot from a phone,
+//    on a computer), the account that answers it shown as it comes, its
+//    owner confirming it (`confirm`);
 // 3. done: the bot and the account, with New token and Unpair.
 // Each step is the same three parts (its tags, one line, its controls:
 // setup-page.js, SimpleX's too), a failure said in its line, so it fits
@@ -200,7 +202,12 @@ export async function setup(root) {
           const s = await fragment.call("state");
           return !s.pairing || !!s.pairing.candidate;
         });
-        return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start.`), row(open));
+        // a pairing a release before made has its link alone
+        if (!p.code) return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start.`), row(open));
+        // its code, read off a computer's screen and typed on a phone: big,
+        // in two groups of three
+        const code = el("span", "setup-code", `${p.code.slice(0, 3)} ${p.code.slice(3)}`);
+        return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start, or send the bot this code from your phone:`), row(open, code));
       }
       return say(el("p", "setup-now", `Connected as ${bot}.`), row(button("Pair your Telegram", "", act(() => fragment.call("pair"))), button("New token", "quiet", () => { replacing = true; draw(); })));
     }

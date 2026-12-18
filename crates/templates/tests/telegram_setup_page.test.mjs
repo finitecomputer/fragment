@@ -85,3 +85,39 @@ test("Connect's webhook goes where outside senders reach this chat: the hello's 
     mock.timers.reset();
   }
 });
+
+// its pairing step, as `state` says a pairing waits: its line, and its
+// row's parts (FIN-1286)
+async function pairingStep(pairing) {
+  globalThis.fetch = async () => new Response(JSON.stringify({ bound: { door: "telegram" } }), { status: 200 });
+  globalThis.__fragment = {
+    me: async () => ({ role: "owner", platform: "https://platform.example" }),
+    call: async (op) => (op === "state" ? { bot: { username: "maple_bot" }, paired: null, pairing, answered: [] } : {}),
+  };
+  const root = new El("main");
+  await setup(root);
+  await settled();
+  const parts = root.children.find((n) => n.className === "setup-row")?.children ?? [];
+  return { line: root.children.find((n) => n.tag === "p")?.textContent, row: parts.map((n) => [n.tag, n.className, n.textContent, n.href ?? null]) };
+}
+
+test("its pairing step offers both ways at once: Open in Telegram, for a phone, and its code in two groups of three, to send the bot from a phone when it is set up on a computer (FIN-1286)", async () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const link = `https://t.me/maple_bot?start=${"a".repeat(32)}`;
+    const expires = Date.now() + 60_000;
+    assert.deepEqual(await pairingStep({ link, code: "048213", expires, candidate: null }), {
+      line: "Open @maple_bot in Telegram and tap Start, or send the bot this code from your phone:",
+      row: [["a", "", "Open in Telegram", link], ["span", "setup-code", "048 213", null]],
+    });
+    // a pairing a release before made: its link alone, as it was
+    assert.deepEqual(await pairingStep({ link, code: null, expires, candidate: null }), { line: "Open @maple_bot in Telegram and tap Start.", row: [["a", "", "Open in Telegram", link]] });
+    // answered either way, the same question, its owner's to answer
+    assert.deepEqual(await pairingStep({ link, code: "048213", expires, candidate: { user: 42, name: "Robin" } }), {
+      line: "Is Robin your Telegram?",
+      row: [["button", "", "Yes, it's me", null], ["button", "quiet", "No", null]],
+    });
+  } finally {
+    mock.timers.reset();
+  }
+});

@@ -2737,6 +2737,40 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         first["output"]["proposed"] == true && second["output"]["conflict"] == true && state()["pairing"].is_null() && state()["paired"].is_null(),
         json!({ "first": first, "second": second, "state": state() }),
     );
+    // its code (FIN-1286), how its owner answers it from their phone while
+    // they set it up on a computer: a wrong one, and a /start without the
+    // link, are each told what to do in Telegram; the account that sends
+    // the right one, spaced as it is typed, is proposed, not paired; and
+    // its owner's No leaves nothing paired
+    let r = api.op(c.owner, &name, "pair", "pair-code", json!({}))?;
+    let code = r.body["result"]["code"].as_str().filter(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit())).unwrap_or("").to_string();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let missed = ran(&deliver(Telegram::message(80, STRANGER, "Mallory", wrong), Some(HOOK))?);
+    let bare = ran(&deliver(Telegram::message(81, PAUL, "Paul", "/start"), Some(HOOK))?);
+    let spaced = if code.is_empty() { String::new() } else { format!("{} {}", &code[..3], &code[3..]) };
+    let coded = ran(&deliver(Telegram::message(82, PAUL, "Paul", &spaced), Some(HOOK))?);
+    let candidate = state()["pairing"]["candidate"].clone();
+    let told = |chat: i64| tg.sent().into_iter().filter(|m| m["chat_id"] == chat).filter_map(|m| m["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let (to_stranger, to_paul) = (told(STRANGER), told(PAUL));
+    s.ok(
+        "its pairing's six-digit code, sent from its owner's phone, proposes their account, not paired; a wrong code, and a /start without the link, are each told what to do",
+        !code.is_empty()
+            && missed["output"]["why"] == "wrong"
+            && to_stranger.last().is_some_and(|t| t.starts_with("That code didn't match."))
+            && bare["output"]["told"] == "how to pair"
+            && coded["output"]["proposed"] == true
+            && to_paul.iter().rev().take(2).cloned().collect::<Vec<_>>() == ["Almost there: confirm it's you on the page where you started.", "To pair this Telegram, send the 6-digit code shown in Finite's Telegram setup."]
+            && candidate["user"] == PAUL
+            && state()["paired"].is_null(),
+        json!({ "pair": r.body, "missed": missed, "bare": bare, "coded": coded, "candidate": candidate, "to_stranger": to_stranger, "to_paul": to_paul }),
+    );
+    let r = api.op(c.owner, &name, "unpair", "unpair-code", json!({}))?;
+    let again = ran(&deliver(Telegram::message(83, PAUL, "Paul", &code), Some(HOOK))?);
+    s.ok(
+        "its owner's No leaves nothing paired, and its code then proposes no one",
+        r.status == 200 && again["output"]["proposed"] == false && state()["paired"].is_null() && state()["pairing"].is_null(),
+        json!({ "unpair": r.body, "again": again, "state": state() }),
+    );
     // pairing: a single-use link, the account that answers it proposed, its owner confirming
     let r = api.op(c.owner, &name, "pair", "pair", json!({}))?;
     let link = r.body["result"]["link"].as_str().unwrap_or("").to_string();
