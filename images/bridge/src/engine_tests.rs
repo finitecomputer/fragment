@@ -5271,6 +5271,37 @@ fn heard_in(a: &Agent, room: &str, name: &str, from: &str, who: &str, text: &str
             "context": [{ "name": "Sam", "text": "deploy\nstarted", "at": 1 }, { "name": "Your: owner", "text": "ship it" }] })
 }
 
+/// A paired DM needs an explicit, authenticated audience. Neither a
+/// missing room nor words a person posts are evidence of private delivery.
+#[test]
+fn only_the_bound_door_can_identify_a_private_owner_dm() {
+    let a = agent("juniper");
+    let v = door_view(&a);
+    let mut msg = records::relayed_message("my booking", &a, records::VIA_SIMPLEX, &[]);
+    msg["relayed"]["via"] = json!("slack");
+    let deliver = |v: &ChatView, body: Value, stamped: bool| {
+        let mut e = engine(std::slice::from_ref(&a));
+        let s = if stamped { said_by_door(&mut e, &a, v, 1, SLACK, body, T0) } else { said(&mut e, &a, v, 1, "npub1paul", body, T0) };
+        started(&s).expect("a turn")
+    };
+    let mut private = v.clone();
+    private.people.retain(|p| p == &a.owner);
+    let turn = |body, stamped| deliver(&private, body, stamped);
+    assert_eq!(turn(msg.clone(), true).place, None, "older messages have no audience assertion");
+    msg["ownerDm"] = json!(true);
+    assert_eq!(turn(msg.clone(), false).place, None, "a chat member cannot stamp their own message");
+    let shared = deliver(&v, msg.clone(), true);
+    let warning = shared.place.unwrap();
+    assert!(warning.contains("a room others share") && warning.contains("team-rooms") && !warning.contains("owner alone"), "the Fragment chat has another viewer");
+    let dm = turn(msg.clone(), true);
+    assert_eq!(dm.place.as_deref(), Some("This turn is a private Slack DM with your paired owner. Slack delivers your reply to the owner alone, even if the session is labeled group."));
+    assert_eq!(dm.conversation(), "talk--k3x9");
+    msg["room"] = json!({ "id": "C0123", "name": "#deploys" });
+    assert!(turn(msg.clone(), true).place.unwrap().contains("a room others share"));
+    msg["room"] = json!({ "id": "" });
+    assert_eq!(turn(msg, true).place, None, "a malformed room never implies private delivery");
+}
+
 /// Goal (valid, replay): a message its door heard in a room is its
 /// speaker's: asked as them (`slack:U0456`), never as the door's key or
 /// its owner, named by name, door and room, in that room's own

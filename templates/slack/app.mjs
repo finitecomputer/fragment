@@ -22,8 +22,8 @@
 // - `mirror` (each reply the agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to
 //   Slack: in the thread of the message its turn answers, or, with none
-//   known, in its room or its owner's DM. A question goes where its
-//   owner's answer counts: the room its turn was asked in, or their DM.
+//   known, in its room or its owner's DM. Owner questions go only to
+//   the paired DM, even for a turn in a room.
 //
 // Anyone in a room the bot was added to, and anyone who DMs it, may ask
 // (decision 5), on its owner's computer and credits: a room takes at most
@@ -454,7 +454,8 @@ export class App extends DurableObject {
     // refuses it is no failure
     await maybe(() => slack(job, api, "reactions.add", { body: { channel: m.channel, timestamp: m.ts, name: "eyes" } }));
     // its owner's DM is the chat's own conversation; any other place, a room
-    const inRoom = !(owner && m.dm);
+    const ownerDm = owner && m.dm && m.channel === paired.dm;
+    const inRoom = !ownerDm;
     const lines = inRoom && !m.dm ? await maybe(() => contextOf(job, api, m, bot), []) : [];
     const ids = [m.user, ...(m.dm ? [] : [m.channel]), ...mentioned(m.text), ...lines.flatMap((x) => [x.user, ...mentioned(x.text)])];
     const known = await names(job, api, [...new Set(ids)].filter((id) => id !== bot.user));
@@ -468,7 +469,8 @@ export class App extends DurableObject {
     const body = { text, to: [job.door.to] };
     if (owner) body.relayed = job.door.relayed;
     else body.heard = { via: "slack", from: m.user, name: known.get(m.user) ?? "someone" };
-    if (inRoom) {
+    if (ownerDm) body.ownerDm = true;
+    else {
       body.room = { id: m.channel, name: m.dm ? "DM" : `#${known.get(m.channel) ?? m.channel}`, ...(thread ? { thread } : {}) };
       const context = lines.map((x) => ({ name: known.get(x.user) ?? "someone", text: cut(readable(x.text, known).trim(), CONTEXT_TEXT_MAX), at: atOf(x.ts) }));
       while (context.length && new TextEncoder().encode(JSON.stringify(context)).length > CONTEXT_MAX_BYTES) context.shift();
@@ -505,21 +507,29 @@ export class App extends DurableObject {
       text = [said, files ? "(It sent a file, which stays in its owner's chat.)" : ""].filter(Boolean).join("\n\n");
       if (!text) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired, bot } = await job.call("route", {});
-    // the thread its turn answers; a reply in a room whose thread is not
-    // known yet waits a moment for it (its intake keeps it as it
-    // publishes), then goes to its room; any other, its owner's DM
-    const room = token(b.room, 64) ? b.room : null;
+    const { api, paired } = await job.call("route", {});
     let to = (await job.call("thread", { turn: b.turn })).to;
-    if (!to && room) {
-      await job.sleep(THREAD_WAIT_MS);
-      to = (await job.call("thread", { turn: b.turn })).to ?? { channel: room, thread: null, ts: null };
+    if (record.channel === "work") {
+      // A card names who can answer it. Never send it to a room, even
+      // while intake is recording the thread or after it has expired.
+      if (!paired) return { sent: 0, why: "no paired owner" };
+      if (to?.channel !== paired.dm) {
+        to = { channel: paired.dm, thread: null };
+        // Words in this DM cannot answer a card from a different room.
+        if (b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true)) {
+          text = `${text}\n\n(Answer on the card in Fragment. The final reply may go to a shared room.)`;
+        }
+      }
+    } else if (!to) {
+      // Intake records the thread just after publishing the message.
+      if (token(b.room, 64)) {
+        await job.sleep(THREAD_WAIT_MS);
+        to = (await job.call("thread", { turn: b.turn })).to ?? { channel: b.room, thread: null };
+      } else if (paired) {
+        to = { channel: paired.dm, thread: null };
+      }
     }
-    if (!to && paired) to = { channel: paired.dm, thread: null, ts: null };
     if (!to) return { sent: 0, why: "nowhere to send it" };
-    // a channel sends the bot only what mentions it: an answer there must
-    const words = Array.isArray(b.options) && b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true);
-    if (record.channel === "work" && words && !to.channel.startsWith("D")) text = `${text}\n\n(Answer here by mentioning @${bot?.name ?? "me"}.)`;
     const chars = [...text];
     const size = TEXT_OUT_MAX - 64;
     let parts = 0;

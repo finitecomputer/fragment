@@ -53,8 +53,8 @@ from Settings, its secrets theirs, a fork no door again.
   channel and `ts`: Slack sends again until it hears a 2xx, and a DM's
   mention twice). While the door is open (`job.door`), it is published
   here to the agent (docs/chat-records.md, "A message heard in a room"):
-  - its owner's DM, as a relayed message: their words, in the chat's own
-    conversation;
+  - its paired owner's DM, relayed with `ownerDm: true` in the chat's own
+    conversation. The sender and DM must both match the pairing.
   - its owner's words in a channel, a relayed message with its `room`;
   - anyone else's, as someone heard (`heard: {via: "slack", from: <user
     id>, name}`), in its `room` (a channel, `#name`, or their DM, `DM`).
@@ -77,10 +77,10 @@ from Settings, its secrets theirs, a fork no door again.
   off once it goes; a reply whose turn it doesn't know, in its `room`, or
   else its owner's DM. As Markdown (`markdown_text`), at most 4 messages
   of 12,000 characters; the rest, and any file, stays in this chat.
-  A question the agent asks its owner (a card on `work`, worded by
-  `applib/question.mjs`, every connector's) goes where their answer
-  counts: its turn's thread (their words in a room answer only a question
-  asked there), or else their DM. One asking anyone else stays here.
+  A question for the owner goes only to the paired DM. If unpaired,
+  the card stays in Fragment. For a room's question, answer on the
+  card in Fragment. A DM cannot answer a different room's question.
+  The final reply still goes to the originating conversation.
 - **Remembered, each bounded:** messages taken (2000), names (2000, a
   day each), turns' threads (1000), and each room's count this hour.
 

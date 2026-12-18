@@ -23,7 +23,20 @@ session id, and never run `sf org login`.
 What you do in Salesforce is done as your owner, with what their Salesforce
 user may do: a record you create or change shows their name.
 
-## First: the org's host
+For a dry run, show the requested `fragment connection call salesforce`
+without accessing the account. Expand the host and version directly in
+the URL so the command works on its own. For “command only”, return
+one shell code block containing just that command and its parameters.
+
+## Build the REST URL
+
+For a dry run, use the supplied org host directly. On each turn, take
+the latest host, API version and object the user specified. A version
+change replaces the `v{version}` segment in `/services/data/v{version}/`.
+Before replying, check those three values in the final URL against the
+conversation, especially when reusing a previous command.
+
+### Find the connected org
 
 The token goes to `login.salesforce.com` (who the connection is), and to
 the org's own host, `<mydomain>.my.salesforce.com`, alone. Learn that host
@@ -32,7 +45,8 @@ once, and use it for every call after:
 ```bash
 fragment connection call salesforce GET https://login.salesforce.com/services/oauth2/userinfo
 # → {"name": …, "email": …, "organization_id": …, "urls": {"rest": "https://acme.my.salesforce.com/services/data/v{version}/", …}}
-SF="https://acme.my.salesforce.com/services/data/v63.0"   # the host in urls.rest, and the API version
+# Shorthand for the examples below. Use the requested version.
+SF="https://acme.my.salesforce.com/services/data/v63.0"
 ```
 
 - An answer with `urls`: connected, go on.
@@ -45,13 +59,6 @@ The answer is Salesforce's JSON on stdout. A refusal is one line of JSON on
 stderr and exit 1. Do what its `hint` says; its `body` is Salesforce's own
 answer, a list of `{errorCode, message, fields?}` (`MALFORMED_QUERY`,
 `INVALID_FIELD`, `REQUIRED_FIELD_MISSING`).
-
-On an older computer: `fragment connection call` came with an image newer
-than a computer awake since before it. If the command is `unrecognized`,
-your computer takes that image when it next restarts. Until then, send the
-same calls with
-`curl -H "Authorization: Bearer $SALESFORCE_ACCESS_TOKEN"`: the computer
-swaps that the same way.
 
 ## Reading
 
@@ -113,3 +120,4 @@ Composite, UI API) is the same call with another path.
 | `INSUFFICIENT_ACCESS_OR_READONLY` | Their Salesforce user may not do this: their org's admin grants it |
 | `MALFORMED_QUERY`, `INVALID_FIELD` | Check the API names with `describe` |
 | `REQUEST_LIMIT_EXCEEDED` | The org's daily allowance is spent (`$SF/limits`): say so, and stop |
+| CLI reports `fragment connection call` as unrecognized | Restarting the computer picks up the newer image. If the owner needs to work before restarting, read [Older computers](references/older-computers.md). |
