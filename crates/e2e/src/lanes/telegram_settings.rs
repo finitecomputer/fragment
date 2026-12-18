@@ -446,7 +446,7 @@ pub(super) fn from_settings(s: &mut Suite, api: &Api, c: &Connector<'_>, dir: &s
 
     // pairing (FIN-1286): both ways to answer it at once, its link for a
     // phone and its code for a computer
-    let pairing_line = format!("Open @{BOT_USERNAME} in Telegram and tap Start, or send the bot this code from your phone:");
+    let pairing_line = format!("Open @{BOT_USERNAME} in Telegram, or send it this code:");
     let link_of = |b: &mut Browser| framed(b, "document.querySelector('#setup .setup-row a')?.href ?? ''").as_str().unwrap_or("").to_string();
     let linked = press(&mut b, "Pair your Telegram") && until_line(s, &mut b, &pairing_line);
     let link = link_of(&mut b);

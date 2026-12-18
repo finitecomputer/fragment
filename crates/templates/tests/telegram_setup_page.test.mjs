@@ -107,7 +107,7 @@ test("its pairing step offers both ways at once: Open in Telegram, for a phone, 
     const link = `https://t.me/maple_bot?start=${"a".repeat(32)}`;
     const expires = Date.now() + 60_000;
     assert.deepEqual(await pairingStep({ link, code: "048213", expires, candidate: null }), {
-      line: "Open @maple_bot in Telegram and tap Start, or send the bot this code from your phone:",
+      line: "Open @maple_bot in Telegram, or send it this code:",
       row: [["a", "", "Open in Telegram", link], ["span", "setup-code", "048 213", null]],
     });
     // a pairing a release before made: its link alone, as it was

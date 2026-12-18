@@ -205,9 +205,11 @@ export async function setup(root) {
         // a pairing a release before made has its link alone
         if (!p.code) return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start.`), row(open));
         // its code, read off a computer's screen and typed on a phone: big,
-        // in two groups of three
+        // in two groups of three. Its line is one at a computer's width
+        // (for a bot's name of up to about 20 characters), so the step
+        // fits the dialog's frame, as each step does
         const code = el("span", "setup-code", `${p.code.slice(0, 3)} ${p.code.slice(3)}`);
-        return say(el("p", "setup-now", `Open ${bot} in Telegram and tap Start, or send the bot this code from your phone:`), row(open, code));
+        return say(el("p", "setup-now", `Open ${bot} in Telegram, or send it this code:`), row(open, code));
       }
       return say(el("p", "setup-now", `Connected as ${bot}.`), row(button("Pair your Telegram", "", act(() => fragment.call("pair"))), button("New token", "quiet", () => { replacing = true; draw(); })));
     }
