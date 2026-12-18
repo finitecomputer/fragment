@@ -4547,7 +4547,9 @@ fn refresh_failed_start_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &st
 /// run, until a read answers: the list socket's own, with nothing pressed,
 /// or Try again's; then it goes on there. Answered at Settings, nothing
 /// starts there, and coming home goes on with it, with no other read or
-/// change to set it off. With their agent on their computer but not in
+/// change to set it off. A page that starts at Apps, every read
+/// answering, starts nothing there either, and coming home from the chat's
+/// row goes on with it. With their agent on their computer but not in
 /// its chat, a move to Settings while Try again asks that chat's members
 /// starts nothing there (the address and Settings stay); coming home goes
 /// on with it, the same way.
@@ -4624,6 +4626,31 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     s.ok(
         "with only that chat, Try again answering at Settings starts nothing there; back home, the first run goes on, with no other read",
         shown && settings && read && there["makingSaid"] == false && there["makes"] == 0 && on,
+        json!({ "there": there, "home": b.eval(&page, MADE)? }),
+    );
+    b.close(page)?;
+
+    // every read answering, the page starts at Apps (a reload there while
+    // the first run went on, or a sign-in that comes back there): nothing
+    // starts there, the chat is in the sidebar, and opening it from there
+    // goes on with the first run in it (FIN-1287: it opened with no agent
+    // in it, and nothing made one until a page started at home)
+    let page = open_failing(b, api, "/apps", "window.__failComputers = false;")?;
+    let listed = b.until(
+        &page,
+        &format!("location.pathname === '/apps' && !document.getElementById('apps-page').hidden && {NO_REFRESH_LINE} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes({FIRST_CHAT:?}))"),
+        wait,
+    );
+    std::thread::sleep(settle);
+    let there = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps.png"));
+    b.click(&page, "#chats .chat-row")?;
+    let on = b.until(&page, "location.pathname === '/' && window.__makingSaid === true && window.__makes > 0", wait);
+    let carded = card(s, b, &page);
+    let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps-home.png"));
+    s.ok(
+        "with only that chat and every read answering, a page started at Apps starts nothing there and lists the chat; opened from the sidebar, the first run goes on in it (its card)",
+        listed && there["makingSaid"] == false && there["makes"] == 0 && on && carded,
         json!({ "there": there, "home": b.eval(&page, MADE)? }),
     );
     b.close(page)?;
