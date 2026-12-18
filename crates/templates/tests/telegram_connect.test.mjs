@@ -401,3 +401,185 @@ test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-fo
     assert.equal(r.sent.length, 1);
   }
 });
+
+// Pairing (FIN-1286): one pairing, answered either way. On a phone its
+// owner taps its link (`/start <nonce>`); on a computer, their Telegram on
+// their phone, they send the bot its code. Either way the account that
+// answers is proposed, never paired, until its owner says it's theirs; a
+// try that pairs no one is told so in Telegram, with what to do.
+const SAM = { id: 77, is_bot: false, first_name: "Sam" };
+const SAM_CHAT = { id: 77, type: "private", first_name: "Sam" };
+const ALMOST = "Almost there: confirm it's you on the page where you started.";
+const HOW_TO_PAIR = "To pair this Telegram, send the 6-digit code shown in Finite's Telegram setup.";
+
+// a connector connected, no account paired, a pairing made
+function pairing() {
+  const at = inbox();
+  at.app.put("paired", null);
+  return { ...at, made: at.app.pair({}, { agent: null }) };
+}
+const told = (sent) => sent.map((s) => [s.chat_id, s.text]);
+const nonceOf = (made) => made.link.split("start=")[1];
+const another = (code) => (code === "000000" ? "111111" : "000000");
+
+test("pair makes one pairing with two ways to answer it, for ten minutes: its link, and a six-digit code", () => {
+  const { app, made } = pairing();
+  assert.match(made.link, /^https:\/\/t\.me\/maple_bot\?start=[0-9a-f]{32}$/);
+  assert.match(made.code, /^\d{6}$/);
+  const left = made.expires - Date.now();
+  assert.ok(left > 9 * 60_000 && left <= 10 * 60_000, String(left));
+  assert.deepEqual(app.state().pairing, { link: made.link, code: made.code, expires: made.expires, candidate: null });
+  // each pairing its own code
+  const codes = new Set(Array.from({ length: 16 }, () => app.pair({}, { agent: null }).code));
+  assert.ok(codes.size > 1 && [...codes].every((c) => /^\d{6}$/.test(c)), [...codes].join());
+});
+
+test("the account that sends its code, spaced or dashed as it is typed, is proposed, not paired, until its owner says it's them", async () => {
+  const { app, deliver, sent, made } = pairing();
+  assert.deepEqual(await deliver({ text: ` ${made.code.slice(0, 3)} ${made.code.slice(3)} ` }), { proposed: true, conflict: false });
+  assert.deepEqual([app.state().pairing.candidate, app.state().paired], [{ user: OWNER.id, name: "Robin" }, null]);
+  // the same account sending it again is still the one proposed
+  assert.deepEqual(await deliver({ text: `${made.code.slice(0, 3)}-${made.code.slice(3)}` }), { proposed: true, conflict: false });
+  assert.deepEqual(told(sent), [[OWNER.id, ALMOST], [OWNER.id, ALMOST]]);
+  assert.deepEqual(app.confirm({ user: OWNER.id }, { agent: null }), { paired: { name: "Robin" } });
+  assert.deepEqual([app.state().paired, app.state().pairing], [{ name: "Robin" }, null]);
+});
+
+test("a code typed in another script's digits (a Persian or Arabic keyboard's, Devanagari, fullwidth, a mathematical font's) is the same code, each digit read as its value; numerals that are no decimal digits are no code (FIN-1286, Paul 12-18)", async () => {
+  // each script's zero: its digit d is that zero plus d
+  for (const zero of [0x06f0, 0x0660, 0x0966, 0xff10, 0x1d7d8]) {
+    const { app, deliver, sent, made } = pairing();
+    const typed = (code) => [...code].map((d) => String.fromCodePoint(zero + Number(d)));
+    const right = typed(made.code);
+    // a wrong code in those digits is a wrong code, a miss as any
+    assert.deepEqual(await deliver({ text: typed(another(made.code)).join("") }), { proposed: false, conflict: false, why: "wrong" }, zero.toString(16));
+    assert.deepEqual(await deliver({ text: `${right.slice(0, 3).join("")} ${right.slice(3).join("")}` }), { proposed: true, conflict: false }, zero.toString(16));
+    assert.deepEqual([app.state().pairing.candidate, app.get("pairing").misses], [{ user: OWNER.id, name: "Robin" }, 1]);
+    assert.deepEqual(told(sent).map(([, text]) => text), ["That code didn't match. Check it on the page where you started, and send it again.", ALMOST]);
+  }
+  // circled digits and superscripts are numerals, not decimal digits:
+  // no code, no miss, no answer
+  const { app, deliver, sent } = pairing();
+  for (const text of ["①②③④⑤⑥", "¹²³⁴⁵⁶"]) {
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text }), { ignored: "not its owner's" }, text);
+  }
+  assert.deepEqual([app.state().pairing.candidate, app.get("pairing").misses, told(sent)], [null, 0, []]);
+});
+
+test("its link pairs as before: the account whose /start carries it is proposed, the page's question the same", async () => {
+  const { app, deliver, sent, made } = pairing();
+  assert.deepEqual(await deliver({ text: `/start ${nonceOf(made)}` }), { proposed: true, conflict: false });
+  assert.deepEqual(app.state().pairing.candidate, { user: OWNER.id, name: "Robin" });
+  assert.deepEqual(told(sent), [[OWNER.id, ALMOST]]);
+});
+
+test("No leaves nothing paired, whichever way the account answered, and its code or link pairs no one after", async () => {
+  for (const answer of [(made) => made.code, (made) => `/start ${nonceOf(made)}`]) {
+    const { app, deliver, sent, made } = pairing();
+    assert.equal((await deliver({ text: answer(made) })).proposed, true);
+    app.unpair({}, { agent: null });
+    assert.deepEqual([app.state().paired, app.state().pairing], [null, null]);
+    const again = await deliver({ text: answer(made) });
+    assert.deepEqual([again.proposed, app.state().pairing, app.state().paired], [false, null, null]);
+    assert.match(sent.at(-1).text, /^That (code|link) has expired\. Start again from the page\.$/);
+  }
+});
+
+test("two accounts answering one pairing, by its link or by its code, propose no one, and its owner pairs again", async () => {
+  for (const [first, second] of [["code", "link"], ["link", "code"], ["code", "code"]]) {
+    const { app, deliver, sent, made } = pairing();
+    const answer = (how) => (how === "code" ? made.code : `/start ${nonceOf(made)}`);
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: answer(first) }), { proposed: true, conflict: false });
+    assert.deepEqual(await deliver({ text: answer(second) }), { proposed: false, conflict: true });
+    assert.deepEqual([app.state().pairing, app.state().paired], [null, null]);
+    assert.deepEqual(told(sent).at(-1), [OWNER.id, "Two accounts answered this pairing, so it was cancelled. Start again from the page."]);
+  }
+});
+
+test("a mistyped code is answered so in Telegram, and five wrong codes, from anyone, end the pairing: its right code then pairs no one", async () => {
+  const { app, deliver, sent, made } = pairing();
+  const wrong = another(made.code);
+  // a wrong code, from a stranger and from its owner, and one too short
+  for (const [from, chat, text] of [[SAM, SAM_CHAT, wrong], [SAM, SAM_CHAT, wrong], [OWNER, CHAT, `${made.code.slice(0, 5)}`], [OWNER, CHAT, wrong]]) {
+    assert.deepEqual(await deliver({ from, chat, text }), { proposed: false, conflict: false, why: "wrong" });
+  }
+  assert.deepEqual(told(sent).at(-1), [OWNER.id, "That code didn't match. Check it on the page where you started, and send it again."]);
+  assert.equal(app.state().pairing.candidate, null, "still waiting");
+  assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: wrong }), { proposed: false, conflict: false, why: "ended" });
+  assert.deepEqual(told(sent).at(-1), [SAM.id, "Too many wrong codes, so pairing was cancelled. Start again from the page."]);
+  assert.equal(app.state().pairing, null);
+  assert.deepEqual(await deliver({ text: made.code }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual([app.state().pairing, app.state().paired], [null, null]);
+  // a pairing made again takes its own code
+  const again = app.pair({}, { agent: null });
+  assert.deepEqual(await deliver({ text: again.code }), { proposed: true, conflict: false });
+});
+
+test("a pairing's candidate is lost to too many wrong codes after it, and its owner's Yes then pairs no one", async () => {
+  const { app, deliver, made } = pairing();
+  assert.equal((await deliver({ text: made.code })).proposed, true);
+  for (let i = 0; i < 5; i++) await deliver({ from: SAM, chat: SAM_CHAT, text: another(made.code) });
+  assert.equal(app.state().pairing, null);
+  assert.throws(() => app.confirm({ user: OWNER.id }, { agent: null }), /pair again/);
+  assert.equal(app.state().paired, null);
+});
+
+test("a link of an earlier pairing's is answered as expired, and costs the pairing nothing", async () => {
+  const { app, deliver, sent, made } = pairing();
+  for (let i = 0; i < 6; i++) assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: `/start ${"0".repeat(32)}` }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual(told(sent).at(-1), [SAM.id, "That link has expired. Start again from the page."]);
+  assert.deepEqual(await deliver({ text: made.code }), { proposed: true, conflict: false });
+});
+
+test("past its ten minutes, its code and its link are each answered as expired, and propose no one", async () => {
+  const { app, deliver, sent, made } = pairing();
+  app.put("pairing", { ...app.get("pairing"), expires: Date.now() - 1 });
+  assert.equal(app.state().pairing, null);
+  assert.deepEqual(await deliver({ text: made.code }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual(await deliver({ text: `/start ${nonceOf(made)}` }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual(told(sent), [[OWNER.id, "That code has expired. Start again from the page."], [OWNER.id, "That link has expired. Start again from the page."]]);
+  assert.equal(app.get("pairing").candidate, null);
+});
+
+test("a bare /start from an account not paired (the bot opened without its link) is told to send the code; the paired account's is its words, as before", async () => {
+  const { app, deliver, sent, published } = pairing();
+  assert.deepEqual(await deliver({ text: "/start" }), { ignored: "not its owner's", told: "how to pair" });
+  assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: "/start@maple_bot" }), { ignored: "not its owner's", told: "how to pair" });
+  assert.deepEqual(told(sent), [[OWNER.id, HOW_TO_PAIR], [SAM.id, HOW_TO_PAIR]]);
+  assert.notEqual(app.state().pairing, null, "it changes no pairing");
+  app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 7 });
+  sent.length = 0;
+  assert.equal((await deliver({ text: "/start" })).relayed, true);
+  assert.deepEqual([published.at(-1).body.text, told(sent)], ["/start", []]);
+});
+
+test("the paired account's digits are its words to its agent, never a code; anything else from an account not paired is answered by no one, as before", async () => {
+  const { app, deliver, sent, published, made } = pairing();
+  app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 7 });
+  assert.equal((await deliver({ text: made.code })).relayed, true);
+  assert.equal(published.at(-1).body.text, made.code);
+  assert.equal(app.get("pairing").misses ?? 0, 0);
+  for (const text of ["let me in", "my code is 123456", "+1 555 0100"]) {
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text }), { ignored: "not its owner's" });
+  }
+  // a photo captioned with its code is no code either
+  assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, caption: made.code, photo: [{ file_id: "p1", width: 1, height: 1 }] }), { ignored: "not its owner's" });
+  assert.deepEqual(told(sent), []);
+  assert.equal(app.state().pairing.candidate, null);
+});
+
+test("a forwarded code, or one sent through an inline bot, pairs no one and costs nothing: only its owner's own words answer", async () => {
+  const { app, deliver, sent, made } = pairing();
+  assert.deepEqual(await deliver({ forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Ana" }, text: made.code }), { ignored: "not its owner's" });
+  assert.deepEqual(await deliver({ via_bot: { id: 5, is_bot: true, first_name: "Wiki", username: "wiki" }, text: made.code }), { ignored: "not its owner's" });
+  assert.deepEqual([app.get("pairing").candidate, app.get("pairing").misses ?? 0, told(sent)], [null, 0, []]);
+});
+
+test("a pairing made before codes (its link alone, as a release before kept it) still pairs by its link, and shows no code", async () => {
+  const { app, deliver } = pairing();
+  const nonce = "c".repeat(32);
+  app.put("pairing", { nonce, expires: Date.now() + 60_000, link: `https://t.me/maple_bot?start=${nonce}`, candidate: null });
+  assert.equal(app.state().pairing.code, null);
+  assert.deepEqual(await deliver({ text: "123456" }), { proposed: false, conflict: false, why: "wrong" });
+  assert.deepEqual(await deliver({ text: `/start ${nonce}` }), { proposed: true, conflict: false });
+});
