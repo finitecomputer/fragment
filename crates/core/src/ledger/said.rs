@@ -43,6 +43,9 @@ pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &st
     if balance_micros > threshold {
         return None;
     }
+    // The alert follows Billing's display of the sold seat. The trigger
+    // above still compares the actual balance with the ledger threshold.
+    let monthly = if may_buy && plan == Plan::SeatAlwaysOn { crate::stripe::SEAT_MICROS } else { included };
     let mut actions = Vec::new();
     if may_buy {
         actions.push(NoticeAction::post(format!("Buy {} of credit", usd(PACK_MICROS)), "/api/billing/packs", Value::Object(Map::new())));
@@ -58,7 +61,7 @@ pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &st
         kind: "credit_low".into(),
         level: NoticeLevel::Warn,
         title: "Running low on credit".into(),
-        text: Some(format!("You have {} or less left of your {} monthly credit.", usd(threshold), usd(included))),
+        text: Some(format!("You have {} or less left of your {} monthly credit.", usd(monthly / LOW_CREDIT_DIVISOR), usd(monthly))),
         detail: None,
         until: None,
         actions,
@@ -282,6 +285,7 @@ mod tests {
         assert!(low_credit(Plan::SeatAlwaysOn, false, 5_000_000, "2026-12", 0, true).is_none());
         let n = low_credit(Plan::SeatAlwaysOn, true, 20_000_000, "2026-12", 0, true).expect("at 20%");
         assert_eq!((n.id.as_str(), n.kind.as_str(), n.level, n.quiet, n.dismissible), ("credit_low:2026-12", "credit_low", NoticeLevel::Warn, true, true));
+        assert_eq!(n.text.as_deref(), Some("You have $40 or less left of your $200 monthly credit."));
         assert_eq!(n.actions.len(), 2);
         assert_eq!(n.actions[1].open.as_deref(), Some("/settings#settings-billing"));
         assert_eq!(low_credit(Plan::SeatAlwaysOn, true, 19_500_000, "2026-12", 0, true), Some(n), "steady words below threshold");
@@ -289,6 +293,9 @@ mod tests {
         assert_eq!(after_topup.id, "credit_low:2026-12:25000000");
         let sleeping = low_credit(Plan::Seat, true, 10_000_000, "2026-12", 0, false).expect("$10 on $50 seat");
         assert_eq!(sleeping.actions.len(), 1);
+        assert_eq!(sleeping.text.as_deref(), Some("You have $10 or less left of your $50 monthly credit."));
+        let unsold = low_credit(Plan::SeatAlwaysOn, true, 20_000_000, "2026-12", 0, false).expect("no checkout");
+        assert_eq!(unsold.text.as_deref(), Some("You have $20 or less left of your $100 monthly credit."));
     }
 
     /// Goal: a person who read the hour's spending warning is told again,

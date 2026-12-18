@@ -38,10 +38,24 @@ const BY_INVOICE = "Paid by invoice";
  */
 const seatOffered = (mine) => mine.offered.some((o) => o.kind);
 
+// Express the sold seat's monthly credit at its subscription price.
+// Packs and debt keep their face value. A deployment without an offer
+// or a different grant keeps the ledger's amounts.
+export function monthlyCredit(ledger, seat, offer) {
+  const grant = ledger.includedGrantedMicros ?? 0;
+  const sold = grant > 0 && grant === offer?.includedMicros && seat?.kind === offer.kind;
+  const limit = sold ? offer.seatMicros : grant;
+  const included = ledger.includedMicros ?? 0;
+  const left = sold ? Math.round(included * (limit / grant)) : included;
+  const balance = ledger.balanceMicros - included + left;
+  const used = balance < 0 ? limit : Math.min(limit, Math.max(0, limit - left));
+  return { limit, used, balance };
+}
+
 /** What a seat gives a guest, at its price (`offer`: `GET /api/seat`'s; null, nothing sold). */
 export function seatGives(offer) {
   if (!offer) return CLOSED;
-  return `A seat, ${price(offer.seatMicros)} a month, gives you agents of your own, the always-on computer they run on, apps of your own, and ${price(offer.includedMicros)} of credit a month.`;
+  return `A seat, ${price(offer.seatMicros)} a month, gives you agents of your own, the always-on computer they run on, apps of your own, and ${price(offer.seatMicros)} of credit a month.`;
 }
 
 /**
@@ -251,7 +265,7 @@ export function seatOffer(helpers, mine, trial, top) {
   amount.append(el("span", null, " / month"));
   head.append(amount, el("span", "pill", "Always on"));
   const gives = el("ul", "checks");
-  for (const what of ["Your personal AI agent", "Your own always-on computer", "Apps you can build and share", `${price(offer.includedMicros)} in monthly usage credit`]) gives.append(el("li", null, what));
+  for (const what of ["Your personal AI agent", "Your own always-on computer", "Apps you can build and share", `${price(offer.seatMicros)} in monthly usage credit`]) gives.append(el("li", null, what));
   // where Continue goes: Stripe's own page
   const stripe = el("li", "lock");
   stripe.append(icon("lock"), el("span", null, "Secure Stripe checkout"));
@@ -465,34 +479,31 @@ export async function billingSections(helpers, ledger, mine, back) {
             plainly(e, { no_seat: "Credit is for a seat's holder, and you don't hold one now. Open Settings again to see why." }, CHECKOUT_FAILED),
           )
         : null;
-    // the balance: below zero, what is owed (a paid call is charged after it, so one can go past zero)
-    const balance = ledger.balanceMicros;
+    const { limit, used, balance } = monthlyCredit(ledger, seat, offer);
     const credit = line("Credit this month", balance < 0 ? `${usd(-balance)} owed` : `${usd(balance)} left`, topUp);
     credit.dataset.credit = "";
     // a bar of this month's included credit, filling as it is used: a
     // charge draws included credit before bought credit (crates/core/src/
     // ledger.rs), so the bar is full once only bought credit, or a debt, is
     // left. None where no credit is included (a plan that grants none).
-    const granted = ledger.includedGrantedMicros ?? 0;
-    if (granted > 0) {
+    if (limit > 0) {
       const owed = balance < 0;
-      const used = owed ? granted : Math.min(granted, Math.max(0, granted - (ledger.includedMicros ?? 0)));
       const bought = ledger.purchasedMicros ?? 0;
       // the ledger's month is UTC (`YYYY-MM`): its included credit renews
       // on the first of the next one
       const [y, m] = String(ledger.month ?? "").split("-").map(Number);
       const renews = y && m ? new Date(Date.UTC(y, m, 1)).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" }) : null;
-      const said = `${usd(used)} of ${usd(granted)} used (${Math.round((used / granted) * 100)}%)` + (renews ? ` · renews ${renews}` : "") + (bought > 0 ? ` · ${usd(bought)} of bought credit left` : "");
+      const said = `${usd(used)} of ${usd(limit)} used (${Math.round((used / limit) * 100)}%)` + (renews ? ` · renews ${renews}` : "") + (bought > 0 ? ` · ${usd(bought)} of bought credit left` : "");
       // spans: the row is a <p> when it has no button
       const bar = el("span", owed ? "credit-bar owed" : "credit-bar");
       bar.setAttribute("role", "progressbar");
       bar.setAttribute("aria-label", "Included credit used this month");
       bar.setAttribute("aria-valuemin", "0");
-      bar.setAttribute("aria-valuemax", String(granted));
+      bar.setAttribute("aria-valuemax", String(limit));
       bar.setAttribute("aria-valuenow", String(used));
       bar.setAttribute("aria-valuetext", said);
       const fill = el("span", "credit-bar-fill");
-      fill.style.width = `${(used / granted) * 100}%`;
+      fill.style.width = `${(used / limit) * 100}%`;
       bar.append(fill);
       (credit.querySelector(".settings-info") ?? credit).append(bar, el("span", "credit-said muted", said));
     }

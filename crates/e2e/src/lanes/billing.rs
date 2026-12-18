@@ -1670,7 +1670,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     default_closed?;
     // what is sold, as core has it: every price a page shows is these
     let offer = fragment_core::stripe::offer();
-    let (seat_price, included, pack) = (dollars(offer.seat_micros), dollars(offer.included_micros), dollars(offer.pack_micros));
+    let (seat_price, pack) = (dollars(offer.seat_micros), dollars(offer.pack_micros));
     default_plan_checkout(s, &mut b, api, true, 1280, &shots)?;
     default_plan_checkout(s, &mut b, api, true, 390, &shots)?;
 
@@ -1690,7 +1690,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("1-welcome.png"));
     let seen = b.eval(&page, SEEN)?;
     s.ok(
-        &format!("a new guest's first run is the welcome, never settings: what this is, the one seat sold ({seat_price} a month, always on, {included} of credit: core's prices, on its ticket), a trial code, what more credit costs, the import's place kept hidden, and who is signed in"),
+        &format!("a new guest's first run is the welcome, never settings: what this is, the one seat sold ({seat_price} a month, always on, {seat_price} of monthly credit, on its ticket), a trial code, what more credit costs, the import's place kept hidden, and who is signed in"),
         welcomed
             && seen["layout"] == false
             && seen["plans"] == json!(["seat_always_on"])
@@ -1702,7 +1702,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
                     && t.contains("Superintelligent agents for you and your organization")
                     && t.contains(&format!("{seat_price} / month"))
                     && t.contains("Always on")
-                    && t.contains(&format!("{included} in monthly usage credit"))
+                    && t.contains(&format!("{seat_price} in monthly usage credit"))
                     && t.contains("Secure Stripe checkout")
                     && t.contains(&format!("{pack} a pack"))
                     && t.contains(&Api::email_of(&gus))
@@ -1855,7 +1855,17 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
         &format!("location.pathname === '/settings' && (document.getElementById('settings-page')?.innerText ?? '').includes({held:?}) && [...document.querySelectorAll('#settings-page button')].some((b) => b.textContent === 'Add seats for others')"),
         wait,
     );
-    let _ = b.screenshot(&page, &shots.join("5-billing.png"));
+    for scheme in ["light", "dark"] {
+        b.color_scheme(&page, scheme)?;
+        shots_at(&mut b, &page, &shots, &format!("5-billing-{scheme}"), Some("document.querySelector('[data-credit]')?.scrollIntoView({ block: 'center' })"))?;
+    }
+    b.color_scheme(&page, "light")?;
+    let bar = b.eval(&page, "document.querySelector('[data-credit] [role=progressbar]')?.getAttribute('aria-valuemax')")?;
+    s.ok(
+        "Billing shows the seat price as the monthly limit while the ledger keeps the included grant",
+        bar == offer.seat_micros.to_string() && ledger(api, &gus)["includedGrantedMicros"] == offer.included_micros,
+        json!({ "limit": bar, "shown": text(&mut b, &page) }),
+    );
     let shown = text(&mut b, &page);
     let buttons = b.eval(&page, "[...document.querySelectorAll('#settings-page button')].map((b) => b.textContent)")?;
     let has = |t: &str| buttons.as_array().is_some_and(|l| l.contains(&json!(t)));
@@ -1932,7 +1942,9 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     let session = r.body["session"].as_str().unwrap_or("").to_string();
     s.stripe.complete(&session).map_err(anyhow::Error::msg)?;
     let purchased = |api: &Api| ledger(api, &gus)["purchasedMicros"].as_i64().unwrap_or(0);
-    let (before, bought) = (ledger(api, &gus)["balanceMicros"].as_i64().unwrap_or(0), purchased(api));
+    let before = ledger(api, &gus);
+    let bought = purchased(api);
+    let expected = 2 * before["includedMicros"].as_i64().unwrap_or(0) + bought + offer.pack_micros;
     let (paid, seen) = held_return(&mut b, api, &session, wait)?;
     let shown = seen["text"].as_str().unwrap_or("");
     let credit = credit_shown(shown);
@@ -1940,7 +1952,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     // pack's $25 is what must be there)
     s.ok(
         &format!("a pack's return whose settling answers after settings were opened again: the settings shown say it was paid, and their credit has its {pack}"),
-        paid && purchased(api) == bought + offer.pack_micros && shown.contains("Paid: the credit is yours.") && credit.is_some_and(|c| c > before + offer.pack_micros - 1_000_000),
+        paid && purchased(api) == bought + offer.pack_micros && shown.contains("Paid: the credit is yours.") && credit.is_some_and(|c| (c - expected).abs() < 1_000_000),
         json!({ "seen": seen, "before": before, "credit": credit }),
     );
     s.stripe.release_events(false);
