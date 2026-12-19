@@ -659,7 +659,8 @@ pub struct Fleet {
     /// section it runs makes them.
     pub computers: bool,
     /// Whether it runs SimpleX doors (`DOOR_CLASS`'s container, and its
-    /// image built as the node starts): the e2e's door lane's alone.
+    /// image built as the node starts): the e2e's door lane's alone. Off,
+    /// the cell is told so too (`FRAGMENT_DOORS=off`), and offers no SimpleX.
     pub doors: bool,
     /// Whether computers reach the internet (`FRAGMENT_COMPUTER_INTERNET`,
     /// `off` when not). Locally, workerd's networking sidecar answers a
@@ -710,8 +711,8 @@ pub struct Fleet {
     pub swap_upstream: Option<String>,
     /// The connectors its people may link (`FRAGMENT_CONNECTORS`, the
     /// policy's JSON; `None`: the cell's default). A self-hosted stack's
-    /// leaves Telegram out, and Slack unless it has a public inbox
-    /// (`celld::connectors`).
+    /// are its messengers' alone (`celld::messengers`, `celld::connectors`):
+    /// never Telegram, and Slack only with a public inbox.
     pub connectors: Option<String>,
     /// Where its secrets are (`Secrets`): the runtime's.
     pub secrets: Secrets,
@@ -969,6 +970,11 @@ impl Fleet {
         }
         if !self.computer_internet {
             vars.push(("FRAGMENT_COMPUTER_INTERNET", "off"));
+        }
+        // no door's container (`write_local_config` drops its class), so the
+        // cell offers no SimpleX (cell/src/config.rs `doors`)
+        if !self.doors {
+            vars.push(("FRAGMENT_DOORS", "off"));
         }
         if !self.door_internet {
             vars.push(("FRAGMENT_DOOR_INTERNET", "off"));

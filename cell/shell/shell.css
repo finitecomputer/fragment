@@ -1758,6 +1758,7 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 
 /* ---- Add to phone (phone.js): an iPhone's intro, and Finite's own steps */
 .settings-action-line .phone-said { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
+.settings-action-line .settings-off { color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
 .phone-sheet { box-sizing: border-box; width: min(420px, 100vw); max-width: none; margin: auto auto 0; padding: 24px 24px max(24px, env(safe-area-inset-bottom)); border: 1px solid var(--border-strong); border-bottom: 0; border-radius: 22px 22px 0 0; background: var(--bg-card); color: var(--text-primary); text-align: center; outline: none; }
 .phone-sheet::backdrop { background: rgba(0,0,0,.5); }
 .phone-sheet h2 { margin: 18px 0 6px; font-size: 22px; line-height: 1.2; text-wrap: balance; overflow-wrap: anywhere; }

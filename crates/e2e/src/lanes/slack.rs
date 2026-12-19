@@ -14,7 +14,9 @@
 //!   owner's same ask does, and its model call goes;
 //! - a teammate's DM is a room of its own;
 //! - a delivery not signed by its secret is refused, and one Slack sends
-//!   again is taken once.
+//!   again is taken once;
+//! - turned off after it was paired (FIN-1289), its owner's delete (Settings'
+//!   Remove) leaves nothing paired.
 //!
 //! A self-hosted stack without its public inbox allows no Slack (its
 //! platform is not on the internet): its door is refused, and the rest
@@ -204,6 +206,23 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
         "a teammate's DM is heard in a room of its own, and answered in that DM",
         run["output"]["heard"] == true && rec["body"]["room"] == json!({ "id": format!("D{MAPLE}"), "name": "DM" }) && answered,
         json!({ "run": run, "record": rec, "sent": slack.sent() }),
+    );
+
+    // its admin turns Slack off after its owner paired it (the lever, on
+    // this connector alone, stands in for the deployment's `messengers`,
+    // FIN-1289): its way out is Settings' Remove, the platform's delete,
+    // which needs no egress (#1932's review); its pairing, secrets and
+    // binding go with it
+    let lever = |p: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "connectors", "policy": p })));
+    anyhow::ensure!(lever(json!([{ "id": "simplex" }]))?.status == 200, "the connectors lever");
+    let before = state();
+    let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let door = api.signed(c.owner, "GET", &format!("/api/f/{name}/door"), None)?;
+    let after = api.op(c.owner, &name, "state", "state-removed", json!({}))?;
+    s.ok(
+        "Slack turned off after its owner paired it: its owner's delete (Settings' Remove) goes, and leaves nothing paired: no connector, binding or state left to read",
+        before["paired"]["name"] == "Paul" && gone.status == 200 && door.status == 404 && after.status == 404,
+        json!({ "before": before, "delete": gone.body, "door": door.status, "state": [after.status, after.body] }),
     );
     Ok(())
 }
