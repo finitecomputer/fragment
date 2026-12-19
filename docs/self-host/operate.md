@@ -900,8 +900,9 @@ People see only what your box offers in Settings. When you turn one off:
 
 - Settings no longer offers to set it up.
 - A person who set it up before keeps a row for it, saying **Off on this
-  platform**, with **Open** for its chat. The chat and everything said in
-  it are kept.
+  platform**, with **Open** for its chat and **Remove**. The chat and
+  everything said in it are kept until they remove it. Remove deletes
+  that chat, and with it the account it paired and its token.
 - Nothing passes between the app and the agent while it's off: messages
   sent from the app are dropped.
 - Turned back on, it works again as before. Nobody sets it up again.

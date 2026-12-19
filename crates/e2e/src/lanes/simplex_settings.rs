@@ -21,8 +21,8 @@
 //!   row is its connector's Set up alone, and on a computer let sleep too;
 //! - on a stack that runs no doors, Settings offers no SimpleX (FIN-1289):
 //!   no connector's Set up, and a connector bound before is Off on this
-//!   platform, with Open, its chat kept, and Manage, its setup page; a link
-//!   its computer keeps is its computer's as before.
+//!   platform, with Open, its chat kept, and Remove, the shell's delete of
+//!   it; a link its computer keeps is its computer's as before.
 //!
 //! The page is the stub's own (images/bridge `simplex/page.html`), as is
 //! every ticket (the platform's, asked through Settings). The stub runs no
@@ -321,40 +321,36 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>, fetched: &dyn Fn(&
         seen["open"] == connector.as_str()
     });
     let doors = s.runs_doors();
-    let (buttons, off) = if doors { (json!(["Open", "Set up"]), Value::Null) } else { (json!(["Open", "Manage"]), json!("Off on this platform")) };
+    let (buttons, off) = if doors { (json!(["Open", "Set up"]), Value::Null) } else { (json!(["Open", "Remove"]), json!("Off on this platform")) };
     s.ok(
         if doors {
             "its SimpleX moved into a connector bound as its door, Settings' row is that connector's (Open, its chat, and Set up), not its computer's"
         } else {
-            "its SimpleX moved into a connector bound as its door, on a stack that runs no doors: Settings' row is that connector's, Off on this platform, with Open (its chat, kept) and Manage (its setup page), no Set up, never its computer's (FIN-1289)"
+            "its SimpleX moved into a connector bound as its door, on a stack that runs no doors: Settings' row is that connector's, Off on this platform, with Open (its chat, kept) and Remove, no Set up, never its computer's (FIN-1289)"
         },
         seen["computer"] == false && seen["open"] == connector.as_str() && seen["buttons"] == buttons && seen["off"] == off && (doors || seen["said"] == "SimpleX is off on this platform. Your chats are kept, and work again if it's turned back on."),
         &seen,
     );
     shoot_both(&mut b, &page, &shots, "a7-moved-row", Some("#settings-simplex"))?;
-    if !doors {
-        // its Manage: that connector's setup page, where its owner undoes
-        // it, as its Set up opens it while SimpleX is offered (#1932's
-        // review: every way in has a way out)
-        b.eval(&page, &format!("(document.querySelector('#settings-simplex [data-simplex-manage={}]')?.click(), true)", json!(connector)))?;
-        let mut dialog = Value::Null;
-        s.eventually(WAIT, || {
-            dialog = b
-                .eval(&page, "(() => { const d = document.querySelector('dialog.connector-setup[open]'); const f = d?.querySelector('iframe'); return d && f && { title: d.querySelector('h2')?.textContent, fragment: f.dataset.fragment ?? null, done: [...d.querySelectorAll('.rename-actions button')].map((x) => x.textContent) }; })()")
-                .unwrap_or(Value::Null);
-            !dialog.is_null()
-        });
+    if doors {
+        let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{connector}"), None)?;
+        anyhow::ensure!(gone.status == 200, "that connector deleted: {gone}");
+    } else {
+        // off, its way out is the platform's own (#1932's review): Remove,
+        // the shell's delete, asked once more in its dialog, which needs no
+        // egress; its pairing and its door go with it (ended.rs)
+        b.eval(&page, &format!("(document.querySelector('#settings-simplex [data-simplex-remove={}]')?.click(), true)", json!(connector)))?;
+        let asked = b.until(&page, &format!("document.getElementById('delete-chat-dialog').open && document.getElementById('delete-chat-dialog').dataset.fragment === {}", json!(connector)), WAIT);
+        shoot_both(&mut b, &page, &shots, "a7b-remove-asked", None)?;
+        b.click(&page, "#delete-chat-go")?;
+        let removed = b.until(&page, &format!("!document.getElementById('delete-chat-dialog').open && !document.querySelector('#settings-simplex [data-simplex-remove={}]')", json!(connector)), WAIT);
+        let door = api.signed(c.owner, "GET", &format!("/api/f/{connector}/door"), None)?;
         s.ok(
-            "off, its row's Manage opens that connector's own setup page in Settings' dialog, as Set up does while it is offered (FIN-1289)",
-            dialog["title"] == "SimpleX" && dialog["fragment"] == connector.as_str() && dialog["done"] == json!(["Done"]),
-            &dialog,
+            "off, its row's Remove asks the shell's delete of that connector; confirmed, it is deleted, binding and all, and its row goes (FIN-1289)",
+            asked && removed && door.status == 404,
+            json!({ "asked": asked, "removed": removed, "door": door.status }),
         );
-        b.eval(&page, "([...document.querySelectorAll('dialog.connector-setup .rename-actions button')].find((x) => x.textContent === 'Done')?.click(), true)")?;
-        let closed = b.until(&page, "!document.querySelector('dialog.connector-setup')", WAIT);
-        anyhow::ensure!(closed, "its setup dialog closed by Done");
     }
-    let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{connector}"), None)?;
-    anyhow::ensure!(gone.status == 200, "that connector deleted: {gone}");
 
     // FIN-947: a new SimpleX link is a door, whatever its computer's Sleep
     // setting. Its link's row its computer's again (the shell's view says

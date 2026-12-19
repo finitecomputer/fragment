@@ -37,7 +37,7 @@ import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes, moveAlone } from "./agent-runtimes.js";
-import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
+import { createConnections, createAgentHomes, createSimplex, createConnectors, DOOR_CHAT } from "./connections.js";
 import { createSecrets } from "./secrets.js";
 import { createConnectorSetup } from "./connector-setup.js";
 import { el, section, line, actionLine, createSettings } from "./settings.js";
@@ -1700,8 +1700,9 @@ async function setPinned(name, pinned) {
 // which the list never shows). An agent's home is one of those (connections.js
 // `homeChatOf`), so this is known from the list alone, before any door is
 // read. Asked once more in the shell's dialog, which names it, and asked
-// again as it is confirmed. ----
-const DOOR_CHAT = new RegExp(`-(?:${[TELEGRAM.door, SLACK.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
+// again as it is confirmed (`may`: Settings' Remove of a connector whose
+// way in is off, which asks whether it is theirs still: connections.js
+// `offRow`). ----
 function deleteItems(name) {
   const f = byName(name);
   if (!f || f.kind !== "chat" || !own(f) || f.sharing?.reach === true || DOOR_CHAT.test(labelOf(name)) || threads.isPair(f)) return [];
@@ -1713,10 +1714,13 @@ const deleteDialog = $("delete-chat-dialog");
 let deleting = null;
 // its place when Delete was asked (`places.held`): the delete goes there, or nowhere
 let deleteAt = null;
-function askDelete(name) {
+// whether it may be deleted still, asked as it is confirmed
+let deleteMay = () => false;
+function askDelete(name, may = () => deleteItems(name).length > 0) {
   if (deleting) return;
   deleteDialog.dataset.fragment = name;
   deleteAt = places.held(name);
+  deleteMay = may;
   named($("delete-chat-title"), name, (t) => `Delete ${t}?`);
   $("delete-chat-error").hidden = true;
   $("delete-chat-go").textContent = "Delete";
@@ -1731,7 +1735,7 @@ $("delete-chat-form").onsubmit = async (e) => {
   const at = deleteAt;
   if (!name || !at || deleting) return;
   // gone from there meanwhile (its name another place's now): nothing to delete
-  if (!at.holds() || !deleteItems(name).length) return deleteDialog.close();
+  if (!at.holds() || !deleteMay()) return deleteDialog.close();
   deleting = name;
   for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = true;
   $("delete-chat-go").textContent = "Deleting…";
@@ -2070,7 +2074,8 @@ const { computerRow, computerKey, nameSimplex } = createSimplex({
 });
 const { telegramSection, slackSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
   api, el, section, actionLine, named, seg, computerAgents, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
-  connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  labelOf, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  removeChat: (name) => askDelete(name, () => own(byName(name) ?? {})),
   doorsRead: () => (forgetDoors(), renderChats()),
   messengers: () => state.me?.messengers,
 });

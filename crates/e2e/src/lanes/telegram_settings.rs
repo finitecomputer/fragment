@@ -232,26 +232,8 @@ pub(super) fn after_a_release(s: &mut Suite, api: &Api, c: &Connector<'_>, name:
         &seen,
     );
     shoot(&mut b, &page, &shots, "a1-settings-connected", Some("#settings-telegram"))?;
-    let connected = format!("Connected as @{BOT_USERNAME}, paired with Paul.");
-    // its way in turned off (the lever, on this connector alone, stands in
-    // for the deployment's `messengers`, FIN-1289): its setup page, the one
-    // an Off row's Manage opens, still says it is paired and offers Unpair,
-    // every way in having a way out (#1932's review)
-    let lever = |p: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "connectors", "policy": p })));
-    anyhow::ensure!(lever(json!([{ "id": "simplex" }]))?.status == 200, "the connectors lever");
-    let off = set_up(s, &mut b, &page, c.agent)?;
-    let off_shown = until_line(s, &mut b, &connected);
-    let off_said = framed(&mut b, SAID);
-    s.ok(
-        "its way in off, its setup page still says it is paired, and offers Unpair (and New token): its owner undoes it there",
-        off["fragment"] == name && off_shown && off_said["buttons"] == json!(["New token", "Unpair"]),
-        json!({ "dialog": off, "said": off_said }),
-    );
-    shoot(&mut b, &page, &shots, "a2-off-dialog", None)?;
-    b.eval(&page, "([...document.querySelectorAll('dialog.connector-setup .rename-actions button')].find((x) => x.textContent === 'Done')?.click(), true)")?;
-    anyhow::ensure!(b.until(&page, "!document.querySelector('dialog.connector-setup')", WAIT), "its setup dialog closed by Done");
-    anyhow::ensure!(lever(Value::Null)?.status == 200, "the connectors lever");
     let dialog = set_up(s, &mut b, &page, c.agent)?;
+    let connected = format!("Connected as @{BOT_USERNAME}, paired with Paul.");
     let shown = until_line(s, &mut b, &connected);
     let said = framed(&mut b, SAID);
     s.ok(
