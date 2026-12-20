@@ -17,11 +17,11 @@
 //   (`job.door`'s `relayed`, `to` that agent), which the platform takes
 //   only while its owner has bound this chat as that agent's `telegram`
 //   door. A message they forward, or send through an inline bot, is not
-//   their words: it goes marked so (`marked`), its text quoted. A photo
-//   or a file they send (`fileOf`) is kept as one of this chat's blobs
-//   first, as a file attached in the chat is, and goes as the message's
-//   attachment, its caption its words; one too big, or of a kind it does
-//   not carry, is answered so there.
+//   their words: it goes marked so (`marked`), its text quoted. A photo,
+//   voice message or file they send (`fileOf`) is kept as one of this
+//   chat's blobs first, as a file attached in the chat is, and goes as the
+//   message's attachment, its caption its words; one too big, or of a kind
+//   it does not carry, is answered so there.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
 //   account, while the door is open: a reply's words, then each of its
@@ -38,8 +38,8 @@
 // platform's rule for a connector (docs/api.md, "An agent's doors").
 //
 // Telegram carries it all in the clear to and from its servers: it is not
-// end-to-end encrypted. Direct messages only; text, photos and files
-// both ways.
+// end-to-end encrypted. Direct messages only; text, voice messages, photos
+// and files in, text, photos and files out.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
 
@@ -148,6 +148,10 @@ const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
 // Telegram's own bound on a quote (ReplyParameters `quote`).
 const QUOTE_MAX = 1024;
 const NOT_MINE = "Its words, quoted below, are not mine.";
+// Hermes prepends a recording's transcript above the message text, so a
+// forwarded audio attachment says explicitly that the recording and any
+// transcript above are not its owner's words either.
+const NOT_MINE_AUDIO = "Its attached recording (including any transcript above) and any words quoted below are not mine.";
 
 function oneLine(s) {
   if (typeof s !== "string") return "";
@@ -197,13 +201,14 @@ function quoted(text) {
 /// What its owner's message says, as theirs: `text` (bounded, trimmed)
 /// as it is, or marked as someone else's (above). Null: its owner's own
 /// words, unmarked.
-function marked(m, text) {
+function marked(m, text, file = null) {
   const from = forwarded(m);
   const bot = m.via_bot ? (oneLine(m.via_bot.username) ? `@${oneLine(m.via_bot.username)}` : "a bot Telegram doesn't name") : null;
   let said;
   if (from || bot) {
     const what = [from && `forwarded from ${from}`, bot && `sent through the inline bot ${bot}`].filter(Boolean).join(", ");
-    said = `[Telegram: a message ${what}. ${NOT_MINE}]\n${quoted(text)}`;
+    const audio = file?.type?.startsWith("audio/") === true;
+    said = `[Telegram: a message ${what}. ${audio ? NOT_MINE_AUDIO : NOT_MINE}]\n${quoted(text)}`;
   } else if (m.external_reply) {
     const quote = typeof m.quote?.text === "string" ? [...m.quote.text.trim()].slice(0, QUOTE_MAX).join("") : "";
     const head = `[Telegram: replying to a message from ${origin(m.external_reply.origin)}, ${quote ? "quoted below" : "not shown here"}.]`;
@@ -234,15 +239,23 @@ async function telegram(job, api, method, { query = "", body, form } = {}) {
 
 // The file a message carries, as Telegram describes it, or null: a photo
 // (the largest of its sizes, which Telegram lists smallest first, that a
-// bot may fetch; all of them JPEGs), or a document, video or audio file
-// (an animation comes as a document too). A voice or video message, a
-// sticker and the rest are no file here.
+// bot may fetch; all of them JPEGs), a voice message (Ogg Opus by default,
+// typed within the audio types the chat serves and transcribes), or a
+// document, video or audio file (an animation comes as a document too). A
+// video message, a sticker and the rest are no file here.
+const VOICE_EXT = { "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3", "audio/webm": "webm", "audio/wav": "wav" };
 function fileOf(m) {
   const valid = (f) => typeof f?.file_id === "string" && f.file_id.length > 0 && f.file_id.length <= 256;
   if (Array.isArray(m.photo)) {
     const sizes = m.photo.filter(valid);
     const best = sizes.filter((p) => !(p.file_size > FILE_MAX)).at(-1) ?? sizes.at(-1);
     if (best) return { id: best.file_id, size: Number.isInteger(best.file_size) ? best.file_size : null, name: "photo.jpg", type: "image/jpeg" };
+  }
+  if (valid(m.voice)) {
+    const f = m.voice;
+    const said = typeof f.mime_type === "string" ? f.mime_type.split(";")[0].trim().toLowerCase() : "";
+    const type = Object.hasOwn(VOICE_EXT, said) ? said : "audio/ogg";
+    return { id: f.file_id, size: Number.isInteger(f.file_size) ? f.file_size : null, name: `voice.${VOICE_EXT[type]}`, type };
   }
   for (const [kind, name, type] of [["document", "file", "application/octet-stream"], ["video", "video.mp4", "video/mp4"], ["audio", "audio.mp3", "audio/mpeg"]]) {
     const f = m[kind];
@@ -276,8 +289,8 @@ const mb = (bytes) => `${Math.ceil(bytes / (1024 * 1024))} MB`;
 // what to do instead.
 const TOO_BIG = (size) => `That file is ${size === null ? "too big" : `${mb(size)}`}: your agent takes files up to ${mb(FILE_MAX)} from Telegram. Send a smaller one, or attach it in your agent's chat in Finite.`;
 const NOT_TAKEN = "That file didn't reach your agent. Try sending it again, or attach it in your agent's chat in Finite.";
-const NO_VOICE = "Voice and video messages don't reach your agent from Telegram yet. Type it instead, or send the recording as a file.";
-const NOT_CARRIED = "That kind of message doesn't reach your agent from Telegram. Text, photos and files do.";
+const NO_VIDEO_NOTE = "Video messages don't reach your agent from Telegram yet. Send a voice message, type it, or send the video as a file.";
+const NOT_CARRIED = "That kind of message doesn't reach your agent from Telegram. Text, voice messages, photos and files do.";
 
 // Telegram's own path for a file (`getFile`'s `file_path`): a few
 // segments of plain characters, nothing that climbs out.
@@ -624,11 +637,10 @@ export class App extends DurableObject {
       }
       return { ignored: "not its owner's" };
     }
-    // a voice or video message is not carried, its caption with it, so
-    // nothing of it is half heard
-    if (m.voice != null || m.video_note != null) {
-      await send(job, api, m.chat.id, NO_VOICE);
-      return { ignored: "a voice message" };
+    // a video message is not carried, so nothing spoken in it is half heard
+    if (m.video_note != null) {
+      await send(job, api, m.chat.id, NO_VIDEO_NOTE);
+      return { ignored: "a video message" };
     }
     const file = fileOf(m);
     if (!text && !file) {
@@ -644,7 +656,7 @@ export class App extends DurableObject {
     // Telegram's text, QUOTE_MAX of a quote, a mark a line and a header:
     // within a record's text (the bridge's MESSAGE_TEXT_MAX_BYTES, 32 KiB)
     const said = [...text].slice(0, TEXT_MAX).join("");
-    const relayed = marked(m, said) ?? said;
+    const relayed = marked(m, said, file) ?? said;
     // its file, kept here before it is published: one too big for
     // Telegram to hand over is asked for not at all; one that does not
     // come is said so, and nothing of its message goes

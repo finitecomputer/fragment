@@ -2556,18 +2556,20 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
 const RECEIPT_JPEG: &[u8] = include_bytes!("../../fixtures/telegram-receipt.jpg");
 /// And a document.
 const RECEIPT_PDF: &[u8] = include_bytes!("../../fixtures/chat-preview.pdf");
+/// And a voice message (Ogg/Opus, as Telegram records one).
+const VOICE_OGG: &[u8] = include_bytes!("../../fixtures/memo-opus.ogg");
 
-/// Its owner's files from Telegram (FIN-1279): a photo with a caption and
-/// a document with none, each kept as one of the chat's blobs, as a file
-/// attached in the chat is, then attached to the message their agent gets
-/// (the stub names the files it got, downloaded and checked), its reply
-/// going back; the chat shows them, at 1280 and 390, light and dark. The
-/// same update again imports nothing; an intake whose steps' answers were
-/// lost on their way back (its claim, its route, `getFile` and the kept
-/// file), as a crash or restart loses them, asks Telegram nothing more; a
-/// file past Telegram's 20 MB, said so or refused
+/// Its owner's files from Telegram (FIN-1279): a photo with a caption,
+/// a document with none, and a voice message, each kept as one of the
+/// chat's blobs, as a file attached in the chat is, then attached to the
+/// message their agent gets (the stub names the files it got, downloaded
+/// and checked), its reply going back; the chat shows them, at 1280 and
+/// 390, light and dark. The same update again imports nothing; an intake
+/// whose steps' answers were lost on their way back (its claim, its route,
+/// `getFile` and the kept file), as a crash or restart loses them, asks
+/// Telegram nothing more; a file past Telegram's 20 MB, said so or refused
 /// by `getFile`, is answered so there, nothing fetched or published; a
-/// voice message is answered so.
+/// video message is answered so.
 fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
     use fragment_fakes::telegram::Telegram;
     let hex = |b: &[u8]| hex::encode(Sha256::digest(b));
@@ -2651,11 +2653,29 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
             && !records(api, c.owner, name, "chat").iter().any(|r| r["body"]["text"] == "our trip"),
         json!({ "sized": sized, "unsaid": unsaid, "asks": tg.file_asks("e2e-big"), "sent": tg.sent() }),
     );
-    let voice = ran(&deliver(Telegram::media(64, paul, "Paul", json!({ "voice": { "file_id": "e2e-voice", "file_unique_id": "v", "duration": 2, "mime_type": "audio/ogg" } }), None), Some(hook))?);
+    // a voice message: kept as an Ogg audio blob, attached as voice.ogg,
+    // delivered to the agent and shown as an audio player in the chat
+    tg.file("e2e-voice", "voice/file_4.oga", VOICE_OGG);
+    let voice_update = Telegram::media(64, paul, "Paul", json!({ "voice": { "file_id": "e2e-voice", "file_unique_id": "v", "duration": 2, "mime_type": "audio/ogg", "file_size": VOICE_OGG.len() } }), None);
+    let voice = ran(&deliver(voice_update, Some(hook))?);
+    let voice_answered = s.eventually(wake, || sent("[got 1: voice.ogg]").is_some());
+    let kept_voice = with_file("voice.ogg");
+    let v = kept_voice.first().map(|r| r["body"].clone()).unwrap_or_default();
+    let voice_blob = served(v["attachments"][0]["sha256"].as_str().unwrap_or(""));
     s.ok(
-        "a voice message is answered so in Telegram, and goes nowhere",
-        voice["output"]["ignored"] == "a voice message" && sent("Voice and video messages don't reach your agent from Telegram yet.").is_some() && tg.file_asks("e2e-voice") == 0,
-        json!({ "run": voice, "sent": tg.sent() }),
+        "a voice message from the paired account reaches its agent as an Ogg audio attachment, served as audio/ogg, and the agent's reply goes back to Telegram",
+        voice["output"]["relayed"] == true && voice["output"]["file"] == true && kept_voice.len() == 1
+            && v["text"] == "" && v["relayed"] == json!({ "via": "telegram", "for": c.owner_id, "agent": c.agent }) && v["to"] == json!([c.identity])
+            && v["attachments"] == json!([{ "sha256": hex(VOICE_OGG), "size": VOICE_OGG.len(), "type": "audio/ogg", "name": "voice.ogg" }])
+            && voice_blob == (200, "audio/ogg".to_string(), hex(VOICE_OGG))
+            && voice_answered && tg.file_asks("e2e-voice") == 1,
+        json!({ "run": voice, "record": v, "blob": [voice_blob.0, voice_blob.1], "sent": tg.sent(), "asks": tg.file_asks("e2e-voice") }),
+    );
+    let video_note = ran(&deliver(Telegram::media(65, paul, "Paul", json!({ "video_note": { "file_id": "e2e-vnote", "file_unique_id": "vn", "length": 240, "duration": 2 } }), None), Some(hook))?);
+    s.ok(
+        "a video message is answered so in Telegram, and goes nowhere",
+        video_note["output"]["ignored"] == "a video message" && sent("Video messages don't reach your agent from Telegram yet.").is_some() && tg.file_asks("e2e-vnote") == 0,
+        json!({ "run": video_note, "sent": tg.sent() }),
     );
 
     // the files in its owner's chat, as they see it
@@ -2667,11 +2687,11 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/?chat={name}", api.base))?;
     let site_url = api.site_url(name, "");
-    let shown = "(() => { const img = document.querySelector('.message-attachments .attachment-image img'); const pdf = [...document.querySelectorAll('.message-attachments .attachment-name')].some((a) => a.textContent === 'receipt-march.pdf'); return { image: !!img && img.complete && img.naturalWidth === 360, pdf }; })()";
+    let shown = "(() => { const img = document.querySelector('.message-attachments .attachment-image img'); const pdf = [...document.querySelectorAll('.message-attachments .attachment-name')].some((a) => a.textContent === 'receipt-march.pdf'); const audio = !!document.querySelector('.message-attachments .attachment-audio audio'); return { image: !!img && img.complete && img.naturalWidth === 360, pdf, audio }; })()";
     let mut seen = Value::Null;
     s.eventually(wake, || {
         seen = b.eval_in_isolated_frame(&site_url, shown).unwrap_or(Value::Null);
-        seen == json!({ "image": true, "pdf": true })
+        seen == json!({ "image": true, "pdf": true, "audio": true })
     });
     let _ = b.eval_in_isolated_frame(&site_url, "(document.querySelector('.message-attachments .attachment-image')?.scrollIntoView({ block: 'center' }), true)");
     super::telegram_settings::shoot(&mut b, &page, &shots, "f1-photo-and-file", None)?;
@@ -2679,7 +2699,7 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
     std::thread::sleep(Duration::from_millis(500));
     super::telegram_settings::shoot(&mut b, &page, &shots, "f2-photo-and-file-dark", None)?;
     b.color_scheme(&page, "light")?;
-    s.ok("its owner's chat shows the photo, and the document to open, as files attached there show", seen == json!({ "image": true, "pdf": true }), &seen);
+    s.ok("its owner's chat shows the photo, the document, and the voice message's audio player, as files attached there show", seen == json!({ "image": true, "pdf": true, "audio": true }), &seen);
     b.close(page)?;
     Ok(())
 }

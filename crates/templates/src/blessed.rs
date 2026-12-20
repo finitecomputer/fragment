@@ -901,7 +901,7 @@ mod tests {
         let flat: String = profile.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains("no token to paste"), "must tell movers they don't need to paste a token after Yes");
         assert!(flat.contains("Resend anything sent during the move"), "must tell movers to resend pre-pairing messages");
-        for item in ["other Telegram users", "groups", "voice messages", "carries text, photos and files", "routines that delivered to Telegram"] {
+        for item in ["other Telegram users", "groups", "text, voice messages, photos and files", "routines that delivered to Telegram"] {
             assert!(flat.contains(item), "profile missing Telegram caveat: {item}");
         }
 
@@ -909,7 +909,7 @@ mod tests {
         let setup = String::from_utf8(bytes_of(tg, tg.file("site/setup.js").unwrap())).unwrap();
         assert!(setup.contains("Your bot is ready to connect."), "Vault offer line kept for e2e and UI");
         assert!(setup.contains("resend anything sent during the move"), "Vault offer must warn to resend messages sent during the move");
-        assert!(setup.contains("Other approved users, groups, voice messages and Telegram routines don't carry over."), "Vault offer must list what doesn't carry over");
+        assert!(setup.contains("Other approved users, groups and Telegram routines don't carry over."), "Vault offer must list what doesn't carry over");
     }
 
     #[test]
