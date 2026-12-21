@@ -42,7 +42,8 @@
 //!   answers the clarify with (its `_prepare_clarify_reply_text`: a voice
 //!   memo's words are the answer, and one it hears nothing in leaves the
 //!   question open). A clarify card's owner's message is its "Other" with those
-//!   words (`Command::Answer`): the answer, then the words. A Stop while it asks,
+//!   words (`Command::Answer`): the answer, then the words, a voice memo's
+//!   heard as a question's are. A Stop while it asks,
 //!   or while a clarify's card of choices is open, interrupts, then answers
 //!   `skip` (`wire::STOP_WORDS`) so the waiting clarify lets go;
 //! - `👀` on, then off as the turn ends, then `✅` or `❌` (Hermes'
@@ -689,7 +690,7 @@ impl Loop {
                     self.emit(Event::End { turn, outcome: Outcome::Stopped }).await;
                 }
             }
-            Command::Answer { turn, prompt, option, seq, by, words, .. } => {
+            Command::Answer { turn, prompt, option, seq, by, words, files, voice, .. } => {
                 // Answered or expired, the card asks no more: a Stop after
                 // it says nothing to a clarify.
                 if let Some(f) = self.inflight.get_mut(&turn) {
@@ -706,12 +707,14 @@ impl Loop {
                 // "Other" answered in words: Hermes takes the answer (and
                 // waits on words) before it reads the next inbound, the
                 // words, as its clarify's answer; its ask for them shows
-                // nothing
+                // nothing. A voice memo alone is hosted as its media, as a
+                // question in words' is (`tell`), so Hermes answers with
+                // what it hears in it
                 f.worded = words.is_some();
                 let _ = self.send(frame.clone());
                 self.answers.push(PendingAnswer { buffer, frame });
                 if let Some(words) = words {
-                    self.tell(&turn, seq, &by, "owner", &words, &[]);
+                    self.tell(&turn, seq, &by, "owner", &words, if voice { &files } else { &[] });
                 }
             }
             Command::Tell { turn, seq, by, by_name, text, files, voice, .. } => self.tell(&turn, seq, &by, &by_name, &text, if voice { &files } else { &[] }),
@@ -737,7 +740,8 @@ impl Loop {
         }
     }
 
-    /// The asker's words for a turn that asked them (`Command::Tell`): an
+    /// The asker's words for a turn that asked them (`Command::Tell`, and
+    /// a card's "Other" answered in words: `Command::Answer`): an
     /// inbound in the turn's chat, kept until Hermes acks it. A voice memo
     /// alone (`voice`: its `files` are given only then) is hosted as its
     /// media, within Hermes' media cap, as a turn's start hosts its files,

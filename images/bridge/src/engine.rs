@@ -148,6 +148,10 @@ pub const ASKED_BACK_SEQ: u64 = u64::MAX;
 /// Why a turn an earlier life claimed is ended.
 pub const LOST: &str = "lost when the computer restarted";
 
+/// What a card answered by a voice memo alone says it was answered with:
+/// its runtime hears the words, which the bridge never has.
+pub const VOICE_ANSWER: &str = "Voice message";
+
 /// Why a message is refused a turn: too many wait for its agent in its chat,
 /// or the computer holds as many turns as it may. A refused turn posts its
 /// start and its end and never runs (the note's rule passes over it:
@@ -2279,17 +2283,17 @@ impl Engine {
         // (docs/chat-records.md, "A message heard in a room")
         let room = m.room.as_ref().map(|r| r.id.as_str());
         let here = |t: &&Turn| t.room.as_deref() == room;
+        // a voice memo alone: no words, every file audio (Austin,
+        // 2026-11-17: words typed with a memo are a written answer, as
+        // they were, since Hermes answers a clarify heard in audio with
+        // the audio's words alone)
+        // within Hermes' media cap, as the relay hosts it: a larger one
+        // is its file's line, a written answer
+        let voice = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
         if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), self.who_answers(t), here(&t))) {
             if answers != principal || !here {
                 return false;
             }
-            // a voice memo alone: no words, every file audio (Austin,
-            // 2026-11-17: words typed with a memo are a written answer, as
-            // they were, since Hermes answers a clarify heard in audio with
-            // the audio's words alone)
-            // within Hermes' media cap, as the relay hosts it: a larger one
-            // is its file's line, a written answer
-            let voice = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
             let t = self.state.turns.get_mut(&id).expect("found");
             t.asking = voice;
             t.hearing = voice;
@@ -2306,10 +2310,19 @@ impl Engine {
         if principal != agent.owner {
             return false;
         }
-        // what the card shows it was answered with: the words, or the files' names
-        let shown = if text.trim().is_empty() { m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ") } else { text.trim().to_string() };
-        crate::ev!("prompt.told", { "turn": id, "prompt": prompt, "seq": seq, "files": m.attachments.len() });
-        self.answered(&agent.fragment, fragment, &id, &prompt, &option, principal, Some(shown), Some(text), attached, seq);
+        // what the card shows it was answered with: the words, the files'
+        // names, or a voice message (the review of #1936, 2026-12-21: a
+        // memo alone answered with its file's name, never heard), which its
+        // runtime is given to hear, as a question in words is (`fenced`)
+        let shown = if voice {
+            VOICE_ANSWER.to_string()
+        } else if text.trim().is_empty() {
+            m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+        } else {
+            text.trim().to_string()
+        };
+        crate::ev!("prompt.told", { "turn": id, "prompt": prompt, "seq": seq, "files": m.attachments.len(), "voice": voice });
+        self.answered(&agent.fragment, fragment, &id, &prompt, &option, principal, Some(shown), Some(text), attached, voice, seq);
         true
     }
 
@@ -2458,7 +2471,7 @@ impl Engine {
             return;
         }
         let words = text.filter(|_| p.words.iter().any(|w| w == option));
-        self.answered(&agent.fragment, fragment, &id, prompt, option, principal, words.clone(), words, None, seq);
+        self.answered(&agent.fragment, fragment, &id, prompt, option, principal, words.clone(), words, None, false, seq);
     }
 
     /// An open card's option answered on the agent's computer (its `/answer`
@@ -2492,23 +2505,23 @@ impl Engine {
         // no record answered it: a seq no record has (the high bit), one
         // for each of the turn's cards, which a runtime may name it by
         let seq = (1 << 63) | (place as u64 + 1);
-        self.answered(agent, &fragment, turn, prompt, option, &owner, None, Some(words), None, seq);
+        self.answered(agent, &fragment, turn, prompt, option, &owner, None, Some(words), None, false, seq);
         self.out.push(Effect::ComputerAnswered { reply, taken: Ok(()) });
     }
 
     /// An open prompt of turn `id` answered with `option` by `principal`:
     /// closed, its card saying `shown` (the words, typed on it or sent as a
-    /// message), the runtime given `words` and the files `attached` once
-    /// the closure is on `work` (`fenced`); the turn runs on once none of
-    /// its prompts is open. The closure names no `answerSeq`: a card
+    /// message), the runtime given `words` and the files `attached` (a
+    /// voice memo alone to hear: `voice`) once the closure is on `work`
+    /// (`fenced`); the turn runs on once none of its prompts is open. The closure names no `answerSeq`: a card
     /// answered live never starts a fresh turn (cards.rs), however far back
     /// a `/data` goes, and the runtime acts on no answer the journal does
     /// not hold.
     #[allow(clippy::too_many_arguments)]
-    fn answered(&mut self, agent: &str, fragment: &str, id: &str, prompt: &str, option: &str, principal: &str, shown: Option<String>, words: Option<String>, attached: Option<Attached>, seq: u64) {
+    fn answered(&mut self, agent: &str, fragment: &str, id: &str, prompt: &str, option: &str, principal: &str, shown: Option<String>, words: Option<String>, attached: Option<Attached>, voice: bool, seq: u64) {
         let now = self.now;
         let closed = records::turn_prompt_closed(id, prompt, Closed::Answered, Some((option, principal, shown.as_deref())));
-        let answer = Command::Answer { turn: id.to_string(), prompt: prompt.to_string(), option: Some(option.to_string()), seq, by: principal.to_string(), words: words.clone(), attached };
+        let answer = Command::Answer { turn: id.to_string(), prompt: prompt.to_string(), option: Some(option.to_string()), seq, by: principal.to_string(), words: words.clone(), attached, files: Vec::new(), voice };
         let t = self.state.turns.get_mut(id).expect("an open turn's");
         let p = t.prompts.iter_mut().find(|p| p.id == prompt).expect("its prompt");
         assert!(!p.closed, "a prompt is answered once");
@@ -2556,9 +2569,18 @@ impl Engine {
             ClaimAnswer::Theirs | ClaimAnswer::Refused => {
                 p.held = None;
                 crate::ev!("fence.refused", { "turn": turn, "prompt": prompt, "why": "its closure is not this answer's to post" });
-                Command::Answer { turn: turn.to_string(), prompt: prompt.to_string(), option: None, seq: 0, by: String::new(), words: None, attached: None }
+                Command::Answer { turn: turn.to_string(), prompt: prompt.to_string(), option: None, seq: 0, by: String::new(), words: None, attached: None, files: Vec::new(), voice: false }
             }
         };
+        // a voice answer its runtime hears or not: the turn asks still
+        // until it goes on, as a question in words answered so does
+        // (`Turn::hearing`), so a memo heard as nothing, its clarify kept,
+        // is answered again by its owner's next message
+        if matches!(answer, Command::Answer { voice: true, .. }) {
+            t.asking = true;
+            t.hearing = true;
+            self.dirty = true;
+        }
         self.tell_runtime(turn, answer);
     }
 
@@ -2918,7 +2940,7 @@ impl Engine {
             // A prompt no card can show is expired at once, so the runtime
             // never waits on it.
             crate::ev!("prompt.refused", { "turn": id, "why": "not a prompt a card can show" });
-            self.tell_runtime(id, Command::Answer { turn: id.to_string(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None });
+            self.tell_runtime(id, Command::Answer { turn: id.to_string(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None, files: Vec::new(), voice: false });
             return;
         }
         self.seal(id, false);
@@ -3012,7 +3034,7 @@ impl Engine {
             let (agent, fragment) = (t.agent.clone(), t.fragment.clone());
             crate::ev!("prompt.expired", { "turn": id, "prompt": prompt });
             self.post(&agent, &fragment, records::WORK, records::work_id(&id, &format!("pc:{prompt}")), records::turn_prompt_closed(&id, &prompt, Closed::Expired, None), Vec::new());
-            self.tell_runtime(&id, Command::Answer { turn: id.clone(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None });
+            self.tell_runtime(&id, Command::Answer { turn: id.clone(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None, files: Vec::new(), voice: false });
         }
         for id in quiet {
             self.tell_runtime(&id, Command::Forget { turn: id.clone() });

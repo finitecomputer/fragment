@@ -4049,6 +4049,42 @@ async fn other_answered_in_words_on_its_card() {
     });
 }
 
+/// Goal (the review of #1936, 2026-12-21: a voice message sent as the
+/// reply to an open card of choices closed it with `voice.ogg`, and Hermes
+/// never got the recording): real Hermes' clarify card answered by a voice
+/// memo alone is answered with what the memo says, transcribed once
+/// through the route, its card saying a voice message answered it, and the
+/// answer starts no turn of its own. Method: the card, then a memo (a WAV
+/// that says its words, as the scripted model reads them) said as a
+/// message in the chat; the route's transcriptions, and the turn's reply,
+/// which quotes the clarify's answer.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_card_answered_by_a_voice_memo_is_answered_with_its_words() {
+    use sha2::Digest;
+    let (fake, model, chat, c) = hermes_running().await;
+    let said = fake.say(&chat, &person("paul"), json!({ "text": "clarify: Which color? | red | blue" }));
+    let turn = fragment_bridge::records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
+    let card = |w: &support::fake::World| w.bodies(&chat, "work", "turn.prompt").into_iter().find(|p| p["turn"] == turn);
+    within(&fake, &chat, &c, 120_000, "the clarify's card", |w| card(w).is_some()).await;
+    let words = "purple like a plum";
+    let audio = support::model::memo(words);
+    let sha = fragment_bridge::records::hex(&sha2::Sha256::digest(&audio));
+    fake.with(|w| w.fragments.get_mut(&chat).expect("the chat").blobs.insert(sha.clone(), ("audio/wav".into(), bytes::Bytes::from(audio.clone()))));
+    let heard_before = model.calls.lock().unwrap().iter().filter(|c| c.path.ends_with("/audio/transcriptions")).count();
+    fake.say(&chat, &person("paul"), json!({ "attachments": [{ "sha256": sha, "size": audio.len(), "type": "audio/wav", "name": "voice.wav" }] }));
+    within(&fake, &chat, &c, 120_000, "the turn's end", |w| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == turn)).await;
+    let heard = model.calls.lock().unwrap().iter().filter(|c| c.path.ends_with("/audio/transcriptions")).count() - heard_before;
+    fake.with(|w| {
+        let replies: Vec<String> = w.bodies(&chat, "chat", "reply").into_iter().filter(|r| r["turn"] == turn).map(|r| r["text"].as_str().unwrap_or("").to_string()).collect();
+        assert!(replies.last().is_some_and(|r| r.contains(words) && !r.contains("voice.wav")), "the memo's words answered the clarify, not its file: {replies:?}");
+        let closed = w.bodies(&chat, "work", "turn.prompt.closed").into_iter().find(|x| x["turn"] == turn).unwrap();
+        assert_eq!((&closed["option"], &closed["text"]), (&json!("other"), &json!("Voice message")), "{closed}");
+        assert_eq!(w.bodies(&chat, "work", "turn.start").len(), 2, "the answer started no turn of its own (hello, then this one)");
+    });
+    assert_eq!(heard, 1, "the memo transcribed once, through the route");
+}
+
 /// Goal (the owner's commands, docs/chat-records.md; Hermes v0.21.6's
 /// manifest, relay/menu.rs): real Hermes takes a `{kind: "command"}` the
 /// bridge says as it is, as its own command, never as words for its model:

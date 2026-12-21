@@ -2125,11 +2125,12 @@ impl RuntimeLane {
                             *told = files;
                         }
                     }
-                    Command::Answer { turn, words, attached, .. } => {
+                    Command::Answer { turn, words, attached, files: told, .. } => {
                         if let Some(a) = attached.take() {
                             let files = download(&api, &a.agent, &a.fragment, &a.refs, &scratch).await;
                             keep(turn, &files);
                             *words = Some(crate::runtime::with_files(words.as_deref().unwrap_or(""), &a.by_name, a.refs.len(), &files));
+                            *told = files;
                         }
                     }
                     _ => {}

@@ -477,8 +477,11 @@ pub enum Command {
     /// `words`: what was typed for an option answered in words, on its card
     /// or as a message in its chat (that option's answer). `attached`: the
     /// files sent with such a message, which the driver puts in its words
-    /// and takes off (`Attached`): a runtime never sees them here.
-    Answer { turn: String, prompt: String, option: Option<String>, seq: u64, by: String, words: Option<String>, attached: Option<Attached> },
+    /// and takes off (`Attached`), giving the downloaded files as `files`,
+    /// as `Tell`'s. `voice`: that message is a voice memo alone, which a
+    /// runtime that hears audio answers the option with what it hears (the
+    /// relay's), as `Tell`'s.
+    Answer { turn: String, prompt: String, option: Option<String>, seq: u64, by: String, words: Option<String>, attached: Option<Attached>, files: Vec<LocalFile>, voice: bool },
     /// The bridge ended the turn itself (it went quiet too long, or its
     /// agent left): forget it.
     Forget { turn: String },
