@@ -19,11 +19,14 @@
 //   before (`context`). docs/chat-records.md, "A message heard in a room".
 //   The platform stamps what it publishes the door's only while its owner
 //   has bound this chat as that agent's `slack` door.
-// - `mirror` (each reply the agent posts here, and each question it asks
-//   its owner on `work`, as applib/question.mjs words it) sends it to
-//   Slack: in the thread of the message its turn answers, or, with none
-//   known, in its room or its owner's DM. A question goes where its
-//   owner's answer counts: the room its turn was asked in, or their DM.
+// - `mirror` (each reply the agent posts here, and what of its turns on
+//   `work` Slack hears, as applib/turn-status.mjs takes and words each)
+//   sends it to Slack: in the thread of the message its turn answers, or,
+//   with none known, in its room or its owner's DM. A question goes where
+//   its owner's answer counts: the room its turn was asked in, or their
+//   DM. A turn's end takes its message's 👀 off, and one that failed says
+//   so in its thread; the platform's own card asking its owner goes to
+//   their DM, saying to answer it in Finite.
 //
 // Anyone in a room the bot was added to, and anyone who DMs it, may ask
 // (decision 5), on its owner's computer and credits: a room takes at most
@@ -37,7 +40,9 @@
 // Slack carries it all as plain text to and from its servers, and every
 // member of a room reads what the agent says there. Text only, for now.
 import { DurableObject } from "cloudflare:workers";
-import { asked } from "./applib/question.mjs";
+import { onWork, turnOf, continuations } from "./applib/turn-status.mjs";
+
+export { turnOf, continuations };
 
 const SLACK = "https://slack.com";
 const PAIRING_MS = 10 * 60_000;
@@ -145,21 +150,6 @@ const atOf = (ts) => {
   return Number.isFinite(s) ? Math.round(s * 1000) : undefined;
 };
 
-const sha24 = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))).slice(0, 24);
-
-/// A turn's id, as docs/chat-records.md defines it: the agent's, of the
-/// record that started it.
-export const turnOf = (agent, fragment, seq) => sha24(`${agent}|${fragment}/chat/${seq}`);
-
-/// The turn a restart's cut makes of `turn` (docs/chat-records.md,
-/// "Turns"; the bridge continues a turn once): its replies go where its do.
-const CONTINUATIONS = 1;
-export async function continuations(turn) {
-  const out = [];
-  for (let t = turn; out.length < CONTINUATIONS; ) out.push((t = await sha24(`continue\0${t}`)));
-  return out;
-}
-
 /// A Web API call, the bot's token filled at the platform's egress point,
 /// toward Slack's host alone (its secret's): a read as GET with its query,
 /// a write as POST with its JSON body.
@@ -231,6 +221,27 @@ async function contextOf(job, api, m, bot) {
     .filter((x) => typeof x?.ts === "string" && atOf(x.ts) < atOf(m.ts) && typeof x.text === "string" && x.text.trim() && !x.bot_id && x.user !== bot.user && !x.text.includes(`<@${bot.user}>`) && x.subtype === undefined && token(x.user, 128))
     .sort((a, b) => atOf(a.ts) - atOf(b.ts));
   return before.slice(-CONTEXT_LINES_MAX);
+}
+
+/// A turn's end and the platform's card (applib/turn-status.mjs `onWork`),
+/// in Slack: an end takes its message's 👀 off (the agent works on it no
+/// more) and says a failure in its thread, or its owner's DM when no
+/// message here started it; the card asks its owner alone, in their DM.
+async function mirrorWork(w, { api, paired }, job) {
+  if (w.kind === "ask") {
+    if (!paired) return { sent: 0, why: "no account paired" };
+    await post(job, api, paired.dm, null, w.text);
+    return { sent: 1 };
+  }
+  const to = (await job.call("thread", { turn: w.turn })).to;
+  const where = to ?? (paired ? { channel: paired.dm, thread: null } : null);
+  let sent = 0;
+  if (w.text && where) {
+    await post(job, api, where.channel, where.thread, w.text);
+    sent = 1;
+  }
+  if (to?.ts) await maybe(() => slack(job, api, "reactions.remove", { body: { channel: to.channel, timestamp: to.ts, name: "eyes" } }));
+  return { sent, ended: true };
 }
 
 export class App extends DurableObject {
@@ -482,22 +493,23 @@ export class App extends DurableObject {
   }
 
   async mirror({ record } = {}, job) {
-    // its triggers' runs alone: each reply an agent posts here, each
-    // question it asks
+    // its triggers' runs alone: each reply an agent posts here, and what
+    // of its turns Slack hears
     if (job.via !== "channel") return { sent: 0, why: "only its triggers send" };
     // unlinked, or its door shut: the agent's words stay in the chat; and
     // only the bound agent's replies reach Slack, never another's here
     if (!job.door) return { sent: 0, why: "not linked" };
-    if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
     const b = record?.body;
     let text;
-    if (record.channel === "work") {
-      // a question, only one that asks its owner (whom the door is theirs)
-      text = asked(b);
-      if (!text) return { sent: 0, why: "not a question" };
-      if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
-      if (typeof b.turn !== "string") return { sent: 0, why: "not a turn's" };
+    let route = null;
+    if (record?.channel === "work") {
+      route = await job.call("route", {});
+      const w = onWork(record, job.door, job.principal, route.bot?.name);
+      if (w.why) return { sent: 0, why: w.why };
+      if (w.kind !== "question") return mirrorWork(w, route, job);
+      text = w.text;
     } else {
+      if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
       if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
       const said = typeof b.text === "string" ? b.text.trim() : "";
       // its files stay in the chat (Slack gets words alone, for now): said so
@@ -505,7 +517,7 @@ export class App extends DurableObject {
       text = [said, files ? "(It sent a file, which stays in its owner's chat.)" : ""].filter(Boolean).join("\n\n");
       if (!text) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired, bot } = await job.call("route", {});
+    const { api, paired, bot } = route ?? (await job.call("route", {}));
     // the thread its turn answers; a reply in a room whose thread is not
     // known yet waits a moment for it (its intake keeps it as it
     // publishes), then goes to its room; any other, its owner's DM

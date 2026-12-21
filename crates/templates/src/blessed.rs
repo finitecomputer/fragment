@@ -338,26 +338,37 @@ mod tests {
         assert!(CONNECTORS.iter().all(|c| fragment_proto::Visibility::made_from(Some(c)) == fragment_proto::Visibility::Members), "{CONNECTORS:?}");
     }
 
-    /// Goal (FIN-747): every door shows its agent's questions one way, as
-    /// the computer's own SimpleX shows one. Method: every connector
-    /// carries the one question module (the same bytes: Telegram's is a
-    /// link to SimpleX's), imports it, and runs its mirror on its agent's
-    /// questions on `work` alone (`kinds`), not each step of its turns.
+    /// Goal (FIN-747, FIN-489): every door tells its owner's app of its
+    /// agent's turns one way, as the computer's own SimpleX shows a
+    /// question: its questions, how a turn ended, and the platform's own
+    /// card. Method: every connector carries the one turn-status module and
+    /// the question module it words questions with (the same bytes:
+    /// Telegram's and Slack's are links to SimpleX's), imports it, and runs
+    /// its mirror on those kinds of `work` alone (`kinds`), not each step
+    /// of its turns, from no kind of member (`from`), since the platform's
+    /// card is written as the fragment itself.
     #[test]
-    fn every_connector_asks_one_way() {
-        let question = |c: &str| {
+    fn every_connector_tells_one_way() {
+        let module = |c: &str, path: &str| {
             let t = template(c).unwrap();
-            bytes_of(t, t.file("applib/question.mjs").unwrap_or_else(|| panic!("{c} carries the question module")))
+            bytes_of(t, t.file(path).unwrap_or_else(|| panic!("{c} carries {path}")))
         };
         for c in CONNECTORS {
-            assert_eq!(question(c), question(CONNECTORS[0]), "{c}'s question module is the one");
+            for path in ["applib/question.mjs", "applib/turn-status.mjs"] {
+                assert_eq!(module(c, path), module(CONNECTORS[0], path), "{c}'s {path} is the one");
+            }
             let t = template(c).unwrap();
             let app = String::from_utf8(bytes_of(t, t.file("app.mjs").unwrap())).unwrap();
-            assert!(app.contains(r#"import { asked } from "./applib/question.mjs";"#), "{c} words its questions with it");
+            assert!(app.contains("onWork") && app.contains(r#"} from "./applib/turn-status.mjs";"#), "{c} takes its turns' records with it");
             let m = manifest(c, &bytes_of(t, manifest_file(c).unwrap())).unwrap();
-            let asks: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
-            assert_eq!(asks.len(), 1, "{c} has one trigger on work");
-            assert_eq!((asks[0].run.as_str(), asks[0].from, asks[0].kinds.as_slice()), ("mirror", Some(fragment_proto::IdentityKind::Agent), &["turn.prompt".to_string()][..]), "{c}'s mirror runs on its agent's questions alone");
+            let on_work: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
+            assert_eq!(on_work.len(), 1, "{c} has one trigger on work");
+            let (run, from, kinds) = (on_work[0].run.as_str(), on_work[0].from, &on_work[0].kinds);
+            assert_eq!((run, from), ("mirror", None), "{c}'s mirror runs on work, whoever wrote the record");
+            for k in ["turn.prompt", "turn.end", "ask"] {
+                assert!(kinds.iter().any(|x| x == k), "{c}'s mirror runs on {k}");
+            }
+            assert!(kinds.iter().all(|k| ["turn.start", "turn.prompt", "turn.end", "ask"].contains(&k.as_str())), "{c}'s mirror runs on no step of its turns: {kinds:?}");
         }
     }
 

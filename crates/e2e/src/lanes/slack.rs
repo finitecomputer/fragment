@@ -159,6 +159,22 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let twice = ran(&deliver(&mention, SIGNING.as_bytes())?);
     s.ok("a delivery Slack sends again is taken once", twice["output"]["ignored"] == "taken already", &twice);
 
+    // how a teammate's turns end (FIN-1294, applib/turn-status.mjs): one
+    // that says nothing takes its 👀 off and says nothing; one that fails
+    // says so in its thread, by the bot's name (a room's people know it so),
+    // its 👀 off too
+    let eyes_on = |ts: &str| slack.reactions().into_iter().filter(|r| r["timestamp"] == ts).map(|r| r["method"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    let in_thread = |ts: &str| slack.sent().into_iter().filter(|m| m["channel"] == DEPLOYS && m["thread_ts"] == ts).collect::<Vec<_>>();
+    ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, "end this turn with exactly [silent]", "1790000009.000100"), SIGNING.as_bytes())?);
+    ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, "the message that fails", "1790000010.000100"), SIGNING.as_bytes())?);
+    let off = s.eventually(c.wake, || eyes_on("1790000009.000100") == ["reactions.add", "reactions.remove"] && eyes_on("1790000010.000100") == ["reactions.add", "reactions.remove"]);
+    let failed = in_thread("1790000010.000100");
+    s.ok(
+        "a teammate's turn that says nothing takes its 👀 off and says nothing; one that fails says so in its thread, by the bot's name, its 👀 off too",
+        off && in_thread("1790000009.000100").is_empty() && failed.len() == 1 && failed[0]["markdown_text"].as_str().is_some_and(|t| t.ends_with(" could not finish: the script was asked to fail.") && !t.starts_with("Your agent")),
+        json!({ "sent": slack.sent(), "reactions": slack.reactions() }),
+    );
+
     // its owner shared it into this room (their door): on a teammate's
     // ask it acts for its owner, as if they had asked (FIN-896). Its
     // owner's app, the agent an editor there, Maple no member

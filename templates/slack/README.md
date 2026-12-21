@@ -77,10 +77,16 @@ from Settings, its secrets theirs, a fork no door again.
   off once it goes; a reply whose turn it doesn't know, in its `room`, or
   else its owner's DM. As Markdown (`markdown_text`), at most 4 messages
   of 12,000 characters; the rest, and any file, stays in this chat.
-  A question the agent asks its owner (a card on `work`, worded by
-  `applib/question.mjs`, every connector's) goes where their answer
+  What of its turns on `work` Slack hears is taken and worded by
+  `applib/turn-status.mjs`, every connector's. A question the agent asks
+  its owner (worded by `applib/question.mjs`) goes where their answer
   counts: its turn's thread (their words in a room answer only a question
-  asked there), or else their DM. One asking anyone else stays here.
+  asked there), or else their DM. One asking anyone else stays here. A
+  turn's end takes its message's 👀 off, and one that failed says so in
+  its thread, by the bot's name ("juniper could not finish: …"), or else
+  in its owner's DM. The platform's own card asking its owner (their
+  credit, their accounts, a delete or a cap) goes to their DM, saying to
+  answer it in Finite.
 - **Remembered, each bounded:** messages taken (2000), names (2000, a
   day each), turns' threads (1000), and each room's count this hour.
 

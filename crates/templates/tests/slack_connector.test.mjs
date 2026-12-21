@@ -258,7 +258,7 @@ test("a question that asks its owner goes where their answer counts: its turn's 
   assert.deepEqual(w.calls.map((c) => c.body.channel), [`D${PAUL}`]);
   w.calls.length = 0;
   assert.equal((await w.app.mirror({ record: card(turnOf(1), "slack:U0MAPLE") }, w.job())).why, "it asks someone else");
-  assert.equal((await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.step", turn: turnOf(1) } } }, w.job())).why, "not a question");
+  assert.equal((await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.step", turn: turnOf(1) } } }, w.job())).why, "nothing its door tells");
   assert.equal(w.calls.length, 0);
 });
 

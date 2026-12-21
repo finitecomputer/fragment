@@ -24,8 +24,10 @@
     "seen": { "kind": "mutation", "input": { "type": "object", "required": ["update"], "properties": { "update": { "type": "integer" } } } },
     "route": { "kind": "query", "role": "editor" },
     "owe": { "kind": "mutation" },
+    "owing": { "kind": "mutation", "input": { "type": "object", "required": ["id", "turns"], "properties": { "id": { "type": "integer" }, "turns": { "type": "array", "maxItems": 2, "items": { "type": "string", "maxLength": 64 } } } } },
     "owed": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } } },
-    "answered": { "kind": "mutation" },
+    "answered": { "kind": "mutation", "input": { "type": "object", "properties": { "turn": { "type": "string", "maxLength": 64 } } } },
+    "started": { "kind": "mutation", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string", "maxLength": 64 } } } },
     "intake": { "kind": "job" },
     "typing": { "kind": "job" },
     "mirror": { "kind": "job" }
@@ -33,7 +35,7 @@
   "triggers": [
     { "channel": "inbox", "run": "intake" },
     { "channel": "chat", "from": "agent", "run": "mirror" },
-    { "channel": "work", "from": "agent", "kinds": ["turn.prompt"], "run": "mirror" }
+    { "channel": "work", "kinds": ["turn.start", "turn.prompt", "turn.end", "ask"], "run": "mirror" }
   ],
   "meta": { "title": "Telegram", "description": "A chat with your agent that you also reach from Telegram: your direct messages to your own bot come here as yours, and its replies go back. Telegram carries them as plain text, not end-to-end encrypted." }
 }

@@ -1,5 +1,5 @@
 // The connectors' question module (templates/simplex/applib/question.mjs,
-// every connector's: blessed.rs `every_connector_asks_one_way`)
+// every connector's: blessed.rs `every_connector_tells_one_way`)
 // against the cases the bridge's own SimpleX wording is held to
 // (images/bridge/src/questions.json, driver.rs
 // `a_question_is_worded_as_every_door_words_it`): one way for every door.

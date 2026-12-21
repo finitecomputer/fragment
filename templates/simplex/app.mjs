@@ -28,9 +28,10 @@
 //   blobs first (`job.fetch(…, {keep: true})`) and goes as its attachment.
 //   The agent's computer wakes for it as for any message: nothing here
 //   needs it awake.
-// - `mirror` (each reply its bound agent posts here, and each question it
-//   asks its owner on `work`, as applib/question.mjs words it) sends it
-//   through the door, once by its record, asking again until the door's
+// - `mirror` (each reply its bound agent posts here, and what of its turns
+//   on `work` its owner hears: its questions, a failed turn, and the
+//   platform's own card asking them, as applib/turn-status.mjs takes and
+//   words each) sends it through the door, once by its record, asking again until the door's
 //   runner says it is sent (or its link ended, or there is none); a
 //   reply's files first given to the door (`job.fetch(…, {blob})`), which
 //   sends them after its text. Their next message from SimpleX answers a
@@ -40,7 +41,7 @@
 // operations here that are an owner's are theirs alone, the platform's
 // rule for a connector (docs/api.md, "An agent's doors").
 import { DurableObject } from "cloudflare:workers";
-import { asked } from "./applib/question.mjs";
+import { onWork } from "./applib/turn-status.mjs";
 
 const DOOR = "https://door.fragment.internal";
 // A message's text, as the platform's chat takes one (a person's post).
@@ -401,15 +402,16 @@ export class App extends DurableObject {
     // unlinked, or its door shut: the agent's words stay in the chat; and
     // only the bound agent's replies reach SimpleX, never another's here
     if (!job.door) return { sent: 0, why: "not linked" };
+    // what of its turns its owner hears, said by its record's key
+    if (record?.channel === "work") {
+      const w = onWork(record, job.door, job.principal);
+      if (w.why) return { sent: 0, why: w.why };
+      const ended = w.kind === "end" ? { ended: true } : {};
+      if (!w.text) return { sent: 0, ...ended };
+      return { ...(await reply(job, `work:${record.seq}`, w.text)), ...ended };
+    }
     if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
     const b = record?.body;
-    // a question, only one that asks its owner (whom the door is theirs)
-    if (record.channel === "work") {
-      const question = asked(b);
-      if (!question) return { sent: 0, why: "not a question" };
-      if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
-      return reply(job, `work:${record.seq}`, question);
-    }
     if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
     const said = typeof b.text === "string" ? b.text.trim() : "";
     // its files, each given to the door first; one it does not take stays

@@ -22,16 +22,18 @@
 //   chat's blobs first, as a file attached in the chat is, and goes as the
 //   message's attachment, its caption its words; one too big, or of a kind
 //   it does not carry, is answered so there.
-// - `mirror` (each reply an agent posts here, and each question it asks
-//   its owner on `work`, as applib/question.mjs words it) sends it to that
-//   account, while the door is open: a reply's words, then each of its
-//   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
-//   photo, or a document by its name); one that cannot go is said so, in
-//   a line after them. Their next message answers a question that takes
-//   words.
+// - `mirror` (each reply an agent posts here, and what of its turns on
+//   `work` its owner hears: its questions, a turn's start and end, and the
+//   platform's own card asking them, as applib/turn-status.mjs takes and
+//   words each) sends it to that account, while the door is open: a
+//   reply's words, then each of its files (`sendFile`), from this chat's
+//   blobs, as Telegram shows it (a photo, or a document by its name); one
+//   that cannot go is said so, in a line after them. Their next message
+//   answers a question that takes words.
 // - `typing`, started by `intake` as it relays a message, shows that
-//   account the bot typing until `mirror` sends the agent's answer, or
-//   for at most TYPING_ROUNDS_MAX rounds.
+//   account the bot typing until `mirror` sends the agent's answer or that
+//   message's turn ends, or for at most TYPING_ROUNDS_MAX rounds, after
+//   which a message its agent never started on is said so.
 //
 // No one but its owner edits this chat: its secrets, its code, its pages
 // and the operations here that are an editor's are theirs alone, the
@@ -41,7 +43,7 @@
 // end-to-end encrypted. Direct messages only; text, voice messages, photos
 // and files in, text, photos and files out.
 import { DurableObject } from "cloudflare:workers";
-import { asked } from "./applib/question.mjs";
+import { NOT_PICKED_UP, onWork, turnsOf } from "./applib/turn-status.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -427,6 +429,11 @@ async function tell(job, api, chat, text) {
   } catch {}
 }
 
+// The owed message `typing` keeps, if `turn` is its turn (none named: any
+// answer is its): one whose turns are not kept yet, published a moment
+// ago, takes any, as an answer does.
+const owes = (t, turn) => (t && (turn === undefined || !Array.isArray(t.turns) || t.turns.includes(turn)) ? t : null);
+
 /// A pairing answered from Telegram by message `m`'s account, its
 /// `answer` the nonce its link's `/start` carried or the code it sent
 /// (`propose` decides), and Telegram told how it went, in plain words.
@@ -435,6 +442,28 @@ async function answerPairing(job, api, m, answer) {
   const said = proposed ? PROPOSED : conflict ? TWO_ACCOUNTS : why === "wrong" ? CODE_WRONG : why === "ended" ? CODE_ENDED : answer.nonce !== undefined ? LINK_EXPIRED : CODE_EXPIRED;
   await send(job, api, m.chat.id, said);
   return { proposed, conflict: conflict === true, ...(why ? { why } : {}) };
+}
+
+/// What of its agent's turns on `work` its owner hears in Telegram, as
+/// applib/turn-status.mjs takes and words it: a question (its typing
+/// stopped: the turn waits on them), a turn's start (its typing goes on
+/// past its rounds quietly) and end (its typing stopped, a failure said),
+/// and the platform's card asking them (its turn goes on, so its typing
+/// does).
+async function mirrorWork(record, job) {
+  const w = onWork(record, job.door, job.principal);
+  if (w.why) return { sent: 0, why: w.why };
+  if (w.kind === "start") {
+    await job.call("started", { turn: w.turn });
+    return { sent: 0, started: true };
+  }
+  if (w.kind === "end") await job.call("answered", { turn: w.turn });
+  const ended = w.kind === "end" ? { ended: true } : {};
+  if (!w.text) return { sent: 0, ...ended };
+  const { api, paired } = await job.call("route", {});
+  if (!paired) return { sent: 0, why: "no account paired" };
+  if (w.kind === "question") await job.call("answered", {});
+  return { sent: await sendPlain(job, api, paired.chat, w.text), ...ended };
 }
 
 export class App extends DurableObject {
@@ -585,21 +614,36 @@ export class App extends DurableObject {
 
   // a relayed message the agent owes an answer: `typing` shows it working
   // while this one is the latest owed and unanswered (a newer message
-  // takes over; the next answer `mirror` sends ends it)
+  // takes over; the next answer `mirror` sends, or its turn's end, ends it)
   owe() {
     const id = (this.get("typing")?.id ?? 0) + 1;
     this.put("typing", { id, answered: false });
     return { id };
   }
 
-  owed({ id }) {
+  // the turns of owed message `id` once it is published (its own and its
+  // continuation's: applib/turn-status.mjs `turnsOf`), so only their
+  // start and end are its
+  owing({ id, turns }) {
     const t = this.get("typing");
-    return { typing: t?.id === id && !t.answered };
+    if (t?.id === id) this.put("typing", { ...t, turns: turns.slice(0, 2).map(String) });
+    return { ok: true };
   }
 
-  answered() {
+  owed({ id }) {
     const t = this.get("typing");
+    return { typing: t?.id === id && !t.answered, started: t?.id === id && t.started === true };
+  }
+
+  answered({ turn } = {}) {
+    const t = owes(this.get("typing"), turn);
     if (t) this.put("typing", { ...t, answered: true });
+    return { ok: true };
+  }
+
+  started({ turn }) {
+    const t = owes(this.get("typing"), turn);
+    if (t) this.put("typing", { ...t, started: true });
     return { ok: true };
   }
 
@@ -671,7 +715,8 @@ export class App extends DurableObject {
     }
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
-    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
+    const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
+    await job.call("owing", { id, turns: await turnsOf(job.door.relayed.agent, job.fragment, seq) });
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
@@ -680,7 +725,10 @@ export class App extends DurableObject {
   // answer: a look, the action, a sleep, a round; bounded by
   // TYPING_ROUNDS_MAX, and by Telegram refusing it (a shut door fetches
   // nothing). A look then the action, so an answer sent leaves at most one
-  // action already on its way.
+  // action already on its way. Past its rounds, a message its agent never
+  // started on (asleep and not woken: out of credit, say) is said so, as
+  // the chat's page says it, where Finite says why; one whose turn runs
+  // long just stops showing.
   async typing({ chat, id } = {}, job) {
     if (job.via !== "job") return { rounds: 0, why: "only intake starts it" };
     const { api } = await job.call("route", {});
@@ -695,37 +743,29 @@ export class App extends DurableObject {
       if (!said.ok) return { rounds, why: "not sent" };
       await job.sleep(TYPING_EVERY_MS);
     }
+    const now = await job.call("owed", { id });
+    if (now.typing && !now.started) await tell(job, api, chat, NOT_PICKED_UP);
     return { rounds: TYPING_ROUNDS_MAX, why: "cap" };
   }
 
   async mirror({ record } = {}, job) {
-    // its triggers' runs alone: each reply an agent posts here, each
-    // question it asks
+    // its triggers' runs alone: each reply an agent posts here, and what
+    // of its turns its owner hears
     if (job.via !== "channel") return { sent: 0, why: "only its triggers send" };
     // unlinked, or its door shut: the agent's words stay in the chat; and
     // only the bound agent's replies reach Telegram, never another's here
     if (!job.door) return { sent: 0, why: "not linked" };
+    if (record?.channel === "work") return mirrorWork(record, job);
     if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
     const b = record?.body;
-    const isWork = record.channel === "work";
-    let text = "";
-    let files = [];
-    if (isWork) {
-      // a question, only one that asks its owner (whom the door is theirs)
-      text = asked(b);
-      if (!text) return { sent: 0, why: "not a question" };
-      if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
-    } else {
-      if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
-      text = typeof b.text === "string" ? b.text.trim() : "";
-      files = Array.isArray(b.attachments) ? b.attachments : [];
-      if (!text && !files.length) return { sent: 0, why: "nothing said" };
-    }
+    if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
+    const text = typeof b.text === "string" ? b.text.trim() : "";
+    const files = Array.isArray(b.attachments) ? b.attachments : [];
+    if (!text && !files.length) return { sent: 0, why: "nothing said" };
     const { api, paired } = await job.call("route", {});
     if (!paired) return { sent: 0, why: "no account paired" };
-    // its answer, or its question: "typing…" stops, before it goes
+    // its answer: "typing…" stops, before it goes
     await job.call("answered", {});
-    if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
     let sent = text ? await sendRich(job, api, paired.chat, text) : 0;

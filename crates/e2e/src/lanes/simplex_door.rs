@@ -530,10 +530,25 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
     let own_turn = super::computers::agent_replies(&chat(), a.identity).iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.ends_with("] Mint")));
     let turns = work().iter().filter(|r| r["body"]["kind"] == "turn.start").count();
     let mirrored = on_work();
+    let kind_of = |r: &Value| r["input"]["record"]["body"]["kind"].as_str().unwrap_or("").to_string();
     s.ok(
-        "its owner's next message through the door answers it, once: the card closed with their words, its turn going on with them, no turn of its own; and no other work of its turns started the mirror",
-        chose && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == a.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn && turns >= 2 && mirrored.len() == 1,
+        "its owner's next message through the door answers it, once: the card closed with their words, its turn going on with them, no turn of its own; and only its question and its turns' ends started the mirror, never a step",
+        chose && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == a.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn && turns >= 2 && mirrored.iter().filter(|r| kind_of(r) == "turn.prompt").count() == 1 && mirrored.iter().all(|r| ["turn.prompt", "turn.end"].contains(&kind_of(r).as_str())),
         json!({ "closed": closed, "turns": turns, "mirrorsOnWork": mirrored }),
+    );
+    // a turn that fails (FIN-1294, applib/turn-status.mjs): its end starts
+    // the mirror, which says so to the door, by its record (no SimpleX link
+    // here, which it says)
+    deliver(api, &door, "sx-e2e-fail", "the message that fails")?;
+    let failed = || work().into_iter().find(|r| r["body"]["kind"] == "turn.end" && r["body"]["outcome"] == "error");
+    let ended = s.eventually(a.wake, || failed().is_some());
+    let end = failed().unwrap_or_default();
+    let told = s.eventually(a.wake, || on_work().iter().any(|r| r["input"]["record"]["seq"] == end["seq"]));
+    let run = on_work().into_iter().find(|r| r["input"]["record"]["seq"] == end["seq"]).map(|r| super::jobs::settle(api, owner, &name, r["id"].as_i64().unwrap_or(0), &["succeeded", "failed", "held"], a.wake)).unwrap_or_default();
+    s.ok(
+        "a turn that fails starts the mirror on its end, which says so to the door by its record (no SimpleX link here, which it says), its run succeeding",
+        ended && told && run["status"] == "succeeded" && run["output"] == json!({ "sent": 0, "why": "not linked", "ended": true }),
+        json!({ "end": end, "mirror": run }),
     );
 
     // what its door asks before a way back stops it (the review of
