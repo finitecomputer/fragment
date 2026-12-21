@@ -1892,15 +1892,54 @@ fn a_voice_memo_answers_a_card_that_takes_words() {
     assert_eq!(asks(&e), (false, false), "too large to hear: its file's line, a written answer");
 }
 
+/// Goal (the review of #1937, 2026-12-21: on a teammate's turn, a memo
+/// heard as nothing left the teammate able to answer the owner's card, and
+/// the owner's retry queued): a card is its owner's to answer, and a voice
+/// answer keeps it theirs while its runtime hears it. The owner's next
+/// message answers it again; the teammate's is queued, as any message is
+/// beside a card. A question the turn asks after it goes on is its asker's,
+/// as always. Replay: the memo again answers nothing.
+#[test]
+fn a_teammates_card_answered_by_voice_is_its_owners_to_answer_again() {
+    let a = agent("juniper");
+    let v = view(&[&a]);
+    let mut e = engine(std::slice::from_ref(&a));
+    let turn = started(&said(&mut e, &a, &v, 1, "npub1skyler", json!({ "text": "what should we plant?" }), T0)).expect("started").turn;
+    let options = vec![PromptOption { id: "c0".into(), label: "Basil".into(), style: None, words: false, computer: false }, PromptOption { id: "other".into(), label: "Other".into(), style: None, words: true, computer: false }];
+    ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "q.1".into(), text: "What should we plant?".into(), options, ttl_ms: None }, T0 + 1);
+    let ogg = || json!({ "sha256": "d".repeat(64), "size": 1, "type": "audio/ogg", "name": "voice.ogg" });
+    let asks = |e: &Engine| (e.state().turns[&turn].asking, e.state().turns[&turn].hearing);
+
+    // its owner answers the card by voice: heard
+    let spoken = said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
+    assert!(matches!(&commands(&spoken)[..], [Command::Answer { voice: true, by, .. }] if by == "npub1paul"), "{:?}", commands(&spoken));
+    assert!(posts(&spoken).iter().any(|(_, b)| b["kind"] == "turn.prompt.closed" && b["text"] == "Voice message"), "{:?}", posts(&spoken));
+    assert_eq!(asks(&e), (true, true), "its question open while it is heard");
+    assert_eq!(said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 3), Step::default(), "replay: nothing");
+
+    // heard as nothing: the teammate's words are no answer to the owner's card
+    let theirs = said(&mut e, &a, &v, 3, "npub1skyler", json!({ "text": "tomatoes" }), T0 + 4);
+    assert!(commands(&theirs).is_empty() && started(&theirs).is_none(), "queued: {:?}", commands(&theirs));
+    assert_eq!(asks(&e), (true, true), "still the owner's to answer");
+    // its owner's retry answers it
+    let retry = said(&mut e, &a, &v, 4, "npub1paul", json!({ "text": "Basil" }), T0 + 5);
+    assert_eq!(commands(&retry), vec![Command::Tell { turn: turn.clone(), seq: 4, by: "npub1paul".into(), by_name: "paul".into(), text: "Basil".into(), attached: None, files: vec![], voice: false }], "the owner's retry answers it");
+    assert_eq!(asks(&e), (false, false), "a written answer closes it");
+
+    // a question in words after it is its asker's, as always
+    ev(&mut e, Event::Asked { turn: turn.clone() }, T0 + 6);
+    let owners = said(&mut e, &a, &v, 5, "npub1paul", json!({ "text": "Mint" }), T0 + 7);
+    assert!(commands(&owners).is_empty(), "the turn's question is its asker's: {:?}", commands(&owners));
+    let askers = said(&mut e, &a, &v, 6, "npub1skyler", json!({ "text": "Mint" }), T0 + 8);
+    assert!(matches!(&commands(&askers)[..], [Command::Tell { by, text, .. }] if by == "npub1skyler" && text == "Mint"), "{:?}", commands(&askers));
+}
+
 /// Goal (Codex on #1937, 2026-12-21): a memo answering a card is a voice
-/// answer only where its question, kept open while it is heard, is its
-/// answerer's to answer again, and a runtime hears it; elsewhere it is
-/// the written answer it was (its file's line), and the turn asks nothing
-/// after it. Invalid: a teammate's turn, whose question its asker answers
-/// (the owner's retry would wait, and the teammate's words answer it); a
-/// runtime that hears no audio (Claude's, Codex's: a message to a question
-/// it never asked is dropped); a turn stopped while its answer's closure
-/// is posted (its next message is a turn of its own).
+/// answer only for a runtime that hears it; elsewhere it is the written
+/// answer it was (its file's line), and the turn asks nothing after it.
+/// Invalid: a runtime that hears no audio (Claude's, Codex's: a message to
+/// a question it never asked is dropped); a turn stopped while its
+/// answer's closure is posted (its next message is a turn of its own).
 #[test]
 fn a_cards_voice_memo_is_a_written_answer_where_it_cannot_be_heard() {
     let a = agent("juniper");
@@ -1914,14 +1953,6 @@ fn a_cards_voice_memo_is_a_written_answer_where_it_cannot_be_heard() {
     };
     let closed_text = |s: &Step| posts(s).iter().find(|(_, b)| b["kind"] == "turn.prompt.closed").map(|(_, b)| b["text"].clone());
     let asks = |e: &Engine, turn: &str| (e.state().turns[turn].asking, e.state().turns[turn].hearing);
-
-    // a teammate's turn: its question is its asker's
-    let mut e = engine(std::slice::from_ref(&a));
-    let turn = carded(&mut e, "npub1skyler", 1, T0);
-    let owners = said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
-    assert_eq!(closed_text(&owners), Some(json!("voice.ogg")));
-    assert!(matches!(&commands(&owners)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&owners));
-    assert_eq!(asks(&e, &turn), (false, false), "its owner answered: nothing more asked");
 
     // a runtime that hears no audio
     let mut deaf = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]);

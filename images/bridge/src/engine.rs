@@ -478,6 +478,13 @@ pub struct Turn {
     /// its asker's next message meanwhile answers it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hearing: bool,
+    /// Who answered its card by that voice memo (its agent's owner, whose
+    /// card it was), while it is heard: its question is theirs to answer
+    /// again, not its asker's (the review of #1937, 2026-12-21: on a
+    /// teammate's turn, the teammate's words answered the owner's card).
+    /// `None`: a question in words answered by voice, its asker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing_from: Option<String>,
     /// Its text is a command of the runtime's menu, said to it as it is
     /// (`TurnStart::command`). A state from before commands holds none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1738,6 +1745,7 @@ impl Engine {
             owed: Vec::new(),
             asking: false,
             hearing: false,
+            hearing_from: None,
             command: matches!(ask, Ask::Command | Ask::Refused(_)),
             reply_to: m.reply_to,
             note: None,
@@ -2011,6 +2019,7 @@ impl Engine {
             owed: Vec::new(),
             asking: false,
             hearing: false,
+            hearing_from: None,
             command: false,
             reply_to: None,
             note: None,
@@ -2303,7 +2312,9 @@ impl Engine {
         // line, and asks nothing more
         let memo = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
         let hears = |e: &Self, turn: &str| e.handed.get(turn).and_then(|r| e.runtimes.get(r)).is_some_and(|r| r.hears);
-        if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), self.who_answers(t), here(&t))) {
+        // (a card answered by voice, while heard, is its answerer's again)
+        let answers = |t: &Turn| t.hearing_from.clone().filter(|_| t.hearing).unwrap_or_else(|| self.who_answers(t));
+        if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), answers(t), here(&t))) {
             if answers != principal || !here {
                 return false;
             }
@@ -2311,6 +2322,9 @@ impl Engine {
             let t = self.state.turns.get_mut(&id).expect("found");
             t.asking = voice;
             t.hearing = voice;
+            if !voice {
+                t.hearing_from = None;
+            }
             t.last_ms = self.now;
             self.dirty = true;
             crate::ev!("turn.told", { "turn": id, "seq": seq, "files": m.attachments.len(), "voice": voice });
@@ -2329,9 +2343,8 @@ impl Engine {
         // memo alone answered with its file's name, never heard), which its
         // runtime is given to hear, as a question in words is (`fenced`):
         // its question open while it is heard, for its owner's next message
-        // to answer again, so only where the turn asks its owner (not a
-        // teammate's turn, whose question its asker answers)
-        let voice = memo && hears(self, &id) && self.state.turns.get(&id).is_some_and(|t| self.who_answers(t) == principal);
+        // to answer again (`Turn::hearing_from`)
+        let voice = memo && hears(self, &id);
         let shown = if voice {
             VOICE_ANSWER.to_string()
         } else if text.trim().is_empty() {
@@ -2438,6 +2451,7 @@ impl Engine {
         // a Stop is its question's answer too (Relay says `skip` to
         // a clarify waiting on words): the next message is a turn
         t.asking = false;
+        t.hearing_from = None;
         let open: Vec<String> = t.prompts.iter().filter(|p| !p.closed).map(|p| p.id.clone()).collect();
         for p in t.prompts.iter_mut() {
             p.closed = true;
@@ -2595,10 +2609,13 @@ impl Engine {
         // (`Turn::hearing`), so a memo heard as nothing, its clarify kept,
         // is answered again by its owner's next message; a turn stopping
         // asks nothing (its next message is a turn)
-        if matches!(answer, Command::Answer { voice: true, .. }) && !t.stop_requested {
-            t.asking = true;
-            t.hearing = true;
-            self.dirty = true;
+        if let Command::Answer { voice: true, by, .. } = &answer {
+            if !t.stop_requested {
+                t.asking = true;
+                t.hearing = true;
+                t.hearing_from = Some(by.clone());
+                self.dirty = true;
+            }
         }
         self.tell_runtime(turn, answer);
     }
@@ -2627,6 +2644,7 @@ impl Engine {
                     // if it asks again, is a new one: `Event::Asked`)
                     if t.hearing {
                         t.hearing = false;
+                        t.hearing_from = None;
                         t.asking = false;
                         self.dirty = true;
                         crate::ev!("turn.heard", { "turn": id });
