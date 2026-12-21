@@ -118,6 +118,20 @@ where that frame can't sign in, in a tab.
   changed), says nothing. A sticker (its emoji), a location or a
   place (with a map's link), a contact (name and number) and a roll of
   the dice reach the agent as a line of words.
+- **What they send together is one message** (FIN-1294): an album
+  (Telegram sends each photo as a message of its own, the caption on
+  one), a text sent just before a photo, a long paste Telegram's app
+  splits. Each message is a part of the chat's open batch, kept in its
+  database (`gather`), its file kept as it comes (`kept`); the batch goes
+  once nothing more has come for 1.5 s (Hermes' album wait) and every
+  file has come, as one message with every part's words (paragraphs, in
+  Telegram's order) and files. The run of the part that opened it waits
+  (`job.sleep`, a step that outlives a restart) and takes it (`take`).
+  A batch takes parts for 6 s at most, and at most what one message
+  carries (10 parts, 8 files, 30 KiB of words); a part past that opens
+  the next batch, which goes after it. A file still coming holds its
+  batch a minute at most; one later goes on its own. So every message
+  waits about 1.5 s before its agent sees it.
 - **Files in:** a photo, voice message, or document, video or audio file,
   they send the bot reaches their agent as a file attached in the chat
   does: the connector asks Telegram for it (`getFile`, then its file
@@ -162,7 +176,6 @@ where that frame can't sign in, in a tab.
   where SimpleX's (tagged "Secure" in Settings) are end to end.
 - **What it is not:** end-to-end encrypted (Telegram's servers, and the
   platform, carry its words and files), a group bot, or a carrier of
-  video messages. An album of photos arrives as that many
-  messages, each its own turn. Telegram
+  video messages. Telegram
   topics, several chats per connector, come later: each connector chat is
   its own door.

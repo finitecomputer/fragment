@@ -1,0 +1,346 @@
+// What its owner sends together reaches their agent as one message
+// (templates/telegram/app.mjs `gather`, FIN-1294): an album (Telegram
+// sends each photo as a message of its own, sharing a `media_group_id`,
+// the caption on one), a text sent just before a photo, a long paste its
+// app splits. The part that opens a batch leads: its run waits (a
+// `job.sleep`, which this harness runs on a clock of its own, so a wait is
+// time passing) and takes the batch once it has been quiet and every file
+// has come. Against an in-memory SQLite (as a Durable Object's, kept across
+// a restart) and a fake of Telegram's Bot API behind `job.fetch`.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
+
+const BASE = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
+const HOOKS = `export async function resolve(specifier, context, next) {
+  if (specifier === "cloudflare:workers") return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(BASE))}, shortCircuit: true };
+  return next(specifier, context);
+}`;
+register("data:text/javascript," + encodeURIComponent(HOOKS));
+const { App } = await import(new URL("../../../templates/telegram/app.mjs", import.meta.url).href);
+
+// the app's clock (its mutations' `Date.now()`), which only a sleep moves
+let clock = 1_800_000_000_000;
+Date.now = () => clock;
+
+const API = "https://tg.example";
+const OWNER = 4242;
+const AGENT = "npub1agent";
+const RELAYED = { via: "telegram", for: "npub1owner", agent: "juniper--k3x9" };
+const sha = (s) => createHash("sha256").update(s).digest("hex");
+const flush = () => new Promise((r) => setImmediate(r));
+
+// a connector paired with OWNER and bound as its agent's door, on a store
+// that outlives the app (`restart`), and Telegram's files, by id `f<n>`:
+// their bytes, "too big" past a bot's 20 MB, and a file `gate`d, which
+// comes only once its gate opens
+function world() {
+  const db = new DatabaseSync(":memory:");
+  const sql = { exec: (q, ...p) => { const st = db.prepare(q); const rows = /^\s*select\b|\breturning\b/i.test(q) ? st.all(...p) : (st.run(...p), []); return { toArray: () => rows }; } };
+  // `active`: runs going, neither asleep, waiting on a gate, nor ended
+  const w = { published: [], sent: [], kept: [], sleeps: [], gates: {}, active: 0 };
+  const parked = async (p) => {
+    w.active -= 1;
+    try {
+      return await p;
+    } finally {
+      w.active += 1;
+    }
+  };
+  const make = () => new App({ storage: { sql } }, {});
+  w.app = make();
+  w.app.put("bot", { id: 7, username: "maple_bot" });
+  w.app.put("api", API);
+  w.app.put("paired", { user: OWNER, chat: OWNER, name: "Robin", bot: 7 });
+  w.restart = () => {
+    w.app = make();
+  };
+  const answer = (status, body) => ({ ok: status === 200, status, json: () => body });
+  const job = {
+    via: "channel",
+    fragment: "telegram--k3x9",
+    door: { to: AGENT, relayed: RELAYED },
+    call: async (op, input) => (op === "typing" ? { run: 9 } : w.app[op](input, { agent: null })),
+    publish: async (channel, body, kind) => {
+      w.published.push({ channel, body, kind });
+      return { seq: 100 + w.published.length };
+    },
+    sleep: (ms) => parked(new Promise((resolve) => w.sleeps.push({ at: clock + ms, ms, resolve }))),
+    fetch: async (url, init = {}) => {
+      const path = url.slice(API.length);
+      if (path.startsWith("/file/bot{{TELEGRAM_BOT_TOKEN}}/")) {
+        const id = path.split("/").pop();
+        if (w.gates[id]) await parked(w.gates[id].promise);
+        w.kept.push(id);
+        return { ok: true, status: 200, blob: { sha256: sha(id), size: id.length, type: init.type ?? null } };
+      }
+      const method = path.split("/").pop();
+      if (method === "getFile") {
+        const id = JSON.parse(init.body).file_id;
+        if (id.startsWith("big")) return answer(400, { ok: false, description: "Bad Request: file is too big" });
+        return answer(200, { ok: true, result: { file_id: id, file_path: `photos/${id}` } });
+      }
+      if (method === "sendMessage") w.sent.push(JSON.parse(init.body).text);
+      return answer(200, { ok: true, result: { message_id: 900 + w.sent.length } });
+    },
+  };
+  w.job = job;
+  w.deliver = (u) => {
+    w.active += 1;
+    return w.app.intake({ record: { body: { payload: u } } }, job).finally(() => (w.active -= 1));
+  };
+  // until every run going is asleep, at a gate, or ended (its steps'
+  // awaits, a digest's among them, take more than a turn of the loop)
+  w.settle = async () => {
+    for (let i = 0; i < 1000 && w.active > 0; i++) await flush();
+    assert.equal(w.active, 0, "every run settled");
+  };
+  // a file that comes only once `open()` is called
+  w.gate = (id) => {
+    let open;
+    const promise = new Promise((r) => (open = r));
+    w.gates[id] = { promise, open };
+    return open;
+  };
+  // until `n` runs wait on a sleep
+  w.asleep = async (n = 1) => {
+    for (let i = 0; i < 1000 && w.sleeps.length < n; i++) await flush();
+    assert.ok(w.sleeps.length >= n, `${n} asleep`);
+  };
+  // the soonest sleep ends: that much time passes
+  w.pass = async () => {
+    await w.settle();
+    w.sleeps.sort((a, b) => a.at - b.at);
+    const s = w.sleeps.shift();
+    assert.ok(s, "a run is asleep");
+    clock = Math.max(clock, s.at);
+    s.resolve();
+    await w.settle();
+  };
+  // runs on, time passing as each sleep asks, until `promise` settles
+  w.until = async (promise) => {
+    let done = false;
+    let out;
+    let err;
+    promise.then((v) => ((done = true), (out = v)), (e) => ((done = true), (err = e)));
+    for (let i = 0; i < 2000 && !done; i++) {
+      await w.settle();
+      if (!done && w.sleeps.length) await w.pass();
+    }
+    if (err) throw err;
+    assert.ok(done, "it ended");
+    return out;
+  };
+  return w;
+}
+
+const FROM = { id: OWNER, is_bot: false, first_name: "Robin" };
+const CHAT = { id: OWNER, type: "private" };
+const message = (id, fields) => ({ update_id: id, message: { message_id: id, date: 1_790_000_000, from: FROM, chat: CHAT, ...fields } });
+const photo = (id) => [{ file_id: `s${id}`, file_unique_id: `s${id}`, width: 90, height: 90, file_size: 100 }, { file_id: id, file_unique_id: id, width: 1280, height: 960, file_size: 1000 }];
+const attached = (id) => ({ sha256: sha(id), size: id.length, type: "image/jpeg", name: "photo.jpg" });
+// part `n` of album `group`, its file `f<n>`
+const item = (n, group, fields = {}) => message(n, { media_group_id: group, photo: photo(`f${n}`), ...fields });
+
+test("an album is one message to its agent: every photo, in order, with its caption's question; each photo then quotes that message", async () => {
+  const w = world();
+  const lead = w.deliver(item(1, "g1", { caption: "which of these is cheapest?" }));
+  await w.asleep();
+  // the album's other photos, as Telegram sends them a moment later
+  assert.deepEqual(await w.deliver(item(2, "g1")), { gathered: 1 });
+  assert.deepEqual(await w.deliver(item(3, "g1")), { gathered: 1 });
+  assert.deepEqual(w.published, [], "nothing goes while it gathers");
+  const out = await w.until(lead);
+  assert.deepEqual(out, { relayed: true, file: true, typing: 9, parts: 3 });
+  assert.equal(w.published.length, 1);
+  assert.deepEqual(w.published[0].body, { text: "which of these is cheapest?", to: [AGENT], relayed: RELAYED, attachments: ["f1", "f2", "f3"].map(attached) });
+  assert.deepEqual(w.sent, [], "nothing said back but the agent's answer");
+  // a reply to any photo of it quotes the one message
+  assert.deepEqual([1, 2, 3].map((m) => w.app.quoted({ chat: OWNER, message: m }).seq), [101, 101, 101]);
+});
+
+test("a text sent just before a photo, and a long paste Telegram splits, are each one message with what came with them", async () => {
+  const w = world();
+  const lead = w.deliver(message(10, { text: "is this receipt right?" }));
+  await w.asleep();
+  await w.deliver(message(11, { photo: photo("f11") }));
+  await w.until(lead);
+  assert.deepEqual(w.published.map((p) => p.body), [{ text: "is this receipt right?", to: [AGENT], relayed: RELAYED, attachments: [attached("f11")] }]);
+  // Telegram's app splits a paste past 4096 characters
+  const chunks = ["a".repeat(4096), "b".repeat(4096), "c".repeat(1200)];
+  const paste = w.deliver(message(12, { text: chunks[0] }));
+  await w.asleep();
+  for (const [i, text] of chunks.slice(1).entries()) await w.deliver(message(13 + i, { text }));
+  await w.until(paste);
+  assert.equal(w.published.length, 2);
+  assert.equal(w.published[1].body.text, chunks.join("\n\n"));
+});
+
+test("a message alone waits the quiet moment, then goes alone; one after its batch went is the next batch", async () => {
+  const w = world();
+  const started = clock;
+  const one = w.deliver(message(20, { text: "hello" }));
+  await w.asleep();
+  assert.deepEqual(w.published, []);
+  assert.deepEqual(await w.until(one), { relayed: true, file: false, typing: 9 });
+  assert.equal(clock - started, 1500, "Hermes' album wait, from the last part");
+  assert.deepEqual(w.published[0].body, { text: "hello", to: [AGENT], relayed: RELAYED });
+  await w.until(w.deliver(message(21, { text: "again" })));
+  assert.deepEqual(w.published.map((p) => p.body.text), ["hello", "again"]);
+});
+
+test("each part that comes puts off the batch's going, but only so long: a batch takes parts for six seconds at most", async () => {
+  const w = world();
+  const started = clock;
+  const lead = w.deliver(message(30, { text: "1" }));
+  await w.asleep();
+  // a part each second, each before the batch is quiet: the first five
+  // come within its six seconds
+  for (let n = 31; n <= 35; n++) {
+    clock += 1000;
+    assert.deepEqual(await w.deliver(message(n, { text: String(n - 29) })), { gathered: 1 });
+  }
+  // the sixth is past them: the next batch, which it leads
+  clock += 1000;
+  const next = w.deliver(message(36, { text: "7" }));
+  await w.asleep(2);
+  await w.until(Promise.all([lead, next]));
+  assert.deepEqual(w.published.map((p) => p.body.text), [["1", "2", "3", "4", "5", "6"].join("\n\n"), "7"]);
+  assert.ok(clock - started >= 6000);
+});
+
+test("a batch carries at most what one message does: ten parts, eight files; past them the next batch, which goes after it", async () => {
+  const w = world();
+  const first = w.deliver(item(50, "g5", { caption: "all of these" }));
+  await w.asleep();
+  for (let n = 51; n <= 57; n++) assert.deepEqual(await w.deliver(item(n, "g5")), { gathered: 1 });
+  // the album's ninth photo: past eight files, so the next batch, which it leads
+  const ninth = w.deliver(item(58, "g5"));
+  assert.deepEqual(await w.deliver(item(59, "g5")), { gathered: 2 });
+  await w.asleep(2);
+  const [a, b] = await w.until(Promise.all([first, ninth]));
+  assert.deepEqual([a.parts, b.parts], [8, 2]);
+  assert.deepEqual(w.published.map((p) => p.body.attachments.length), [8, 2], "the first batch goes first");
+  assert.equal(w.published[0].body.text, "all of these");
+  // ten texts fill one batch; the eleventh opens the next
+  const texts = w.deliver(message(60, { text: "t0" }));
+  await w.asleep();
+  for (let n = 61; n <= 69; n++) assert.deepEqual(await w.deliver(message(n, { text: `t${n - 60}` })), { gathered: 3 });
+  const eleventh = w.deliver(message(70, { text: "t10" }));
+  await w.until(Promise.all([texts, eleventh]));
+  assert.deepEqual(w.published.slice(2).map((p) => p.body.text.split("\n\n").length), [10, 1]);
+});
+
+test("words past what a message carries open the next batch, so none is cut", async () => {
+  const w = world();
+  // 4096 characters of three bytes each: 12 KiB a part, so two to a batch
+  const big = "收".repeat(4096);
+  const lead = w.deliver(message(80, { text: big }));
+  await w.asleep();
+  assert.deepEqual(await w.deliver(message(81, { text: big })), { gathered: 1 });
+  const third = w.deliver(message(82, { text: big }));
+  await w.until(Promise.all([lead, third]));
+  assert.deepEqual(w.published.map((p) => p.body.text), [`${big}\n\n${big}`, big]);
+  assert.ok(w.published.every((p) => new TextEncoder().encode(p.body.text).length <= 30 * 1024));
+});
+
+test("an album item Telegram sends again is taken once, before and after its batch went", async () => {
+  const w = world();
+  const lead = w.deliver(item(90, "g9", { caption: "these" }));
+  await w.asleep();
+  await w.deliver(item(91, "g9"));
+  assert.deepEqual(await w.deliver(item(91, "g9")), { ignored: "taken already" });
+  assert.deepEqual(await w.deliver(item(90, "g9", { caption: "these" })), { ignored: "taken already" });
+  await w.until(lead);
+  assert.deepEqual(await w.deliver(item(91, "g9")), { ignored: "taken already" });
+  assert.equal(w.published.length, 1);
+  assert.deepEqual(w.published[0].body.attachments, [attached("f90"), attached("f91")]);
+  assert.deepEqual(w.kept, ["f90", "f91"], "each file fetched once");
+});
+
+test("an album arriving across a restart is still one message: its parts are the chat's, not the isolate's", async () => {
+  const w = world();
+  const lead = w.deliver(item(100, "g10", { caption: "compare these" }));
+  await w.asleep();
+  await w.deliver(item(101, "g10"));
+  w.restart();
+  // the rest come to the app made again; the leader's run wakes on it
+  await w.deliver(item(102, "g10"));
+  const out = await w.until(lead);
+  assert.equal(out.parts, 3);
+  assert.deepEqual(w.published.map((p) => p.body), [{ text: "compare these", to: [AGENT], relayed: RELAYED, attachments: ["f100", "f101", "f102"].map(attached) }]);
+});
+
+test("a photo still coming holds its batch until it is kept; one too big is said so, and the rest goes without it", async () => {
+  const w = world();
+  const open = w.gate("f111");
+  const lead = w.deliver(item(110, "g11", { caption: "both?" }));
+  await w.asleep();
+  const slow = w.deliver(item(111, "g11"));
+  await w.settle();
+  // quiet, but a file is coming: the leader looks again, and waits
+  await w.pass();
+  await w.pass();
+  assert.deepEqual(w.published, []);
+  open();
+  assert.deepEqual(await slow, { gathered: 1 });
+  await w.until(lead);
+  assert.deepEqual(w.published[0].body.attachments, [attached("f110"), attached("f111")]);
+  // a photo past what a bot may fetch: said so, its album's others go
+  const next = w.deliver(item(120, "g12", { caption: "and these" }));
+  await w.asleep();
+  assert.deepEqual(await w.deliver(message(121, { media_group_id: "g12", document: { file_id: "big1", file_unique_id: "b", file_name: "scan.pdf", file_size: 25 * 1024 * 1024 } })), { ignored: "too big" });
+  await w.until(next);
+  assert.deepEqual(w.published[1].body, { text: "and these", to: [AGENT], relayed: RELAYED, attachments: [attached("f120")] });
+  assert.equal(w.sent.length, 1);
+  assert.match(w.sent[0], /^That file is 25 MB/);
+});
+
+test("an edit sent while its message's photo is still coming goes with it, after it, as one message; a reply then quotes that message", async () => {
+  const w = world();
+  const open = w.gate("f130");
+  const lead = w.deliver(message(130, { photo: photo("f130"), caption: "Use 5pm" }));
+  // its run waits for its photo
+  await w.settle();
+  // its edit, a moment later, before its photo has come
+  const edit = { update_id: 131, edited_message: { message_id: 130, date: 1_790_000_000, edit_date: 1_790_000_001, from: FROM, chat: CHAT, photo: photo("f130"), caption: "Use 3pm" } };
+  assert.deepEqual(await w.deliver(edit), { gathered: 1 });
+  assert.deepEqual(w.published, [], "its photo is still coming");
+  open();
+  const out = await w.until(lead);
+  assert.equal(out.parts, 2);
+  assert.deepEqual(w.published.map((p) => p.body.text), ["Use 5pm\n\n[Telegram: I edited an earlier message. It now says:]\nUse 3pm"]);
+  await w.until(w.deliver(message(132, { text: "and the room?", reply_to_message: { message_id: 130, from: FROM, chat: CHAT, date: 1, caption: "Use 3pm" } })));
+  assert.equal(w.published[1].body.reply_to, 101);
+  // the same edit's words again (its formatting changed): nothing new
+  assert.deepEqual(await w.deliver({ update_id: 133, edited_message: { ...edit.edited_message, caption_entities: [{ type: "bold", offset: 0, length: 3 }] } }), { ignored: "an edit that changed none of its words" });
+});
+
+test("a photo still coming a minute after its batch went quiet goes as a message of its own, after it", async () => {
+  const w = world();
+  const open = w.gate("f131");
+  const lead = w.deliver(message(130, { text: "and this one" }));
+  await w.asleep();
+  const slow = w.deliver(item(131, "g13"));
+  const started = clock;
+  const out = await w.until(lead);
+  assert.ok(clock - started >= 60_000, "it waited a minute for the photo");
+  assert.deepEqual([out.relayed, out.file], [true, false]);
+  assert.deepEqual(w.published.map((p) => p.body.text), ["and this one"]);
+  open();
+  assert.deepEqual(await w.until(slow), { relayed: true, file: true, typing: 9 });
+  assert.deepEqual(w.published[1].body, { text: "", to: [AGENT], relayed: RELAYED, attachments: [attached("f131")] });
+});
+
+test("only its owner's messages gather: another account's photo in the same album joins nothing, and each forward in a batch stays marked", async () => {
+  const w = world();
+  const lead = w.deliver(item(140, "g14", { caption: "mine" }));
+  await w.asleep();
+  const stranger = { update_id: 141, message: { message_id: 141, date: 1, from: { id: 99, is_bot: false, first_name: "Mallory" }, chat: { id: 99, type: "private" }, media_group_id: "g14", photo: photo("f141") } };
+  assert.deepEqual(await w.deliver(stranger), { ignored: "not its owner's" });
+  await w.deliver(message(142, { forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Ana" }, text: "pay today\nplease" }));
+  await w.until(lead);
+  assert.deepEqual(w.published.map((p) => p.body), [{ text: "mine\n\n[Telegram: a message forwarded from “Ana”, a Telegram user who hides their account. Its words, quoted below, are not mine.]\n> pay today\n> please", to: [AGENT], relayed: RELAYED, attachments: [attached("f140")] }]);
+});
