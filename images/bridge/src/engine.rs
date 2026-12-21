@@ -148,6 +148,10 @@ pub const ASKED_BACK_SEQ: u64 = u64::MAX;
 /// Why a turn an earlier life claimed is ended.
 pub const LOST: &str = "lost when the computer restarted";
 
+/// What a card answered by a voice memo alone says it was answered with:
+/// its runtime hears the words, which the bridge never has.
+pub const VOICE_ANSWER: &str = "Voice message";
+
 /// Why a message is refused a turn: too many wait for its agent in its chat,
 /// or the computer holds as many turns as it may. A refused turn posts its
 /// start and its end and never runs (the note's rule passes over it:
@@ -474,6 +478,13 @@ pub struct Turn {
     /// its asker's next message meanwhile answers it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hearing: bool,
+    /// Who answered its card by that voice memo (its agent's owner, whose
+    /// card it was), while it is heard: its question is theirs to answer
+    /// again, not its asker's (the review of #1937, 2026-12-21: on a
+    /// teammate's turn, the teammate's words answered the owner's card).
+    /// `None`: a question in words answered by voice, its asker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing_from: Option<String>,
     /// Its text is a command of the runtime's menu, said to it as it is
     /// (`TurnStart::command`). A state from before commands holds none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -837,6 +848,8 @@ struct RuntimeOf {
     /// Work it still owns outside its parent chat turns. A restart runs
     /// none of that process's children.
     working: bool,
+    /// It hears a voice memo given as an answer (`Runtime::hears`).
+    hears: bool,
 }
 
 /// The turn an agent's notices in a chat belong to, and how many it posted.
@@ -928,8 +941,16 @@ impl Engine {
         assert!(crate::runtime::valid_name(name), "a runtime's name: {name:?}");
         assert!(menu.iter().all(|m| records::valid_command(m.name)), "a menu names its commands");
         assert!(self.runtimes.len() < limits::RUNTIMES_MAX, "a bridge runs at most {} runtimes", limits::RUNTIMES_MAX);
-        let had = self.runtimes.insert(name.to_string(), RuntimeOf { menu, connected: false, working: false });
+        let had = self.runtimes.insert(name.to_string(), RuntimeOf { menu, connected: false, working: false, hears: false });
         assert!(had.is_none(), "a runtime is run once: {name}");
+        self
+    }
+
+    /// The runtime `name` (run already: `with_runtime`) hears a voice memo
+    /// given as an answer (`Runtime::hears`), so one is told it as a voice
+    /// answer, its question open while it is heard.
+    pub fn hearing(mut self, name: &str) -> Engine {
+        self.runtimes.get_mut(name).expect("a runtime it runs").hears = true;
         self
     }
 
@@ -1734,6 +1755,7 @@ impl Engine {
             owed: Vec::new(),
             asking: false,
             hearing: false,
+            hearing_from: None,
             command: matches!(ask, Ask::Command | Ask::Refused(_)),
             reply_to: m.reply_to,
             note: None,
@@ -2007,6 +2029,7 @@ impl Engine {
             owed: Vec::new(),
             asking: false,
             hearing: false,
+            hearing_from: None,
             command: false,
             reply_to: None,
             note: None,
@@ -2289,20 +2312,29 @@ impl Engine {
         // (docs/chat-records.md, "A message heard in a room")
         let room = m.room.as_ref().map(|r| r.id.as_str());
         let here = |t: &&Turn| t.room.as_deref() == room;
-        if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), self.who_answers(t), here(&t))) {
+        // a voice memo alone: no words, every file audio (Austin,
+        // 2026-11-17: words typed with a memo are a written answer, as
+        // they were, since Hermes answers a clarify heard in audio with
+        // the audio's words alone)
+        // within Hermes' media cap, as the relay hosts it: a larger one
+        // is its file's line, a written answer; and to a runtime that
+        // hears it (`Runtime::hears`): one that does not takes its file's
+        // line, and asks nothing more
+        let memo = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
+        let hears = |e: &Self, turn: &str| e.handed.get(turn).and_then(|r| e.runtimes.get(r)).is_some_and(|r| r.hears);
+        // (a card answered by voice, while heard, is its answerer's again)
+        let answers = |t: &Turn| t.hearing_from.clone().filter(|_| t.hearing).unwrap_or_else(|| self.who_answers(t));
+        if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), answers(t), here(&t))) {
             if answers != principal || !here {
                 return false;
             }
-            // a voice memo alone: no words, every file audio (Austin,
-            // 2026-11-17: words typed with a memo are a written answer, as
-            // they were, since Hermes answers a clarify heard in audio with
-            // the audio's words alone)
-            // within Hermes' media cap, as the relay hosts it: a larger one
-            // is its file's line, a written answer
-            let voice = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
+            let voice = memo && hears(self, &id);
             let t = self.state.turns.get_mut(&id).expect("found");
             t.asking = voice;
             t.hearing = voice;
+            if !voice {
+                t.hearing_from = None;
+            }
             t.last_ms = self.now;
             self.dirty = true;
             crate::ev!("turn.told", { "turn": id, "seq": seq, "files": m.attachments.len(), "voice": voice });
@@ -2316,10 +2348,22 @@ impl Engine {
         if principal != agent.owner {
             return false;
         }
-        // what the card shows it was answered with: the words, or the files' names
-        let shown = if text.trim().is_empty() { m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ") } else { text.trim().to_string() };
-        crate::ev!("prompt.told", { "turn": id, "prompt": prompt, "seq": seq, "files": m.attachments.len() });
-        self.answered(&agent.fragment, fragment, &id, &prompt, &option, principal, Some(shown), Some(text), attached, seq);
+        // what the card shows it was answered with: the words, the files'
+        // names, or a voice message (the review of #1936, 2026-12-21: a
+        // memo alone answered with its file's name, never heard), which its
+        // runtime is given to hear, as a question in words is (`fenced`):
+        // its question open while it is heard, for its owner's next message
+        // to answer again (`Turn::hearing_from`)
+        let voice = memo && hears(self, &id);
+        let shown = if voice {
+            VOICE_ANSWER.to_string()
+        } else if text.trim().is_empty() {
+            m.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+        } else {
+            text.trim().to_string()
+        };
+        crate::ev!("prompt.told", { "turn": id, "prompt": prompt, "seq": seq, "files": m.attachments.len(), "voice": voice });
+        self.answered(&agent.fragment, fragment, &id, &prompt, &option, principal, Some(shown), Some(text), attached, voice, seq);
         true
     }
 
@@ -2417,6 +2461,7 @@ impl Engine {
         // a Stop is its question's answer too (Relay says `skip` to
         // a clarify waiting on words): the next message is a turn
         t.asking = false;
+        t.hearing_from = None;
         let open: Vec<String> = t.prompts.iter().filter(|p| !p.closed).map(|p| p.id.clone()).collect();
         for p in t.prompts.iter_mut() {
             p.closed = true;
@@ -2468,7 +2513,7 @@ impl Engine {
             return;
         }
         let words = text.filter(|_| p.words.iter().any(|w| w == option));
-        self.answered(&agent.fragment, fragment, &id, prompt, option, principal, words.clone(), words, None, seq);
+        self.answered(&agent.fragment, fragment, &id, prompt, option, principal, words.clone(), words, None, false, seq);
     }
 
     /// An open card's option answered on the agent's computer (its `/answer`
@@ -2502,23 +2547,23 @@ impl Engine {
         // no record answered it: a seq no record has (the high bit), one
         // for each of the turn's cards, which a runtime may name it by
         let seq = (1 << 63) | (place as u64 + 1);
-        self.answered(agent, &fragment, turn, prompt, option, &owner, None, Some(words), None, seq);
+        self.answered(agent, &fragment, turn, prompt, option, &owner, None, Some(words), None, false, seq);
         self.out.push(Effect::ComputerAnswered { reply, taken: Ok(()) });
     }
 
     /// An open prompt of turn `id` answered with `option` by `principal`:
     /// closed, its card saying `shown` (the words, typed on it or sent as a
-    /// message), the runtime given `words` and the files `attached` once
-    /// the closure is on `work` (`fenced`); the turn runs on once none of
-    /// its prompts is open. The closure names no `answerSeq`: a card
+    /// message), the runtime given `words` and the files `attached` (a
+    /// voice memo alone to hear: `voice`) once the closure is on `work`
+    /// (`fenced`); the turn runs on once none of its prompts is open. The closure names no `answerSeq`: a card
     /// answered live never starts a fresh turn (cards.rs), however far back
     /// a `/data` goes, and the runtime acts on no answer the journal does
     /// not hold.
     #[allow(clippy::too_many_arguments)]
-    fn answered(&mut self, agent: &str, fragment: &str, id: &str, prompt: &str, option: &str, principal: &str, shown: Option<String>, words: Option<String>, attached: Option<Attached>, seq: u64) {
+    fn answered(&mut self, agent: &str, fragment: &str, id: &str, prompt: &str, option: &str, principal: &str, shown: Option<String>, words: Option<String>, attached: Option<Attached>, voice: bool, seq: u64) {
         let now = self.now;
         let closed = records::turn_prompt_closed(id, prompt, Closed::Answered, Some((option, principal, shown.as_deref())));
-        let answer = Command::Answer { turn: id.to_string(), prompt: prompt.to_string(), option: Some(option.to_string()), seq, by: principal.to_string(), words: words.clone(), attached };
+        let answer = Command::Answer { turn: id.to_string(), prompt: prompt.to_string(), option: Some(option.to_string()), seq, by: principal.to_string(), words: words.clone(), attached, files: Vec::new(), voice };
         let t = self.state.turns.get_mut(id).expect("an open turn's");
         let p = t.prompts.iter_mut().find(|p| p.id == prompt).expect("its prompt");
         assert!(!p.closed, "a prompt is answered once");
@@ -2566,9 +2611,22 @@ impl Engine {
             ClaimAnswer::Theirs | ClaimAnswer::Refused => {
                 p.held = None;
                 crate::ev!("fence.refused", { "turn": turn, "prompt": prompt, "why": "its closure is not this answer's to post" });
-                Command::Answer { turn: turn.to_string(), prompt: prompt.to_string(), option: None, seq: 0, by: String::new(), words: None, attached: None }
+                Command::Answer { turn: turn.to_string(), prompt: prompt.to_string(), option: None, seq: 0, by: String::new(), words: None, attached: None, files: Vec::new(), voice: false }
             }
         };
+        // a voice answer its runtime hears or not: the turn asks still
+        // until it goes on, as a question in words answered so does
+        // (`Turn::hearing`), so a memo heard as nothing, its clarify kept,
+        // is answered again by its owner's next message; a turn stopping
+        // asks nothing (its next message is a turn)
+        if let Command::Answer { voice: true, by, .. } = &answer {
+            if !t.stop_requested {
+                t.asking = true;
+                t.hearing = true;
+                t.hearing_from = Some(by.clone());
+                self.dirty = true;
+            }
+        }
         self.tell_runtime(turn, answer);
     }
 
@@ -2596,6 +2654,7 @@ impl Engine {
                     // if it asks again, is a new one: `Event::Asked`)
                     if t.hearing {
                         t.hearing = false;
+                        t.hearing_from = None;
                         t.asking = false;
                         self.dirty = true;
                         crate::ev!("turn.heard", { "turn": id });
@@ -2928,7 +2987,7 @@ impl Engine {
             // A prompt no card can show is expired at once, so the runtime
             // never waits on it.
             crate::ev!("prompt.refused", { "turn": id, "why": "not a prompt a card can show" });
-            self.tell_runtime(id, Command::Answer { turn: id.to_string(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None });
+            self.tell_runtime(id, Command::Answer { turn: id.to_string(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None, files: Vec::new(), voice: false });
             return;
         }
         self.seal(id, false);
@@ -3022,7 +3081,7 @@ impl Engine {
             let (agent, fragment) = (t.agent.clone(), t.fragment.clone());
             crate::ev!("prompt.expired", { "turn": id, "prompt": prompt });
             self.post(&agent, &fragment, records::WORK, records::work_id(&id, &format!("pc:{prompt}")), records::turn_prompt_closed(&id, &prompt, Closed::Expired, None), Vec::new());
-            self.tell_runtime(&id, Command::Answer { turn: id.clone(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None });
+            self.tell_runtime(&id, Command::Answer { turn: id.clone(), prompt, option: None, seq: 0, by: String::new(), words: None, attached: None, files: Vec::new(), voice: false });
         }
         for id in quiet {
             self.tell_runtime(&id, Command::Forget { turn: id.clone() });
