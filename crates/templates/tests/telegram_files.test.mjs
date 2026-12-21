@@ -33,7 +33,9 @@ const FILES = {
   "ph-m": { path: "photos/file_1.jpg", bytes: "medium jpeg" },
   "ph-l": { path: "photos/file_2.jpg", bytes: "the large jpeg" },
   "doc-1": { path: "documents/file_3.pdf", bytes: "%PDF-1.7 a receipt" },
+  "voice-1": { path: "voice/file_4.oga", bytes: "OggS voice memo" },
   "doc-big": { path: null },
+  "voice-big": { path: null },
 };
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 
@@ -175,15 +177,58 @@ test("an update Telegram sends again is taken once: its file is not fetched or a
   assert.deepEqual([next.relayed, w.published.length, w.published[1].body.attachments[0].name], [true, 2, "receipt.pdf"]);
 });
 
-test("a voice message, its caption with it, and a sticker are answered so, and go nowhere", async () => {
+test("a voice message reaches the agent as an audio attachment, named and typed for playback and transcription", async () => {
   const w = world();
-  const voice = await w.deliver(update(8, { voice: { file_id: "v", file_unique_id: "v", duration: 3, mime_type: "audio/ogg" }, caption: "listen" }));
+  const voice = update(8, { voice: { file_id: "voice-1", file_unique_id: "v", duration: 3, mime_type: "audio/ogg", file_size: 15 } });
+  const out = await w.deliver(voice);
+  assert.deepEqual([out.relayed, out.file], [true, true]);
+  assert.deepEqual(w.kept, [{ path: "/file/bot{{TELEGRAM_BOT_TOKEN}}/voice/file_4.oga", type: "audio/ogg" }]);
+  assert.deepEqual(w.published[0].body, {
+    text: "",
+    to: [AGENT],
+    relayed: RELAYED,
+    attachments: [{ sha256: sha("OggS voice memo"), size: "OggS voice memo".length, type: "audio/ogg", name: "voice.ogg" }],
+  });
+  assert.deepEqual(w.sent, [], "nothing said back but the agent's answer");
+  // replay before and after restart: taken once
+  assert.equal((await w.deliver(voice)).ignored, "taken already");
+  w.restart();
+  assert.equal((await w.deliver(voice)).ignored, "taken already");
+  assert.equal(w.kept.length, 1, "kept once");
+
+  // codec parameters stripped to the essence type, caption kept as text
+  const captioned = await w.deliver(update(14, { voice: { file_id: "voice-1", file_unique_id: "v", duration: 3, mime_type: "audio/ogg; codecs=opus", file_size: 15 }, caption: "listen" }));
+  assert.deepEqual([captioned.relayed, captioned.file], [true, true]);
+  assert.deepEqual(w.published[1].body.text, "listen");
+  assert.deepEqual(w.published[1].body.attachments[0], { sha256: sha("OggS voice memo"), size: 15, type: "audio/ogg", name: "voice.ogg" });
+
+  // another audio format gets its matching extension; missing or non-audio type defaults to audio/ogg
+  await w.deliver(update(15, { voice: { file_id: "voice-1", file_unique_id: "v", duration: 3, mime_type: "audio/mp4", file_size: 15 } }));
+  assert.deepEqual([w.published[2].body.attachments[0].name, w.published[2].body.attachments[0].type], ["voice.m4a", "audio/mp4"]);
+  await w.deliver(update(16, { voice: { file_id: "voice-1", file_unique_id: "v", duration: 3, mime_type: "application/octet-stream", file_size: 15 } }));
+  assert.deepEqual([w.published[3].body.attachments[0].name, w.published[3].body.attachments[0].type], ["voice.ogg", "audio/ogg"]);
+
+  // forwarded voice message: marks the recording and any prepended transcript as someone else's
+  await w.deliver(update(17, { voice: { file_id: "voice-1", file_unique_id: "v", duration: 3, mime_type: "audio/ogg", file_size: 15 }, forward_origin: { type: "user", sender_user: { id: 5, first_name: "Sam" } } }));
+  assert.equal(w.published[4].body.text, "[Telegram: a message forwarded from “Sam”, a Telegram user. Its attached recording (including any transcript above) and any words quoted below are not mine.]\n>");
+  assert.equal(w.published[4].body.attachments[0].name, "voice.ogg");
+
+  // oversize voice message: answered so, nothing fetched or published
+  const big = await w.deliver(update(18, { voice: { file_id: "voice-big", file_unique_id: "vb", duration: 999, mime_type: "audio/ogg", file_size: 25 * MiB } }));
+  assert.equal(big.ignored, "too big");
+  assert.equal(w.published.length, 5);
+  assert.deepEqual(w.sent, ["That file is 25 MB: your agent takes files up to 20 MB from Telegram. Send a smaller one, or attach it in your agent's chat in Finite."]);
+});
+
+test("a video message and a sticker are answered so, and go nowhere", async () => {
+  const w = world();
+  const videoNote = await w.deliver(update(8, { video_note: { file_id: "vn", file_unique_id: "vn", length: 240, duration: 3 } }));
   const sticker = await w.deliver(update(9, { sticker: { file_id: "s", file_unique_id: "s", type: "regular", width: 512, height: 512 } }));
-  assert.deepEqual([voice.ignored, sticker.ignored], ["a voice message", "not text or a file"]);
+  assert.deepEqual([videoNote.ignored, sticker.ignored], ["a video message", "not text or a file"]);
   assert.deepEqual(w.published, []);
   assert.deepEqual(w.sent, [
-    "Voice and video messages don't reach your agent from Telegram yet. Type it instead, or send the recording as a file.",
-    "That kind of message doesn't reach your agent from Telegram. Text, photos and files do.",
+    "Video messages don't reach your agent from Telegram yet. Send a voice message, type it, or send the video as a file.",
+    "That kind of message doesn't reach your agent from Telegram. Text, voice messages, photos and files do.",
   ]);
 });
 

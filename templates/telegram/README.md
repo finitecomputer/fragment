@@ -51,8 +51,8 @@ where that frame can't sign in, in a tab.
   pairing is still its one Start tap. Messages sent between the old agent
   stopping and pairing here are dropped (the account isn't paired yet), so
   the Vault offer line and the import report tell the owner to resend them
-  and what didn't carry over (other approved users, groups, voice messages
-  and Telegram routines). Use another bot asks for a token.
+  and what didn't carry over (other approved users, groups and Telegram
+  routines). Use another bot asks for a token.
   In a tab of its own (a frame that cannot sign in) there is no Settings
   to ask, so it asks for a token (docs/technical-debt-ledger.md).
 - **Reconnecting** (the bot stopped, or another bot): Settings, Set up,
@@ -98,18 +98,21 @@ where that frame can't sign in, in a tab.
   reads as theirs; a reply to another chat's message keeps their words
   theirs, after a line naming where the message came from and the part
   they quoted, quoted so. Only their own `/start` pairs.
-- **Files in:** a photo, or a document, video or audio file, they send
-  the bot reaches their agent as a file attached in the chat does: the
-  connector asks Telegram for it (`getFile`, then its file link, the
-  token filled at the platform's egress) and keeps it as one of this
-  chat's blobs (`job.fetch`'s `keep`, the platform hashing and storing
-  it), then publishes the message with it as its `attachments`, its
-  caption as its words (a photo is its largest size, as a JPEG). The
-  agent's runtime gets it as any attachment, and the chat shows it. A
-  file past Telegram's 20 MB (the most its Bot API hands a bot, below
-  what a person may attach in the chat) is answered so in Telegram, with
-  what to do instead, as is a voice or video message, a sticker, and
-  anything else that is neither words nor a file; none of it goes on.
+- **Files in:** a photo, voice message, or document, video or audio file,
+  they send the bot reaches their agent as a file attached in the chat
+  does: the connector asks Telegram for it (`getFile`, then its file
+  link, the token filled at the platform's egress) and keeps it as one of
+  this chat's blobs (`job.fetch`'s `keep`, the platform hashing and
+  storing it), then publishes the message with it as its `attachments`,
+  its caption as its words (a photo is its largest size, as a JPEG; a
+  voice message is named `voice.<ext>` in its audio type, `audio/ogg` by
+  default, which Hermes transcribes through the model route as any voice
+  memo). The agent's runtime gets it as any attachment, and the chat
+  shows it. A file past Telegram's 20 MB (the most its Bot API hands a
+  bot, below what a person may attach in the chat) is answered so in
+  Telegram, with what to do instead, as is a video message (`video_note`),
+  a sticker, and anything else that is neither words nor a file; none of
+  it goes on.
 - **Replies and files out:** `mirror` sends each reply an agent posts
   here (not its interim words) via Telegram's native Markdown
   (`sendRichMessage`, falling back once to plain `sendMessage` if
@@ -139,7 +142,7 @@ where that frame can't sign in, in a tab.
   where SimpleX's (tagged "Secure" in Settings) are end to end.
 - **What it is not:** end-to-end encrypted (Telegram's servers, and the
   platform, carry its words and files), a group bot, or a carrier of
-  voice or video messages. An album of photos arrives as that many
+  video messages. An album of photos arrives as that many
   messages, each its own turn. Telegram
   topics, several chats per connector, come later: each connector chat is
   its own door.
