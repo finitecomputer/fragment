@@ -37,6 +37,13 @@ function platform({ first: seeded = true, guest = false } = {}) {
   const held = [];
   let calls = 0;
   const row = (name) => rows.find((f) => f.name === name);
+  // a chat another person shares with them (they edit it), that person's agent in it
+  const shared = (label, title) => {
+    const name = make(label, "chat", title);
+    row(name).role = "editor";
+    join(name, "npub1theirs");
+    return name;
+  };
   const make = (label, kind, title) => {
     const n = made++;
     const name = `${label}--${[0, 1, 2, 3].map((i) => SUFFIX[Math.floor(n / SUFFIX.length ** i) % SUFFIX.length]).join("")}`;
@@ -131,6 +138,7 @@ function platform({ first: seeded = true, guest = false } = {}) {
     tasks: (name) => tasks.get(name),
     members: (name) => members.get(name),
     make,
+    shared,
     // a move's Yes landed: its offer names the agent `id`, in `state`
     yes: (old, id, state = "asked") => moves.set(old, { agent: id, state }),
     // what was asked to change since the last ask
@@ -162,12 +170,14 @@ function platform({ first: seeded = true, guest = false } = {}) {
 // private home, which names are the home's own (shell.js's `places`); the
 // rest are its platform's, shown beside them.
 function page(world, { at = null, atHere, guest = false } = {}) {
-  const state = { fragments: [], computer: null, agents: new Map(), frames: new Set() };
+  const state = { fragments: [], computer: null, agents: new Map(), frames: new Set(), current: null };
   const notices = [];
   // where the page is (null: home), and their seat as the page read it (null: unread)
   let here = at;
   let guestNow = guest;
   let action = null;
+  // their computer's read failing (shell.js `state.computerFailed`)
+  let unread = false;
   // the notice shown (its ask: shell.js `asks`), which a chat opened takes away
   let told = 0;
   const load = async () => {
@@ -212,8 +222,19 @@ function page(world, { at = null, atHere, guest = false } = {}) {
       slug: (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""),
       seg: (s) => encodeURIComponent(s),
     },
-    computer: { computerView: () => state.computer, computerFailed: () => false, agents: () => state.agents, computerOf: async () => state.computer, computerIs() {} },
-    navigation: { start() {}, openChat: (name) => { told++; state.frames.add(name); }, atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome" },
+    computer: {
+      computerView: () => state.computer, computerFailed: () => unread, agents: () => state.agents, computerOf: async () => state.computer, computerIs() {},
+      // the line's Try again (computer.js `readAgain`): a read, which goes on with what was put off once it answers (shell.js `load`)
+      readAgain: async () => {
+        await load();
+        if (!unread && onboarding.putOff()) await onboarding.resumeFirstRun();
+      },
+    },
+    navigation: {
+      start() {}, openChat: (name) => { told++; state.frames.add(name); state.current = name; }, atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome",
+      // the chat on screen at home (shell.js's)
+      shownChat: () => (!here && state.frames.has(state.current) ? state.current : null),
+    },
     reads: () => ({ listFailed: false, updating: false }),
     load,
     skillsFragment: async () => ({}),
@@ -227,26 +248,35 @@ function page(world, { at = null, atHere, guest = false } = {}) {
     const owed = await onboarding.owesFirstAgent();
     if (here) onboarding.putOffFirstRun();
     else if (owed === "owed") await onboarding.creatingAgent();
-    else await onboarding.resumeFirstRun();
+    else {
+      // nothing to show: what start says there
+      if (!chats().length) onboarding.nothingYet?.();
+      await onboarding.resumeFirstRun();
+    }
     await load();
   };
   // a read of their list and computer that answered, on any page (shell.js `load`)
   const refreshed = async () => {
     await load();
+    if (unread) return;
     if (onboarding.putOff()) await onboarding.resumeFirstRun();
     else await onboarding.offerAgain();
   };
   // home from a page (a chat's row: shell.js `openChat`), and on with what was put off
   const home = async (chat = null) => {
     here = null;
-    if (chat) state.frames.add(chat);
+    if (chat) {
+      told++;
+      state.frames.add(chat);
+      state.current = chat;
+    }
     if (onboarding.putOff()) await onboarding.resumeFirstRun();
   };
   // to a page (Settings), as a person goes
   const go = (where) => { here = where; };
   // the last notice's action pressed (Try again)
   const press = () => action?.onclick();
-  return { onboarding, opened, refreshed, home, go, press, load, notices, frames: () => [...state.frames] };
+  return { onboarding, opened, refreshed, home, go, press, load, notices, frames: () => [...state.frames], current: () => state.current, unread: (u) => { unread = u; } };
 }
 
 // Wren made whole: one agent of that name with its role and job, on the
@@ -800,6 +830,124 @@ test("an agent of theirs on their computer, listed as an app, and no chats: noth
   await p.home();
   await world.quiet();
   assert.deepEqual(world.writes(), [], "nothing made");
+});
+
+// Paul, 2026-12-21 (FIN-1287), after the Codex round: a failed read never
+// makes an agent. A new person whose computer is unread waits for a read
+// that answers: the page says it couldn't check for their agent, with Try
+// again, and Try again's read, once it answers, makes it (#459 had it owed
+// all the same while they had no chats).
+test("their computer unread and no chats: nothing made, it says it couldn't check for their agent; Try again's read, answering, makes it", async () => {
+  const world = platform({ first: false });
+  const p = page(world);
+  p.unread(true);
+  await p.opened();
+  await world.quiet();
+  assert.equal(await p.onboarding.owesFirstAgent(), "unknown");
+  assert.equal(p.onboarding.offered(), false, "nothing offered");
+  assert.deepEqual(world.writes(), [], "nothing made");
+  assert.equal(p.notices.at(-1), "Couldn't check for your agent", "said, with Try again");
+  await p.press();
+  await world.quiet();
+  assert.deepEqual(world.writes(), [], "still unread: nothing made");
+  p.unread(false);
+  await p.press();
+  await world.quiet();
+  firstRunMade(world);
+});
+
+// their first agent, made as its own new chat, beside the chat shared with
+// them, which is as it was
+const madeBeside = (world, shared) => {
+  const rows = world.rows();
+  const made = rows.filter((f) => f.kind === "agent");
+  assert.equal(made.length, 1, `one agent: ${made.map((f) => f.name)}`);
+  const own = rows.filter((f) => f.kind === "chat" && f.role === "owner");
+  assert.equal(own.length, 1, `one chat of theirs: ${own.map((f) => f.name)}`);
+  const id = world.computer().agents.find((a) => a.fragment === made[0].name)?.identity;
+  assert.ok(id && world.members(own[0].name).has(id), "it is in its own chat");
+  assert.deepEqual([...world.members(shared)], ["npub1theirs"], "the shared chat as it was");
+  return own[0].name;
+};
+
+// Paul, 2026-12-21 (FIN-1287), after the Codex round: no agent of their
+// own means one is owed, whatever is shared with them; it is made at home
+// as its own new chat (#1931 owed none beside another's chat, and New agent
+// shows only beside an agent: they had no way to make one).
+test("a seat with only a chat shared with them owes their first agent: offered at Settings, made at home as its own new chat", async () => {
+  const world = platform({ first: false });
+  const shared = world.shared("plans", "Plans");
+  const p = page(world, { at: "settings" });
+  await p.opened();
+  assert.equal(await p.onboarding.owesFirstAgent(), "owed");
+  assert.equal(p.onboarding.offered(), true, "offered at Settings");
+  assert.deepEqual(world.writes(), [], "nothing made at Settings");
+  const home = page(world);
+  await home.opened();
+  await world.quiet();
+  const chat = madeBeside(world, shared);
+  assert.deepEqual(home.frames(), [chat], "its own chat opened at home");
+  assert.deepEqual(home.notices, ["Making your agent…"]);
+});
+
+// ...and the first run never covers a chat shared with them that is open
+// (the page's start opened it, or they did): made all the same, nothing
+// said over it, its chat in the sidebar; a failure before its chat is put
+// off to the next read, said over nothing.
+test("the first run covers no chat shared with them that is open: made all the same, nothing said over it", async () => {
+  // their computer unread as the page started, which opened that chat;
+  // then a read answers
+  {
+    const world = platform({ first: false });
+    const shared = world.shared("plans", "Plans");
+    const p = page(world);
+    p.unread(true);
+    await p.opened();
+    await p.home(shared);
+    assert.deepEqual(world.writes(), [], "unread: nothing made");
+    const said = p.notices.length;
+    p.unread(false);
+    await p.refreshed();
+    await world.quiet();
+    madeBeside(world, shared);
+    assert.equal(p.current(), shared, "the shared chat stays open");
+    assert.deepEqual(p.notices.slice(said), [], "nothing said over it");
+  }
+  // a making at home, and they open the shared chat before its own is made
+  {
+    const world = platform({ first: false });
+    const shared = world.shared("plans", "Plans");
+    world.hold(at(/^\/api\/fragments$/, "POST"));
+    const p = page(world);
+    const making = p.opened();
+    await until(() => world.holding() === 1);
+    await p.home(shared);
+    world.release();
+    await making;
+    await world.quiet();
+    madeBeside(world, shared);
+    assert.equal(p.current(), shared, "the shared chat stays open");
+  }
+  // ...and its chat's make fails: said over nothing, put off; the next read goes on
+  {
+    const world = platform({ first: false });
+    const shared = world.shared("plans", "Plans");
+    world.hold(at(/^\/api\/fragments$/, "POST"));
+    const p = page(world);
+    const making = p.opened();
+    await until(() => world.holding() === 1);
+    await p.home(shared);
+    const said = p.notices.length;
+    world.release(true);
+    await making;
+    await world.quiet();
+    assert.deepEqual(p.notices.slice(said), [], "nothing said over it");
+    assert.ok(p.onboarding.putOff(), "put off to the next read");
+    await p.refreshed();
+    await world.quiet();
+    madeBeside(world, shared);
+    assert.equal(p.current(), shared, "the shared chat stays open");
+  }
 });
 
 // Codex round 2 on 614a328f9 (FIN-1287).

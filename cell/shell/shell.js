@@ -2504,7 +2504,7 @@ const launcher = createLauncher({
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 let renderNotifications = () => {};
-const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending, readAgain } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer, computers: () => state.computers, wakeTargets,
   notices: () => state.notices, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
@@ -3065,8 +3065,13 @@ const onboarding = createOnboarding({
   fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, ownAgents, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
-  computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
-  navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
+  computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs, readAgain },
+  navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME,
+    // the chat whose messages are on screen (making.js `readChat`), opened on this page
+    shownChat: () => {
+      const on = making.readChat(state.making, state.current, state.page);
+      return on && state.frames.has(on) ? on : null;
+    } },
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
   // "Set up your agent" offered or taken away (`firstAgentOffer`)
   offerChanged: () => { renderChats(); settingsAgentsChanged(); },
@@ -3438,7 +3443,7 @@ async function start(open) {
   // an ask's link keeps its path until the ask is answered or gone
   else if (pick) openChat(pick, !state.focusAsk);
   else if (state.guest) guestHome(seat()?.offer);
-  else if (!state.focusAsk) notice("No chats yet", "Make an agent to start.");
+  else if (!state.focusAsk) onboarding.nothingYet();
   if (state.focusAsk) renderComputer();
   // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
   if (!settings) resumeFirstRun().catch(() => {});

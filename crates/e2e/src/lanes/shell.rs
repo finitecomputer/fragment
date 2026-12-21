@@ -1858,6 +1858,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // their computer unread from the page's start: theirs, then a new person's
     refresh_failed_start_ui(s, api, &mut b, &shots)?;
     first_run_put_off_ui(s, api, &mut b, &shots)?;
+    first_run_beside_shared_ui(s, api, &mut b, &shots)?;
     must_answer_ui(s, api, &mut b, &session, &shots)?;
     older_release_ui(s, api, &mut b, &session)?;
     // a guest, in this browser, who then signs in to this seat
@@ -4159,6 +4160,9 @@ const AGENTS_OFFER: &str = "(() => { const s = [...document.querySelectorAll('#s
 /// The band's line for a read of the computer that failed, its Try again ready.
 const REFRESH_LINE: &str = "(() => { const r = document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-kind=refresh]'); \
     return !!r && r.innerText.includes(\"Couldn't refresh your computer\") && !!r.querySelector('button[data-action=refresh]:enabled'); })()";
+/// The middle column says it couldn't check for their agent, with Try again.
+const UNCHECKED: &str = "(() => { const n = document.getElementById('notice'); \
+    return !n.hidden && n.innerText.includes(\"Couldn't check for your agent\") && !!n.querySelector('button.primary'); })()";
 /// The band says nothing of a failed read.
 const NO_REFRESH_LINE: &str = "!document.querySelector('#computer-notices .computer-notice[data-kind=refresh]')";
 /// The sidebar's Settings pressed, as its own click: a page just opened
@@ -4575,10 +4579,86 @@ fn refresh_failed_start_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &st
     Ok(())
 }
 
-/// A first run that a failed read of the computer put off, or did not,
-/// for a new person (#437; Alex's review of #459), every first-run make
-/// held (`open_failing`). With no chats, their first run starts all the
-/// same, and Try again during it starts no other. A page that starts at
+/// A seat whose only chat is shared with them (Paul, 2026-12-21: no agent
+/// of their own means one is owed; #1931 owed none beside another's chat).
+/// Opened at home, their first agent is made as its own new chat, the
+/// shared chat in the sidebar beside it, as it was. Their computer unread
+/// as the page starts, which opens the shared chat, nothing is made; once
+/// Try again's read answers, the first run starts without covering it:
+/// nothing said over it, and it stays open.
+fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let settle = std::time::Duration::from_secs(2);
+    let other = api.person()?;
+    // a new person with a chat `other` shares with them (its editor), signed in here
+    let shared_with = |b: &mut Browser, n: &str| -> Result<(String, String)> {
+        let session = api.sign_in(&format!("shell-ui-shared-{n}-{}@e2e.test", crate::api::now_s()))?;
+        let me = shell(api, &session, "GET", "/api/identities/me", None, &[])?;
+        let email = me.body["email"].as_str().unwrap_or("").to_string();
+        let r = api.create_with(&other, json!({ "label": format!("plans-{n}"), "template": "chat", "title": "Plans" }))?;
+        anyhow::ensure!(r.status == 200, "the chat to share: {r}");
+        let chat = r.body["name"].as_str().unwrap_or("").to_string();
+        let r = api.signed(&other, "POST", &format!("/api/f/{chat}/invites"), Some(&json!({ "email": email, "role": "editor" })))?;
+        anyhow::ensure!(r.status == 200, "{email} invited to {chat}: {r}");
+        let r = shell(api, &session, "POST", &format!("/api/invites/{chat}/accept"), Some(&json!({})), &[])?;
+        anyhow::ensure!(r.status == 200, "{email} accepting {chat}: {r}");
+        b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+        Ok((chat, session))
+    };
+    let shown = |chat: &str| format!("document.querySelector('#frames iframe:not([hidden])')?.dataset.fragment === {}", js(chat));
+
+    // every read answering, nothing held: made at home, its own new chat open
+    let (chat, session) = shared_with(b, "a")?;
+    let page = b.open_with_script(&format!("{}/", api.base), &format!("window.__failComputers = false; {FAIL_COMPUTERS}"))?;
+    b.viewport(&page, 1280, 800, false)?;
+    let mut list = Value::Null;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        list = shell(api, &session, "GET", "/api/fragments", None, &[]).map(|r| r.body).unwrap_or(Value::Null);
+        list["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty())))
+    });
+    let rows = list["fragments"].as_array().cloned().unwrap_or_default();
+    let own = rows.iter().find(|f| f["kind"] == "chat" && f["role"] == "owner").and_then(|f| f["name"].as_str()).unwrap_or("").to_string();
+    let as_was = rows.iter().any(|f| f["name"] == chat.as_str() && f["role"] == "editor" && f["agents"].as_array().is_some_and(|a| a.is_empty()));
+    let open = b.until(&page, &format!("{} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes('Plans'))", shown(&own)), wait);
+    let said = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-shared.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-shared-390.png"));
+    s.ok(
+        "a seat whose only chat is shared with them, opened at home: their first agent is made (\"Making your agent…\") as its own new chat, open, the shared chat as it was, in the sidebar",
+        made && said["makingSaid"] == true && open && as_was,
+        json!({ "said": said, "list": list }),
+    );
+    b.close(page)?;
+
+    // their computer unread as the page starts, every make held
+    let (chat, _) = shared_with(b, "b")?;
+    let page = open_failing(b, api, "/", "")?;
+    let opened = b.until(&page, &format!("{} && {REFRESH_LINE}", shown(&chat)), wait);
+    std::thread::sleep(settle);
+    let before = b.eval(&page, MADE)?;
+    b.eval(&page, READ_AGAIN)?;
+    let on = b.until(&page, &format!("{NO_REFRESH_LINE} && window.__makes === 1"), wait);
+    std::thread::sleep(settle);
+    let after = b.eval(&page, MADE)?;
+    let still = b.eval(&page, &shown(&chat))? == true;
+    let _ = b.screenshot(&page, &shots.join("first-run-covers-no-shared-chat.png"));
+    s.ok(
+        "their computer unread as the page started, which opened the chat shared with them, nothing is made; once Try again's read answers, the first run starts without covering it: nothing said over it, and it stays open",
+        opened && before["makes"] == 0 && before["makingSaid"] == false && on && after["makingSaid"] == false && after["notice"].is_null() && still,
+        json!({ "before": before, "after": after }),
+    );
+    b.close(page)?;
+    Ok(())
+}
+
+/// A first run that a failed read of the computer put off, for a new
+/// person (#437; Alex's review of #459), every first-run make held
+/// (`open_failing`). With no chats, nothing is made until a read answers
+/// (Paul, 2026-12-21: a failed read never makes an agent): the page says
+/// it couldn't check for their agent, with Try again, which starts it
+/// once. A page that starts at
 /// Apps or Settings starts nothing there, and offers "Set up your agent"
 /// (the sidebar, and Settings' Agents), which starts it at home; one that
 /// started at home and went to Settings before its chat was made, its
@@ -4600,15 +4680,20 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     let session = api.sign_in(&format!("shell-ui-unread-{}@e2e.test", crate::api::now_s()))?;
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = open_failing(b, api, "/", "")?;
-    let first = b.until(&page, &format!("window.__makingSaid === true && window.__makes === 1 && {REFRESH_LINE}"), wait);
-    let made = b.eval(&page, MADE)?;
-    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
-    s.ok("someone with no chats has their first run all the same (\"Making your agent…\"), the line beside it", first, &made);
-    b.eval(&page, READ_AGAIN)?;
-    let read = b.until(&page, NO_REFRESH_LINE, wait);
+    let unchecked = b.until(&page, &format!("{UNCHECKED} && {REFRESH_LINE}"), wait);
     std::thread::sleep(settle);
     let made = b.eval(&page, MADE)?;
-    s.ok("Try again during it reads the computer, and starts no other run", read && made["makes"] == 1, &made);
+    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
+    s.ok(
+        "someone with no chats whose computer is unread has no first run yet: it says it couldn't check for their agent, with Try again, the line beside it",
+        unchecked && made["makingSaid"] == false && made["makes"] == 0,
+        &made,
+    );
+    b.eval(&page, "(window.__failComputers = false, document.querySelector('#notice button.primary')?.click(), true)")?;
+    let on = b.until(&page, &format!("{NO_REFRESH_LINE} && window.__makingSaid === true && window.__makes === 1"), wait);
+    std::thread::sleep(settle);
+    let made = b.eval(&page, MADE)?;
+    s.ok("its Try again reads the computer, and the first run starts, once", on && made["makes"] == 1, &made);
     b.close(page)?;
 
     // still no chats (its makes were held), every read answering, a page
