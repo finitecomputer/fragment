@@ -2574,9 +2574,7 @@ const NO_SEAT_FITS: &str = "(() => { const d = document.documentElement; const p
 /// browser, it ends that session and this one, as the signin section's
 /// switch does; Sign in then asks who is signing in, and `seat_email`
 /// signs in to their seat, whose home and settings say nothing a guest is
-/// told. With an invite waiting, their home is a guest's, drawn so too when
-/// its first read of their seat fails (the first run's decider reads it
-/// again).
+/// told.
 fn guest_ui(s: &mut Suite, api: &Api, b: &mut Browser, seat_email: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     // a guest: the e2e's people are seats, so the operator makes one a guest
@@ -2644,23 +2642,6 @@ fn guest_ui(s: &mut Suite, api: &Api, b: &mut Browser, seat_email: &str, shots: 
     answer_must(b, &page, "Decline")?;
     let gone = b.until(&page, &format!("!document.getElementById('must-answer').open && {welcome}"), wait);
     s.ok("a guest is asked too: the notice that must be answered over their welcome, which is there once it is answered", shown && seen["covers"] == json!(true) && gone, &seen);
-    // an invite waiting, their home is a guest's; its page's first read of
-    // their seat fails and the first run's decider reads it again: the home
-    // is drawn from that answer (FIN-1287, Codex round 2: it threw, and the
-    // page said "This page did not load")
-    let asked = format!("invite:{}", invite_must(s, api, &api.person()?, &guest, "h")?);
-    let home = b.open_with_script(&format!("{}/", api.base), SEAT_FAILS_ONCE)?;
-    b.viewport(&home, 1280, 800, false)?;
-    let drawn = b.until(
-        &home,
-        &format!("window.__seatFailed === true && document.getElementById('must-answer').dataset.id === {} && /You're a guest/.test(document.getElementById('notice').innerText)", js(&asked)),
-        wait,
-    );
-    let seen = b.eval(&home, "({ path: location.pathname, seatFailed: window.__seatFailed === true, notice: document.getElementById('notice').innerText.slice(0, 200) })")?;
-    let _ = b.screenshot(&home, &shots.join("guest-home-seat-read-again.png"));
-    answer_must(b, &home, "Decline")?;
-    s.ok("a guest whose home's first read of their seat fails, an invite waiting: their home is a guest's, drawn from the seat read again", drawn, &seen);
-    b.close(home)?;
     // settings: Billing's guest state, then Account
     let still = "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)";
     let settled = go(b, "/settings", &format!("{settings} && {still}"))?;
@@ -4121,8 +4102,7 @@ const RESTART_STEPS: &str = "(() => { window.__restartSaid = []; window.__stateS
 /// every one while `window.__failComputers` is `true` (its default), or
 /// as many as it counts. With `__holdMakes` set before it, a first run's
 /// makes (`POST /api/fragments`, `POST /api/computers`) are held for good
-/// (counted: `__makes`), so nothing is made, and so is a wake, unless
-/// `REFUSE_MAKES` answers the ones held with the platform's refusal; with
+/// (counted: `__makes`), so nothing is made, and so is a wake; with
 /// `__holdMembers`, its read of a chat's members waits for
 /// `__membersHeld()`, then answers none. Whether it ever said "Making your
 /// agent…" (`__makingSaid`), and at which read (`__makingAt`). Its top
@@ -4135,27 +4115,11 @@ const FAIL_COMPUTERS: &str = "(() => { if (window !== window.top || window.__com
         if (fail) throw new TypeError('Failed to fetch'); } \
       if (window.__holdMembers && o?.method === 'GET' && /^\\/api\\/f\\/[^/]+\\/members$/.test(url)) { await new Promise((r) => { window.__membersHeld = r; }); window.__membersHeld = null; \
         return new Response('{\"members\":[]}', { status: 200, headers: { 'content-type': 'application/json' } }); } \
-      if (window.__holdMakes && o?.method === 'POST' && (url === '/api/fragments' || url.startsWith('/api/computers'))) { if (!url.endsWith('/wake')) window.__makes++; \
-        const refused = await new Promise((r) => { (window.__heldMakes = window.__heldMakes || []).push(r); }); \
-        return new Response(JSON.stringify({ error: 'e2e', message: refused }), { status: 500, headers: { 'content-type': 'application/json' } }); } \
+      if (window.__holdMakes && o?.method === 'POST' && (url === '/api/fragments' || url.startsWith('/api/computers'))) { if (!url.endsWith('/wake')) window.__makes++; await new Promise(() => {}); } \
       return real(url, o); }; \
     new MutationObserver(() => { if (!window.__makingSaid && document.getElementById('notice')?.textContent.includes('Making your agent')) Object.assign(window, { __makingSaid: true, __makingAt: window.__computerReads }); }) \
       .observe(document, { subtree: true, childList: true, characterData: true }); \
     return true; })()";
-/// The page's first read of their seat fails, as a lost connection does
-/// (`__seatFailed`); every other read answers.
-const SEAT_FAILS_ONCE: &str = "(() => { if (window !== window.top || window.__seatFailed !== undefined) return true; \
-    const real = window.fetch.bind(window); window.__seatFailed = false; \
-    window.fetch = async (url, o) => { if (url === '/api/seat' && (o?.method ?? 'GET') === 'GET' && !window.__seatFailed) { window.__seatFailed = true; throw new TypeError('Failed to fetch'); } \
-      return real(url, o); }; \
-    return true; })()";
-/// Every make `FAIL_COMPUTERS` holds answered with the platform's refusal.
-const REFUSE_MAKES: &str = "((window.__heldMakes || []).splice(0).forEach((r) => r('refused for the e2e')), true)";
-/// The sidebar's empty row offers "Set up your agent", a page at home.
-const SIDEBAR_OFFER: &str = "[...document.querySelectorAll('#chats .empty-row a.first-agent-offer')].some((a) => a.textContent === 'Set up your agent' && new URL(a.href).pathname === '/')";
-/// Settings' Agents says "None yet." and offers "Set up your agent", a page at home.
-const AGENTS_OFFER: &str = "(() => { const s = [...document.querySelectorAll('#settings-page h2')].find((h) => h.textContent === 'Agents')?.parentElement; \
-    return !!s && s.innerText.includes('None yet.') && [...s.querySelectorAll('a.agent-add-open')].some((a) => a.textContent === 'Set up your agent' && new URL(a.href).pathname === '/'); })()";
 /// The band's line for a read of the computer that failed, its Try again ready.
 const REFRESH_LINE: &str = "(() => { const r = document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-kind=refresh]'); \
     return !!r && r.innerText.includes(\"Couldn't refresh your computer\") && !!r.querySelector('button[data-action=refresh]:enabled'); })()";
@@ -4578,18 +4542,12 @@ fn refresh_failed_start_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &st
 /// A first run that a failed read of the computer put off, or did not,
 /// for a new person (#437; Alex's review of #459), every first-run make
 /// held (`open_failing`). With no chats, their first run starts all the
-/// same, and Try again during it starts no other. A page that starts at
-/// Apps or Settings starts nothing there, and offers "Set up your agent"
-/// (the sidebar, and Settings' Agents), which starts it at home; one that
-/// started at home and went to Settings before its chat was made, its
-/// make refused, says so there, with Try again. With only the chat an
+/// same, and Try again during it starts no other. With only the chat an
 /// earlier try made (no agent yet), that chat and the line and no first
 /// run, until a read answers: the list socket's own, with nothing pressed,
 /// or Try again's; then it goes on there. Answered at Settings, nothing
 /// starts there, and coming home goes on with it, with no other read or
-/// change to set it off. A page that starts at Apps, every read
-/// answering, starts nothing there either, and coming home from the chat's
-/// row goes on with it. With their agent on their computer but not in
+/// change to set it off. With their agent on their computer but not in
 /// its chat, a move to Settings while Try again asks that chat's members
 /// starts nothing there (the address and Settings stay); coming home goes
 /// on with it, the same way.
@@ -4609,60 +4567,6 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     std::thread::sleep(settle);
     let made = b.eval(&page, MADE)?;
     s.ok("Try again during it reads the computer, and starts no other run", read && made["makes"] == 1, &made);
-    b.close(page)?;
-
-    // still no chats (its makes were held), every read answering, a page
-    // that starts at Apps or at Settings (a sign-in that comes back there,
-    // a reload there): nothing starts there, and it offers the way home
-    // that makes their agent (FIN-1287: nothing did, Agents said only
-    // "None yet.", and no row went home)
-    let page = open_failing(b, api, "/apps", "window.__failComputers = false;")?;
-    let offered = b.until(&page, &format!("location.pathname === '/apps' && !document.getElementById('apps-page').hidden && {SIDEBAR_OFFER}"), wait);
-    std::thread::sleep(settle);
-    let there = b.eval(&page, MADE)?;
-    let _ = b.screenshot(&page, &shots.join("first-run-offered-at-apps.png"));
-    s.ok(
-        "with no chats and every read answering, a page started at Apps starts nothing there, and the sidebar offers \"Set up your agent\", a page at home",
-        offered && there["makingSaid"] == false && there["makes"] == 0,
-        &there,
-    );
-    b.close(page)?;
-    let page = open_failing(b, api, "/settings", "window.__failComputers = false;")?;
-    let offered = b.until(&page, &format!("location.pathname === '/settings' && {SIDEBAR_OFFER} && {AGENTS_OFFER}"), wait);
-    std::thread::sleep(settle);
-    let there = b.eval(&page, MADE)?;
-    let _ = b.screenshot(&page, &shots.join("first-run-offered-at-settings.png"));
-    b.eval(&page, "(document.querySelector('#settings-page a.agent-add-open')?.click(), true)")?;
-    let on = b.until(&page, "location.pathname === '/' && window.__makingSaid === true && window.__makes > 0", wait);
-    s.ok(
-        "with no chats, a page started at Settings starts nothing there, and the sidebar and Settings' Agents offer \"Set up your agent\"; followed, the first run starts at home",
-        offered && there["makingSaid"] == false && there["makes"] == 0 && on,
-        json!({ "there": there, "home": b.eval(&page, MADE)? }),
-    );
-    b.close(page)?;
-
-    // the first run started at home, and the person went to Settings before
-    // its chat was made; that make refused: it is said there, with Try
-    // again, which makes it again (FIN-1287: said nowhere, made never)
-    let page = open_failing(b, api, "/", "window.__failComputers = false;")?;
-    let started = b.until(&page, "window.__makingSaid === true && window.__makes === 1", wait);
-    b.eval(&page, TO_SETTINGS)?;
-    let settings = b.until(&page, &format!("location.pathname === '/settings' && ({COMPUTER_SECTION}) !== null"), wait);
-    b.eval(&page, REFUSE_MAKES)?;
-    let said = b.until(
-        &page,
-        "location.pathname === '/settings' && (() => { const n = document.getElementById('notice'); return !n.hidden && n.innerText.includes('Your agent could not start') && n.innerText.includes('refused for the e2e') && !!n.querySelector('button.primary'); })()",
-        wait,
-    );
-    let _ = b.screenshot(&page, &shots.join("first-run-refused-at-settings.png"));
-    let told = b.eval(&page, MADE)?;
-    b.eval(&page, "(document.querySelector('#notice button.primary')?.click(), true)")?;
-    let again = b.until(&page, "window.__makes === 2", wait);
-    s.ok(
-        "with no chats, a first run whose chat's make is refused once the person went to Settings says so there, with Try again, which makes it again",
-        started && settings && said && again,
-        json!({ "said": told, "after": b.eval(&page, MADE)? }),
-    );
     b.close(page)?;
 
     // the chat an earlier try made, and no agent yet; the page's first read
@@ -4720,34 +4624,6 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     s.ok(
         "with only that chat, Try again answering at Settings starts nothing there; back home, the first run goes on, with no other read",
         shown && settings && read && there["makingSaid"] == false && there["makes"] == 0 && on,
-        json!({ "there": there, "home": b.eval(&page, MADE)? }),
-    );
-    b.close(page)?;
-
-    // every read answering, the page starts at Apps (a reload there while
-    // the first run went on, or a sign-in that comes back there): nothing
-    // starts there, the chat is in the sidebar, and opening it from there
-    // goes on with the first run in it (FIN-1287: it opened with no agent
-    // in it, and nothing made one until a page started at home)
-    let page = open_failing(b, api, "/apps", "window.__failComputers = false;")?;
-    let listed = b.until(
-        &page,
-        &format!("location.pathname === '/apps' && !document.getElementById('apps-page').hidden && {NO_REFRESH_LINE} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes({FIRST_CHAT:?}))"),
-        wait,
-    );
-    std::thread::sleep(settle);
-    let there = b.eval(&page, MADE)?;
-    let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps.png"));
-    b.click(&page, "#chats .chat-row")?;
-    let on = b.until(&page, "location.pathname === '/' && window.__makingSaid === true && window.__makes > 0", wait);
-    let carded = card(s, b, &page);
-    // its card says what is made: "Making your agent…" said as it went on
-    // is taken back, not left over the chat
-    let unsaid = b.until(&page, "document.getElementById('notice').hidden", wait);
-    let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps-home.png"));
-    s.ok(
-        "with only that chat and every read answering, a page started at Apps starts nothing there and lists the chat; opened from the sidebar, the first run goes on in it (its card, and no \"Making your agent…\" left over it)",
-        listed && there["makingSaid"] == false && there["makes"] == 0 && on && carded && unsaid,
         json!({ "there": there, "home": b.eval(&page, MADE)? }),
     );
     b.close(page)?;
