@@ -318,14 +318,15 @@ fn says_so(s: &mut Suite, api: &Api, c: &Connector<'_>, name: &str, hook: &str, 
     let token = |value: &str| api.signed(c.owner, "PUT", &format!("/api/f/{name}/secrets/TELEGRAM_BOT_TOKEN"), Some(&json!({ "value": value, "hosts": ["127.0.0.1"] })));
     let mirrors = || api.signed(c.owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).map(|r| r.body.clone()).unwrap_or_default();
     let held = |runs: &Value| runs["counts"]["held"].as_u64().unwrap_or(0);
-    let before = held(&mirrors());
+    let listed = mirrors();
+    let (before, since) = (held(&listed), listed["runs"][0]["id"].as_i64().unwrap_or(0));
     // BotFather's new token, say: the fake refuses any but its bot's (401)
     anyhow::ensure!(token("7001000:revoked-in-botfather")?.status == 200, "its token replaced");
     let text = "after its token was revoked";
-    let run = ran(api, c, name, &deliver(api, name, Telegram::message(90, PAUL, "Paul", text), hook)?);
+    let run = ran(api, c, name, &deliver(api, name, Telegram::message(190, PAUL, "Paul", text), hook)?);
     let mut refused = Value::Null;
     s.eventually(c.wake, || {
-        refused = mirrors()["runs"].as_array().and_then(|l| l.iter().find(|r| r["output"]["refused"] == REFUSED).cloned()).unwrap_or(Value::Null);
+        refused = super::jobs::first_after(api, c.owner, name, "mirror", since, |r| r["output"]["refused"] == REFUSED);
         !refused.is_null()
     });
     let after = mirrors();
@@ -371,7 +372,7 @@ fn says_so(s: &mut Suite, api: &Api, c: &Connector<'_>, name: &str, hook: &str, 
     let (page, seen) = settings(s, b, api, c.agent, &["Open", "Set up"])?;
     let said = b.eval(&page, &health(c.agent))?;
     b.close(page)?;
-    let relayed = relays(s, api, c, name, 91, "after its token was put right", hook)?;
+    let relayed = relays(s, api, c, name, 191, "after its token was put right", hook)?;
     s.ok(
         "a connect with its token again mends its door's trouble: Settings says nothing more of it, and its owner's message from Telegram reaches its agent, the reply going back",
         r.status == 200 && mended && seen["buttons"] == json!(["Open", "Set up"]) && said == json!([]) && relayed["ok"] == true,

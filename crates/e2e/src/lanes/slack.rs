@@ -216,12 +216,13 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let token = |value: &str| api.signed(c.owner, "PUT", &format!("/api/f/{name}/secrets/SLACK_BOT_TOKEN"), Some(&json!({ "value": value, "hosts": ["127.0.0.1"] })));
     let mirrors = || api.signed(c.owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).map(|r| r.body.clone()).unwrap_or_default();
     let held = |runs: &Value| runs["counts"]["held"].as_u64().unwrap_or(0);
-    let before = held(&mirrors());
+    let listed = mirrors();
+    let (before, since) = (held(&listed), listed["runs"][0]["id"].as_i64().unwrap_or(0));
     anyhow::ensure!(token("xoxb-revoked-by-its-workspace")?.status == 200, "its token replaced");
     let run = ran(&deliver(&Slack::dm(PAUL, "after its token was revoked", "1790000020.000100"), SIGNING.as_bytes())?);
     let mut refused = Value::Null;
     s.eventually(c.wake, || {
-        refused = mirrors()["runs"].as_array().and_then(|l| l.iter().find(|r| r["output"]["refused"] == REFUSED).cloned()).unwrap_or(Value::Null);
+        refused = super::jobs::first_after(api, c.owner, &name, "mirror", since, |r| r["output"]["refused"] == REFUSED);
         !refused.is_null()
     });
     let (after, trouble) = (held(&mirrors()), state()["refused"].clone());
