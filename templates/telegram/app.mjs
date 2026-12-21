@@ -87,6 +87,11 @@ const SEEN_MAX = 2000;
 // with another (an older release's) is set again with this one, once
 // (`subscribe`), so a name added here reaches every connection.
 const UPDATES = ["message", "callback_query"];
+// How long a run setting its webhook again holds it (`subscribing`), so two
+// runs at once (an update's and its reply's) set it once: past Telegram's
+// two calls, each tried as the platform retries it, a run cut short meanwhile
+// gives it up.
+const SUBSCRIBING_MS = 10 * 60_000;
 // Questions whose buttons it remembers, the newest kept: a tap on an older
 // one's says it is closed.
 const CARDS_MAX = 64;
@@ -530,27 +535,23 @@ function setHook(job, api) {
 /// moved the bot to, keeps it (said so, and not asked again for this
 /// list). Whether it takes UPDATES now; a refusal is asked again next run.
 async function subscribe(job, api) {
+  // another run setting it now: that one's alone
+  if (!(await job.call("subscribing", {})).claimed) return false;
   // Telegram not answering (its retries run out: a step that failed) is
   // no answer either: asked again next run, and this run goes on
-  let info, hook;
-  try {
-    info = await telegram(job, api, "getWebhookInfo");
-  } catch {
-    return false;
-  }
-  if (!info.ok) return false;
-  if (typeof job.inbox !== "string" || info.result?.url !== job.inbox) {
-    await job.call("subscribed", { updates: null });
-    return false;
-  }
-  try {
-    hook = await setHook(job, api);
-  } catch {
-    return false;
-  }
-  if (!hook.ok) return false;
-  await job.call("subscribed", { updates: UPDATES });
-  return true;
+  const asked = async (call) => {
+    try {
+      return await call();
+    } catch {
+      return { ok: false };
+    }
+  };
+  const info = await asked(() => telegram(job, api, "getWebhookInfo"));
+  if (!info.ok) return (await job.call("subscribed", { outcome: "unanswered" }), false);
+  if (typeof job.inbox !== "string" || info.result?.url !== job.inbox) return (await job.call("subscribed", { outcome: "elsewhere" }), false);
+  const hook = await asked(() => setHook(job, api));
+  await job.call("subscribed", { outcome: hook.ok ? "taken" : "unanswered" });
+  return hook.ok;
 }
 
 /// Its route (`route`), its webhook set again first if it takes another
@@ -733,12 +734,22 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // its webhook set again by `subscribe`: what it takes now, or (`null`)
-  // that Telegram's webhook is not its inbox, so this list is not asked
-  // again until its owner connects it
-  subscribed({ updates }) {
-    if (Array.isArray(updates)) this.put("updates", updates.filter((u) => typeof u === "string").slice(0, 16));
-    else this.put("elsewhere", UPDATES.join(","));
+  // a run of `subscribe` holding its webhook to set it again, while no
+  // other run holds it (or one cut short has held it SUBSCRIBING_MS)
+  subscribing() {
+    const at = this.get("subscribing");
+    if (Number.isFinite(at) && Date.now() < at + SUBSCRIBING_MS) return { claimed: false };
+    this.put("subscribing", Date.now());
+    return { claimed: true };
+  }
+
+  // its webhook set again by `subscribe` (`taken`: it takes UPDATES now),
+  // found elsewhere than its inbox (so this list is not asked again until
+  // its owner connects it), or not answered (asked again next run); let go
+  subscribed({ outcome }) {
+    if (outcome === "taken") this.put("updates", [...UPDATES]);
+    if (outcome === "elsewhere") this.put("elsewhere", UPDATES.join(","));
+    this.put("subscribing", null);
     return { ok: true };
   }
 

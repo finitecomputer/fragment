@@ -495,3 +495,30 @@ test("its owner unpairing while Telegram answers its webhook's check: its questi
   assert.deepEqual(await w.mirror(card()), { sent: 0, why: "no account paired" });
   assert.deepEqual(w.calls("sendMessage"), []);
 });
+
+// --- the review's second round ---
+
+test("an update's run and its reply's at once set its webhook once: the one that finds it held goes on as it is, and nothing is set twice", async () => {
+  let reply = null;
+  let replying = false;
+  const w = await paired({ hook: OLD_HOOK, menu: MENU, onFetch: async (w, method) => { if (method === "getWebhookInfo" && !replying) { replying = true; reply = await w.mirror(card()); } } });
+  assert.deepEqual(await w.deliver(says("/usage")), { relayed: true, command: "usage" });
+  assert.deepEqual(reply, { sent: 1 }, "its reply's run, meanwhile, as its update's sets it");
+  assert.deepEqual([w.calls("getWebhookInfo").length, w.calls("setWebhook").length], [1, 1], "once");
+  assert.equal(w.calls("sendMessage")[0].reply_markup, undefined, "that question in words: it was not set yet");
+  assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
+  assert.ok(w.calls("sendMessage").at(-1).reply_markup, "the next with buttons");
+});
+
+test("a run cut short as it set its webhook (its hold left behind) holds it no longer than SUBSCRIBING_MS: the next run after sets it", async () => {
+  const w = await paired({ hook: OLD_HOOK, menu: MENU });
+  w.app.put("subscribing", Date.now());
+  await w.mirror(card());
+  assert.deepEqual(w.calls("setWebhook"), [], "held by a run still going");
+  w.app.put("subscribing", Date.now() - 10 * 60_000 - 1);
+  w.restart();
+  await w.mirror(card({ prompt: "p-2" }));
+  assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
+  assert.ok(w.calls("sendMessage").at(-1).reply_markup);
+  assert.equal(w.app.get("subscribing"), null, "let go");
+});
