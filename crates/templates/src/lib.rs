@@ -208,20 +208,33 @@ const SHELL_PUBLISHED: &[(&str, &str)] = &[
 /// A file the shell publishes, by its name, and its content type: one it
 /// holds as written (`SHELL_PUBLISHED`), or one it holds at a hashed name
 /// (fragment_core::site::hashed), which only its page's build makes
-/// (bundle.rs; a test): its scripts, their maps and its stylesheets.
+/// (bundle.rs; a test): its scripts and stylesheets.
 #[cfg(feature = "platform")]
 pub fn shell_published(name: &str) -> Option<(&'static File, &'static str)> {
     if fragment_core::site::hashed(name) {
         let content_type = match name.rsplit('.').next()? {
             "js" => "text/javascript; charset=utf-8",
             "css" => "text/css; charset=utf-8",
-            "map" => "application/json",
             _ => return None,
         };
         return Some((shell(name)?, content_type));
     }
     let (_, content_type) = SHELL_PUBLISHED.iter().find(|(n, _)| *n == name)?;
     Some((shell(name).expect("every file the shell publishes is indexed (a test)"), content_type))
+}
+
+/// The shell's bundle's name (`shell.<hash>.js`): its page's one script,
+/// which holds every module of its own (crates/templates/bundle.rs).
+#[cfg(feature = "platform")]
+pub fn shell_bundle() -> &'static str {
+    BUILT.iter().find(|(at, p)| *at == "shell" && p.starts_with("shell.") && p.ends_with(".js")).map(|(_, p)| *p).expect("the shell's page is built")
+}
+
+/// A private build output for local debugging and the e2e build.
+/// Only the bundle itself is in the release index.
+#[cfg(all(feature = "platform", feature = "embed"))]
+pub fn source_map(page: &str, bundle: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("OUT_DIR")).join("web").join(page).join(format!("{bundle}.map"))
 }
 
 /// Whether a fragment's origin serves the shell's file `name` too, under
