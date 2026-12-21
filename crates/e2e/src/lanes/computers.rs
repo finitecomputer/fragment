@@ -2911,23 +2911,20 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         json!({ "sent": tg.sent(), "upload": up.map(|u| json!({ "method": u.method, "chat_id": u.chat_id, "field": u.field, "name": u.name, "type": u.content_type, "bytes": String::from_utf8_lossy(&u.bytes), "with_length": u.with_length })), "reply": drawn, "blob": blob.status }),
     );
     // a reply's voice (an MP3, as an agent's `text_to_speech` makes one)
-    // goes as a voice message, Telegram showing "sending a voice message…"
-    // as it goes (FIN-1293)
+    // goes as a voice message (FIN-1293)
     deliver(Telegram::message(19, PAUL, "Paul", "speak to me"), Some(HOOK))?;
     let speech = || tg.uploads().into_iter().find(|u| u.name.as_deref() == Some("speech.mp3"));
     let spoken = s.eventually(wake, || speech().is_some());
     let said = agent_replies(&records(api, c.owner, &name, "chat"), c.identity).into_iter().find(|r| r["body"]["attachments"][0]["name"] == "speech.mp3").unwrap_or_default();
     let blob = api.signed(c.owner, "GET", &format!("/api/f/{name}/blobs/{}", said["body"]["attachments"][0]["sha256"].as_str().unwrap_or("")), None)?;
     let up = speech();
-    let voicing = tg.actions().into_iter().filter(|a| a["chat_id"] == PAUL && a["action"] == "upload_voice").count();
     s.ok(
-        "its agent's voice reply reaches Telegram as a voice message (`sendVoice`), its MP3 the chat's blob, sent with its length, after the chat action that shows it uploading (FIN-1293)",
+        "its agent's voice reply reaches Telegram as a voice message (`sendVoice`), its MP3 the chat's blob, sent with its length (FIN-1293)",
         spoken
             && blob.status == 200
             && up.as_ref().is_some_and(|u| u.method == "sendVoice" && u.chat_id == PAUL.to_string() && u.field == "voice" && u.content_type.as_deref() == Some("audio/mpeg") && u.bytes == blob.bytes && u.with_length)
-            && voicing == 1
             && sent("speak to me").is_some(),
-        json!({ "upload": up.map(|u| json!({ "method": u.method, "field": u.field, "name": u.name, "type": u.content_type, "bytes": u.bytes.len(), "with_length": u.with_length })), "blob": blob.status, "voicing": voicing, "reply": said }),
+        json!({ "upload": up.map(|u| json!({ "method": u.method, "field": u.field, "name": u.name, "type": u.content_type, "bytes": u.bytes.len(), "with_length": u.with_length })), "blob": blob.status, "reply": said }),
     );
     // its owner unlinks it while a reply's file is read for its upload (the
     // lever stands in for R2's read, the step's last wait): its door, read
@@ -2954,14 +2951,13 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     let answered = s.eventually(wake, || sent("tool please, slowly").is_some());
     let typing = super::jobs::settle(api, c.owner, &name, relay["output"]["typing"].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
     let answer = tg.sent().iter().position(|m| m["chat_id"] == PAUL && m["text"].as_str().is_some_and(|t| t.contains("tool please, slowly")));
-    // its typing (a reply's file before it showed its upload instead)
-    let actions: Vec<Value> = tg.actions().into_iter().filter(|a| a["chat_id"] == PAUL && a["action"] == "typing").collect();
+    let actions: Vec<Value> = tg.actions().into_iter().filter(|a| a["chat_id"] == PAUL).collect();
     s.ok(
         "its agent working on a message from Telegram shows the bot typing there until its answer goes, and not after",
         answered
             && typing["status"] == "succeeded"
             && typing["output"]["why"] == "answered"
-            && answer.is_some_and(|at| actions.iter().any(|a| a["after"] == at) && actions.iter().all(|a| a["after"].as_u64().is_some_and(|n| n <= at as u64))),
+            && answer.is_some_and(|at| actions.iter().any(|a| a["after"] == at) && actions.iter().all(|a| a["action"] == "typing" && a["after"].as_u64().is_some_and(|n| n <= at as u64))),
         json!({ "relay": relay, "typing": typing, "answer": answer, "actions": actions, "sent": tg.sent() }),
     );
     telegram_questions(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
