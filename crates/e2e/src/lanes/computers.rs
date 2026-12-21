@@ -2563,8 +2563,8 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     let card = card_of(pressed);
     let buttons = keys(&m);
     let data = |label: &str| buttons.iter().find(|(l, _)| l == label).map(|(_, d)| d.clone()).unwrap_or_default();
-    let stranger = ran(&deliver(Telegram::tap(19, STRANGER, "Mallory", approval, &data("Allow once")), Some(hook))?);
-    let tap = ran(&deliver(Telegram::tap(20, paul, "Paul", approval, &data("Allow once")), Some(hook))?);
+    let stranger = ran(&deliver(Telegram::tap(90, STRANGER, "Mallory", approval, &data("Allow once")), Some(hook))?);
+    let tap = ran(&deliver(Telegram::tap(91, paul, "Paul", approval, &data("Allow once")), Some(hook))?);
     let approved = s.eventually(wake, || sent("approve this (approved)"));
     let gone = s.eventually(wake, || unbuttoned(approval));
     let answers = || records(api, c.owner, name, "chat").into_iter().filter(|r| r["body"]["kind"] == "prompt_response" && r["body"]["prompt"] == card["body"]["prompt"]).collect::<Vec<_>>();
@@ -2576,9 +2576,9 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
         asked
             && buttons.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>() == ["Allow once", "Deny"]
             && stranger["output"]["ignored"] == "not its owner's"
-            && told("cq-19") == ["Only the Telegram account paired with your agent answers its questions."]
+            && told("cq-90") == ["Only the Telegram account paired with your agent answers its questions."]
             && tap["output"]["answered"] == "once"
-            && told("cq-20") == ["Sent: Allow once"]
+            && told("cq-91") == ["Sent: Allow once"]
             && answered.len() == 1
             && answered[0]["body"]["relayed"] == relayed
             && answered[0]["body"]["option"] == "once"
@@ -2592,13 +2592,13 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
         json!({ "stranger": stranger, "tap": tap, "answers": answered, "closed": closed, "told": tg.answers(), "sent": tg.sent() }),
     );
     // Telegram's own delivery again, and a second tap once it is answered
-    let again = ran(&deliver(Telegram::tap(20, paul, "Paul", approval, &data("Allow once")), Some(hook))?);
-    let late = ran(&deliver(Telegram::tap(21, paul, "Paul", approval, &data("Deny")), Some(hook))?);
+    let again = ran(&deliver(Telegram::tap(91, paul, "Paul", approval, &data("Allow once")), Some(hook))?);
+    let late = ran(&deliver(Telegram::tap(92, paul, "Paul", approval, &data("Deny")), Some(hook))?);
     s.ok(
         "the same tap again is taken once, and a second tap on an answered question says so: nothing more is answered",
         again["output"]["ignored"] == "taken already"
             && late["output"]["ignored"] == "a question answered"
-            && told("cq-21") == ["This question was already answered."]
+            && told("cq-92") == ["This question was already answered."]
             && answers().len() == 1
             && closures(&card["body"]["prompt"]).len() == 1
             && !sent("approve this (denied)"),
@@ -2618,9 +2618,9 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     ]);
     let set = s.eventually(wake, || tg.commands().as_ref() == Some(&menu));
     s.ok("its agent's menu, as it posts it, is the bot's `/` menu in Telegram", set, json!({ "commands": tg.commands() }));
-    let usage = ran(&deliver(Telegram::message(22, paul, "Paul", "/usage"), Some(hook))?);
+    let usage = ran(&deliver(Telegram::message(93, paul, "Paul", "/usage"), Some(hook))?);
     let ran_usage = s.eventually(wake, || sent("ran /usage"));
-    let model = ran(&deliver(Telegram::message(23, paul, "Paul", "/model opus"), Some(hook))?);
+    let model = ran(&deliver(Telegram::message(94, paul, "Paul", "/model opus"), Some(hook))?);
     let ran_model = s.eventually(wake, || sent("ran /model opus"));
     let chat = records(api, c.owner, name, "chat");
     let command = |n: &str| chat.iter().find(|r| r["body"]["kind"] == "command" && r["body"]["command"] == n).map(|r| r["body"].clone()).unwrap_or_default();
