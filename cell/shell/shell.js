@@ -3062,7 +3062,7 @@ const onboarding = createOnboarding({
   api, ui: { $, el, notice, hideNotice, noticeCurrent: (gen) => asks.current(gen) },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   // a first run makes its agent and chat here, and finds them here
-  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
+  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, ownAgents, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
   computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
@@ -3409,14 +3409,15 @@ async function start(open) {
   // settings or the Apps page, as the address asks
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
   // owed, the first run is made at home; a page that starts away from home
-  // (a reload at Apps while it went on) starts nothing there, and their way
-  // home goes on with it (`resumeFirstRun`), as after a failed read; unknown,
-  // it is put off until a read answers
+  // (a reload at Apps while it went on) makes nothing there, and their way
+  // home asks again and goes on with what is owed (`resumeFirstRun`), as
+  // after a failed read; unknown, it is put off until a read answers
   // their seat: as first read, else as the decider read it again
   const seat = () => mine ?? onboarding.seat();
-  if (!open && (await owesFirstAgent()) === "owed") {
-    if (!settings) return creatingAgent(seat()?.seat ? {} : null);
-    onboarding.putOffFirstRun();
+  if (!open) {
+    const owed = await owesFirstAgent();
+    if (settings) onboarding.putOffFirstRun();
+    else if (owed === "owed") return creatingAgent(seat()?.seat ? {} : null);
   }
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();

@@ -198,6 +198,8 @@ function page(world, { at = null, atHere, guest = false } = {}) {
         const f = state.fragments.find((x) => x.kind === "agent" && own(x) && where(x.name) && (!atHere || atHere(x.name)));
         return f ? { fragment: f.name, identity: null } : null;
       },
+      // chat-list.js's: their agents, as their computer lists them, theirs by their list's role
+      ownAgents: () => [...state.agents.values()].filter((a) => state.fragments.some((f) => f.name === a.fragment && own(f))),
       agentsOwnChat: (agent, where = () => true) => chats().find((f) => own(f) && where(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null,
       atHere,
       freeLabel: (base) => {
@@ -218,13 +220,14 @@ function page(world, { at = null, atHere, guest = false } = {}) {
     rosterChanged() {},
   });
   // A page as the shell opens it: read, then a making owed or cut short
-  // goes on at home; owed away from home, it is put off (shell.js `start`).
+  // goes on at home; away from home, it is put off to the way home
+  // (shell.js `start`).
   const opened = async () => {
     await load();
-    if ((await onboarding.owesFirstAgent()) === "owed") {
-      if (!here) await onboarding.creatingAgent();
-      else onboarding.putOffFirstRun();
-    } else if (!here) await onboarding.resumeFirstRun();
+    const owed = await onboarding.owesFirstAgent();
+    if (here) onboarding.putOffFirstRun();
+    else if (owed === "owed") await onboarding.creatingAgent();
+    else await onboarding.resumeFirstRun();
     await load();
   };
   // a read of their list and computer that answered, on any page (shell.js `load`)
@@ -572,11 +575,11 @@ for (const seeded of [true, false]) {
     await next.opened();
     const wren = world.rows().find((f) => f.kind === "agent" && f.title === "Wren").name;
     assert.equal(world.tasks(wren)?.get("hello"), undefined, "no hello on an unread agent.json");
-    // made on as Add's, it failed before its chat was set (home says it);
-    // as the first run's, in its chat (its steps): each with its Try again
+    // an agent of theirs on their computer (their first or not), made on as
+    // Add's: it failed before its chat was set, and home says it, with its
+    // Try again
     const chat = next.onboarding.setupChat();
-    if (seeded) assert.deepEqual(next.notices.slice(-1), ["Your agent could not start"], "home says what failed");
-    else assert.ok(chat && next.onboarding.setupFor(chat).error, "its chat says what failed");
+    assert.deepEqual(next.notices.slice(-1), ["Your agent could not start"], "home says what failed");
     if (chat) next.onboarding.retrySetup(chat);
     await next.onboarding.creatingAgent();
     madeWhole(world, { said: false });
@@ -705,14 +708,23 @@ test("Try again after another tab made the first agent makes no second agent or 
   }
 });
 
-test("a first run cut short before its agent joined its chat, its members unread at Apps: the way home goes on with it", async () => {
+// Their agent on their computer, not yet in its chat: an agent of theirs,
+// so none is owed, and its making is finished as an Add cut short is
+// (`resumeAdd`), at home alone; its chat's members unread there, put off
+// to the next arrival home.
+test("a first run cut short before its agent joined its chat, the page started at Apps: the way home goes on with it, a failed read of its members put off to the next", async () => {
   const world = platform({ first: false });
   const { chat } = leftUnjoined(world);
   const p = page(world, { at: "apps" });
-  world.cut(at(/\/members$/, "GET"));
   await p.opened();
-  assert.ok(p.onboarding.putOff(), "unknown: put off until a read answers");
-  assert.equal(p.onboarding.offered(), false, "unknown offers nothing");
+  assert.ok(p.onboarding.putOff(), "away from home: put off to the way home");
+  assert.equal(p.onboarding.offered(), false, "an agent of theirs: nothing offered");
+  assert.deepEqual(world.writes(), [], "nothing made at Apps");
+  world.cut(at(/\/members$/, "GET"));
+  await p.home(chat);
+  await world.quiet();
+  assert.ok(p.onboarding.putOff(), "its members unread: put off");
+  assert.deepEqual(world.writes(), [], "nothing made");
   await p.home(chat);
   await world.quiet();
   firstRunMade(world);
@@ -745,6 +757,27 @@ test("an agent of theirs on their computer and no chats: no first agent owed, no
   await page(world).opened();
   await world.quiet();
   assert.deepEqual(world.writes(), []);
+});
+
+// Master's e2e on #1931 (sessions-ui, FIN-1287): their agent on their
+// computer, its fragment listed as an app (its live fragment.json names no
+// kind: the list says an app until it has), and no chats. Started at
+// Settings, the decider read "no agent of theirs" from the list's kinds
+// alone, said owed and put the first run off; their way home made a
+// second agent and "Your first chat" over what they had opened. The
+// computer's word that it is theirs and set up is enough.
+test("an agent of theirs on their computer, listed as an app, and no chats: nothing owed at Settings, nothing made on the way home", async () => {
+  const world = platform({ first: false });
+  const agent = world.make("juniper", "app", "Juniper");
+  world.assign(agent, "npub1juniper");
+  const p = page(world, { at: "settings" });
+  world.writes();
+  await p.opened();
+  assert.equal(await p.onboarding.owesFirstAgent(), "not owed");
+  assert.equal(p.onboarding.offered(), false, "nothing offered");
+  await p.home();
+  await world.quiet();
+  assert.deepEqual(world.writes(), [], "nothing made");
 });
 
 // Codex round 2 on 614a328f9 (FIN-1287).
