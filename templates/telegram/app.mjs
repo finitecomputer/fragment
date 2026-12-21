@@ -383,13 +383,12 @@ async function stillPaired(job, paired) {
   return now?.user === paired.user && now?.chat === paired.chat;
 }
 
-// How a reply's file goes (Bot API): its method, its form's field, and the
-// chat action Telegram shows while it uploads.
-const DOCUMENT = ["sendDocument", "document", "upload_document"];
+// How a reply's file goes (Bot API): its method and its form's field.
+const DOCUMENT = ["sendDocument", "document"];
 function sendsAs(f) {
-  if (PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX) return ["sendPhoto", "photo", "upload_photo"];
-  if (VOICE_TYPES.has(f.type)) return ["sendVoice", "voice", "upload_voice"];
-  if (f.type.startsWith("audio/")) return ["sendAudio", "audio", "upload_document"];
+  if (PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX) return ["sendPhoto", "photo"];
+  if (VOICE_TYPES.has(f.type)) return ["sendVoice", "voice"];
+  if (f.type.startsWith("audio/")) return ["sendAudio", "audio"];
   return DOCUMENT;
 }
 
@@ -399,8 +398,9 @@ function sendsAs(f) {
 /// one Telegram will not take as its kind (a photo too wide, a voice
 /// message its account takes from no bot) goes as a document, its name
 /// and type kept. Each send comes after a look that its account is still
-/// paired, the first after the chat action Telegram shows while it goes.
-/// Null once it went, else why not (`big`: past what a bot sends;
+/// paired; no chat action ("sending a voice message…") comes before it,
+/// since a fetch answered 429 or 5xx is retried and would hold the file
+/// back. Null once it went, else why not (`big`: past what a bot sends;
 /// `unpaired`: its account no longer the one paired; `lost`: anything
 /// else, Telegram's refusal or a step that failed).
 async function sendFile(job, api, paired, f) {
@@ -408,9 +408,8 @@ async function sendFile(job, api, paired, f) {
   const file = { blob: f.sha256, name: f.name, type: f.type };
   const kind = sendsAs(f);
   // bounded: at most its kind's send, then a document's
-  for (const [method, field, action] of kind === DOCUMENT ? [DOCUMENT] : [kind, DOCUMENT]) {
+  for (const [method, field] of kind === DOCUMENT ? [DOCUMENT] : [kind, DOCUMENT]) {
     if (!(await stillPaired(job, paired))) return "unpaired";
-    if (method === kind[0]) await showing(job, api, paired.chat, action);
     let sent;
     try {
       sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), [field]: file } });
@@ -424,15 +423,6 @@ async function sendFile(job, api, paired, f) {
     if (method === "sendDocument" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return "lost";
   }
   return "lost";
-}
-
-// A chat action ("sending a voice message…"), which Telegram shows until
-// the bot's next message, or for 5 s: shown if it may be, never a reason
-// its file does not go.
-async function showing(job, api, chat, action) {
-  try {
-    await telegram(job, api, "sendChatAction", { body: { chat_id: chat, action } });
-  } catch {}
 }
 
 // What its owner is told of a reply's file that did not reach Telegram:
