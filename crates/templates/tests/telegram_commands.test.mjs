@@ -41,8 +41,10 @@ const MENU = {
 
 // a connector paired with OWNER and bound as its agent's door, on a store
 // that outlives the app (`restart`), and what Telegram was asked; its
-// webhook (`hook`) as Telegram keeps it, and its methods `refuse`d
-function world({ onSend = () => {}, refuse = new Set() } = {}) {
+// webhook (`hook`) as Telegram keeps it, its methods `refuse`d, or not
+// answered at all (`raise`: the platform's retries ran out, so the step
+// failed), and `onFetch` as each is asked
+function world({ onSend = () => {}, refuse = new Set(), raise = new Set(), onFetch = () => {} } = {}) {
   const db = new DatabaseSync(":memory:");
   const sql = { exec: (q, ...p) => { const st = db.prepare(q); const rows = /^\s*select\b|\breturning\b/i.test(q) ? st.all(...p) : (st.run(...p), []); return { toArray: () => rows }; } };
   const w = { published: [], asked: [] };
@@ -69,6 +71,8 @@ function world({ onSend = () => {}, refuse = new Set() } = {}) {
       const method = u.pathname.split("/").pop();
       const body = init.body ? JSON.parse(init.body) : Object.fromEntries(u.searchParams);
       w.asked.push({ method, ...body });
+      await onFetch(w, method);
+      if (raise.has(method)) throw Object.assign(new Error(`api.telegram.org answered 502 (${method}), its retries spent`), { name: "StepError" });
       const ok = (result) => ({ ok: true, status: 200, json: () => ({ ok: true, result }) });
       if (refuse.has(method)) return { ok: false, status: 502, json: () => ({ ok: false, description: "Bad Gateway" }) };
       if (method === "setWebhook") {
@@ -373,8 +377,8 @@ test("connected before taps were taken, its webhook its own inbox: its first rep
   assert.deepEqual(await w.deliver(taps("q:3:1", { message: 103 })), { answered: "deny" });
 });
 
-test("its first update after a release sets it again too, before its words are relayed", async () => {
-  const w = await paired({ hook: OLD_HOOK, menu: MENU });
+test("its first update after a release sets it again too, after its words are relayed, so they never wait on Telegram", async () => {
+  const w = await paired({ hook: OLD_HOOK, menu: MENU, onFetch: (w, method) => method === "getWebhookInfo" && assert.deepEqual(w.published.map((p) => p.body.text), ["hello"], "relayed first") });
   assert.deepEqual(await w.deliver(says("hello")), { relayed: true, file: false, typing: 9 });
   assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
   assert.deepEqual(w.published.map((p) => p.body.text), ["hello"]);
@@ -466,4 +470,28 @@ test("a menu's relays are read strictly: only names, and each gate on its own ki
   // connected again meanwhile: its / menu as its menu says, none
   await w.connect();
   assert.deepEqual(w.calls("setMyCommands").at(-1).commands, []);
+});
+
+// --- the review of FIN-1294's upgrade path ---
+
+test("Telegram not answering at all as its webhook is set again (the platform's retries spent): its owner's words and command still reach the agent, its question goes in words, and it is asked again next time", async () => {
+  for (const method of ["getWebhookInfo", "setWebhook"]) {
+    const raise = new Set([method]);
+    const w = await paired({ hook: OLD_HOOK, menu: MENU, raise });
+    assert.deepEqual(await w.deliver(says("hello")), { relayed: true, file: false, typing: 9 }, method);
+    assert.deepEqual(await w.deliver(says("/usage")), { relayed: true, command: "usage" });
+    assert.deepEqual(w.published.map((p) => p.kind), ["message", "command"]);
+    assert.deepEqual(await w.mirror(card()), { sent: 1 });
+    assert.equal(w.calls("sendMessage").at(-1).reply_markup, undefined, "words meanwhile");
+    raise.clear();
+    assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
+    assert.ok(w.calls("sendMessage").at(-1).reply_markup, "then with buttons");
+    assert.deepEqual(hooked(w).at(-1), [INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]);
+  }
+});
+
+test("its owner unpairing while Telegram answers its webhook's check: its question goes to no one", async () => {
+  const w = await paired({ hook: OLD_HOOK, menu: MENU, onFetch: (w, method) => method === "getWebhookInfo" && w.app.unpair({}, { agent: null }) });
+  assert.deepEqual(await w.mirror(card()), { sent: 0, why: "no account paired" });
+  assert.deepEqual(w.calls("sendMessage"), []);
 });

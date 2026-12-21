@@ -516,9 +516,6 @@ async function cardClosed(job, record) {
   return { sent: 0, unbuttoned: true };
 }
 
-/// The bot's `/` menu (`setMyCommands`), as its agent's menu says: each
-/// command Telegram can name, described as the menu describes it. Whether
-/// Telegram took it; a refusal is no failure of the run.
 /// Its webhook at its own inbox (`job.inbox`, the platform's word for
 /// where Telegram reaches it), taking UPDATES, with its secret (filled at
 /// the platform's egress, never seen here).
@@ -533,25 +530,40 @@ function setHook(job, api) {
 /// moved the bot to, keeps it (said so, and not asked again for this
 /// list). Whether it takes UPDATES now; a refusal is asked again next run.
 async function subscribe(job, api) {
-  const info = await telegram(job, api, "getWebhookInfo");
+  // Telegram not answering (its retries run out: a step that failed) is
+  // no answer either: asked again next run, and this run goes on
+  let info, hook;
+  try {
+    info = await telegram(job, api, "getWebhookInfo");
+  } catch {
+    return false;
+  }
   if (!info.ok) return false;
   if (typeof job.inbox !== "string" || info.result?.url !== job.inbox) {
     await job.call("subscribed", { updates: null });
     return false;
   }
-  const hook = await setHook(job, api);
+  try {
+    hook = await setHook(job, api);
+  } catch {
+    return false;
+  }
   if (!hook.ok) return false;
   await job.call("subscribed", { updates: UPDATES });
   return true;
 }
 
 /// Its route (`route`), its webhook set again first if it takes another
-/// list than UPDATES: what Telegram sends it, and its owner's, all follow
-/// from the one list, from the first update or reply after a release.
+/// list than UPDATES: what Telegram sends it follows from the one list,
+/// from the first reply after a release (an update's, `intake`, after its
+/// words went, so they never wait on Telegram).
 async function routed(job) {
   const route = await job.call("route", {});
-  if (route.resubscribe && (await subscribe(job, route.api))) return { ...route, buttons: UPDATES.includes("callback_query"), resubscribe: false };
-  return route;
+  if (!route.resubscribe) return route;
+  await subscribe(job, route.api);
+  // read again: what its webhook takes, and who is paired, as they are
+  // now (its owner may have unpaired it while Telegram answered)
+  return job.call("route", {});
 }
 
 /// Whether its agent's bridge takes `kind` relayed through this door, as
@@ -562,6 +574,9 @@ function takes(menu, door, kind) {
   return menu?.agent === door?.to && Array.isArray(menu.relays) && menu.relays.includes(kind);
 }
 
+/// The bot's `/` menu (`setMyCommands`), as its agent's menu says: each
+/// command Telegram can name, described as the menu describes it. Whether
+/// Telegram took it; a refusal is no failure of the run.
 async function setMenu(job, api, menu) {
   const commands = menu.filter((c) => BOT_COMMAND.test(c.name)).map((c) => ({ command: c.name, description: c.description || c.name }));
   try {
@@ -913,7 +928,7 @@ export class App extends DurableObject {
     const m = update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-    const { api, paired, bot, menu } = await routed(job);
+    const { api, paired, bot, menu, resubscribe } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption
     const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
     // a pairing's answers are their own words alone: a forwarded `/start`
@@ -956,6 +971,7 @@ export class App extends DurableObject {
     const command = own === null ? null : typed(own, takes(menu, job.door, "command") ? menu.commands : [], bot?.username);
     if (command) {
       await job.publish("chat", { kind: "command", command: command.command, ...(command.args ? { args: command.args } : {}), to: [job.door.to], relayed: job.door.relayed }, "command");
+      if (resubscribe) await subscribe(job, api);
       return { relayed: true, command: command.command };
     }
     // whose words they are, said (`marked`): at most TEXT_MAX characters of
@@ -979,6 +995,8 @@ export class App extends DurableObject {
     const { id } = await job.call("owe", {});
     await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
     const typing = await job.call("typing", { chat: m.chat.id, id });
+    // its webhook set again, once its words went (`routed`)
+    if (resubscribe) await subscribe(job, api);
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
 
