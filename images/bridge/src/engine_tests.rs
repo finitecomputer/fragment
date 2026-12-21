@@ -4972,6 +4972,137 @@ fn a_relayed_record_carried_by_no_door_of_its_agents_is_never_its_owners() {
     }
 }
 
+/// Its owner's act `body`, relayed through `a`'s telegram door, as the
+/// connector publishes it (docs/chat-records.md, "A relayed message").
+fn through_door(a: &Agent, mut body: Value) -> Value {
+    body["relayed"] = json!({ "via": "telegram", "for": a.owner, "agent": a.fragment });
+    body
+}
+
+/// The connector bound as `a`'s telegram door: its key, none of the chat's
+/// members.
+const CONNECTOR: &str = "npub1telegramconnector";
+
+/// Goal (FIN-1294, valid; replay; restart): what its owner does through
+/// the agent's door is theirs, as if done in the chat: a command of the
+/// menu is a turn of its own, asked as them (`/usage`), `/stop` stops the
+/// agent's running turn there, a Stop stops it, and a card's answer
+/// answers it, by them. The same record again does nothing, and a restart
+/// reads the command's turn back, asked as its owner.
+#[test]
+fn a_door_carries_its_owners_commands_stops_and_answers() {
+    let a = agent("juniper");
+    let door = ChatView { door: Some("telegram".into()), ..view(&[&a]) };
+    let mut e = commanded(std::slice::from_ref(&a), LIFE);
+    let s = said_by_door(&mut e, &a, &door, 1, CONNECTOR, through_door(&a, json!({ "kind": "command", "command": "usage", "to": [a.identity] })), T0);
+    let t = started(&s).expect("a command of its menu: a turn of its own");
+    assert_eq!((t.text.as_str(), t.command, t.asker.as_str(), t.asker_name.as_str()), ("/usage", true, "npub1paul", "paul"));
+    assert_eq!(said_by_door(&mut e, &a, &door, 1, CONNECTOR, through_door(&a, cmd("usage", "")), T0 + 1), Step::default(), "read again: nothing");
+    let written = serde_json::to_string(e.state()).expect("a state serializes");
+    let back: State = serde_json::from_str(&written).expect("and reads back");
+    assert_eq!(back.turns.get(&t.turn).map(|t| t.asker.as_str()), Some("npub1paul"), "a restart reads it back, its owner's");
+    ev(&mut e, Event::End { turn: t.turn.clone(), outcome: Outcome::Idle }, T0 + 2);
+    // `/stop` from the door: the running turn, asked by its owner there
+    let running = started(&said_by_door(&mut e, &a, &door, 2, CONNECTOR, through_door(&a, json!({ "text": "long", "to": [a.identity] })), T0 + 3)).expect("started").turn;
+    let s = said_by_door(&mut e, &a, &door, 3, CONNECTOR, through_door(&a, cmd("stop", "")), T0 + 4);
+    assert_eq!(commands(&s), vec![Command::Stop { turn: running.clone() }]);
+    ev(&mut e, Event::End { turn: running, outcome: Outcome::Stopped }, T0 + 5);
+    // a Stop (no turn named: the running one)
+    let running = started(&said_by_door(&mut e, &a, &door, 4, CONNECTOR, through_door(&a, json!({ "text": "again" })), T0 + 6)).expect("started").turn;
+    let s = said_by_door(&mut e, &a, &door, 5, CONNECTOR, through_door(&a, json!({ "kind": "stop" })), T0 + 7);
+    assert_eq!(commands(&s), vec![Command::Stop { turn: running.clone() }]);
+    ev(&mut e, Event::End { turn: running, outcome: Outcome::Stopped }, T0 + 8);
+    // a card's answer, as a tap on its button sends it: by its owner
+    let turn = started(&said_by_door(&mut e, &a, &door, 6, CONNECTOR, through_door(&a, json!({ "text": "risky" })), T0 + 9)).expect("started").turn;
+    let options = vec![PromptOption { id: "once".into(), label: "Allow once".into(), style: None, words: false, computer: false }, PromptOption { id: "deny".into(), label: "Deny".into(), style: None, words: false, computer: false }];
+    ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "p1".into(), text: "Run rm?".into(), options, ttl_ms: None }, T0 + 10);
+    let tap = |option: &str| through_door(&a, json!({ "kind": "prompt_response", "prompt": "p1", "option": option, "agent": a.identity, "turn": turn }));
+    let s = said_by_door(&mut e, &a, &door, 7, CONNECTOR, tap("once"), T0 + 11);
+    assert_eq!(commands(&s), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: Some("once".into()), seq: 7, by: "npub1paul".into(), words: None, attached: None }]);
+    assert_eq!(posts(&s)[0].1, json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "p1", "outcome": "answered", "option": "once", "by": "npub1paul" }));
+    assert_eq!(said_by_door(&mut e, &a, &door, 7, CONNECTOR, tap("once"), T0 + 12), Step::default(), "the same tap read again: nothing");
+    assert!(commands(&said_by_door(&mut e, &a, &door, 8, CONNECTOR, tap("deny"), T0 + 13)).is_empty(), "a second tap: the first answer won");
+}
+
+/// Goal (FIN-1294, invalid): the door carries its owner's acts and no one
+/// else's. Relayed in a chat that is no door of the agent's, by a member,
+/// for someone else, or written by app code, a command, a Stop and an
+/// answer do nothing; a command off the menu is passed over, through the
+/// door too.
+#[test]
+fn a_door_carries_no_one_elses_commands_stops_or_answers() {
+    let a = agent("juniper");
+    let door = ChatView { door: Some("telegram".into()), ..view(&[&a]) };
+    let no_door = view(&[&a]);
+    let mut e = commanded(std::slice::from_ref(&a), LIFE);
+    let running = started(&said(&mut e, &a, &no_door, 1, "npub1paul", json!({ "text": "risky" }), T0)).expect("started").turn;
+    let options = vec![PromptOption { id: "once".into(), label: "Allow once".into(), style: None, words: false, computer: false }];
+    ev(&mut e, Event::Prompt { turn: running.clone(), prompt: "p1".into(), text: "Run rm?".into(), options, ttl_ms: None }, T0 + 1);
+    let acts = [cmd("usage", ""), cmd("stop", ""), json!({ "kind": "stop", "turn": running }), json!({ "kind": "prompt_response", "prompt": "p1", "option": "once", "agent": a.identity, "turn": running })];
+    let skylers = |body: &Value| {
+        let mut b = through_door(&a, body.clone());
+        b["relayed"]["for"] = json!("npub1skyler");
+        b
+    };
+    let mut seq = 1;
+    for act in &acts {
+        for (how, v, carrier, body) in [
+            ("in a chat that is no door", &no_door, CONNECTOR, through_door(&a, act.clone())),
+            ("carried by a member", &door, "npub1skyler", through_door(&a, act.clone())),
+            ("for someone else", &door, CONNECTOR, skylers(act)),
+        ] {
+            seq += 1;
+            let s = said_by_door(&mut e, &a, v, seq, carrier, body, T0 + 2 + seq);
+            assert!(started(&s).is_none() && commands(&s).is_empty() && posts(&s).is_empty(), "{act} {how}: nothing");
+        }
+        seq += 1;
+        let s = said_by_code(&mut e, &a, &door, seq, CONNECTOR, through_door(&a, act.clone()), T0 + 2 + seq);
+        assert!(started(&s).is_none() && commands(&s).is_empty() && posts(&s).is_empty(), "{act} by app code: nothing");
+    }
+    seq += 1;
+    let s = said_by_door(&mut e, &a, &door, seq, CONNECTOR, through_door(&a, cmd("restart", "")), T0 + 2 + seq);
+    assert!(started(&s).is_none() && commands(&s).is_empty() && posts(&s).is_empty(), "off its menu: passed over");
+    assert!(e.state().turns.get(&running).is_some_and(|t| t.phase == Phase::Waiting), "its card waits still");
+}
+
+/// Goal (FIN-1294, restart): a tap on a card whose turn a restart ended is
+/// a late answer as one in the chat is (cards.rs): a fresh turn, asked as
+/// its owner, the card closed by them. Carried by a key that is no door of
+/// the agent's, it answers nothing.
+#[test]
+fn a_door_answers_a_card_that_outlived_its_turn() {
+    let a = agent("juniper");
+    let door = ChatView { door: Some("telegram".into()), ..view(&[&a]) };
+    let mut e = engine(std::slice::from_ref(&a));
+    let initial = said_by_door(&mut e, &a, &door, 1, CONNECTOR, through_door(&a, json!({ "text": "publish after asking" })), T0);
+    let old = started(&initial).expect("started").turn;
+    let card = ev(&mut e, Event::Prompt { turn: old.clone(), prompt: "p".into(), text: "Publish?".into(), options: vec![PromptOption { id: "yes".into(), label: "Publish".into(), style: None, words: false, computer: false }], ttl_ms: None }, T0);
+    let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }).collect();
+    let by_door = |seq: u64, at: i64, body: Value| Record { at, author: Some(records::DOOR.into()), ..rec(seq, CONNECTOR, through_door(&a, body)) };
+    let chat = vec![by_door(1, T0 as i64, json!({ "text": "publish after asking" })), by_door(2, T0 as i64 + 1, json!({ "kind": "prompt_response", "prompt": "p", "option": "yes", "agent": a.identity, "turn": old }))];
+    for (v, theirs) in [(no_door_of(&door), false), (door.clone(), true)] {
+        let mut next = Engine::new(State::default(), Settings::default(), "11111111111111111111111111111111").unwrap().with_runtime(crate::runtime::DEFAULT, &[]);
+        next.step(Input::Agents(vec![a.clone()]), T0 + 1);
+        next.recover(T0 + 1);
+        next.step(heard(Event::Connected(true)), T0 + 1);
+        let input = Input::CardRecord { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: chat[1].clone(), view: Some(v), since: 0, history: Box::new(Ok(crate::history::Journal { work: work.clone(), chat: chat.clone(), cause: Some(chat[0].clone()) })) };
+        let step = next.step(input, T0 + 1);
+        let closed: Vec<Value> = posts(&step).into_iter().filter(|(_, b)| b["kind"] == "turn.prompt.closed").map(|(_, b)| b).collect();
+        let fresh = records::turn_id(&a.fragment, "talk--k3x9", "chat", 2);
+        if !theirs {
+            assert!(closed.is_empty() && !next.state().turns.contains_key(&fresh), "carried by no door of its agent's: no answer");
+            continue;
+        }
+        assert_eq!((closed.len(), closed[0]["by"].as_str(), closed[0]["answerSeq"].as_u64()), (1, Some("npub1paul"), Some(2)), "closed by its owner: {closed:?}");
+        assert_eq!(next.state().turns.get(&fresh).map(|t| t.asker.as_str()), Some("npub1paul"), "a fresh turn, asked as its owner");
+    }
+}
+
+/// The same chat, its agent's row marking no door.
+fn no_door_of(v: &ChatView) -> ChatView {
+    ChatView { door: None, ..v.clone() }
+}
+
 /// Goal (Paul, 2026-10-26: SimpleX is a chat of its own): every turn in
 /// an agent's SimpleX chat while linked is handed as that chat's
 /// (`TurnStart::simplex`), whatever started it (its owner's phone, their

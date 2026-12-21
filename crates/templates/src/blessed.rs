@@ -342,7 +342,9 @@ mod tests {
     /// the computer's own SimpleX shows one. Method: every connector
     /// carries the one question module (the same bytes: Telegram's is a
     /// link to SimpleX's), imports it, and runs its mirror on its agent's
-    /// questions on `work` alone (`kinds`), not each step of its turns.
+    /// questions on `work` alone (`kinds`), not each step of its turns: a
+    /// door that shows buttons (Telegram) on their closures too, which take
+    /// its buttons off, and on its agent's menu (FIN-1294).
     #[test]
     fn every_connector_asks_one_way() {
         let question = |c: &str| {
@@ -353,11 +355,12 @@ mod tests {
             assert_eq!(question(c), question(CONNECTORS[0]), "{c}'s question module is the one");
             let t = template(c).unwrap();
             let app = String::from_utf8(bytes_of(t, t.file("app.mjs").unwrap())).unwrap();
-            assert!(app.contains(r#"import { asked } from "./applib/question.mjs";"#), "{c} words its questions with it");
+            assert!(app.contains(r#"import { asked } from "./applib/question.mjs";"#) || app.contains(r#"import { asked, buttoned } from "./applib/question.mjs";"#), "{c} words its questions with it");
             let m = manifest(c, &bytes_of(t, manifest_file(c).unwrap())).unwrap();
             let asks: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
             assert_eq!(asks.len(), 1, "{c} has one trigger on work");
-            assert_eq!((asks[0].run.as_str(), asks[0].from, asks[0].kinds.as_slice()), ("mirror", Some(fragment_proto::IdentityKind::Agent), &["turn.prompt".to_string()][..]), "{c}'s mirror runs on its agent's questions alone");
+            let kinds: &[&str] = if c == "telegram" { &["turn.prompt", "turn.prompt.closed", "commands"] } else { &["turn.prompt"] };
+            assert_eq!((asks[0].run.as_str(), asks[0].from, asks[0].kinds.as_slice()), ("mirror", Some(fragment_proto::IdentityKind::Agent), &kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>()[..]), "{c}'s mirror runs on its agent's questions alone");
         }
     }
 
