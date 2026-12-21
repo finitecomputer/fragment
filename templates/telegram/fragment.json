@@ -22,7 +22,7 @@
     "known": { "kind": "mutation", "role": "owner", "input": { "type": "object", "properties": { "bot": { "type": "object" }, "api": { "type": "string" }, "error": { "type": "string" }, "attempt": { "type": "string", "maxLength": 64 } } } },
     "propose": { "kind": "mutation", "input": { "type": "object", "required": ["user", "chat", "name"], "properties": { "nonce": { "type": "string" }, "code": { "type": "string" }, "user": { "type": "integer" }, "chat": { "type": "integer" }, "name": { "type": "string" } } } },
     "seen": { "kind": "mutation", "input": { "type": "object", "required": ["update"], "properties": { "update": { "type": "integer" } } } },
-    "said": { "kind": "mutation", "input": { "type": "object", "required": ["chat", "messages", "seq"], "properties": { "chat": { "type": "integer" }, "messages": { "type": "array", "maxItems": 16, "items": { "type": "integer" } }, "seq": { "type": "integer", "minimum": 1 } }, "additionalProperties": false } },
+    "said": { "kind": "mutation", "input": { "type": "object", "required": ["chat", "messages", "seq"], "properties": { "chat": { "type": "integer" }, "messages": { "type": "array", "maxItems": 16, "items": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" }, "words": { "type": "string", "maxLength": 64 } }, "additionalProperties": false } }, "seq": { "type": "integer", "minimum": 1 } }, "additionalProperties": false } },
     "quoted": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["chat", "message"], "properties": { "chat": { "type": "integer" }, "message": { "type": "integer" } }, "additionalProperties": false } },
     "route": { "kind": "query", "role": "editor" },
     "owe": { "kind": "mutation" },

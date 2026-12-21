@@ -102,17 +102,20 @@ where that frame can't sign in, in a tab.
   chat, theirs or their agent's, quotes that message's record
   (`reply_to`, as the chat's own Reply does), so their agent's runtime is
   handed its words, and the chat shows the quote; the part of it they
-  chose to quote, if any, comes quoted after a line saying so. The
+  chose to quote, if any (from a rich message, as an agent's replies
+  go, its rich texts' words), comes quoted after a line saying so. The
   connector remembers which record each Telegram message is (`said`: the
-  message it relayed, and each message an agent's reply went in, the
-  newest 2,000), so a reply to one it never saw (before this release, a
-  question, a pairing's answer) quotes nothing. A hidden link
-  (`text_link`) keeps its address after its words. An edit
+  message it relayed, with a digest of its words, and each message an
+  agent's reply went in, as each goes; the newest 2,000), so a reply to
+  one it never saw (before this release, a question, a pairing's answer)
+  quotes nothing. A hidden link (`text_link`) keeps its address after
+  its words, while the addresses fit beside every word (24 KiB). An edit
   (`edited_message`, which `connect` asks Telegram for) reaches their
   agent as a message of its own, worded as every door words one
   (`applib/edited.mjs`) and quoting the message it edits; its words
-  alone, never its file again, and an edit with no words (a live
-  location moving) says nothing. A sticker (its emoji), a location or a
+  alone, never its file again. An edit with no words (a live location
+  moving), or one that leaves its words as they were (its formatting
+  changed), says nothing. A sticker (its emoji), a location or a
   place (with a map's link), a contact (name and number) and a roll of
   the dice reach the agent as a line of words.
 - **Files in:** a photo, voice message, or document, video or audio file,

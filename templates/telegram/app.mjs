@@ -214,6 +214,28 @@ function quoted(text) {
   return lines.join("\n");
 }
 
+// Bot API RichText's words: a string, an array of them, or a styled
+// part (bold, a link, ...) around one (`text`); a custom emoji by its
+// alternative, a formula by its source. Bounded by the update's own size,
+// and RICH_DEPTH_MAX parts deep.
+const RICH_DEPTH_MAX = 16;
+function plain(rt, depth = 0) {
+  if (typeof rt === "string") return rt;
+  if (depth >= RICH_DEPTH_MAX || rt === null || typeof rt !== "object") return "";
+  if (Array.isArray(rt)) return rt.map((r) => plain(r, depth + 1)).join("");
+  if (typeof rt.alternative_text === "string") return rt.alternative_text;
+  if (typeof rt.expression === "string") return rt.expression;
+  return plain(rt.text, depth + 1);
+}
+
+// The part of a message a reply quotes (Bot API TextQuote): its text, or,
+// chosen from a rich message (as an agent's replies go), its rich texts'
+// words, a line each; QUOTE_MAX characters of it at most.
+function quoteOf(q) {
+  const text = typeof q?.text === "string" && q.text.trim() ? q.text : Array.isArray(q?.rich_texts) ? q.rich_texts.map((r) => plain(r)).join("\n") : "";
+  return [...text.trim()].slice(0, QUOTE_MAX).join("");
+}
+
 /// What its owner's message says, as theirs: `text` (bounded, trimmed)
 /// as it is, or marked as someone else's (above). Null: its owner's own
 /// words, unmarked. A reply to a message of this chat names that message
@@ -222,7 +244,7 @@ function quoted(text) {
 function marked(m, text, file = null) {
   const from = forwarded(m);
   const bot = m.via_bot ? (oneLine(m.via_bot.username) ? `@${oneLine(m.via_bot.username)}` : "a bot Telegram doesn't name") : null;
-  const quote = typeof m.quote?.text === "string" ? [...m.quote.text.trim()].slice(0, QUOTE_MAX).join("") : "";
+  const quote = quoteOf(m.quote);
   let said;
   if (from || bot) {
     const what = [from && `forwarded from ${from}`, bot && `sent through the inline bot ${bot}`].filter(Boolean).join(", ");
@@ -248,7 +270,9 @@ function marked(m, text, file = null) {
 // agent can open it. Telegram counts an entity's offset and length in
 // UTF-16 code units, as a JavaScript string does. A link whose words are
 // its address already, one too long, out of bounds or splitting a
-// character, or one overlapping a link after it, is left as it is.
+// character, or one overlapping a link before it, is left as it is; so is
+// one whose address no longer fits, in order, within WORDS_MAX_BYTES
+// beside every word of the message (no word of theirs is cut for one).
 const ENTITIES_MAX = 100; // Telegram's own: at most 100 entities a message
 const URL_MAX = 2048;
 const splits = (text, at) => at > 0 && at < text.length && /[\uDC00-\uDFFF]/.test(text[at]);
@@ -257,18 +281,24 @@ function linked(text, entities) {
   const links = entities
     .slice(0, ENTITIES_MAX)
     .filter((e) => e?.type === "text_link" && typeof e.url === "string" && Number.isInteger(e.offset) && Number.isInteger(e.length) && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
-    .sort((a, b) => b.offset - a.offset);
-  let out = text;
-  // from the last, so each one's offsets still hold in what is left
-  let before = text.length;
+    .sort((a, b) => a.offset - b.offset);
+  let room = WORDS_MAX_BYTES - utf8.encode(text).length;
+  let after = 0;
+  const shown = [];
   for (const e of links) {
     const end = e.offset + e.length;
     const url = e.url.replace(/[\p{C}\p{Z}]+/gu, "");
-    if (end > before || splits(text, e.offset) || splits(text, end) || !url || url.length > URL_MAX) continue;
-    before = e.offset;
+    if (e.offset < after || splits(text, e.offset) || splits(text, end) || !url || url.length > URL_MAX) continue;
+    after = end;
     if (text.slice(e.offset, end).trim() === url) continue;
-    out = `${out.slice(0, end)} (${url})${out.slice(end)}`;
+    const bytes = utf8.encode(` (${url})`).length;
+    if (bytes > room) continue;
+    room -= bytes;
+    shown.push({ end, url });
   }
+  // from the last, so each one's offset still holds in what is left
+  let out = text;
+  for (const { end, url } of shown.reverse()) out = `${out.slice(0, end)} (${url})${out.slice(end)}`;
   return out;
 }
 
@@ -356,6 +386,10 @@ function fileOf(m) {
 }
 
 const utf8 = new TextEncoder();
+// What a relayed message said, as a short digest (`said`'s `words`): an
+// edit that leaves it as it was (its formatting changed, or a field
+// Telegram edits that the connector does not carry) is no correction.
+const digestOf = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(s)))].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
 // `s` cut to at most `max` UTF-8 bytes, whole characters only
 function within(s, max) {
   let out = "";
@@ -534,7 +568,7 @@ export class App extends DurableObject {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)");
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (chat, message))");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, words TEXT, PRIMARY KEY (chat, message))");
   }
 
   get(k) {
@@ -679,22 +713,23 @@ export class App extends DurableObject {
   }
 
   // Telegram messages of chat `chat` that are chat record `seq`: its
-  // owner's message relayed, or the messages an agent's reply went in.
-  // The newest SAID_MAX are kept, by message id (Telegram counts a chat's
-  // messages up); an edit's record takes its message's place.
+  // owner's message relayed (with the digest of what it said, `words`), or
+  // the messages an agent's reply went in. The newest SAID_MAX are kept,
+  // by message id (Telegram counts a chat's messages up); an edit's record
+  // takes its message's place.
   said({ chat, messages, seq }) {
-    for (const message of messages) {
-      this.ctx.storage.sql.exec("INSERT INTO said (chat, message, seq) VALUES (?, ?, ?) ON CONFLICT (chat, message) DO UPDATE SET seq = excluded.seq", chat, message, seq);
+    for (const { id, words = null } of messages) {
+      this.ctx.storage.sql.exec("INSERT INTO said (chat, message, seq, words) VALUES (?, ?, ?, ?) ON CONFLICT (chat, message) DO UPDATE SET seq = excluded.seq, words = excluded.words", chat, id, seq, words);
     }
     this.ctx.storage.sql.exec("DELETE FROM said WHERE rowid NOT IN (SELECT rowid FROM said ORDER BY message DESC LIMIT ?)", SAID_MAX);
     return { ok: true };
   }
 
-  // the chat record Telegram message `message` is, or null: one this
-  // connector relayed or sent, while it is kept
+  // the chat record Telegram message `message` is, or null, and the digest
+  // of what it said: one this connector relayed or sent, while it is kept
   quoted({ chat, message }) {
-    const row = this.ctx.storage.sql.exec("SELECT seq FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
-    return { seq: row ? row.seq : null };
+    const row = this.ctx.storage.sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
+    return { seq: row ? row.seq : null, words: row?.words ?? null };
   }
 
   // a relayed message the agent owes an answer: `typing` shows it working
@@ -782,9 +817,13 @@ export class App extends DurableObject {
     const mine = marked(m, said, file) ?? said;
     const relayed = edit ? edited("Telegram", mine) : mine;
     // the message of this chat it quotes, as the chat's record of it: the
-    // one it replies to, or the one an edit corrects (none it never saw)
+    // one it replies to, or the one an edit corrects (none it never saw);
+    // an edit that left its words as they were relayed says nothing new
     const quotes = edit ? m.message_id : m.reply_to_message?.message_id;
-    const replyTo = Number.isInteger(quotes) ? (await job.call("quoted", { chat: m.chat.id, message: quotes })).seq : null;
+    const q = Number.isInteger(quotes) ? await job.call("quoted", { chat: m.chat.id, message: quotes }) : null;
+    const replyTo = q?.seq ?? null;
+    const digest = await digestOf(mine);
+    if (edit && q?.words === digest) return { ignored: "an edit that changed none of its words" };
     // its file, kept here before it is published: one too big for
     // Telegram to hand over is asked for not at all; one that does not
     // come is said so, and nothing of its message goes
@@ -800,7 +839,7 @@ export class App extends DurableObject {
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
     const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}), ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) }, "message");
-    if (Number.isInteger(m.message_id) && Number.isInteger(seq)) await job.call("said", { chat: m.chat.id, messages: [m.message_id], seq });
+    if (Number.isInteger(m.message_id) && Number.isInteger(seq)) await job.call("said", { chat: m.chat.id, messages: [{ id: m.message_id, words: digest }], seq });
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
@@ -855,12 +894,19 @@ export class App extends DurableObject {
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
     if (isWork) return { sent: (await sendPlain(job, api, paired.chat, text)).length };
+    // the messages its reply went in are its record as soon as each went,
+    // so a reply to one of them in Telegram quotes it, even while the rest
+    // of it is still going
+    const said = async (ids) => {
+      const messages = ids.filter(Number.isInteger).map((id) => ({ id }));
+      if (messages.length && Number.isInteger(record.seq)) await job.call("said", { chat: paired.chat, messages, seq: record.seq });
+    };
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
     const words = text ? await sendRich(job, api, paired.chat, text) : [];
+    await said(words);
     let sent = words.length;
     let carried = 0;
-    const went = [...words];
     const missed = [];
     // its account unpaired, or another paired, meanwhile: nothing more goes
     const gone = () => ({ sent: sent + carried, files: carried, why: "no longer paired" });
@@ -872,7 +918,7 @@ export class App extends DurableObject {
       if (out.why) missed.push(NOT_SENT(f, out.why));
       else {
         carried += 1;
-        went.push(out.id);
+        await said([out.id]);
       }
     }
     if (files.length > FILES_OUT_MAX) missed.push(MORE_FILES(files.length - FILES_OUT_MAX));
@@ -881,10 +927,6 @@ export class App extends DurableObject {
       await send(job, api, paired.chat, missed.join("\n"));
       sent += 1;
     }
-    // the messages its reply went in are its record, so a reply to one of
-    // them in Telegram quotes it
-    const ids = went.filter(Number.isInteger);
-    if (ids.length && Number.isInteger(record.seq)) await job.call("said", { chat: paired.chat, messages: ids, seq: record.seq });
     return { sent: sent + carried, ...(files.length ? { files: carried } : {}) };
   }
 }

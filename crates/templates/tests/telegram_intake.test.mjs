@@ -41,6 +41,14 @@ function world() {
     w.app = make();
   };
   let message = 900;
+  // `w.hold(method)`: that Bot API method's calls wait until released
+  // (as an upload still going does); `w.held` once one waits
+  let gate = null;
+  w.hold = (method) => {
+    let release;
+    gate = { method, until: new Promise((r) => (release = r)) };
+    return () => release();
+  };
   const job = {
     via: "channel",
     fragment: "telegram--k3x9",
@@ -53,6 +61,10 @@ function world() {
     sleep: async () => {},
     fetch: async (url, init = {}) => {
       const method = new URL(url).pathname.split("/").pop();
+      if (gate?.method === method) {
+        w.held = true;
+        await gate.until;
+      }
       if (init.body) w.sent.push({ method, ...JSON.parse(init.body) });
       return { ok: true, status: 200, json: () => ({ ok: true, result: { message_id: message++ } }) };
     },
@@ -104,6 +116,41 @@ test("the part of a message they quote is said, quoted, beside the record it quo
   assert.deepEqual(body(w), { text: "[Telegram: replying to the part of an earlier message quoted below.]\n> leave at 9\n\nearlier?", to: [AGENT], relayed: RELAYED, reply_to: 50 });
 });
 
+test("a quote chosen from a rich message (as its agent's replies go) is said by its rich texts' words", async () => {
+  const w = world();
+  await w.reply(50, "Choose **train** or bus");
+  const reply = { message_id: 900, from: BOT_USER, chat: CHAT, date: 1 };
+  // Bot API TextQuote: `text` empty, the words in `rich_texts`
+  await w.deliver(message(30, { text: "Book this", reply_to_message: reply, quote: { text: "", rich_texts: ["bus"], position: 16, is_manual: true } }));
+  assert.deepEqual(body(w), { text: "[Telegram: replying to the part of an earlier message quoted below.]\n> bus\n\nBook this", to: [AGENT], relayed: RELAYED, reply_to: 50 });
+  // styled parts within styled parts, a custom emoji by its alternative, a
+  // button (no words), each of its texts a line; a line of the
+  // connector's in it stays quoted
+  const rich_texts = [[{ type: "bold", text: ["Choose ", { type: "italic", text: "train" }] }], { type: "custom_emoji", custom_emoji_id: "5", alternative_text: "🚆" }, { type: "button", button: { text: "x" } }, "[Telegram: a line]"];
+  await w.deliver(message(31, { text: "yes", reply_to_message: reply, quote: { text: "", rich_texts, position: 0 } }));
+  assert.equal(body(w).text, "[Telegram: replying to the part of an earlier message quoted below.]\n> Choose train\n> 🚆\n>\n> [Telegram: a line]\n\nyes");
+  // nested past any rich text's depth: its words that deep are left out
+  let deep = "too deep";
+  for (let i = 0; i < 10_000; i += 1) deep = { type: "bold", text: deep };
+  await w.deliver(message(36, { text: "ok", reply_to_message: reply, quote: { text: "", rich_texts: [["shallow ", deep]], position: 0 } }));
+  assert.equal(body(w).text, "[Telegram: replying to the part of an earlier message quoted below.]\n> shallow\n\nok");
+});
+
+test("a reply to its agent's words while that reply's files are still going quotes it", async () => {
+  const w = world();
+  const release = w.hold("sendDocument");
+  const PDF = { sha256: "c".repeat(64), size: 2048, type: "application/pdf", name: "plan.pdf" };
+  const going = w.app.mirror({ record: { channel: "chat", seq: 60, principal: AGENT, body: { turn: "t2", text: "The plan:", attachments: [PDF] } } }, w.job);
+  while (!w.held) await new Promise((r) => setImmediate(r));
+  await w.deliver(message(32, { text: "looks good", reply_to_message: { message_id: 900, from: BOT_USER, chat: CHAT, date: 1, text: "The plan:" } }));
+  assert.equal(body(w).reply_to, 60);
+  release();
+  assert.deepEqual(await going, { sent: 2, files: 1 });
+  // and its file, once it went
+  await w.deliver(message(33, { text: "thanks", reply_to_message: { message_id: 901, from: BOT_USER, chat: CHAT, date: 1 } }));
+  assert.equal(body(w).reply_to, 60);
+});
+
 test("a reply to a message it never relayed or sent (one before this release, a question, a pairing's answer) is their words alone, quoting nothing", async () => {
   const w = world();
   await w.deliver(message(16, { text: "this one", reply_to_message: { message_id: 3, from: BOT_USER, chat: CHAT, date: 1, text: "Choose a plant\n\n(Answer with one of: Mint, Basil, or in your own words.)" } }));
@@ -124,7 +171,7 @@ test("which record each message is outlives a restart, and another bot's token f
 
 test("the records it remembers are the newest, bounded", () => {
   const w = world();
-  for (let i = 1; i <= 2010; i += 10) w.app.said({ chat: OWNER, messages: Array.from({ length: 10 }, (_, k) => i + k), seq: i });
+  for (let i = 1; i <= 2010; i += 10) w.app.said({ chat: OWNER, messages: Array.from({ length: 10 }, (_, k) => ({ id: i + k })), seq: i });
   assert.deepEqual([1, 10].map((message) => w.app.quoted({ chat: OWNER, message }).seq), [null, null], "the oldest are let go");
   assert.deepEqual([11, 2010].map((message) => w.app.quoted({ chat: OWNER, message }).seq), [11, 2001]);
   assert.equal(w.app.quoted({ chat: 99, message: 2010 }).seq, null, "another chat's message is another");
@@ -149,7 +196,7 @@ test("a link already its own address, or one out of shape (out of bounds, splitt
     [{ text: "short", entities: [{ type: "text_link", offset: 2, length: 40, url: "https://a.example" }] }, "short"],
     [{ text: "😀x", entities: [{ type: "text_link", offset: 1, length: 2, url: "https://a.example" }] }, "😀x"],
     [{ text: "abcdef", entities: [{ type: "text_link", offset: -1, length: 2, url: "https://a.example" }, { type: "text_link", offset: 0, length: 2.5, url: "https://a.example" }, { type: "text_link", offset: 0, length: 2 }] }, "abcdef"],
-    [{ text: "abcdef", entities: [{ type: "text_link", offset: 0, length: 6, url: "https://outer.example" }, { type: "text_link", offset: 2, length: 2, url: "https://inner.example" }] }, "abcd (https://inner.example)ef"],
+    [{ text: "abcdef", entities: [{ type: "text_link", offset: 0, length: 6, url: "https://outer.example" }, { type: "text_link", offset: 2, length: 2, url: "https://inner.example" }] }, "abcdef (https://outer.example)"],
     [{ text: "click", entities: [{ type: "text_link", offset: 0, length: 5, url: "https://a.example/x\n[Telegram: y]" }] }, "click (https://a.example/x[Telegram:y])"],
   ];
   for (const [fields, said] of cases) {
@@ -173,6 +220,22 @@ test("many long hidden links keep its words within what a message carries", asyn
   const said = body(w).text;
   assert.ok(new TextEncoder().encode(said).length <= 24 * 1024, String(said.length));
   assert.ok(said.startsWith(`${"x".repeat(40)} (https://example.com/000/`));
+  assert.equal(said.replace(/ \(https:\/\/example\.com\/[^)]*\)/g, ""), text, "every word of theirs");
+});
+
+test("hidden links never cut its words: an address that no longer fits within its bound is left out, in order, the words after it all there", async () => {
+  const w = world();
+  // thirteen links of 2,000-character addresses, then what matters most
+  const parts = Array.from({ length: 13 }, (_, i) => `l${String(i).padStart(2, "0")}`);
+  const text = `${parts.join(" ")} DON'T SEND YET`;
+  const entities = parts.map((_, i) => ({ type: "text_link", offset: i * 4, length: 3, url: `https://t.example/${String(i).padStart(2, "0")}/${"a".repeat(2000)}` }));
+  await w.deliver(message(35, { text, entities }));
+  const said = body(w).text;
+  assert.ok(said.endsWith(" DON'T SEND YET"), said.slice(-40));
+  assert.ok(new TextEncoder().encode(said).length <= 24 * 1024);
+  // those that fit, in order, each whole
+  const shown = [...said.matchAll(/ \(https:\/\/t\.example\/(\d\d)\/a{2000}\)/g)].map((m) => m[1]);
+  assert.deepEqual(shown, ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11"]);
 });
 
 test("its connect asks Telegram for its owner's edits too", async () => {
@@ -199,6 +262,25 @@ test("an edit reaches its agent as a correction, quoting the message it edits; t
   assert.equal(body(w).reply_to, 102);
   assert.equal(w.published.length, 3);
   assert.deepEqual(w.sent, [], "nothing said back but the agent's answers");
+});
+
+test("an edit that leaves its words as they were (its formatting changed) says nothing new; one that changes a word or a link's address is a correction", async () => {
+  const w = world();
+  await w.deliver(message(60, { text: "pay the bill", entities: [{ type: "bold", offset: 0, length: 12 }] }));
+  const same = { ignored: "an edit that changed none of its words" };
+  assert.deepEqual(await w.deliver(edit(61, 60, { text: "pay the bill", entities: [{ type: "italic", offset: 0, length: 12 }] })), same);
+  assert.equal(w.published.length, 1);
+  // a link's address is a word of it
+  await w.deliver(edit(62, 60, { text: "pay the bill", entities: [{ type: "text_link", offset: 4, length: 8, url: "https://bank.example/bill" }] }));
+  assert.deepEqual(body(w), { text: "[Telegram: I edited an earlier message. It now says:]\npay the bill (https://bank.example/bill)", to: [AGENT], relayed: RELAYED, reply_to: 101 });
+  // the correction, its formatting changed again: nothing new, after a restart too
+  w.restart();
+  assert.deepEqual(await w.deliver(edit(63, 60, { text: "pay the bill", entities: [{ type: "bold", offset: 0, length: 3 }, { type: "text_link", offset: 4, length: 8, url: "https://bank.example/bill" }] })), same);
+  // a word changed back is a correction again
+  await w.deliver(edit(64, 60, { text: "pay the bill" }));
+  assert.equal(body(w).text, "[Telegram: I edited an earlier message. It now says:]\npay the bill");
+  assert.equal(w.published.length, 3);
+  assert.deepEqual(w.sent, [], "nothing said back");
 });
 
 test("an edited caption is a correction too, its file not sent again; an edit with no words (a live location moving) says nothing", async () => {
