@@ -31,6 +31,11 @@ const AGENT = "npub1agent";
 const RELAYED = { via: "telegram", for: "npub1owner", agent: "juniper--k3x9" };
 const sha = (s) => createHash("sha256").update(s).digest("hex");
 const flush = () => new Promise((r) => setImmediate(r));
+// a turn of the loop, then a millisecond at a time (a digest's
+// thread-pool work is slower on a loaded machine); a wait's bound is 5 s
+// of real time (the clock the app reads is the test's own)
+const REAL_MS_MAX = 5000;
+const turn = (i) => (i < 100 ? flush() : new Promise((r) => setTimeout(r, 1)));
 
 // a connector paired with OWNER and bound as its agent's door, on a store
 // that outlives the app (`restart`), and Telegram's files, by id `f<n>`:
@@ -40,7 +45,7 @@ function world() {
   const db = new DatabaseSync(":memory:");
   const sql = { exec: (q, ...p) => { const st = db.prepare(q); const rows = /^\s*select\b|\breturning\b/i.test(q) ? st.all(...p) : (st.run(...p), []); return { toArray: () => rows }; } };
   // `active`: runs going, neither asleep, waiting on a gate, nor ended
-  const w = { published: [], sent: [], kept: [], sleeps: [], gates: {}, active: 0 };
+  const w = { published: [], sent: [], kept: [], sleeps: [], gates: {}, gathers: {}, active: 0 };
   const parked = async (p) => {
     w.active -= 1;
     try {
@@ -62,7 +67,11 @@ function world() {
     via: "channel",
     fragment: "telegram--k3x9",
     door: { to: AGENT, relayed: RELAYED },
-    call: async (op, input) => (op === "typing" ? { run: 9 } : w.app[op](input, { agent: null })),
+    call: async (op, input) => {
+      // `w.holdGather(update)`: that update's part waits to gather until released
+      if (op === "gather" && w.gathers[input.update]) await parked(w.gathers[input.update]);
+      return op === "typing" ? { run: 9 } : w.app[op](input, { agent: null });
+    },
     publish: async (channel, body, kind) => {
       // `w.stall()`: the next publish waits until released, as a step the
       // platform is slow to answer does
@@ -94,6 +103,11 @@ function world() {
     },
   };
   w.job = job;
+  w.holdGather = (update) => {
+    let release;
+    w.gathers[update] = new Promise((r) => (release = r));
+    return () => release();
+  };
   w.stall = () => {
     let release;
     w.stalled = new Promise((r) => (release = r));
@@ -106,7 +120,8 @@ function world() {
   // until every run going is asleep, at a gate, or ended (its steps'
   // awaits, a digest's among them, take more than a turn of the loop)
   w.settle = async () => {
-    for (let i = 0; i < 1000 && w.active > 0; i++) await flush();
+    const until = performance.now() + REAL_MS_MAX;
+    for (let i = 0; w.active > 0 && performance.now() < until; i++) await turn(i);
     assert.equal(w.active, 0, "every run settled");
   };
   // a file that comes only once `open()` is called
@@ -118,7 +133,8 @@ function world() {
   };
   // until `n` runs wait on a sleep
   w.asleep = async (n = 1) => {
-    for (let i = 0; i < 1000 && w.sleeps.length < n; i++) await flush();
+    const until = performance.now() + REAL_MS_MAX;
+    for (let i = 0; w.sleeps.length < n && performance.now() < until; i++) await turn(i);
     assert.ok(w.sleeps.length >= n, `${n} asleep`);
   };
   // the soonest sleep ends: that much time passes
@@ -230,6 +246,9 @@ test("a batch carries at most what one message does: ten parts, eight files; pas
   for (let n = 51; n <= 57; n++) assert.deepEqual(await w.deliver(item(n, "g5")), { gathered: 1 });
   // the album's ninth photo: past eight files, so the next batch, which it leads
   const ninth = w.deliver(item(58, "g5"));
+  // gathered (its run asleep) before the next comes: two runs side by side
+  // gather in either order
+  await w.settle();
   assert.deepEqual(await w.deliver(item(59, "g5")), { gathered: 2 });
   await w.asleep(2);
   const [a, b] = await w.until(Promise.all([first, ninth]));
@@ -252,6 +271,7 @@ test("a batch goes only after the one before it went: its photo slow to come, or
   const first = w.deliver(item(140, "g14", { caption: "which?" }));
   await w.asleep();
   const second = w.deliver(item(141, "g14"));
+  await w.settle();
   for (let n = 142; n <= 147; n++) assert.deepEqual(await w.deliver(item(n, "g14")), { gathered: 1 });
   const ninth = w.deliver(item(148, "g14"));
   await w.settle();
@@ -300,6 +320,27 @@ test("an edit back to what was relayed, while the edit before it has not gone ye
   assert.equal(w.published[1].body.text, "[Telegram: I edited an earlier message. It now says:]\nUse 3pm\n\n[Telegram: I edited an earlier message. It now says:]\nUse 5pm");
   // once gone, the same words again are nothing new
   assert.deepEqual(await w.deliver(correction(173, "Use 5pm")), { ignored: "an edit that changed none of its words" });
+  // its edit taken, its publishing slow: an edit back is weighed against it
+  const release = w.stall();
+  const slow = w.deliver(correction(174, "Use 4pm"));
+  await w.asleep();
+  await w.pass();
+  assert.equal(w.published.length, 2, "taken, not yet gone");
+  const back = w.deliver(correction(175, "Use 5pm"));
+  await w.settle();
+  release();
+  await w.until(Promise.all([slow, back]));
+  assert.deepEqual(w.published.slice(2).map((p) => p.body.text), ["[Telegram: I edited an earlier message. It now says:]\nUse 4pm", "[Telegram: I edited an earlier message. It now says:]\nUse 5pm"]);
+  // two edits whose runs go side by side, each looked its message up
+  // before either gathers: each is weighed as it gathers, in turn
+  const [first, second] = [w.holdGather(176), w.holdGather(177)];
+  const both = [w.deliver(correction(176, "Use 6pm")), w.deliver(correction(177, "Use 5pm"))];
+  await w.settle();
+  first();
+  await w.settle();
+  second();
+  await w.until(Promise.all(both));
+  assert.equal(w.published.at(-1).body.text, "[Telegram: I edited an earlier message. It now says:]\nUse 6pm\n\n[Telegram: I edited an earlier message. It now says:]\nUse 5pm");
 });
 
 test("words past what a message carries open the next batch, so none is cut", async () => {
@@ -360,11 +401,11 @@ test("a photo still coming holds its batch until it is kept; one too big is said
   // a photo past what a bot may fetch: said so, its album's others go
   const next = w.deliver(item(120, "g12", { caption: "and these" }));
   await w.asleep();
-  assert.deepEqual(await w.deliver(message(121, { media_group_id: "g12", document: { file_id: "big1", file_unique_id: "b", file_name: "scan.pdf", file_size: 25 * 1024 * 1024 } })), { ignored: "too big" });
+  assert.deepEqual(await w.deliver(message(121, { media_group_id: "g12", document: { file_id: "big1", file_unique_id: "b", file_name: "scan.pdf", file_size: 30 * 1024 * 1024 } })), { ignored: "too big" });
   await w.until(next);
   assert.deepEqual(w.published[1].body, { text: "and these", to: [AGENT], relayed: RELAYED, attachments: [attached("f120")] });
   assert.equal(w.sent.length, 1);
-  assert.match(w.sent[0], /^That file is 25 MB/);
+  assert.match(w.sent[0], /^That file is 30 MB/);
 });
 
 test("an edit sent while its message's photo is still coming goes with it, after it, as one message; a reply then quotes that message", async () => {

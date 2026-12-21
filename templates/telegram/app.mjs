@@ -637,7 +637,8 @@ export class App extends DurableObject {
     // (`gather`); a batch's id is never another's after it went
     // `taken`: its parts taken, the batch kept until it went (`went`)
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, lead INTEGER NOT NULL, opened INTEGER NOT NULL, last INTEGER NOT NULL, joinable INTEGER NOT NULL, taken INTEGER NOT NULL DEFAULT 0)");
-    // `ready`: 0 its file still coming, 1 ready to go, -1 its file lost;
+    // `ready`: 0 its file still coming, 1 ready to go, -1 its file lost,
+    // 2 taken (kept until its batch went);
     // `message`, `reply_to`: its part's Telegram message, and the record it quotes
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS parts (update_id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, ready INTEGER NOT NULL, bytes INTEGER NOT NULL, files INTEGER NOT NULL, message INTEGER, reply_to INTEGER, part TEXT NOT NULL)");
   }
@@ -799,20 +800,18 @@ export class App extends DurableObject {
   // the chat record Telegram message `message` is, or null, and the digest
   // of what it said: one this connector relayed or sent, while it is kept
   quoted({ chat, message }) {
-    const sql = this.ctx.storage.sql;
-    const row = sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
-    // its words as they will go, if a batch holds it (an edit not gone yet)
-    const coming = sql.exec("SELECT p.part FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.message = ? ORDER BY p.update_id DESC LIMIT 1", chat, message).toArray()[0];
-    const words = coming ? JSON.parse(coming.part).words : row?.words;
-    return { seq: row ? row.seq : null, words: typeof words === "string" ? words : null };
+    const row = this.ctx.storage.sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
+    return { seq: row ? row.seq : null, words: row?.words ?? null };
   }
 
   // A message of its owner's, update `update` of chat `chat`, as a part of
-  // the chat's open batch (above): its `part` ({text, message, reply_to?})
-  // and how much of a message it takes (`bytes` of words, `files`). The
-  // part that opens a batch leads it. Taken once: the same update again
-  // answers as it did.
-  gather({ update, chat, part, bytes, files }) {
+  // the chat's open batch (above): its `part` ({text, message, words,
+  // reply_to?}) and how much of a message it takes (`bytes` of words,
+  // `files`). The part that opens a batch leads it. Taken once: the same
+  // update again answers as it did. An `edit` whose words are its
+  // message's latest (a batch's, gone or not, else the record's) is
+  // nothing new (`unchanged`), decided here, at once with its gathering.
+  gather({ update, chat, part, bytes, files, edit = false }) {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
     const led = (batch) => ({ batch, lead: sql.exec("SELECT lead FROM batches WHERE id = ?", batch).toArray()[0]?.lead === update });
@@ -822,6 +821,11 @@ export class App extends DurableObject {
     for (const { id } of old) {
       sql.exec("DELETE FROM parts WHERE batch = ?", id);
       sql.exec("DELETE FROM batches WHERE id = ?", id);
+    }
+    if (edit) {
+      const latest = sql.exec("SELECT p.part FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.message = ? ORDER BY p.update_id DESC LIMIT 1", chat, part.message).toArray()[0];
+      const words = latest ? JSON.parse(latest.part).words : sql.exec("SELECT words FROM said WHERE chat = ? AND message = ?", chat, part.message).toArray()[0]?.words;
+      if (typeof words === "string" && words === part.words) return { unchanged: true };
     }
     let open = sql.exec("SELECT id, opened FROM batches WHERE chat = ? AND joinable = 1 ORDER BY id DESC LIMIT 1", chat).toArray()[0];
     if (open) {
@@ -872,13 +876,18 @@ export class App extends DurableObject {
       if (coming > 0 && now - b.last < GATHER_READY_MS) return { wait: grown(now - b.last) };
     }
     const parts = sql.exec("SELECT part FROM parts WHERE batch = ? AND ready = 1 ORDER BY update_id", batch).toArray().map((r) => JSON.parse(r.part));
-    sql.exec("DELETE FROM parts WHERE batch = ?", batch);
+    // those taken are kept until it went (an edit is weighed against
+    // them); a file still coming goes on its own (`kept`: `left`)
+    sql.exec("DELETE FROM parts WHERE batch = ? AND ready != 1", batch);
+    sql.exec("UPDATE parts SET ready = 2 WHERE batch = ?", batch);
     sql.exec("UPDATE batches SET joinable = 0, taken = 1 WHERE id = ?", batch);
     return { parts };
   }
 
-  // batch `batch` went (or had nothing to go): the next may go
+  // batch `batch` went (or had nothing to go), its parts with it: the next
+  // may go
   went({ batch }) {
+    this.ctx.storage.sql.exec("DELETE FROM parts WHERE batch = ?", batch);
     this.ctx.storage.sql.exec("DELETE FROM batches WHERE id = ?", batch);
     return { ok: true };
   }
@@ -971,14 +980,13 @@ export class App extends DurableObject {
     // one it replies to, or the one an edit corrects (none it never saw);
     // an edit that left its words as they were relayed says nothing new
     const quotes = edit ? m.message_id : m.reply_to_message?.message_id;
-    const q = Number.isInteger(quotes) ? await job.call("quoted", { chat: m.chat.id, message: quotes }) : null;
-    const replyTo = q?.seq ?? null;
-    const digest = await digestOf(mine);
-    if (edit && q?.words === digest) return { ignored: "an edit that changed none of its words" };
+    const replyTo = Number.isInteger(quotes) ? (await job.call("quoted", { chat: m.chat.id, message: quotes })).seq : null;
     // a part of the chat's open batch, or the first of a new one, which it
-    // leads (`gather`)
-    const part = { text: relayed, message: m.message_id, words: digest, ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) };
-    const { batch, lead } = await job.call("gather", { update: update.update_id, chat: m.chat.id, part, bytes: utf8.encode(relayed).length, files: file ? 1 : 0 });
+    // leads (`gather`); an edit that left its words as they were relayed,
+    // or will be, says nothing new
+    const part = { text: relayed, message: m.message_id, words: await digestOf(mine), ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) };
+    const { batch, lead, unchanged } = await job.call("gather", { update: update.update_id, chat: m.chat.id, part, bytes: utf8.encode(relayed).length, files: file ? 1 : 0, ...(edit ? { edit } : {}) });
+    if (unchanged) return { ignored: "an edit that changed none of its words" };
     // its file, kept here before its batch goes: one too big for Telegram
     // to hand over is asked for not at all; one that does not come is said
     // so, and nothing of its message goes

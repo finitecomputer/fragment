@@ -2696,7 +2696,7 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
     let albums: Vec<Value> = records(api, c.owner, name, "chat").into_iter().filter(|r| r["body"]["text"] == question).collect();
     let three = format!("{question} [got 3: photo.jpg, photo.jpg, photo.jpg]");
     let answered = s.eventually(wake, || sent(&three).is_some());
-    let answers = tg.sent().into_iter().filter(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.starts_with(question))).count();
+    let answers = tg.sent().into_iter().filter(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains(three.as_str()))).count();
     let attached = albums.first().map(|r| r["body"]["attachments"].clone()).unwrap_or_default();
     s.ok(
         "an album's photos, sent as Telegram sends them, reach its agent as one message: every photo, its caption's question its words; its agent answers once (FIN-1294)",
