@@ -22,7 +22,7 @@ const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
 // (each old agent's offer naming its new one). `first`: their first agent made
 // and talked to already (none: a mover's account, whose first agent is the
 // move's).
-function platform({ first: seeded = true } = {}) {
+function platform({ first: seeded = true, guest = false } = {}) {
   const rows = [];
   const files = new Map();
   const members = new Map();
@@ -32,6 +32,10 @@ function platform({ first: seeded = true } = {}) {
   let made = 0;
   let cut = null;
   const writes = [];
+  // calls held until `release` (FIN-1287: two tabs at once)
+  let hold = null;
+  const held = [];
+  let calls = 0;
   const row = (name) => rows.find((f) => f.name === name);
   const make = (label, kind, title) => {
     const n = made++;
@@ -49,6 +53,7 @@ function platform({ first: seeded = true } = {}) {
     let m;
     if (method === "POST" && path === "/api/fragments") return { name: make(body.label, body.template, body.title) };
     if (method === "GET" && path === "/api/computers") return { computers: [computer] };
+    if (method === "GET" && path === "/api/seat") return { guest, seat: null };
     if ((m = path.match(/^\/api\/computers\/c1\/agents\/([^/]+)$/)) && method === "PUT") {
       if (!computer.agents.some((a) => a.fragment === m[1])) computer.agents.push({ fragment: m[1], identity: `npub1${labelOf(m[1])}` });
       return { agents: computer.agents };
@@ -93,7 +98,12 @@ function platform({ first: seeded = true } = {}) {
     throw new Error(`no route: ${method} ${path}`);
   };
   const api = async (method, path, body) => {
+    calls++;
     if (method !== "GET") writes.push(`${method} ${path}`);
+    if (hold && hold(method, path, body)) {
+      const failed = await new Promise((r) => held.push(r));
+      if (failed) throw new Error("Failed to fetch");
+    }
     if (cut && cut.when(method, path, body)) {
       const { done } = cut;
       cut = null;
@@ -127,6 +137,22 @@ function platform({ first: seeded = true } = {}) {
     writes: () => writes.splice(0),
     // the next call `when` names fails; `done`, after it was done
     cut: (when, done = false) => { cut = { when, done }; },
+    // every call `when` names waits until `release` (each failing, `failed`)
+    hold: (when) => { hold = when; },
+    holding: () => held.length,
+    release: (failed = false) => {
+      hold = null;
+      for (const r of held.splice(0)) r(failed);
+    },
+    // an agent of theirs on their computer, as an earlier making left it
+    assign: (fragment, identity) => computer.agents.push({ fragment, identity }),
+    // until no call has been made for a while: every making there is, done
+    quiet: async () => {
+      for (let n = -1; n !== calls; ) {
+        n = calls;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+    },
   };
 }
 
@@ -135,9 +161,15 @@ function platform({ first: seeded = true } = {}) {
 // "settings"), or none (home), and the notices it drew. `atHere`: at a
 // private home, which names are the home's own (shell.js's `places`); the
 // rest are its platform's, shown beside them.
-function page(world, { at = null, atHere } = {}) {
+function page(world, { at = null, atHere, guest = false } = {}) {
   const state = { fragments: [], computer: null, agents: new Map(), frames: new Set() };
   const notices = [];
+  // where the page is (null: home), and their seat as the page read it (null: unread)
+  let here = at;
+  let guestNow = guest;
+  let action = null;
+  // the notice shown (its ask: shell.js `asks`), which a chat opened takes away
+  let told = 0;
   const load = async () => {
     state.fragments = world.rows();
     state.computer = world.computer();
@@ -149,8 +181,8 @@ function page(world, { at = null, atHere } = {}) {
   const titleOf = (name) => state.fragments.find((f) => f.name === name)?.title || labelOf(name);
   const onboarding = createOnboarding({
     api: world.api,
-    ui: { $: node, el: node, notice: (title) => notices.push(title) },
-    account: { person: () => ({ email: "kim@e2e.test" }), isGuest: () => false, setGuest() {}, hasInvites: () => 0 },
+    ui: { $: node, el: node, notice: (title, text, act) => { action = act ?? null; notices.push(title); return ++told; }, hideNotice: () => { told++; }, noticeCurrent: (ask) => ask === told },
+    account: { person: () => ({ email: "kim@e2e.test" }), isGuest: () => guestNow, setGuest: (g) => { guestNow = g; }, hasInvites: () => 0 },
     fragments: {
       // shell.js's: the page's own place's rows
       allFragments: () => state.fragments.filter((f) => !atHere || atHere(f.name)),
@@ -158,9 +190,13 @@ function page(world, { at = null, atHere } = {}) {
       own,
       labelOf,
       titleOf,
+      // shell.js's: their first agent on a computer, else, before one took
+      // it, their agent fragment
       primaryAgent: (where = () => true) => {
         const first = [...state.agents.values()].find((a) => where(a.fragment));
-        return first ? { fragment: first.fragment, identity: first.identity } : null;
+        if (first) return { fragment: first.fragment, identity: first.identity };
+        const f = state.fragments.find((x) => x.kind === "agent" && own(x) && where(x.name) && (!atHere || atHere(x.name)));
+        return f ? { fragment: f.name, identity: null } : null;
       },
       agentsOwnChat: (agent, where = () => true) => chats().find((f) => own(f) && where(f.name) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null,
       atHere,
@@ -175,21 +211,39 @@ function page(world, { at = null, atHere } = {}) {
       seg: (s) => encodeURIComponent(s),
     },
     computer: { computerView: () => state.computer, computerFailed: () => false, agents: () => state.agents, computerOf: async () => state.computer, computerIs() {} },
-    navigation: { start() {}, openChat: (name) => state.frames.add(name), atHome: () => !at, hasFrame: (name) => state.frames.has(name), page: () => at, welcomePath: "/welcome" },
+    navigation: { start() {}, openChat: (name) => { told++; state.frames.add(name); }, atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome" },
     reads: () => ({ listFailed: false, updating: false }),
     load,
     skillsFragment: async () => ({}),
     rosterChanged() {},
   });
   // A page as the shell opens it: read, then a making owed or cut short
-  // goes on (shell.js `start`).
+  // goes on at home; owed away from home, it is put off (shell.js `start`).
   const opened = async () => {
     await load();
-    if (await onboarding.owesFirstAgent()) await onboarding.creatingAgent();
-    else await onboarding.resumeFirstRun();
+    if ((await onboarding.owesFirstAgent()) === "owed") {
+      if (!here) await onboarding.creatingAgent();
+      else onboarding.putOffFirstRun();
+    } else if (!here) await onboarding.resumeFirstRun();
     await load();
   };
-  return { onboarding, opened, load, notices };
+  // a read of their list and computer that answered, on any page (shell.js `load`)
+  const refreshed = async () => {
+    await load();
+    if (onboarding.putOff()) await onboarding.resumeFirstRun();
+    else await onboarding.offerAgain();
+  };
+  // home from a page (a chat's row: shell.js `openChat`), and on with what was put off
+  const home = async (chat = null) => {
+    here = null;
+    if (chat) state.frames.add(chat);
+    if (onboarding.putOff()) await onboarding.resumeFirstRun();
+  };
+  // to a page (Settings), as a person goes
+  const go = (where) => { here = where; };
+  // the last notice's action pressed (Try again)
+  const press = () => action?.onclick();
+  return { onboarding, opened, refreshed, home, go, press, load, notices, frames: () => [...state.frames] };
 }
 
 // Wren made whole: one agent of that name with its role and job, on the
@@ -226,11 +280,11 @@ test("at a home, the platform's agent in its own chat there owes the home its fi
   const theirs = new Set(world.rows().map((f) => f.name));
   const p = page(world, { atHere: (name) => !theirs.has(name) });
   await p.load();
-  assert.equal(await p.onboarding.owesFirstAgent(), true, "the home has no agent of its own");
+  assert.equal(await p.onboarding.owesFirstAgent(), "owed", "the home has no agent of its own");
   // where they are the page's own, its first agent is made already
   const home = page(world);
   await home.load();
-  assert.equal(await home.onboarding.owesFirstAgent(), false, "the platform's own page: its agent is its first");
+  assert.equal(await home.onboarding.owesFirstAgent(), "not owed", "the platform's own page: its agent is its first");
 });
 
 test("Add makes the agent whole, uncut", async () => {
@@ -562,3 +616,183 @@ for (const [where, when, done] of [
     });
   }
 }
+
+// FIN-1287: the first run's one decider answers owed, not owed or unknown,
+// and what offers it, puts it off or makes it asks that alone. Made, it is
+// one agent in one chat, however many tabs or Try agains asked.
+const firstRunMade = (world) => {
+  const rows = world.rows();
+  const made = rows.filter((f) => f.kind === "agent");
+  assert.equal(made.length, 1, `one agent: ${made.map((f) => f.name)}`);
+  const chats = rows.filter((f) => f.kind === "chat");
+  assert.equal(chats.length, 1, `one chat: ${chats.map((f) => f.name)}`);
+  const id = world.computer().agents.find((a) => a.fragment === made[0].name)?.identity;
+  assert.ok(id && world.members(chats[0].name).has(id), "it is in its chat");
+};
+const until = async (done) => {
+  for (let i = 0; !done(); i++) {
+    assert.ok(i < 200, "never came");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+// a first run's earlier try as it was left: its chat made, its agent made,
+// written and on their computer, not yet in its chat
+const leftUnjoined = (world) => {
+  const chat = world.make("xbt-2000-chat", "chat", "Your first chat");
+  const agent = world.make("xbt-2000", "agent", "XBT-2000");
+  world.files(agent).set("agent.json", "{}");
+  world.files(agent).set("SOUL.md", "Its job.\n");
+  world.assign(agent, "npub1xbt");
+  return { chat, agent };
+};
+
+test("two tabs: one making the first agent, the other arriving home meanwhile makes none of its own", async () => {
+  const world = platform({ first: false });
+  world.hold((method, path, body) => method === "POST" && path === "/api/fragments" && body.template === "agent");
+  const a = page(world);
+  const making = a.opened();
+  await until(() => world.holding() === 1);
+  // the other tab, started at Apps: owed there, put off; then home
+  const b = page(world, { at: "apps" });
+  await b.opened();
+  assert.ok(b.onboarding.putOff(), "put off to the way home");
+  await b.home(world.rows().find((f) => f.kind === "chat")?.name);
+  await new Promise((r) => setTimeout(r, 20));
+  world.release();
+  await making;
+  await world.quiet();
+  firstRunMade(world);
+  assert.equal(await b.onboarding.owesFirstAgent(), "not owed");
+  assert.equal(b.onboarding.offered(), false, "nothing offered once it is made");
+});
+
+test("two tabs opened at home at once: one makes the first agent, the other opens its chat", async () => {
+  const world = platform({ first: false });
+  world.hold((method, path, body) => method === "POST" && path === "/api/fragments" && body.template === "agent");
+  const a = page(world);
+  const making = a.opened();
+  await until(() => world.holding() === 1);
+  const b = page(world);
+  const waiting = b.opened();
+  await new Promise((r) => setTimeout(r, 20));
+  world.release();
+  await Promise.all([making, waiting]);
+  await world.quiet();
+  firstRunMade(world);
+  const chat = world.rows().find((f) => f.kind === "chat").name;
+  assert.deepEqual(b.frames(), [chat], "the other tab shows its chat, not an empty home");
+});
+
+test("Try again after another tab made the first agent makes no second agent or chat", async () => {
+  const world = platform({ first: false });
+  const random = Math.random;
+  try {
+    // each tab picks its own name: this one the first of NAMES, the other the last
+    Math.random = () => 0;
+    const a = page(world);
+    world.cut(create("xbt-2000-chat"));
+    await a.opened();
+    assert.deepEqual(a.notices.slice(-1), ["Your agent could not start"], "the failure is said, with Try again");
+    Math.random = () => 0.99;
+    await page(world).opened();
+    await world.quiet();
+    firstRunMade(world);
+    await a.press();
+    await world.quiet();
+    firstRunMade(world);
+  } finally {
+    Math.random = random;
+  }
+});
+
+test("a first run cut short before its agent joined its chat, its members unread at Apps: the way home goes on with it", async () => {
+  const world = platform({ first: false });
+  const { chat } = leftUnjoined(world);
+  const p = page(world, { at: "apps" });
+  world.cut(at(/\/members$/, "GET"));
+  await p.opened();
+  assert.ok(p.onboarding.putOff(), "unknown: put off until a read answers");
+  assert.equal(p.onboarding.offered(), false, "unknown offers nothing");
+  await p.home(chat);
+  await world.quiet();
+  firstRunMade(world);
+});
+
+test("their seat unread: the first run is unknown, nothing offered; read, a guest owes none", async () => {
+  for (const guest of [false, true]) {
+    const world = platform({ first: false, guest });
+    const p = page(world, { at: "apps", guest: null });
+    await p.load();
+    world.cut(at(/^\/api\/seat$/, "GET"));
+    assert.equal(await p.onboarding.owesFirstAgent(), "unknown", "their seat unread");
+    assert.equal(p.onboarding.offered(), false, "nothing offered");
+    assert.equal(await p.onboarding.owesFirstAgent(), guest ? "not owed" : "owed", "their seat read");
+    assert.equal(p.onboarding.offered(), !guest, guest ? "a guest is offered nothing" : "a seat is offered it");
+  }
+});
+
+test("an agent of theirs on their computer and no chats: no first agent owed, nothing offered", async () => {
+  const world = platform({ first: false });
+  const agent = world.make("xbt-2000", "agent", "XBT-2000");
+  world.files(agent).set("agent.json", "{}");
+  world.assign(agent, "npub1xbt");
+  const p = page(world, { at: "settings" });
+  await p.load();
+  assert.equal(await p.onboarding.owesFirstAgent(), "not owed");
+  assert.equal(p.onboarding.offered(), false);
+  // and opened at home, nothing is made
+  world.writes();
+  await page(world).opened();
+  await world.quiet();
+  assert.deepEqual(world.writes(), []);
+});
+
+// Codex round 2 on 614a328f9 (FIN-1287).
+// A new person on Settings whose seat read failed: unknown, nothing offered;
+// a read that answers later, still on Settings, offers it there.
+test("their seat unread on Settings, then a read that answers: the first agent offered there, nothing made", async () => {
+  const world = platform({ first: false });
+  const p = page(world, { at: "settings", guest: null });
+  world.cut(at(/^\/api\/seat$/, "GET"));
+  await p.opened();
+  assert.equal(p.onboarding.offered(), false, "unknown: nothing offered yet");
+  await p.refreshed();
+  assert.equal(p.onboarding.offered(), true, "owed: offered on Settings");
+  assert.deepEqual(world.rows(), [], "nothing made away from home");
+});
+
+// The first run's agent made and in its chat, a step after it lost (its
+// joining's answer, or its hello): Try again finishes what is left.
+for (const [what, when, done] of [
+  ["its joining's answer was lost", at(/\/members\/npub1[^/]*$/, "PUT"), true],
+  ["its hello failed", at(/^\/api\/f\/[^/]+\/channels\/tasks$/, "POST"), false],
+]) {
+  test(`a first run cut short once ${what}: Try again finishes it, its hello said in its chat`, async () => {
+    const world = platform({ first: false });
+    const p = page(world);
+    world.cut(when, done);
+    await p.opened();
+    const chat = p.onboarding.setupChat();
+    assert.ok(chat && p.onboarding.setupFor(chat).error, "its chat says what failed");
+    p.onboarding.retrySetup(chat);
+    await p.onboarding.creatingAgent();
+    await world.quiet();
+    firstRunMade(world);
+    const agent = world.rows().find((f) => f.kind === "agent").name;
+    assert.equal(world.tasks(agent)?.get("hello")?.chat, chat, "its hello, in its chat");
+  });
+}
+
+// A move cut short once its agent was written, before its chat (their
+// first agent here): on no computer, it is not set up, and the page opened
+// next makes it whole, saying no hello (its Yes never sent).
+test("a move cut short before its chat, their first here: the page opened next makes its agent whole", async () => {
+  const world = platform({ first: false });
+  const first = page(world, { at: "move" });
+  await first.load();
+  world.cut(create("wren-chat"));
+  await assert.rejects(moving(first));
+  await page(world).opened();
+  await world.quiet();
+  madeWhole(world, { said: false });
+});
