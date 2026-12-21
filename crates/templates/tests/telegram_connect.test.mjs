@@ -319,7 +319,7 @@ test("a reply to a turn Telegram didn't start, or to a message from a chat no lo
   await reply({ turn: "a".repeat(24), text: "From the web." });
   assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "From the web." } }]);
   // the same turn's message told again (a replayed step) keeps the first
-  at.app.took({ turn: turnFor(1), chat: CHAT.id, message: 4321 });
+  at.app.took({ turn: turnFor(1), chat: CHAT.id, message: 4321, bot: 7 });
   assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: CHAT.id, message: 1001 });
   // another account paired since: its chat's message is none of this one's
   at.app.put("paired", { user: 77, chat: 77, name: "Sam", bot: 7 });
@@ -329,6 +329,53 @@ test("a reply to a turn Telegram didn't start, or to a message from a chat no lo
   // another bot: what it remembered of the one before goes
   at.app.known({ bot: { id: 8, username: "wren_bot" }, api: "https://tg.example" }, { agent: null });
   assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: null, message: null });
+});
+
+test("a message relayed as another bot connects (and its account pairs with that one) gives its turn no message to answer: its id is its chat with the bot before (FIN-1294)", async () => {
+  const at = inbox();
+  // as its record is published, bot 8 connects and the same account pairs
+  // with it, before the run's next step
+  const publish = at.job.publish;
+  at.job.publish = async (...args) => {
+    const done = await publish(...args);
+    at.app.known({ bot: { id: 8, username: "wren_bot" }, api: "https://tg.example" }, { agent: null });
+    at.app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 8 });
+    return done;
+  };
+  assert.equal((await at.deliver({ text: "before the switch" })).relayed, true);
+  assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: null, message: null }, "its bot's message id is no message of the bot paired now");
+  at.sent.length = 0;
+  await at.app.mirror({ record: { channel: "chat", seq: 2, principal: DOOR.to, body: { turn: turnFor(1), text: "Done." } } }, at.job);
+  assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "Done." } }], "it goes, answering none");
+  // the bot connected now: its messages' turns are kept
+  at.job.publish = publish;
+  await at.deliver({ text: "after the switch" });
+  assert.deepEqual(at.app.answers({ turn: turnFor(2) }), { chat: CHAT.id, message: 1002 });
+});
+
+test("an account unpaired, or another paired, while a long reply goes gets none of the rest of it: no part after, no plain text for a part refused as formatted (FIN-1294)", async () => {
+  const text = Array.from({ length: 10 }, (_, i) => `**${i}.** ${"word ".repeat(800).trim()}`).join("\n\n");
+  // unpaired as its first part goes
+  const m = mirroring(undefined, (method) => {
+    if (method === "sendRichMessage") m.app.unpair({}, { agent: null });
+    return null;
+  });
+  assert.deepEqual(await replying(m, text, { attachments: [PDF] }), { sent: 1, files: 0, why: "no longer paired" });
+  assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage"], "one part of three, and no file");
+  // another paired as Telegram refuses its first part as formatted
+  const refused = mirroring(undefined, (method) => {
+    refused.app.put("paired", { user: 77, chat: 77, name: "Sam", bot: 7 });
+    return { ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }) };
+  });
+  assert.deepEqual(await replying(refused, text), { sent: 0, why: "no longer paired" });
+  assert.deepEqual(refused.sent.map((s) => s.method), ["sendRichMessage"], "no plain text after, to either account");
+  // a question too
+  const asked = mirroring(undefined, (method) => {
+    if (method === "sendRichMessage") asked.app.unpair({}, { agent: null });
+    return null;
+  });
+  assert.deepEqual(await asked.app.mirror(card(9, { text }), asked.job()), { sent: 1, why: "no longer paired" });
+  assert.equal(asked.sent.length, 1);
 });
 
 test("an email-shaped token goes with Telegram's link detection off, so it can't refuse the whole message; a reply with none keeps it (FIN-1280)", async () => {

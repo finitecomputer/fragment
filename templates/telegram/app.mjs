@@ -358,26 +358,33 @@ const literal = (text) => prose(text, (line) => line.replace(HASHED, (_, lead, h
 /// (`sendRichMessage`, applib/parts.mjs), the first an answer to `message`;
 /// a part Telegram refuses as formatted (a 400 its Markdown or its size
 /// earns) goes as plain text instead, in parts of `sendMessage`'s.
+/// Each send but the first (which follows `mirror`'s own look) comes after
+/// a look that its account is still paired, as a reply's files do.
 /// Bounded by its record (at most 56 KiB), each part at least half a
-/// part's room: at most 8 rich parts, each at most 9 plain ones, within a
-/// run's steps. How many messages went.
-async function say(job, api, chat, text, message) {
+/// part's room: at most 8 rich parts, each at most 9 plain ones, a look
+/// before each, within a run's steps. How many messages went, and whether
+/// its account was unpaired (or another paired) meanwhile.
+async function say(job, api, paired, text, message) {
   let sent = 0;
+  let tries = 0;
+  const still = async () => tries++ === 0 || (await stillPaired(job, paired));
   const reply = () => (sent === 0 ? answering(message) : {});
   for (const part of parts(text, RICH_PART_MAX)) {
+    if (!(await still())) return { sent, unpaired: true };
     const rich = { markdown: literal(part), ...(EMAIL.test(part) ? { skip_entity_detection: true } : {}) };
-    const r = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: rich, ...reply() } });
+    const r = await telegram(job, api, "sendRichMessage", { body: { chat_id: paired.chat, rich_message: rich, ...reply() } });
     if (r.ok) {
       sent += 1;
       continue;
     }
     if (r.status !== 400 || r.code !== 400 || NO_FALLBACK.test(r.description)) throw new Error(`sendRichMessage: ${r.description}`);
     for (const plain of parts(part, TEXT_MAX)) {
-      await send(job, api, chat, plain, reply());
+      if (!(await still())) return { sent, unpaired: true };
+      await send(job, api, paired.chat, plain, reply());
       sent += 1;
     }
   }
-  return sent;
+  return { sent, unpaired: false };
 }
 
 // A reply's file as `sendFile` sends it, or null: one of this chat's blobs
@@ -644,8 +651,10 @@ export class App extends DurableObject {
 
   // the Telegram message a turn answers, from the chat it came from, kept
   // as `intake` publishes it (the turn's id is its record's), the latest
-  // TURNS_MAX
-  took({ turn, chat, message }) {
+  // TURNS_MAX. Only the bot connected now's: a message id is its chat with
+  // that bot's, and another connecting meanwhile cleared the rest (`known`)
+  took({ turn, chat, message, bot }) {
+    if (bot !== this.get("bot")?.id) return { ok: false };
     this.ctx.storage.sql.exec("INSERT INTO turns (turn, chat, message, at) VALUES (?, ?, ?, ?) ON CONFLICT (turn) DO NOTHING", String(turn), chat, message, Date.now());
     this.ctx.storage.sql.exec("DELETE FROM turns WHERE turn NOT IN (SELECT turn FROM turns ORDER BY at DESC, turn LIMIT ?)", TURNS_MAX);
     return { ok: true };
@@ -661,7 +670,7 @@ export class App extends DurableObject {
   // where its runs talk to Telegram, and with whom
   route() {
     const paired = this.get("paired");
-    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null };
+    return { api: this.get("api") ?? TELEGRAM, bot: this.get("bot")?.id ?? null, paired: paired ? { user: paired.user, chat: paired.chat } : null };
   }
 
   async intake({ record } = {}, job) {
@@ -671,7 +680,7 @@ export class App extends DurableObject {
     const m = update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-    const { api, paired } = await job.call("route", {});
+    const { api, paired, bot } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption
     const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
     // a pairing's answers are their own words alone: a forwarded `/start`
@@ -729,7 +738,7 @@ export class App extends DurableObject {
     const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
     // the message its turn's replies answer, known as soon as its record is
     const turn = await turnOf(job.door.relayed.agent, job.fragment, seq);
-    if (Number.isInteger(m.message_id)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat: m.chat.id, message: m.message_id });
+    if (Number.isInteger(m.message_id) && Number.isInteger(bot)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat: m.chat.id, message: m.message_id, bot });
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
@@ -787,14 +796,20 @@ export class App extends DurableObject {
     // chat paired now
     const to = typeof b.turn === "string" ? await job.call("answers", { turn: b.turn }) : {};
     const message = to.chat === paired.chat ? to.message : null;
-    if (isWork) return { sent: await say(job, api, paired.chat, text, message) };
+    // its account unpaired, or another paired, meanwhile: nothing more goes
+    const unpaired = { why: "no longer paired" };
+    if (isWork) {
+      const said = await say(job, api, paired, text, message);
+      return { sent: said.sent, ...(said.unpaired ? unpaired : {}) };
+    }
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
-    let sent = text ? await say(job, api, paired.chat, text, message) : 0;
+    const said = text ? await say(job, api, paired, text, message) : { sent: 0, unpaired: false };
+    let sent = said.sent;
     let carried = 0;
     const missed = [];
-    // its account unpaired, or another paired, meanwhile: nothing more goes
-    const gone = () => ({ sent: sent + carried, files: carried, why: "no longer paired" });
+    const gone = () => ({ sent: sent + carried, ...(files.length ? { files: carried } : {}), ...unpaired });
+    if (said.unpaired) return gone();
     // bounded: FILES_OUT_MAX files, each at most two sends
     for (const a of files.slice(0, FILES_OUT_MAX)) {
       const f = outgoing(a);

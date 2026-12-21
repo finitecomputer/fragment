@@ -50,12 +50,14 @@ function cut(text, at, end) {
 
 // the code block open after `piece`'s lines, given the one open before:
 // its fence, and the line that opens it again (its info string's first
-// word, so a language still colours it)
+// word, so a language still colours it; one past 32 units is no
+// language, and is left out whole rather than cut)
 function fenced(open, piece) {
   for (const line of piece.split("\n")) {
     const m = FENCE.exec(line);
     if (!m) continue;
-    if (!open) open = { marker: m[1], again: `${m[1]}${m[2].trim().split(/\s/)[0].slice(0, 32)}` };
+    const word = m[2].trim().split(/\s/)[0];
+    if (!open) open = { marker: m[1], again: `${m[1]}${word.length <= 32 ? word : ""}` };
     else if (m[1][0] === open.marker[0] && m[1].length >= open.marker.length && !m[2].trim()) open = null;
   }
   return open;

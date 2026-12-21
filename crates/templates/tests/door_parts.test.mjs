@@ -52,6 +52,14 @@ test("a code block cut in two is closed at its part's end and opened again, its 
   assert.deepEqual(lines, code.split("\n"));
 });
 
+test("a code block's info string too long for a language is left out whole where it opens again, never cut mid-character", () => {
+  const code = Array.from({ length: 300 }, (_, i) => `let x${i} = ${i}; // step`).join("\n");
+  const said = unmarked(parts(`\`\`\`${"a".repeat(31)}\u{1F600}\n${code}\n\`\`\``, 4096));
+  assert.ok(said.length > 1);
+  assert.ok(said.every((p) => p.isWellFormed()), "no lone surrogate");
+  for (const p of said.slice(1)) assert.ok(p.startsWith("```\nlet "), p.slice(0, 40));
+});
+
 test("a part's length is a messenger's, at least 1024: any less is refused", () => {
   for (const max of [0, 100, 1023, Number.NaN, undefined]) assert.throws(() => parts("x".repeat(5000), max), /at least 1024/);
 });

@@ -22,7 +22,7 @@
     "known": { "kind": "mutation", "role": "owner", "input": { "type": "object", "properties": { "bot": { "type": "object" }, "api": { "type": "string" }, "error": { "type": "string" }, "attempt": { "type": "string", "maxLength": 64 } } } },
     "propose": { "kind": "mutation", "input": { "type": "object", "required": ["user", "chat", "name"], "properties": { "nonce": { "type": "string" }, "code": { "type": "string" }, "user": { "type": "integer" }, "chat": { "type": "integer" }, "name": { "type": "string" } } } },
     "seen": { "kind": "mutation", "input": { "type": "object", "required": ["update"], "properties": { "update": { "type": "integer" } } } },
-    "took": { "kind": "mutation", "input": { "type": "object", "required": ["turn", "chat", "message"], "properties": { "turn": { "type": "string", "maxLength": 64 }, "chat": { "type": "integer" }, "message": { "type": "integer" } } } },
+    "took": { "kind": "mutation", "input": { "type": "object", "required": ["turn", "chat", "message", "bot"], "properties": { "turn": { "type": "string", "maxLength": 64 }, "chat": { "type": "integer" }, "message": { "type": "integer" }, "bot": { "type": "integer" } } } },
     "answers": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string", "maxLength": 64 } } } },
     "route": { "kind": "query", "role": "editor" },
     "owe": { "kind": "mutation" },
