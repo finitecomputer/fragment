@@ -281,6 +281,8 @@ class Job {
     this.fragment = meta.fragment;
     // a connector's door, while it is one: {relayed, to} (docs/api.md, "An agent's doors")
     this.door = meta.door ?? null;
+    // where outside senders reach its inbox (a webhook's URL), as the platform says
+    this.inbox = meta.inbox ?? null;
     this.#channels = new Set(meta.channels || []);
     this.#results = results;
     this.#onStep = onStep;

@@ -42,3 +42,13 @@ export function typed(text, menu, bot) {
   if (!menu.some((c) => c?.name === command)) return null;
   return { command, args: m[3].trim() };
 }
+
+// What of its owner's `body`'s agent takes through a door besides their
+// words (its menu's `relays`, as its bridge says: `stop`, `command`,
+// `prompt_response`), or none: a bridge before it says nothing, and a
+// door sends it none of them (docs/chat-records.md, "commands").
+export function relaysOf(body) {
+  if (!Array.isArray(body?.relays)) return [];
+  return [...new Set(body.relays.filter((k) => typeof k === "string" && NAME_KIND.test(k)))].slice(0, 8);
+}
+const NAME_KIND = /^[a-z_.]{1,32}$/;
