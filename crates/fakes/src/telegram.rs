@@ -1,7 +1,8 @@
 //! Telegram's Bot API, for the Telegram connector's lane (templates/telegram):
 //! `getMe`, `setWebhook`, `sendMessage`, `sendRichMessage`, `sendChatAction`,
-//! `getFile`, and `sendDocument` and `sendPhoto` (an upload: a
-//! `multipart/form-data` body, its file one part, as Telegram takes one)
+//! `getFile`, and `sendDocument`, `sendPhoto`, `sendVoice` and `sendAudio`
+//! (an upload: a `multipart/form-data` body, its file one part, as
+//! Telegram takes one)
 //! at `/bot<token>/<method>`, and a file's bytes at
 //! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
 //! bot was given (its URL and `secret_token`: a lane delivers updates there
@@ -43,7 +44,8 @@ struct World {
     uploads: Vec<Upload>,
 }
 
-/// A file the bot sent (`sendDocument`, `sendPhoto`), as its form carried it.
+/// A file the bot sent (`sendDocument`, `sendPhoto`, `sendVoice`,
+/// `sendAudio`), as its form carried it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upload {
     pub method: String,
@@ -66,7 +68,12 @@ fn upload(req: &Request, method: &str, field: &str) -> Result<Upload, &'static s
     let boundary = multipart::boundary(req.header("content-type").unwrap_or_default()).map_err(|_| "Bad Request: an upload is multipart/form-data")?;
     let parts = multipart::parts(&req.body, &boundary).map_err(|_| "Bad Request: the form is malformed")?;
     let chat_id = parts.iter().find(|p| p.name == "chat_id" && p.filename.is_none()).map(|p| String::from_utf8_lossy(p.data).into_owned()).ok_or("Bad Request: chat_id is empty")?;
-    let file = parts.iter().find(|p| p.name == field && p.filename.is_some()).ok_or(if field == "photo" { "Bad Request: there is no photo in the request" } else { "Bad Request: there is no document in the request" })?;
+    let file = parts.iter().find(|p| p.name == field && p.filename.is_some()).ok_or(match field {
+        "photo" => "Bad Request: there is no photo in the request",
+        "voice" => "Bad Request: there is no voice in the request",
+        "audio" => "Bad Request: there is no audio in the request",
+        _ => "Bad Request: there is no document in the request",
+    })?;
     let with_length = req.header("content-length").and_then(|l| l.parse::<usize>().ok()) == Some(req.body.len());
     Ok(Upload { method: method.into(), chat_id, field: field.into(), name: file.filename.clone(), content_type: file.content_type.clone(), bytes: file.data.to_vec(), with_length })
 }
@@ -135,8 +142,13 @@ impl Telegram {
                         None => Response::json(400, &json!({ "ok": false, "error_code": 400, "description": "Bad Request: invalid file_id" })),
                     }
                 }
-                "sendDocument" | "sendPhoto" => {
-                    let field = if method == "sendPhoto" { "photo" } else { "document" };
+                "sendDocument" | "sendPhoto" | "sendVoice" | "sendAudio" => {
+                    let field = match method {
+                        "sendPhoto" => "photo",
+                        "sendVoice" => "voice",
+                        "sendAudio" => "audio",
+                        _ => "document",
+                    };
                     match upload(req, method, field) {
                         Ok(up) => {
                             let mut world = w.lock().expect("telegram");
@@ -246,7 +258,15 @@ mod tests {
         assert_eq!(send("sendDocument", &body, "multipart/form-data; boundary=fragment-1"), 200);
         assert_eq!(tg.uploads(), [Upload { method: "sendDocument".into(), chat_id: "42".into(), field: "document".into(), name: Some("r\u{e9}sum\u{e9}.pdf".into()), content_type: Some("application/pdf".into()), bytes, with_length: true }]);
         assert_eq!(send("sendPhoto", &body, "multipart/form-data; boundary=fragment-1"), 400, "a photo's field is `photo`");
+        assert_eq!(send("sendVoice", &body, "multipart/form-data; boundary=fragment-1"), 400, "a voice message's field is `voice`");
+        assert_eq!(send("sendAudio", &body, "multipart/form-data; boundary=fragment-1"), 400, "an audio file's field is `audio`");
         assert_eq!(send("sendDocument", b"{\"chat_id\":42}", "application/json"), 400, "an upload is a form");
         assert_eq!(tg.uploads().len(), 1);
+        let voice = form("fragment-2", &[Field { name: "chat_id", filename: None, content_type: None, data: b"42" }, Field { name: "voice", filename: Some("speech.mp3"), content_type: Some("audio/mpeg"), data: b"ID3" }]).unwrap();
+        assert_eq!(send("sendVoice", &voice, "multipart/form-data; boundary=fragment-2"), 200);
+        assert_eq!(send("sendAudio", &voice, "multipart/form-data; boundary=fragment-2"), 400, "an audio file's field is `audio`, not `voice`");
+        let up = tg.uploads().pop().unwrap();
+        assert_eq!((up.method.as_str(), up.field.as_str(), up.name.as_deref(), up.content_type.as_deref(), up.bytes.as_slice()), ("sendVoice", "voice", Some("speech.mp3"), Some("audio/mpeg"), b"ID3".as_slice()));
+        assert_eq!(tg.uploads().len(), 2);
     }
 }

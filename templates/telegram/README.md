@@ -123,8 +123,14 @@ where that frame can't sign in, in a tab.
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
   image up to 10 MB as a photo (`sendPhoto`, which Telegram compresses
-  as it shows it), anything else, or an image Telegram will not take as
-  a photo, as a document with its name and type (`sendDocument`). At most
+  as it shows it), an Ogg Opus, MP3 or M4A file as a voice message
+  (`sendVoice`: an agent's `text_to_speech` reply plays in the chat),
+  other audio as an audio file (`sendAudio`), and anything else, or a
+  file Telegram will not take as its kind (an image too wide for a
+  photo, a voice message from an account that takes none from bots), as
+  a document with its name and type (`sendDocument`), each after the
+  chat action Telegram shows while it goes ("sending a voice
+  message…"). At most
   8 go, as many as one message carries. A file past what a bot may send
   (50 MB), or one Telegram refuses, is named in a line after them, which
   says it is in the agent's chat in Finite. Their next message answers a

@@ -250,6 +250,9 @@ test("only a question its bound agent asks its owner goes to Telegram, and nothi
 const PDF = { sha256: "a".repeat(64), size: 48_213, type: "application/pdf", name: "report.pdf" };
 const PNG = { sha256: "b".repeat(64), size: 912_004, type: "image/png", name: "chart.png" };
 const sentAs = (method, field, f, type = f.type) => ({ method, form: { chat_id: "424242", [field]: { blob: f.sha256, name: f.name, type } } });
+// the chat action Telegram shows while a file goes ("sending a file…")
+const showing = (action) => ({ method: "sendChatAction", chat_id: 424242, action });
+const uploads = (sent) => sent.filter((s) => s.method !== "sendChatAction");
 const replying = (m, text, extra = {}, via) => m.app.mirror({ record: { channel: "chat", seq: 10, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, m.job(via));
 
 test("agent replies go via sendRichMessage with native Markdown, bounded with its note (FIN-1280)", async () => {
@@ -273,20 +276,22 @@ test("a reply's files reach Telegram after its words: an image within a photo's 
   assert.deepEqual(await replying(m, "Here's the **report**.", { attachments: [PDF, PNG] }), { sent: 3, files: 2 });
   assert.deepEqual(m.sent, [
     { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "Here's the **report**." } },
+    showing("upload_document"),
     sentAs("sendDocument", "document", PDF),
+    showing("upload_photo"),
     sentAs("sendPhoto", "photo", PNG),
   ]);
   assert.deepEqual(m.app.owed({ id: 3 }), { typing: false }, "its answer went: no longer typing");
   // its files alone: no words sent first
   m.sent.length = 0;
   assert.deepEqual(await replying(m, "", { attachments: [PDF] }), { sent: 1, files: 1 });
-  assert.deepEqual(m.sent, [sentAs("sendDocument", "document", PDF)]);
+  assert.deepEqual(m.sent, [showing("upload_document"), sentAs("sendDocument", "document", PDF)]);
   // an image past a photo's 10 MB, or a GIF, goes as a document
   m.sent.length = 0;
   const big = { ...PNG, size: 10 * 1024 * 1024 + 1 };
   const gif = { ...PNG, type: "image/gif", name: "wave.gif" };
   assert.deepEqual(await replying(m, "", { attachments: [big, gif] }), { sent: 2, files: 2 });
-  assert.deepEqual(m.sent, [sentAs("sendDocument", "document", big), sentAs("sendDocument", "document", gif)]);
+  assert.deepEqual(uploads(m.sent), [sentAs("sendDocument", "document", big), sentAs("sendDocument", "document", gif)]);
 });
 
 test("a file past what a bot sends, one Telegram refuses, one whose step failed, and one out of shape are each named in one line after the rest, saying where it is (FIN-1279)", async () => {
@@ -308,8 +313,9 @@ test("a file past what a bot sends, one Telegram refuses, one whose step failed,
     { sha256: "not-a-sha", size: 1, type: "text/plain", name: "odd.txt" },
   ];
   assert.deepEqual(await replying(m, "Done.", { attachments: files }), { sent: 3, files: 1 });
-  assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendPhoto", "sendDocument", "sendDocument", "sendDocument", "sendDocument", "sendMessage"], "a photo Telegram will not show goes again as a document; a file past 50 MB is asked of no one");
-  assert.deepEqual(m.sent[2], sentAs("sendDocument", "document", files[0]));
+  assert.deepEqual(uploads(m.sent).map((s) => s.method), ["sendRichMessage", "sendPhoto", "sendDocument", "sendDocument", "sendDocument", "sendDocument", "sendMessage"], "a photo Telegram will not show goes again as a document; a file past 50 MB is asked of no one");
+  assert.deepEqual(uploads(m.sent)[2], sentAs("sendDocument", "document", files[0]));
+  assert.deepEqual(m.sent.filter((s) => s.method === "sendChatAction").map((s) => s.action), ["upload_photo", "upload_document", "upload_document", "upload_document"], "one chat action a file asked of Telegram, before its first send: none before its second, none for one asked of no one");
   assert.equal(m.sent.at(-1).text, [
     "\u201cfilm.mp4\u201d is 51 MB, more than a Telegram bot can send (50 MB): it's in your agent's chat in Finite.",
     "\u201crefused.zip\u201d didn't come through here: it's in your agent's chat in Finite.",
@@ -329,7 +335,7 @@ test("at most as many files as one message carries go, the rest said so; a name 
   const odd = { sha256: "a".repeat(64), size: 5, type: "Text/Plain; charset=utf-8", name: "line\r\nbreak\u0000.txt" };
   const long = { sha256: "b".repeat(64), size: 5, type: "not a type", name: "\u00e9".repeat(150) };
   assert.deepEqual(await replying(m, "", { attachments: [odd, long, { ...odd, name: "" }] }), { sent: 3, files: 3 });
-  assert.deepEqual(m.sent.map((s) => [s.form.document.name, s.form.document.type]), [["line break .txt", "text/plain"], ["\u00e9".repeat(100), "application/octet-stream"], ["file", "text/plain"]]);
+  assert.deepEqual(uploads(m.sent).map((s) => [s.form.document.name, s.form.document.type]), [["line break .txt", "text/plain"], ["\u00e9".repeat(100), "application/octet-stream"], ["file", "text/plain"]]);
 });
 
 test("an account unpaired, or another paired, while a reply's files go gets nothing more of it: no file after, no photo sent again as a document, no note (FIN-1279)", async () => {
@@ -342,7 +348,7 @@ test("an account unpaired, or another paired, while a reply's files go gets noth
       return null;
     });
     assert.deepEqual(await replying(m, "Here.", { attachments: [PDF, PNG] }), { sent: 2, files: 1, why: "no longer paired" });
-    assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendDocument"], "its first file went before; nothing after it, to either account");
+    assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendChatAction", "sendDocument"], "its first file went before; nothing after it, to either account");
   }
   // unpaired as Telegram refuses a photo: not sent again as a document
   const photo = mirroring(undefined, (method) => {
@@ -351,14 +357,85 @@ test("an account unpaired, or another paired, while a reply's files go gets noth
     return refuse("Bad Request: PHOTO_INVALID_DIMENSIONS");
   });
   assert.deepEqual(await replying(photo, "", { attachments: [PNG] }), { sent: 0, files: 0, why: "no longer paired" });
-  assert.deepEqual(photo.sent.map((s) => s.method), ["sendPhoto"]);
+  assert.deepEqual(photo.sent.map((s) => s.method), ["sendChatAction", "sendPhoto"]);
   // unpaired as its only file is refused: no note of it after
-  const noted = mirroring(undefined, () => {
+  const noted = mirroring(undefined, (method) => {
+    if (method === "sendChatAction") return null;
     noted.app.unpair({}, { agent: null });
     return refuse("Bad Request: wrong file identifier/HTTP URL specified");
   });
   assert.deepEqual(await replying(noted, "", { attachments: [PDF] }), { sent: 0, files: 0, why: "no longer paired" });
-  assert.deepEqual(noted.sent.map((s) => s.method), ["sendDocument"]);
+  assert.deepEqual(noted.sent.map((s) => s.method), ["sendChatAction", "sendDocument"]);
+});
+
+// a voice reply as an agent's `text_to_speech` makes one, and other audio
+const MP3 = { sha256: "1".repeat(64), size: 31_000, type: "audio/mpeg", name: "speech.mp3" };
+const OGG = { sha256: "2".repeat(64), size: 9_000, type: "audio/ogg", name: "note.ogg" };
+const M4A = { sha256: "3".repeat(64), size: 12_000, type: "audio/mp4", name: "memo.m4a" };
+const WAV = { sha256: "4".repeat(64), size: 88_000, type: "audio/wav", name: "take.wav" };
+
+test("a reply's voice goes as a voice message: MP3 (text_to_speech's), Ogg Opus and M4A by sendVoice, other audio by sendAudio, each after its chat action (FIN-1293)", async () => {
+  const m = mirroring();
+  m.app.put("typing", { id: 3, answered: false });
+  const x = { ...M4A, sha256: "5".repeat(64), type: "audio/x-m4a; codecs=mp4a" };
+  assert.deepEqual(await replying(m, "Here's how it sounds.", { attachments: [MP3, OGG, M4A, x, WAV] }), { sent: 6, files: 5 });
+  assert.deepEqual(m.sent, [
+    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "Here's how it sounds." } },
+    showing("upload_voice"),
+    sentAs("sendVoice", "voice", MP3),
+    showing("upload_voice"),
+    sentAs("sendVoice", "voice", OGG),
+    showing("upload_voice"),
+    sentAs("sendVoice", "voice", M4A),
+    showing("upload_voice"),
+    sentAs("sendVoice", "voice", x, "audio/x-m4a"),
+    showing("upload_document"),
+    sentAs("sendAudio", "audio", WAV),
+  ]);
+  assert.deepEqual(m.app.owed({ id: 3 }), { typing: false }, "its answer went: no longer typing");
+  // a voice reply alone: no words first
+  m.sent.length = 0;
+  assert.deepEqual(await replying(m, "", { attachments: [MP3] }), { sent: 1, files: 1 });
+  assert.deepEqual(m.sent, [showing("upload_voice"), sentAs("sendVoice", "voice", MP3)]);
+});
+
+test("a voice message Telegram will not take as one (an account that takes none from bots) goes as a document, as does refused audio; a blocked chat, or a voice past what a bot sends, gets no second try (FIN-1293)", async () => {
+  const refuse = (description, status = 400) => ({ ok: false, status, json: () => ({ ok: false, error_code: status, description }) });
+  const m = mirroring(undefined, (method, init) => {
+    const name = init.form?.voice?.name ?? init.form?.audio?.name;
+    if (method === "sendVoice" && name === "speech.mp3") return refuse("Bad Request: VOICE_MESSAGES_FORBIDDEN");
+    if (method === "sendAudio") return refuse("Bad Request: wrong type of the web page content");
+    if (method === "sendVoice" && name === "note.ogg") return refuse("Forbidden: bot was blocked by the user", 403);
+    if (method === "sendVoice" && name === "memo.m4a") return refuse("Request Entity Too Large", 413);
+    return null;
+  });
+  assert.deepEqual(await replying(m, "", { attachments: [MP3, WAV, OGG, M4A] }), { sent: 3, files: 2 });
+  assert.deepEqual(uploads(m.sent), [
+    sentAs("sendVoice", "voice", MP3),
+    sentAs("sendDocument", "document", MP3),
+    sentAs("sendAudio", "audio", WAV),
+    sentAs("sendDocument", "document", WAV),
+    sentAs("sendVoice", "voice", OGG),
+    sentAs("sendVoice", "voice", M4A),
+    { method: "sendMessage", chat_id: 424242, text: "“note.ogg” didn't come through here: it's in your agent's chat in Finite.\n“memo.m4a” is too big for Telegram: it's in your agent's chat in Finite." },
+  ]);
+  assert.deepEqual(m.sent.filter((s) => s.method === "sendChatAction").map((s) => s.action), ["upload_voice", "upload_document", "upload_voice", "upload_voice"], "one chat action a file, before its first send");
+  // unpaired as Telegram refuses its voice: not sent again as a document
+  const voice = mirroring(undefined, (method) => {
+    if (method !== "sendVoice") return null;
+    voice.app.unpair({}, { agent: null });
+    return refuse("Bad Request: VOICE_MESSAGES_FORBIDDEN");
+  });
+  assert.deepEqual(await replying(voice, "", { attachments: [MP3] }), { sent: 0, files: 0, why: "no longer paired" });
+  assert.deepEqual(voice.sent.map((s) => s.method), ["sendChatAction", "sendVoice"]);
+});
+
+test("a chat action Telegram refuses, or whose step failed, never keeps a file from going (FIN-1293)", async () => {
+  for (const answer of [() => ({ ok: false, status: 429, json: () => ({ ok: false, error_code: 429, description: "Too Many Requests: retry after 3" }) }), () => { throw new Error("fetch: a step that failed"); }]) {
+    const m = mirroring(undefined, (method) => (method === "sendChatAction" ? answer() : null));
+    assert.deepEqual(await replying(m, "", { attachments: [MP3, PDF] }), { sent: 2, files: 2 });
+    assert.deepEqual(uploads(m.sent), [sentAs("sendVoice", "voice", MP3), sentAs("sendDocument", "document", PDF)]);
+  }
 });
 
 test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-format refusal (FIN-1280)", async () => {

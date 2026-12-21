@@ -26,8 +26,8 @@
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
 //   account, while the door is open: a reply's words, then each of its
 //   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
-//   photo, or a document by its name); one that cannot go is said so, in
-//   a line after them. Their next message answers a question that takes
+//   photo, a voice message, an audio file, or a document by its name);
+//   one that cannot go is said so, in a line after them. Their next message answers a question that takes
 //   words.
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
@@ -39,7 +39,7 @@
 //
 // Telegram carries it all in the clear to and from its servers: it is not
 // end-to-end encrypted. Direct messages only; text, voice messages, photos
-// and files in, text, photos and files out.
+// and files in, and out.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
 
@@ -96,11 +96,15 @@ const FILE_NAME_MAX_BYTES = 200;
 const FILE_TYPE_MAX_BYTES = 100;
 // What a bot may send (Bot API): a file of at most 50 MB, a photo of at
 // most 10 MB; a photo is a JPEG, PNG or WebP, which Telegram shows in the
-// chat (compressed, as it shows every photo). Anything else goes as a
-// document, its name and type kept.
+// chat (compressed, as it shows every photo). A voice message is Ogg Opus,
+// MP3 or M4A (`sendVoice`'s own types; an agent's `text_to_speech` makes
+// an MP3), played in the chat as one; other audio goes to Telegram's
+// player (`sendAudio`). Anything else goes as a document, its name and
+// type kept.
 const SEND_MAX = 50 * 1024 * 1024;
 const PHOTO_MAX = 10 * 1024 * 1024;
 const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const VOICE_TYPES = new Set(["audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a"]);
 // A reply's files sent at most: as many as one message carries
 // (limits::FILES_PER_MESSAGE); past them, said so.
 const FILES_OUT_MAX = 8;
@@ -379,20 +383,34 @@ async function stillPaired(job, paired) {
   return now?.user === paired.user && now?.chat === paired.chat;
 }
 
+// How a reply's file goes (Bot API): its method, its form's field, and the
+// chat action Telegram shows while it uploads.
+const DOCUMENT = ["sendDocument", "document", "upload_document"];
+function sendsAs(f) {
+  if (PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX) return ["sendPhoto", "photo", "upload_photo"];
+  if (VOICE_TYPES.has(f.type)) return ["sendVoice", "voice", "upload_voice"];
+  if (f.type.startsWith("audio/")) return ["sendAudio", "audio", "upload_document"];
+  return DOCUMENT;
+}
+
 /// One of a reply's files, sent to the paired chat from this chat's blobs:
-/// an image within a photo's bound as a photo, anything else (or a photo
-/// Telegram will not show: too wide, say) as a document, its name and
-/// type kept, each send after a look that its account is still paired.
+/// an image within a photo's bound as a photo, a voice reply as a voice
+/// message, other audio as an audio file, anything else as a document;
+/// one Telegram will not take as its kind (a photo too wide, a voice
+/// message its account takes from no bot) goes as a document, its name
+/// and type kept. Each send comes after a look that its account is still
+/// paired, the first after the chat action Telegram shows while it goes.
 /// Null once it went, else why not (`big`: past what a bot sends;
 /// `unpaired`: its account no longer the one paired; `lost`: anything
 /// else, Telegram's refusal or a step that failed).
 async function sendFile(job, api, paired, f) {
   if (f.size > SEND_MAX) return "big";
   const file = { blob: f.sha256, name: f.name, type: f.type };
-  const photo = PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX;
-  // bounded: at most a photo, then a document
-  for (const [method, field] of photo ? [["sendPhoto", "photo"], ["sendDocument", "document"]] : [["sendDocument", "document"]]) {
+  const kind = sendsAs(f);
+  // bounded: at most its kind's send, then a document's
+  for (const [method, field, action] of kind === DOCUMENT ? [DOCUMENT] : [kind, DOCUMENT]) {
     if (!(await stillPaired(job, paired))) return "unpaired";
+    if (method === kind[0]) await showing(job, api, paired.chat, action);
     let sent;
     try {
       sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), [field]: file } });
@@ -401,11 +419,20 @@ async function sendFile(job, api, paired, f) {
     }
     if (sent.ok) return null;
     if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return "big";
-    // a photo Telegram will not take as one goes as a document; any
+    // a file Telegram will not take as its kind goes as a document; any
     // other refusal (the chat unreachable, the bot refused) ends it
-    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return "lost";
+    if (method === "sendDocument" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return "lost";
   }
   return "lost";
+}
+
+// A chat action ("sending a voice message…"), which Telegram shows until
+// the bot's next message, or for 5 s: shown if it may be, never a reason
+// its file does not go.
+async function showing(job, api, chat, action) {
+  try {
+    await telegram(job, api, "sendChatAction", { body: { chat_id: chat, action } });
+  } catch {}
 }
 
 // What its owner is told of a reply's file that did not reach Telegram:
