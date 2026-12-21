@@ -359,7 +359,7 @@ mod tests {
             let m = manifest(c, &bytes_of(t, manifest_file(c).unwrap())).unwrap();
             let asks: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
             assert_eq!(asks.len(), 1, "{c} has one trigger on work");
-            let kinds: &[&str] = if c == "telegram" { &["turn.prompt", "turn.prompt.closed", "commands"] } else { &["turn.prompt"] };
+            let kinds: &[&str] = if *c == "telegram" { &["turn.prompt", "turn.prompt.closed", "commands"] } else { &["turn.prompt"] };
             assert_eq!((asks[0].run.as_str(), asks[0].from, asks[0].kinds.as_slice()), ("mirror", Some(fragment_proto::IdentityKind::Agent), &kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>()[..]), "{c}'s mirror runs on its agent's questions alone");
         }
     }

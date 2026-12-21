@@ -472,11 +472,21 @@ async function answerPairing(job, api, m, answer) {
 async function ask(job, api, paired, record, q) {
   const b = record.body;
   const card = { agent: record.principal, turn: b.turn, prompt: b.prompt, options: q.buttons, expires: Number.isInteger(b.expiresAt) ? b.expiresAt : null, chat: paired.chat };
-  const { n } = await job.call("card", card);
-  const chars = [...q.text];
+  const { n, closed: already } = await job.call("card", card);
+  // closed before it came (its closure's run went first): nothing to ask
+  if (already) return 0;
+  // a label too long for a button: every option numbered, in full in its
+  // words, so no two buttons read the same
+  const long = q.buttons.some((o) => [...o.label].length > LABEL_MAX);
+  const said = long ? `${q.text}\n\n${q.buttons.map((o, i) => `${i + 1}. ${o.label}`).join("\n")}` : q.text;
+  const label = (o, i) => {
+    const l = [...(long ? `${i + 1}. ${o.label}` : o.label)];
+    return l.length <= LABEL_MAX ? l.join("") : `${l.slice(0, LABEL_MAX - 1).join("")}…`;
+  };
+  const chars = [...said];
   const more = `\n\n${MORE_NOTE}`;
-  const text = chars.length <= TEXT_MAX ? q.text : chars.slice(0, TEXT_MAX - more.length).join("") + more;
-  const inline_keyboard = q.buttons.map((o, i) => [{ text: [...o.label].slice(0, LABEL_MAX).join(""), callback_data: `q:${n}:${i}` }]);
+  const text = chars.length <= TEXT_MAX ? said : chars.slice(0, TEXT_MAX - more.length).join("") + more;
+  const inline_keyboard = q.buttons.map((o, i) => [{ text: label(o, i), callback_data: `q:${n}:${i}` }]);
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: paired.chat, text, reply_markup: { inline_keyboard } } });
   if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
   const message = Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null;
@@ -522,7 +532,8 @@ async function setMenu(job, api, menu) {
 async function menuSynced(job, record) {
   const menu = menuOf(record.body, record.principal);
   if (!menu) return { sent: 0, why: "not its menu" };
-  await job.call("menu", { agent: record.principal, commands: menu });
+  const { kept } = await job.call("menu", { agent: record.principal, commands: menu, seq: record.seq });
+  if (!kept) return { sent: 0, why: "an older menu" };
   const { api, bot } = await job.call("route", {});
   if (!bot) return { sent: 0, menu: menu.length, why: "no bot connected" };
   return { sent: 0, menu: menu.length, set: await setMenu(job, api, menu) };
@@ -552,7 +563,7 @@ async function tapped(job, update) {
     return { ignored: "not linked" };
   }
   const data = /^q:(\d{1,15}):(\d{1,2})$/.exec(typeof q.data === "string" ? q.data : "");
-  const took = data ? await job.call("tap", { n: Number(data[1]), i: Number(data[2]), agent: job.door.to }) : { why: "closed" };
+  const took = data ? await job.call("tap", { n: Number(data[1]), i: Number(data[2]), agent: job.door.to, chat: q.message.chat.id, message: q.message?.message_id }) : { why: "closed" };
   if (!took.card) {
     await answer(TAP_STALE[took.why] ?? TAP_CLOSED);
     return { ignored: `a question ${took.why}` };
@@ -748,10 +759,14 @@ export class App extends DurableObject {
   }
 
   // its agent's menu, as `menuSynced` read it from its `commands` record
-  menu({ agent, commands }) {
-    if (typeof agent !== "string" || !Array.isArray(commands)) throw new Error("a menu names its agent and its commands");
-    this.put("menu", { agent, commands: menuOf({ kind: "commands", agent, commands }, agent) });
-    return { ok: true };
+  // `seq` on `work`: one posted before the menu kept (its run came late)
+  // is not kept, so a runtime's old commands never come back
+  menu({ agent, commands, seq }) {
+    if (typeof agent !== "string" || !Array.isArray(commands) || !Number.isInteger(seq)) throw new Error("a menu names its agent, its commands and its seq");
+    const was = this.get("menu");
+    if (Number.isInteger(was?.seq) && was.seq > seq) return { kept: false };
+    this.put("menu", { agent, commands: menuOf({ kind: "commands", agent, commands }, agent), seq });
+    return { kept: true };
   }
 
   // a question sent with buttons (`ask`): remembered once by its card
@@ -773,14 +788,15 @@ export class App extends DurableObject {
     return { n: row.n, closed: row.closed !== null };
   }
 
-  // a tap on button `i` of card `n`, for the agent bound now: taken once,
-  // while its card is open, unexpired and not tapped already; answers the
-  // card's answer, or `why` not (`answered`, `expired`, or another way it
-  // closed; `gone`: no such card or button here)
-  tap({ n, i, agent }) {
+  // a tap on button `i` of card `n`, on the message in `chat` it went in,
+  // for the agent bound now: taken once, while its card is open, unexpired
+  // and not tapped already; answers the card's answer, or `why` not
+  // (`answered`, `expired`, or another way it closed; `gone`: no such card
+  // or button here, or its number another connector's, on another message)
+  tap({ n, i, agent, chat, message }) {
     const sql = this.ctx.storage.sql;
     const row = Number.isInteger(n) ? sql.exec("SELECT * FROM cards WHERE n = ?", n).toArray()[0] : undefined;
-    if (!row || row.agent !== agent) return { why: "gone" };
+    if (!row || row.agent !== agent || row.chat !== chat || row.message === null || row.message !== message) return { why: "gone" };
     if (row.closed !== null) return { why: row.closed };
     if (row.tapped !== null) return { why: "answered" };
     if (row.expires !== null && Date.now() >= row.expires) return { why: "expired" };
@@ -791,11 +807,18 @@ export class App extends DurableObject {
   }
 
   // a card closed (`cardClosed`): no tap counts after; answers where its
-  // buttons are, the first time alone
+  // buttons are, the first time alone. One not shown yet (its question's
+  // run comes after) is kept closed, so it is never asked.
   close({ agent, turn, prompt, outcome }) {
+    if (typeof agent !== "string" || typeof turn !== "string" || typeof prompt !== "string") throw new Error("a closure names its agent, turn and prompt");
     const sql = this.ctx.storage.sql;
     const row = sql.exec("SELECT n, chat, message, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", agent, turn, prompt).toArray()[0];
-    if (!row || row.closed !== null) return { chat: null, message: null };
+    if (!row) {
+      sql.exec("INSERT INTO cards (agent, turn, prompt, options, closed) VALUES (?, ?, ?, '[]', ?)", agent, turn, prompt, String(outcome).slice(0, 32));
+      sql.exec("DELETE FROM cards WHERE n NOT IN (SELECT n FROM cards ORDER BY n DESC LIMIT ?)", CARDS_MAX);
+      return { chat: null, message: null };
+    }
+    if (row.closed !== null) return { chat: null, message: null };
     sql.exec("UPDATE cards SET closed = ? WHERE n = ?", String(outcome).slice(0, 32), row.n);
     return { chat: row.chat, message: row.message };
   }

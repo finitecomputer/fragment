@@ -231,14 +231,14 @@ test("a second tap, the same tap again, or one after its card closed answers not
   // answered in the chat instead: its buttons go, and a tap says so
   await w.mirror(card({ prompt: "p-2" }));
   await w.mirror(closed("answered", { prompt: "p-2" }));
-  assert.deepEqual(await w.deliver(taps("q:2:1")), { ignored: "a question answered" });
+  assert.deepEqual(await w.deliver(taps("q:2:1", { message: 102 })), { ignored: "a question answered" });
   // stopped, or its card past its time
   await w.mirror(card({ prompt: "p-3" }));
   await w.mirror(closed("stopped", { prompt: "p-3" }));
-  assert.deepEqual(await w.deliver(taps("q:3:0")), { ignored: "a question stopped" });
+  assert.deepEqual(await w.deliver(taps("q:3:0", { message: 103 })), { ignored: "a question stopped" });
   assert.equal(w.calls("answerCallbackQuery").at(-1).text, "This question is closed.");
   await w.mirror(card({ prompt: "p-4", expiresAt: Date.now() - 1 }));
-  assert.deepEqual(await w.deliver(taps("q:4:0")), { ignored: "a question expired" });
+  assert.deepEqual(await w.deliver(taps("q:4:0", { message: 104 })), { ignored: "a question expired" });
   assert.equal(w.calls("answerCallbackQuery").at(-1).text, "This question has expired.");
   assert.equal(w.published.length, 1, "one answer in all");
   assert.equal(w.calls("answerCallbackQuery").length, 5, "every tap answered, the same update once");
@@ -265,4 +265,51 @@ test("a card that closes before its message is kept loses its buttons at once; a
   await r.mirror(card());
   r.restart();
   assert.deepEqual(await r.deliver(taps("q:1:1")), { answered: "deny" }, "read back after a restart");
+});
+
+// --- the review of FIN-1294's first round ---
+
+test("a button another connector of the same bot sent, its card's number this one's, answers nothing here: a tap names its message too", async () => {
+  const w = await paired();
+  await w.mirror(card());
+  // the bot's old message, from the connector it had before, q:1:0 there
+  assert.deepEqual(await w.deliver(taps("q:1:0", { message: 55 })), { ignored: "a question gone" });
+  assert.equal(w.calls("answerCallbackQuery").at(-1).text, "This question is closed.");
+  assert.deepEqual(w.published, []);
+  assert.deepEqual(await w.deliver(taps("q:1:0", { message: 101 })), { answered: "once" }, "its own message's tap still answers it");
+});
+
+test("a closure whose run comes before its question's: the question is not asked, so no button answers nothing", async () => {
+  const w = await paired();
+  assert.deepEqual(await w.mirror(closed("stopped")), { sent: 0, why: "no buttons shown" });
+  assert.deepEqual(await w.mirror(card()), { sent: 0 });
+  assert.deepEqual(w.calls("sendMessage"), []);
+  assert.deepEqual(await w.deliver(taps("q:1:0")), { ignored: "a question gone" });
+  assert.deepEqual(w.published, []);
+  // a later card of the same turn is asked as ever
+  assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
+});
+
+test("a menu older than the one kept (its run came late) is not kept: the runtime's old commands stay words", async () => {
+  const w = await paired();
+  const now = { kind: "commands", agent: AGENT, commands: [{ name: "new", description: "Start over" }, { name: "stop", description: "Stop" }] };
+  assert.deepEqual(await w.mirror({ seq: 10, channel: "work", body: now }), { sent: 0, menu: 2, set: true });
+  assert.deepEqual(await w.mirror({ seq: 5, channel: "work", body: MENU }), { sent: 0, why: "an older menu" });
+  assert.deepEqual(w.calls("setMyCommands").map((c) => c.commands.map((x) => x.command)), [["new", "stop"]]);
+  assert.deepEqual(await w.deliver(says("/model opus")), { relayed: true, file: false, typing: 9 }, "words, as the agent's menu has no /model");
+  assert.deepEqual(w.published.at(-1).body.text, "/model opus");
+  assert.deepEqual(await w.mirror({ seq: 12, channel: "work", body: MENU }), { sent: 0, menu: 4, set: true }, "a newer one is");
+});
+
+test("choices too long for a button are numbered, each in full in the question, so no two buttons read the same", async () => {
+  const w = await paired();
+  const long = "Deploy the release that was built this morning from the main branch to the ";
+  const options = [{ id: "prod", label: `${long}production cluster` }, { id: "stage", label: `${long}staging cluster` }];
+  assert.deepEqual(await w.mirror(card({ text: "Where to?", options })), { sent: 1 });
+  const m = w.calls("sendMessage")[0];
+  assert.equal(m.text, `Where to?\n\n1. ${long}production cluster\n2. ${long}staging cluster`);
+  const labels = m.reply_markup.inline_keyboard.map((row) => row[0].text);
+  assert.ok(labels[0].startsWith("1. Deploy") && labels[1].startsWith("2. Deploy") && labels.every((l) => [...l].length <= 64 && l.endsWith("…")), JSON.stringify(labels));
+  assert.deepEqual(m.reply_markup.inline_keyboard.map((row) => row[0].callback_data), ["q:1:0", "q:1:1"]);
+  assert.deepEqual(await w.deliver(taps("q:1:1")), { answered: "stage" });
 });

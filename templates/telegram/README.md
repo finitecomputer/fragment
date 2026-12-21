@@ -150,7 +150,8 @@ where that frame can't sign in, in a tab.
 - **Buttons:** a question's options go as Telegram buttons under its
   words (an inline keyboard; `ask`), and a tap on one by the paired
   account answers it as tapping it in the chat does (a `prompt_response`,
-  relayed), Telegram showing "Sent: <its label>"; a question that also
+  relayed), Telegram showing "Sent: <its label>"; choices too long for a
+  button are numbered, each in full in the question; a question that also
   takes words says so, and their next message answers it. Once the
   question closes, however it was answered, its buttons go; a tap on one
   still shown says it was answered or expired, and a tap from anyone else
