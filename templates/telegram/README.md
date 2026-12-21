@@ -136,10 +136,13 @@ where that frame can't sign in, in a tab.
   question that takes words. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
-  until `mirror` sends the agent's answer, that message's turn ends (an
-  error or silence stops it as an answer does), a newer message takes
-  over, or about five minutes pass. A message its agent never started on
-  by then (asleep and not woken: out of credit, say) is said so, as the
+  as the chat's page shows it working, whichever turn takes the message
+  (its own, or one it answers in words): until `mirror` sends the agent's
+  answer, its work here ends (a turn's end, an error or silence, with no
+  turn after it), a newer message takes over, the account is unpaired, or
+  about five minutes pass; a turn that starts meanwhile (the next one, a
+  cut turn's continuation) shows it again. A message its agent never
+  started on by then (asleep and not woken: out of credit, say) is said so, as the
   chat's page says it ("Your agent hasn't picked this up yet"), pointing
   to Finite, whose notices say why. Unlinked, or turned off by the deployment, nothing is
   relayed or sent (the inbox still keeps what Telegram delivers, as any

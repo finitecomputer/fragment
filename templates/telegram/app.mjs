@@ -37,9 +37,13 @@
 //   answered; their next message answers a question that takes words. The
 //   agent's menu, as it posts it, is the bot's `/` menu (`setMenu`).
 // - `typing`, started by `intake` as it relays a message, shows that
-//   account the bot typing until `mirror` sends the agent's answer or that
-//   message's turn ends, or for at most TYPING_ROUNDS_MAX rounds, after
-//   which a message its agent never started on is said so.
+//   account the bot typing while its agent works on it, as the chat's page
+//   shows it working: until `mirror` sends the agent's answer or its work
+//   here ends (its turn's end, with none after it), again as a turn starts
+//   (the next one, after one before it; a cut turn's continuation), and for
+//   at most TYPING_ROUNDS_MAX rounds from the message, after which a
+//   message its agent never started on is said so. Whichever turn takes
+//   the message (its own, or one it answers in words) is its agent's.
 //
 // No one but its owner edits this chat: its secrets, its code, its pages
 // and the operations here that are an editor's are theirs alone, the
@@ -51,7 +55,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { buttoned } from "./applib/question.mjs";
 import { menuOf, typed } from "./applib/command.mjs";
-import { NOT_PICKED_UP, onWork, turnsOf } from "./applib/turn-status.mjs";
+import { NOT_PICKED_UP, onWork } from "./applib/turn-status.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -111,9 +115,14 @@ const ANSWERED_MAX = 16;
 // message, so `typing` says it again this often while the agent works.
 const TYPING_EVERY_MS = 4000;
 // Its hard cap: about five minutes of "typing", three steps a round (a
-// look, the action, a sleep) within a job's JOB_STEPS_MAX of 256. A turn
-// that ends with no answer here (an error, a card, silence) stops it.
+// look, the action, a sleep) within a job's JOB_STEPS_MAX of 256, from the
+// message however often a turn's start shows it again. A turn that ends
+// with no answer here (an error, a card, silence) stops it.
 const TYPING_ROUNDS_MAX = 60;
+const TYPING_MS_MAX = TYPING_ROUNDS_MAX * TYPING_EVERY_MS;
+// Its agent's turns ended here, the newest kept, so a start heard after its
+// own end (their runs raced) starts nothing.
+const ENDED_MAX = 8;
 // The most of a file the Bot API hands a bot (`getFile`): Telegram's own
 // bound, below what a person may attach in the chat
 // (docs/chat-records.md, "Attachments").
@@ -456,10 +465,11 @@ async function tell(job, api, chat, text) {
   } catch {}
 }
 
-// The owed message `typing` keeps, if `turn` is its turn (none named: any
-// answer is its): one whose turns are not kept yet, published a moment
-// ago, takes any, as an answer does.
-const owes = (t, turn) => (t && (turn === undefined || !Array.isArray(t.turns) || t.turns.includes(turn)) ? t : null);
+// Where the message `typing` shows its agent at work on stands
+// (`phase`): `waiting` for it to start on anything, `working`, or `idle`
+// (it answered, or its work here ended). A row an older release kept says
+// `answered` instead.
+const phaseOf = (t) => t.phase ?? (t.answered ? "idle" : "working");
 
 /// A pairing answered from Telegram by message `m`'s account, its
 /// `answer` the nonce its link's `/start` carried or the code it sent
@@ -475,20 +485,21 @@ async function answerPairing(job, api, m, answer) {
 /// applib/turn-status.mjs takes and words it: a question (its typing
 /// stopped: the turn waits on them), with buttons while its webhook takes
 /// their taps (`ask`), and their closure, which takes them off
-/// (`cardClosed`); a turn's start (its typing goes on past its rounds
-/// quietly) and end (its typing stopped, a failure said); the platform's
-/// card asking them (its turn goes on, so its typing does); and its
-/// agent's menu (`menuSynced`).
+/// (`cardClosed`); a turn's start (it works: typing that stopped for the
+/// turn before shows again) and end (its typing stopped, a failure said);
+/// the platform's card asking them (its turn goes on, so its typing does);
+/// and its agent's menu (`menuSynced`).
 async function mirrorWork(record, job) {
   const w = onWork(record, job.door, job.principal);
   if (w.why) return { sent: 0, why: w.why };
   if (w.kind === "menu") return menuSynced(job, record);
   if (w.kind === "closed") return cardClosed(job, record);
   if (w.kind === "start") {
-    await job.call("started", { turn: w.turn });
-    return { sent: 0, started: true };
+    const { again } = await job.call("started", { turn: w.turn });
+    if (again) await job.call("typing", again);
+    return { sent: 0, started: true, typing: again !== null };
   }
-  if (w.kind === "end") await job.call("answered", { turn: w.turn });
+  if (w.kind === "end") await job.call("ended", { turn: w.turn });
   const ended = w.kind === "end" ? { ended: true } : {};
   if (!w.text) return { sent: 0, ...ended };
   const { api, paired, buttons } = await job.call("route", {});
@@ -775,37 +786,59 @@ export class App extends DurableObject {
   }
 
   // a relayed message the agent owes an answer: `typing` shows it working
-  // while this one is the latest owed and unanswered (a newer message
-  // takes over; the next answer `mirror` sends, or its turn's end, ends it)
+  // while this one is the latest owed (a newer message takes over), from
+  // now: at work at once if a turn of its agent's runs here (it waits its
+  // turn, or that turn takes it: an answer in words), else waiting on it
   owe() {
     const id = (this.get("typing")?.id ?? 0) + 1;
-    this.put("typing", { id, answered: false });
+    this.put("typing", { id, at: Date.now(), phase: this.get("turns")?.running ? "working" : "waiting" });
     return { id };
   }
 
-  // the turns of owed message `id` once it is published (its own and its
-  // continuation's: applib/turn-status.mjs `turnsOf`), so only their
-  // start and end are its
-  owing({ id, turns }) {
+  // whether `typing` shows owed message `id` worked on, to the account it
+  // came from (`chat`: none unpaired since, nor another paired), and
+  // whether its agent is still to start on anything since it came
+  owed({ id, chat }) {
     const t = this.get("typing");
-    if (t?.id === id) this.put("typing", { ...t, turns: turns.slice(0, 2).map(String) });
+    if (t?.id !== id) return { typing: false, why: "answered", waiting: false };
+    const waiting = phaseOf(t) === "waiting";
+    if (chat !== undefined && this.get("paired")?.chat !== chat) return { typing: false, why: "unpaired", waiting };
+    if (phaseOf(t) === "idle") return { typing: false, why: "answered", waiting };
+    if (Number.isInteger(t.at) && Date.now() - t.at >= TYPING_MS_MAX) return { typing: false, why: "cap", waiting };
+    return { typing: true, waiting };
+  }
+
+  // its agent said something to them: a reply, or a question it waits on
+  answered() {
+    const t = this.get("typing");
+    if (t) this.put("typing", { ...t, phase: "idle" });
     return { ok: true };
   }
 
-  owed({ id }) {
-    const t = this.get("typing");
-    return { typing: t?.id === id && !t.answered, started: t?.id === id && t.started === true };
-  }
-
-  answered({ turn } = {}) {
-    const t = owes(this.get("typing"), turn);
-    if (t) this.put("typing", { ...t, answered: true });
-    return { ok: true };
-  }
-
+  // a turn of its agent's started here: it works (on the message owed, or
+  // on the turn before it, or a cut one's continuation), and typing that
+  // stopped as the turn before ended shows again (`again`: its `typing`'s
+  // input), within its cap; a start heard after its own end is none
   started({ turn }) {
-    const t = owes(this.get("typing"), turn);
-    if (t) this.put("typing", { ...t, started: true });
+    const k = this.get("turns") ?? { running: null, ended: [] };
+    if (k.ended.includes(turn)) return { again: null };
+    this.put("turns", { ...k, running: turn });
+    const t = this.get("typing");
+    if (!t) return { again: null };
+    const was = phaseOf(t);
+    this.put("typing", { ...t, phase: "working" });
+    const chat = this.get("paired")?.chat;
+    const live = !Number.isInteger(t.at) || Date.now() - t.at < TYPING_MS_MAX;
+    return { again: was === "idle" && live && Number.isInteger(chat) ? { chat, id: t.id } : null };
+  }
+
+  // a turn of its agent's ended here: its work here ends, unless another
+  // started since (their runs raced)
+  ended({ turn }) {
+    const k = this.get("turns") ?? { running: null, ended: [] };
+    this.put("turns", { running: k.running === turn ? null : k.running, ended: [...k.ended.filter((e) => e !== turn), turn].slice(-ENDED_MAX) });
+    const t = this.get("typing");
+    if (t && (k.running === turn || k.running === null)) this.put("typing", { ...t, phase: "idle" });
     return { ok: true };
   }
 
@@ -959,25 +992,29 @@ export class App extends DurableObject {
     }
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
-    const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
-    await job.call("owing", { id, turns: await turnsOf(job.door.relayed.agent, job.fragment, seq) });
+    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
 
-  // "typing…" in the paired chat while the agent owes message `id` its
-  // answer: a look, the action, a sleep, a round; bounded by
+  // "typing…" in chat `chat` while the agent works on message `id`, still
+  // paired: a look, the action, a sleep, a round; bounded by
   // TYPING_ROUNDS_MAX, and by Telegram refusing it (a shut door fetches
   // nothing). A look then the action, so an answer sent leaves at most one
   // action already on its way. Past its rounds, a message its agent never
   // started on (asleep and not woken: out of credit, say) is said so, as
   // the chat's page says it, where Finite says why; one whose turn runs
-  // long just stops showing.
+  // long just stops showing. Started by `intake`, and again by a turn's
+  // start once it stopped (`started`).
   async typing({ chat, id } = {}, job) {
     if (job.via !== "job") return { rounds: 0, why: "only intake starts it" };
     const { api } = await job.call("route", {});
     for (let rounds = 0; rounds < TYPING_ROUNDS_MAX; rounds += 1) {
-      if (!(await job.call("owed", { id })).typing) return { rounds, why: "answered" };
+      const now = await job.call("owed", { id, chat });
+      if (!now.typing) {
+        if (now.why === "cap" && now.waiting) await tell(job, api, chat, NOT_PICKED_UP);
+        return { rounds, why: now.why };
+      }
       let said;
       try {
         said = await telegram(job, api, "sendChatAction", { body: { chat_id: chat, action: "typing" } });
@@ -987,8 +1024,8 @@ export class App extends DurableObject {
       if (!said.ok) return { rounds, why: "not sent" };
       await job.sleep(TYPING_EVERY_MS);
     }
-    const now = await job.call("owed", { id });
-    if (now.typing && !now.started) await tell(job, api, chat, NOT_PICKED_UP);
+    const now = await job.call("owed", { id, chat });
+    if (now.waiting && (now.typing || now.why === "cap")) await tell(job, api, chat, NOT_PICKED_UP);
     return { rounds: TYPING_ROUNDS_MAX, why: "cap" };
   }
 

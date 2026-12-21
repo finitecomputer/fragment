@@ -107,13 +107,13 @@ function telegram({ storage = store(), answer = () => null } = {}) {
   const app = new Telegram({ storage }, {});
   app.put("bot", { id: 7, username: "maple_bot" });
   app.put("paired", { user: PAUL_TG.id, chat: CHAT_TG.id, name: "Paul", bot: 7 });
-  const w = { app, storage, sent: [], published: [] };
+  const w = { app, storage, sent: [], published: [], ops: [] };
   w.job = (via = "channel") => ({
     via,
     door: door("telegram"),
     principal: SELF,
     fragment: FRAGMENT,
-    call: async (op, input) => w.app[op](input, { agent: null }),
+    call: async (op, input) => (w.ops.push([op, input]), w.app[op](input, { agent: null })),
     fetch: async (url, init) => {
       const method = new URL(url).pathname.split("/").pop();
       w.sent.push({ method, ...(init?.body ? JSON.parse(init.body) : {}) });
@@ -130,7 +130,9 @@ function telegram({ storage = store(), answer = () => null } = {}) {
     await w.app.intake({ record: { body: { payload: { update_id: update++, message: { message_id: update, from: PAUL_TG, chat: CHAT_TG, date: 1790000000, text } } } } }, w.job());
     return w.app.get("typing").id;
   };
-  w.typing = (id) => w.app.owed({ id }).typing;
+  w.typing = (id) => w.app.owed({ id, chat: CHAT_TG.id }).typing;
+  // typing runs started since `from` (by intake, or again by a turn's start)
+  w.typed = (from = 0) => w.ops.slice(from).filter(([op]) => op === "typing").map(([, input]) => input);
   w.texts = () => w.sent.filter((s) => s.method === "sendMessage").map((s) => s.text);
   return w;
 }
@@ -154,18 +156,78 @@ test("a turn that fails says so in Telegram, in plain words, and stops the typin
   assert.equal(w.typing(id), false);
 });
 
-test("an earlier turn's end, another agent's, or one of a turn no message here started, leaves a newer message's typing on", async () => {
+test("typing follows its agent's work here, whichever turn it is: a message sent while a turn runs is worked on until the work ends, shown again as the next turn starts; another agent's turn changes nothing", async () => {
   const w = telegram();
   await w.say("first");
+  await w.app.mirror(start(2, turnOf(1)), w.job());
   const second = await w.say("second");
   w.sent.length = 0;
-  for (const r of [end(5, turnOf(1)), work(6, { kind: "turn.end", turn: turnOf(2), outcome: "idle" }, "npub1other"), end(7, "beef00000000000000000001")]) await w.app.mirror(r, w.job());
-  assert.equal(w.typing(second), true, "the newer message is still being worked on");
-  assert.deepEqual(w.texts(), []);
-  await w.app.mirror(end(8, turnOf(2)), w.job());
-  assert.equal(w.typing(second), false, "its own turn's end stops it");
+  assert.equal(w.typing(second), true, "its agent is at work");
+  await w.app.mirror(work(3, { kind: "turn.end", turn: "cafe00000000000000000009", outcome: "idle" }, "npub1other"), w.job());
+  assert.equal(w.typing(second), true, "another agent's end is nothing of its");
+  // the first turn's answer, then its end: the second message waits its turn
+  await w.app.mirror({ record: { channel: "chat", seq: 4, principal: AGENT, body: { turn: turnOf(1), text: "first, done" } } }, w.job());
+  await w.app.mirror(end(5, turnOf(1)), w.job());
+  assert.equal(w.typing(second), false, "between turns, no work shows");
+  const from = w.ops.length;
+  assert.deepEqual(await w.app.mirror(start(6, turnOf(2)), w.job()), { sent: 0, started: true, typing: true });
+  assert.deepEqual(w.typed(from), [{ id: second, chat: CHAT_TG.id }], "its turn starting shows it typing again");
+  assert.equal(w.typing(second), true);
+  await w.app.mirror(end(7, turnOf(2)), w.job());
+  assert.equal(w.typing(second), false, "its turn's end stops it");
+  assert.deepEqual(w.texts(), [], "nothing said of turns that ended as asked");
 });
 
+test("an answer in words to its agent's question is worked on by the turn that asked: its end stops the typing, and says no message went unpicked (Codex)", async () => {
+  const w = telegram();
+  await w.say("name my app");
+  await w.app.mirror(start(2, turnOf(1)), w.job());
+  await w.app.mirror(work(3, { kind: "turn.prompt", turn: turnOf(1), prompt: "p-1", text: "What should I call it?", options: [{ id: "other", label: "Something else", words: true }], asks: OWNER }), w.job());
+  const answer = await w.say("Mint");
+  assert.equal(w.typing(answer), true, "the turn that asked works on it");
+  w.sent.length = 0;
+  await w.app.mirror(end(5, turnOf(1), { outcome: "error", error: "the script was asked to fail" }), w.job());
+  assert.equal(w.typing(answer), false, "the turn it answered ended");
+  const out = await w.app.typing({ chat: CHAT_TG.id, id: answer }, w.job("job"));
+  assert.equal(out.why, "answered");
+  assert.deepEqual(w.texts(), [FAILED], "a failure said once, and never that its agent hasn't picked it up");
+});
+
+test("a turn a restart cut, then continued: its end says so as the chat's page does, and its continuation shows the bot typing again (Codex)", async () => {
+  const w = telegram();
+  const id = await w.say("a long one");
+  await w.app.mirror(start(2, turnOf(1)), w.job());
+  w.sent.length = 0;
+  await w.app.mirror(end(3, turnOf(1), { outcome: "error", error: "lost when the computer restarted" }), w.job());
+  assert.equal(w.typing(id), false);
+  const from = w.ops.length;
+  await w.app.mirror(start(4, continued(turnOf(1))), w.job());
+  assert.deepEqual(w.typed(from), [{ id, chat: CHAT_TG.id }]);
+  assert.equal(w.typing(id), true, "its continuation works on it");
+  await w.app.mirror({ record: { channel: "chat", seq: 5, principal: AGENT, body: { turn: continued(turnOf(1)), text: "done after all" } } }, w.job());
+  assert.equal(w.typing(id), false);
+  assert.deepEqual(w.texts(), ["Your agent could not finish: lost when the computer restarted."]);
+});
+
+test("a turn's end heard before its start (their runs raced) still ends it: the start, late, shows nothing again", async () => {
+  const w = telegram();
+  const id = await w.say("hello");
+  await w.app.mirror(end(3, turnOf(1)), w.job());
+  const from = w.ops.length;
+  assert.deepEqual(await w.app.mirror(start(2, turnOf(1)), w.job()), { sent: 0, started: true, typing: false });
+  assert.deepEqual(w.typed(from), []);
+  assert.equal(w.typing(id), false);
+});
+
+test("typing for an account unpaired meanwhile stops, and tells it nothing (Codex)", async () => {
+  const w = telegram();
+  const id = await w.say("hello");
+  w.app.unpair({}, { agent: null });
+  w.sent.length = 0;
+  const out = await w.app.typing({ chat: CHAT_TG.id, id }, w.job("job"));
+  assert.deepEqual(out, { rounds: 0, why: "unpaired" });
+  assert.deepEqual(w.sent, [], "no typing, and no word that its agent hasn't picked it up");
+});
 test("a turn a restart cut is said as the chat's page says it, and its continuation's end stops the typing too", async () => {
   const w = telegram();
   const id = await w.say("a long one");
@@ -286,6 +348,18 @@ test("in Slack a turn's end takes its 👀 off, a turn that said nothing saying 
   // a failed turn of no message here (its owner's, from the chat itself): their DM
   await w.app.mirror(end(7, "cafe00000000000000000001", { outcome: "error", error: "the script was asked to fail" }), w.job());
   assert.deepEqual([w.posts(), w.eyesOff()], [[[`D${PAUL_SL}`, undefined, failed]], []]);
+});
+
+test("in Slack a turn's end that comes before its message's intake kept where it was asked waits a moment for it, so 👀 comes off there and a failure is said in its thread (Codex)", async () => {
+  const w = await slack().ready();
+  await w.mention("fail fast", "1790000302.000100");
+  // its intake publishes, then keeps where it was asked: a fast end meets neither yet
+  const kept = w.app.ctx.storage.sql.exec("SELECT turn, channel, thread, ts FROM turns").toArray();
+  w.app.ctx.storage.sql.exec("DELETE FROM turns");
+  w.calls.length = 0;
+  const job = { ...w.job(), sleep: async () => { for (const k of kept) w.app.took(k); } };
+  assert.deepEqual(await w.app.mirror(end(5, turnOf(1), { outcome: "error", error: "the script was asked to fail" }), job), { sent: 1, ended: true });
+  assert.deepEqual([w.posts(), w.eyesOff()], [[["C0DEPLOY", "1790000302.000100", "juniper could not finish: the script was asked to fail."]], [["C0DEPLOY", "1790000302.000100"]]]);
 });
 
 test("in Slack the platform's card for its owner goes to their DM; one an agent writes goes nowhere", async () => {

@@ -46,13 +46,6 @@ export async function continuations(turn) {
   return out;
 }
 
-/// The turns of the message at `seq` of `chat`, its own and its
-/// continuation's.
-export async function turnsOf(agent, fragment, seq) {
-  const turn = await turnOf(agent, fragment, seq);
-  return [turn, ...(await continuations(turn))];
-}
-
 /// How a turn ended, in its owner's app: words when it failed, as the
 /// chat's page says it, of the agent as `name` (a room's people know it by
 /// its bot's); none for one that ended as asked (`idle`) or was stopped.

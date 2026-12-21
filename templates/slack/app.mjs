@@ -233,7 +233,13 @@ async function mirrorWork(w, { api, paired }, job) {
     await post(job, api, paired.dm, null, w.text);
     return { sent: 1 };
   }
-  const to = (await job.call("thread", { turn: w.turn })).to;
+  let to = (await job.call("thread", { turn: w.turn })).to;
+  // an end that came before its message's intake kept where it was asked
+  // (a turn that failed at once) waits a moment for it, as a reply does
+  if (!to) {
+    await job.sleep(THREAD_WAIT_MS);
+    to = (await job.call("thread", { turn: w.turn })).to;
+  }
   const where = to ?? (paired ? { channel: paired.dm, thread: null } : null);
   let sent = 0;
   if (w.text && where) {
