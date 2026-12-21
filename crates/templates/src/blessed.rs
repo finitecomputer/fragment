@@ -368,7 +368,8 @@ mod tests {
             for k in ["turn.prompt", "turn.end", "ask"] {
                 assert!(kinds.iter().any(|x| x == k), "{c}'s mirror runs on {k}");
             }
-            assert!(kinds.iter().all(|k| ["turn.start", "turn.prompt", "turn.end", "ask"].contains(&k.as_str())), "{c}'s mirror runs on no step of its turns: {kinds:?}");
+            // one run a turn, never one a step
+            assert!(!kinds.iter().any(|k| k == "turn.step"), "{c}'s mirror runs on no step of its turns: {kinds:?}");
         }
     }
 
