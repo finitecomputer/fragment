@@ -180,6 +180,8 @@ function page(world, { at = null, atHere, guest = false } = {}) {
   let unread = false;
   // the notice shown (its ask: shell.js `asks`), which a chat opened takes away
   let told = 0;
+  // each chat the making opened, and whether its card was there to show (`setupFor`)
+  const openings = [];
   const load = async () => {
     state.fragments = world.rows();
     state.computer = world.computer();
@@ -231,7 +233,7 @@ function page(world, { at = null, atHere, guest = false } = {}) {
       },
     },
     navigation: {
-      start() {}, openChat: (name) => { told++; state.frames.add(name); state.current = name; }, atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome",
+      start() {}, openChat: (name) => { told++; openings.push([name, !!onboarding.setupFor(name)]); state.frames.add(name); state.current = name; }, atHome: () => !here, hasFrame: (name) => state.frames.has(name), page: () => here, welcomePath: "/welcome",
       // the chat on screen at home (shell.js's)
       shownChat: () => (!here && state.frames.has(state.current) ? state.current : null),
     },
@@ -248,10 +250,17 @@ function page(world, { at = null, atHere, guest = false } = {}) {
     const owed = await onboarding.owesFirstAgent();
     if (here) onboarding.putOffFirstRun();
     else if (owed === "owed") await onboarding.creatingAgent();
+    else if (owed === "not owed" && (await onboarding.resumeAdd?.())) await world.quiet();
     else {
-      // nothing to show: what start says there
-      if (!chats().length) onboarding.nothingYet?.();
-      await onboarding.resumeFirstRun();
+      // the chat it opens, or with none, what it says there
+      const pick = chats()[0]?.name;
+      if (pick) {
+        told++;
+        openings.push([pick, !!onboarding.setupFor(pick)]);
+        state.frames.add(pick);
+        state.current = pick;
+      } else onboarding.nothingYet?.();
+      if (owed !== "not owed") await onboarding.resumeFirstRun();
     }
     await load();
   };
@@ -276,7 +285,7 @@ function page(world, { at = null, atHere, guest = false } = {}) {
   const go = (where) => { here = where; };
   // the last notice's action pressed (Try again)
   const press = () => action?.onclick();
-  return { onboarding, opened, refreshed, home, go, press, load, notices, frames: () => [...state.frames], current: () => state.current, unread: (u) => { unread = u; } };
+  return { onboarding, opened, refreshed, home, go, press, load, notices, frames: () => [...state.frames], current: () => state.current, openings: () => openings, unread: (u) => { unread = u; } };
 }
 
 // Wren made whole: one agent of that name with its role and job, on the
@@ -780,6 +789,22 @@ test("a first run cut short before its agent joined its chat, the page started a
   await p.home(chat);
   await world.quiet();
   firstRunMade(world);
+});
+
+// shell-ui's "reloaded mid-run" (FIN-1287): a reload at home once its agent
+// is on their computer, before it joined its chat. None is owed (an agent
+// of theirs), and the making left goes on (`resumeAdd`) before the page
+// opens a chat, so its chat opens as its making's, its card there (Send off
+// until its agent is in it), never first as a plain chat that takes a
+// message its agent would never hear.
+test("reloaded at home before its agent joined its chat: its chat opens as its making's, never first without its card", async () => {
+  const world = platform({ first: false });
+  const { chat } = leftUnjoined(world);
+  const p = page(world);
+  await p.opened();
+  await world.quiet();
+  firstRunMade(world);
+  assert.deepEqual(p.openings(), [[chat, true]]);
 });
 
 test("their seat unread: the first run is unknown, nothing offered; read, a guest owes none", async () => {

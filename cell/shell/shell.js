@@ -3413,16 +3413,20 @@ async function start(open) {
   // after it is given: its first run waits for it (`seatFirst`)
   // settings or the Apps page, as the address asks
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
-  // owed, the first run is made at home; a page that starts away from home
-  // (a reload at Apps while it went on) makes nothing there, and their way
+  // owed, the first run is made at home, before any chat opens; not owed,
+  // a making a reload cut short goes on there first too, so its chat opens
+  // as its making's (`resumeAdd`); a page that starts away from home (a
+  // reload at Apps while it went on) makes nothing there, and their way
   // home asks again and goes on with what is owed (`resumeFirstRun`), as
   // after a failed read; unknown, it is put off until a read answers
   // their seat: as first read, else as the decider read it again
   const seat = () => mine ?? onboarding.seat();
+  let owed = null;
   if (!open) {
-    const owed = await owesFirstAgent();
+    owed = await owesFirstAgent();
     if (settings) onboarding.putOffFirstRun();
     else if (owed === "owed") return creatingAgent(seat()?.seat ? {} : null);
+    else if (owed === "not owed" && (await onboarding.resumeAdd())) return;
   }
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();
@@ -3445,8 +3449,8 @@ async function start(open) {
   else if (state.guest) guestHome(seat()?.offer);
   else if (!state.focusAsk) onboarding.nothingYet();
   if (state.focusAsk) renderComputer();
-  // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
-  if (!settings) resumeFirstRun().catch(() => {});
+  // unknown, asked again (`resumeFirstRun`: their seat, if it was unread)
+  if (!settings && owed !== "not owed") resumeFirstRun().catch(() => {});
   // an invite waits, and nothing it shares is open yet: a phone's sidebar,
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were

@@ -2363,14 +2363,22 @@ fn release_steps(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     b.set_cookie(&platform, RELEASE_COOKIE, "")?;
     b.set_cookie(&platform, "fragment_session", &other_session)?;
     b.eval(page, "(history.replaceState(null, '', '/'), true)")?;
-    let theirs = reload_shell(b, page)? && b.until(page, &shown(chat), wait) && ready(s, b);
+    // a seat with no agent of their own: their first is made at home, as
+    // its own new chat (Paul, 2026-12-21), the chat shared with them in the
+    // sidebar, which they open from there
+    let reloaded = reload_shell(b, page)?;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        shell(api, &other_session, "GET", "/api/fragments", None, &[])
+            .is_ok_and(|r| r.body["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty()))))
+    });
+    let theirs = reloaded && made && press(b, &row(chat))? && b.until(page, &shown(chat), wait) && ready(s, b);
     std::thread::sleep(quiet);
     let given = composer(b);
     let kept = b.eval_in_frame(page, chat, DRAFT)?;
     s.ok(
-        "another account signed in to the tab opens the same chat (shared with them): its composer is empty, and the first account's draft is gone from the page's storage",
+        "another account signed in to the tab, its first agent made at home, opens the same chat (shared with them) from its row: its composer is empty, and the first account's draft is gone from the page's storage",
         theirs && given["text"] == "" && kept.is_null(),
-        json!({ "composer": given, "kept": kept }),
+        json!({ "composer": given, "kept": kept, "made": made }),
     );
     // signing out, and Use another account, have each chat's page let its
     // draft go before the form is sent (its sending stood in for here)

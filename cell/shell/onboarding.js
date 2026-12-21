@@ -443,7 +443,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // In it, only its hello may be missing: it is posted again (the same
   // record), once a page; a move's, only while it is due (`helloDue`). Put
   // off, as the first run is, while a read failed, or once the person left
-  // home: nothing is made away from home.
+  // home: nothing is made away from home. Whether it went on with one:
+  // a page that starts at home asks before it opens a chat, so that chat
+  // opens as its making's (shell.js `start`: its card, no Send before its
+  // agent is in it).
   const helloAgain = new Set();
   async function resumeAdd() {
     if (setup || isGuest()) return;
@@ -491,8 +494,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       // made on, a move's agent says no hello (`agentWritten` reads its
       // agent.json's `from`): its move's is said once its Yes lands
       setup = { label, title: titleOf(agent.name), role: null, job: addedJob, added: true, agent: agent.name, written: false, chat: null, made: false, joined: false, ready: false, error: null };
-      return creatingAgent();
+      creatingAgent();
+      return true;
     }
+    return false;
   }
   // Another agent's job (Settings' Add agent): what it does is its role
   // (its `meta.role`, which its runtime tells it), never copied here.
@@ -813,7 +818,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       },
     );
   }
-  return { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent, addAgent, nothingYet,
+  return { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, resumeAdd, creatingAgent, addAgent, nothingYet,
     setupChat: () => setup?.chat ?? null,
     setupState: () => setup && [setup.chat, setupFor(setup.chat)],
     setupPending: () => setup && !setup.joined,
