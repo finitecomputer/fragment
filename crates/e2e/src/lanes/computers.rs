@@ -2876,6 +2876,34 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         stranger["output"]["ignored"] == "not its owner's" && twice["output"]["ignored"] == "taken already",
         json!({ "stranger": stranger, "twice": twice }),
     );
+    // what its owner sends arrives whole (FIN-1294): their reply in
+    // Telegram to its agent's answer quotes that answer's record
+    // (`reply_to`), which its agent hears as its own words quoted
+    let answer = sent("hello from telegram").unwrap_or_default();
+    let bot = json!({ "id": fragment_fakes::telegram::BOT_ID, "is_bot": true, "first_name": "Fragment", "username": BOT_USERNAME });
+    let back = json!({ "text": "say that again", "reply_to_message": { "message_id": answer["message_id"], "date": 1_790_000_000, "from": bot, "chat": { "id": PAUL, "type": "private" }, "text": answer["text"] } });
+    let replying = ran(&deliver(Telegram::media(71, PAUL, "Paul", back, None), Some(HOOK))?);
+    let quoting = records(api, c.owner, &name, "chat").into_iter().find(|r| r["body"]["text"] == "say that again").unwrap_or_default();
+    let heard = s.eventually(wake, || sent("say that again").is_some_and(|m| m["text"].as_str().is_some_and(|t| t.contains("(quoting itself: "))));
+    s.ok(
+        "its owner's reply in Telegram to its agent's answer quotes that answer's record, and its agent hears it quoted as its own (FIN-1294)",
+        replying["output"]["relayed"] == true && reply["seq"].is_i64() && quoting["body"]["reply_to"] == reply["seq"] && heard,
+        json!({ "run": replying, "record": quoting, "answer": answer, "reply": reply, "sent": tg.sent() }),
+    );
+    // their edit of a message reaches its agent as a correction quoting the
+    // message it edits, Telegram asked for edits at connect
+    let edit = ran(&deliver(Telegram::edited(72, PAUL, "Paul", 5, "hello again from telegram"), Some(HOOK))?);
+    let correction = records(api, c.owner, &name, "chat").into_iter().find(|r| r["body"]["text"] == "[Telegram: I edited an earlier message. It now says:]\nhello again from telegram").unwrap_or_default();
+    let corrected = s.eventually(wake, || sent("hello again from telegram").is_some_and(|m| m["text"].as_str().is_some_and(|t| t.contains("(quoting: hello from telegram)"))));
+    s.ok(
+        "its owner's edit in Telegram reaches its agent as a correction quoting the message it edits, Telegram asked for edits (FIN-1294)",
+        tg.allowed_updates() == Some(json!(["message", "edited_message"])) && edit["output"]["relayed"] == true && relayed["seq"].is_i64() && correction["body"]["reply_to"] == relayed["seq"] && corrected,
+        json!({ "allowed": tg.allowed_updates(), "run": edit, "record": correction, "edited": relayed, "sent": tg.sent() }),
+    );
+    // a sticker reaches its agent as words, no longer refused
+    let sticker = ran(&deliver(Telegram::media(73, PAUL, "Paul", json!({ "sticker": { "file_id": "e2e-sticker", "file_unique_id": "st", "type": "regular", "width": 512, "height": 512, "emoji": "\u{1f44d}" } }), None), Some(HOOK))?);
+    let stuck = records(api, c.owner, &name, "chat").into_iter().any(|r| r["body"]["text"] == "[Telegram: a sticker \u{1f44d}]");
+    s.ok("a sticker reaches its agent as words: its emoji (FIN-1294)", sticker["output"]["relayed"] == true && stuck, json!({ "run": sticker, "sent": tg.sent() }));
     telegram_files(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
     // set up as its page did before its setup moved to Settings: a release
     // later, it works as it did, and Settings shows it and reconnects it

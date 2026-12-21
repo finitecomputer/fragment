@@ -5,9 +5,11 @@
 //! at `/bot<token>/<method>`, and a file's bytes at
 //! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
 //! bot was given (its URL and `secret_token`: a lane delivers updates there
-//! as Telegram would, the secret in its header), and records each message
-//! the bot sent and each chat action, with how many messages it had sent
-//! before it. A lane gives it files (`file`), which `getFile` names by
+//! as Telegram would, the secret in its header; and the updates it asked
+//! for, `allowed_updates`), and records each message the bot sent, with
+//! the id Telegram gave it (from `SENT_IDS`, apart from the ids of the
+//! messages a lane delivers, as one chat's ids are), and each chat action,
+//! with how many messages it had sent before it. A lane gives it files (`file`), which `getFile` names by
 //! their path and the file route serves as Telegram does, every one
 //! `application/octet-stream`; one too big for a bot (`too_big`) `getFile`
 //! refuses as Telegram does past its 20 MB. It counts what was asked of
@@ -24,11 +26,17 @@ use crate::http::{Handler, Request, Response, Server};
 pub const BOT_ID: i64 = 7_001_000;
 pub const BOT_USERNAME: &str = "e2e_fragment_bot";
 
+/// The first id of a message the bot sends: a chat's messages share one
+/// count in Telegram, so the bot's never take an id a lane's update does.
+pub const SENT_IDS: i64 = 20_000;
+
 #[derive(Default)]
 struct World {
     /// The webhook's URL and `secret_token`, as `setWebhook` set them last.
     webhook: Option<(String, String)>,
-    /// What the bot sent: `{chat_id, text}`.
+    /// The updates that `setWebhook` asked for (`allowed_updates`), last.
+    allowed: Option<Value>,
+    /// What the bot sent: `{chat_id, text, message_id}`.
     sent: Vec<Value>,
     /// Its chat actions: `{chat_id, action, after}`, `after` how many
     /// messages it had sent before it.
@@ -109,21 +117,24 @@ impl Telegram {
                     let (Some(url), Some(secret)) = (param("url"), param("secret_token")) else {
                         return Response::json(400, &json!({ "ok": false, "description": "Bad Request: url and secret_token" }));
                     };
-                    w.lock().expect("telegram").webhook = Some((url, secret));
+                    let allowed = param("allowed_updates").and_then(|a| serde_json::from_str(&a).ok()).or_else(|| body.get("allowed_updates").cloned());
+                    let mut world = w.lock().expect("telegram");
+                    world.webhook = Some((url, secret));
+                    world.allowed = allowed;
                     answer(json!(true))
                 }
                 "sendMessage" => {
-                    let sent = json!({ "chat_id": body["chat_id"], "text": body["text"] });
                     let mut world = w.lock().expect("telegram");
-                    world.sent.push(sent);
-                    answer(json!({ "message_id": world.sent.len() }))
+                    let id = SENT_IDS + world.sent.len() as i64;
+                    world.sent.push(json!({ "chat_id": body["chat_id"], "text": body["text"], "message_id": id }));
+                    answer(json!({ "message_id": id }))
                 }
                 "sendRichMessage" => {
                     let text = body["rich_message"]["markdown"].clone();
-                    let sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"] });
                     let mut world = w.lock().expect("telegram");
-                    world.sent.push(sent);
-                    answer(json!({ "message_id": world.sent.len() }))
+                    let id = SENT_IDS + world.sent.len() as i64;
+                    world.sent.push(json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id }));
+                    answer(json!({ "message_id": id }))
                 }
                 "getFile" => {
                     let id = param("file_id").unwrap_or_default();
@@ -162,6 +173,11 @@ impl Telegram {
     /// The webhook its bot was given last: its URL and secret.
     pub fn webhook(&self) -> Option<(String, String)> {
         self.world.lock().expect("telegram").webhook.clone()
+    }
+
+    /// The updates its webhook was last asked to carry (`allowed_updates`).
+    pub fn allowed_updates(&self) -> Option<Value> {
+        self.world.lock().expect("telegram").allowed.clone()
     }
 
     /// A file its bot may fetch: `file_id`, at `path`, these bytes.
@@ -204,6 +220,17 @@ impl Telegram {
     pub fn message(update_id: i64, from: i64, name: &str, text: &str) -> Value {
         json!({ "update_id": update_id, "message": {
             "message_id": update_id, "date": 1_790_000_000,
+            "from": { "id": from, "is_bot": false, "first_name": name },
+            "chat": { "id": from, "type": "private", "first_name": name },
+            "text": text,
+        } })
+    }
+
+    /// Its sender's edit of their direct message `message_id`, as an
+    /// update (`edited_message`): its text now `text`.
+    pub fn edited(update_id: i64, from: i64, name: &str, message_id: i64, text: &str) -> Value {
+        json!({ "update_id": update_id, "edited_message": {
+            "message_id": message_id, "date": 1_790_000_000, "edit_date": 1_790_000_060,
             "from": { "id": from, "is_bot": false, "first_name": name },
             "chat": { "id": from, "type": "private", "first_name": name },
             "text": text,

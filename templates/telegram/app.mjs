@@ -17,11 +17,17 @@
 //   (`job.door`'s `relayed`, `to` that agent), which the platform takes
 //   only while its owner has bound this chat as that agent's `telegram`
 //   door. A message they forward, or send through an inline bot, is not
-//   their words: it goes marked so (`marked`), its text quoted. A photo,
-//   voice message or file they send (`fileOf`) is kept as one of this
-//   chat's blobs first, as a file attached in the chat is, and goes as the
-//   message's attachment, its caption its words; one too big, or of a kind
-//   it does not carry, is answered so there.
+//   their words: it goes marked so (`marked`), its text quoted. Its words
+//   keep their hidden links (`linked`); a sticker, a place, a contact or a
+//   roll of the dice goes as words (`described`). A reply to a message of
+//   this chat quotes that message's record (`reply_to`, as the chat's own
+//   Reply does: `said` remembers which record each Telegram message is),
+//   and an edit (`edited_message`) goes as a correction of the message it
+//   edits (applib/edited.mjs). A photo, voice message or file they send
+//   (`fileOf`) is kept as one of this chat's blobs first, as a file
+//   attached in the chat is, and goes as the message's attachment, its
+//   caption its words; one too big, or of a kind it does not carry, is
+//   answered so there.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
 //   account, while the door is open: a reply's words, then each of its
@@ -38,10 +44,12 @@
 // platform's rule for a connector (docs/api.md, "An agent's doors").
 //
 // Telegram carries it all in the clear to and from its servers: it is not
-// end-to-end encrypted. Direct messages only; text, voice messages, photos
-// and files in, text, photos and files out.
+// end-to-end encrypted. Direct messages only; text and its edits, voice
+// messages, photos and files in (stickers, places, contacts and dice as
+// words), text, photos and files out.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
+import { edited } from "./applib/edited.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -75,6 +83,9 @@ const MORE_NOTE = "(The rest is in the chat.)";
 const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
+// Telegram messages whose chat record is remembered (`said`), the newest
+// kept, so a reply to one of them, or an edit of one, names its record.
+const SAID_MAX = 2000;
 // Connect attempts whose answer is kept, the latest last, so a page sees its
 // own however many answered between its polls.
 const ANSWERED_MAX = 16;
@@ -147,6 +158,11 @@ const NAME_MAX = 64;
 const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
 // Telegram's own bound on a quote (ReplyParameters `quote`).
 const QUOTE_MAX = 1024;
+// A message's words relayed, at most, in UTF-8 bytes: Telegram's 4096
+// characters of text and the hidden links' addresses it names, beside a
+// quote and the connector's marks, within the bridge's 32 KiB of a
+// message's text.
+const WORDS_MAX_BYTES = 24 * 1024;
 const NOT_MINE = "Its words, quoted below, are not mine.";
 // Hermes prepends a recording's transcript above the message text, so a
 // forwarded audio attachment says explicitly that the recording and any
@@ -200,19 +216,23 @@ function quoted(text) {
 
 /// What its owner's message says, as theirs: `text` (bounded, trimmed)
 /// as it is, or marked as someone else's (above). Null: its owner's own
-/// words, unmarked.
+/// words, unmarked. A reply to a message of this chat names that message
+/// apart (`reply_to`); the part of it they quote, if they chose one, is
+/// said here, quoted, as another chat's is.
 function marked(m, text, file = null) {
   const from = forwarded(m);
   const bot = m.via_bot ? (oneLine(m.via_bot.username) ? `@${oneLine(m.via_bot.username)}` : "a bot Telegram doesn't name") : null;
+  const quote = typeof m.quote?.text === "string" ? [...m.quote.text.trim()].slice(0, QUOTE_MAX).join("") : "";
   let said;
   if (from || bot) {
     const what = [from && `forwarded from ${from}`, bot && `sent through the inline bot ${bot}`].filter(Boolean).join(", ");
     const audio = file?.type?.startsWith("audio/") === true;
     said = `[Telegram: a message ${what}. ${audio ? NOT_MINE_AUDIO : NOT_MINE}]\n${quoted(text)}`;
   } else if (m.external_reply) {
-    const quote = typeof m.quote?.text === "string" ? [...m.quote.text.trim()].slice(0, QUOTE_MAX).join("") : "";
     const head = `[Telegram: replying to a message from ${origin(m.external_reply.origin)}, ${quote ? "quoted below" : "not shown here"}.]`;
     return `${head}\n${quote ? `${quoted(quote)}\n` : ""}\n${text}`;
+  } else if (m.reply_to_message && quote) {
+    return `[Telegram: replying to the part of an earlier message quoted below.]\n${quoted(quote)}\n\n${text}`;
   } else {
     return null;
   }
@@ -220,6 +240,73 @@ function marked(m, text, file = null) {
   const [head, ...rest] = said.split(LINE_BREAK);
   if (!head.startsWith("[Telegram: ") || rest.length === 0 || !rest.every((l) => l.startsWith(">"))) throw new Error("a forwarded message's text is quoted, every line");
   return said;
+}
+
+// Its words with each hidden link's address after the words that carry
+// it, as Hermes inlines them (Bot API MessageEntity `text_link`: a link
+// made in Telegram's format menu, a channel post's "read more"), so its
+// agent can open it. Telegram counts an entity's offset and length in
+// UTF-16 code units, as a JavaScript string does. A link whose words are
+// its address already, one too long, out of bounds or splitting a
+// character, or one overlapping a link after it, is left as it is.
+const ENTITIES_MAX = 100; // Telegram's own: at most 100 entities a message
+const URL_MAX = 2048;
+const splits = (text, at) => at > 0 && at < text.length && /[\uDC00-\uDFFF]/.test(text[at]);
+function linked(text, entities) {
+  if (!Array.isArray(entities)) return text;
+  const links = entities
+    .slice(0, ENTITIES_MAX)
+    .filter((e) => e?.type === "text_link" && typeof e.url === "string" && Number.isInteger(e.offset) && Number.isInteger(e.length) && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
+    .sort((a, b) => b.offset - a.offset);
+  let out = text;
+  // from the last, so each one's offsets still hold in what is left
+  let before = text.length;
+  for (const e of links) {
+    const end = e.offset + e.length;
+    const url = e.url.replace(/[\p{C}\p{Z}]+/gu, "");
+    if (end > before || splits(text, e.offset) || splits(text, end) || !url || url.length > URL_MAX) continue;
+    before = e.offset;
+    if (text.slice(e.offset, end).trim() === url) continue;
+    out = `${out.slice(0, end)} (${url})${out.slice(end)}`;
+  }
+  return out;
+}
+
+// What a message that is neither words nor a file carries, in words, as
+// the connector's one line, or null: a sticker by its emoji, a place by
+// where it is and a map's link, a contact by name and number, a roll of
+// the dice by what came up. Telegram's names and numbers in it are
+// someone else's text, each on one line (`oneLine`); an emoji is one
+// emoji's few characters, or left out.
+const emojiOf = (s) => (typeof s === "string" && s.length <= 16 && /^[^\p{Cc}\p{Z}[\]"\u201c\u201d]+$/u.test(s) ? s : "");
+function where(l) {
+  const [lat, lon] = [l?.latitude, l?.longitude];
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return `${lat}, ${lon} (https://www.google.com/maps/search/?api=1&query=${lat},${lon})`;
+}
+function described(m) {
+  if (m.sticker && typeof m.sticker === "object") {
+    const emoji = emojiOf(m.sticker.emoji);
+    return `[Telegram: a sticker${emoji ? ` ${emoji}` : ""}]`;
+  }
+  if (m.venue && typeof m.venue === "object") {
+    const at = where(m.venue.location);
+    const named = [oneLine(m.venue.title), oneLine(m.venue.address)].filter(Boolean).join(", ");
+    if (at) return `[Telegram: a place${named ? `, ${named},` : ""} at ${at}]`;
+  }
+  if (m.location && typeof m.location === "object") {
+    const at = where(m.location);
+    if (at) return `[Telegram: ${Number.isInteger(m.location.live_period) ? "my live location" : "a location"}, at ${at}]`;
+  }
+  if (m.contact && typeof m.contact === "object") {
+    const name = oneLine([m.contact.first_name, m.contact.last_name].filter((s) => typeof s === "string" && s).join(" "));
+    const phone = oneLine(m.contact.phone_number);
+    if (name || phone) return `[Telegram: a contact, ${[name, phone].filter(Boolean).join(", ")}]`;
+  }
+  if (m.dice && typeof m.dice === "object" && Number.isInteger(m.dice.value)) {
+    return `[Telegram: I rolled ${emojiOf(m.dice.emoji) || "a die"}, and it came up ${m.dice.value}]`;
+  }
+  return null;
 }
 
 /// A Bot API call, the bot's token filled at the platform's egress point,
@@ -320,21 +407,25 @@ async function keep(job, api, f) {
   return { attachment: { sha256: r.blob.sha256, size: r.blob.size, type: f.type, name: f.name } };
 }
 
+// a message sent: its id in the chat, as Telegram answered it, or null
+const idOf = (sent) => (Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null);
+
 async function send(job, api, chat, text) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
   if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  return idOf(sent);
 }
 
+// the messages it went in, each one's id (null: Telegram named none)
 async function sendPlain(job, api, chat, text) {
   const chars = [...text];
   const more = `\n\n${MORE_NOTE}`;
   const step = TEXT_MAX - 64;
-  let parts = 0;
+  const parts = [];
   // bounded: PARTS_MAX messages; what is past them stays in the chat
-  for (let at = 0; at < chars.length && parts < PARTS_MAX; at += step) {
-    const last = parts === PARTS_MAX - 1 && at + step < chars.length;
-    await send(job, api, chat, chars.slice(at, at + step).join("") + (last ? more : ""));
-    parts += 1;
+  for (let at = 0; at < chars.length && parts.length < PARTS_MAX; at += step) {
+    const last = parts.length === PARTS_MAX - 1 && at + step < chars.length;
+    parts.push(await send(job, api, chat, chars.slice(at, at + step).join("") + (last ? more : "")));
   }
   return parts;
 }
@@ -352,7 +443,7 @@ function boundedRich(said) {
 // falling back once to plain `sendMessage` on a 400 formatting/limit refusal.
 async function sendRich(job, api, chat, said) {
   const sent = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: { markdown: boundedRich(said) } } });
-  if (sent.ok) return 1;
+  if (sent.ok) return [idOf(sent)];
   if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
     return sendPlain(job, api, chat, said);
   }
@@ -383,29 +474,30 @@ async function stillPaired(job, paired) {
 /// an image within a photo's bound as a photo, anything else (or a photo
 /// Telegram will not show: too wide, say) as a document, its name and
 /// type kept, each send after a look that its account is still paired.
-/// Null once it went, else why not (`big`: past what a bot sends;
-/// `unpaired`: its account no longer the one paired; `lost`: anything
-/// else, Telegram's refusal or a step that failed).
+/// `{id}` once it went (its message's, or null), else `{why}` not (`big`:
+/// past what a bot sends; `unpaired`: its account no longer the one
+/// paired; `lost`: anything else, Telegram's refusal or a step that
+/// failed).
 async function sendFile(job, api, paired, f) {
-  if (f.size > SEND_MAX) return "big";
+  if (f.size > SEND_MAX) return { why: "big" };
   const file = { blob: f.sha256, name: f.name, type: f.type };
   const photo = PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX;
   // bounded: at most a photo, then a document
   for (const [method, field] of photo ? [["sendPhoto", "photo"], ["sendDocument", "document"]] : [["sendDocument", "document"]]) {
-    if (!(await stillPaired(job, paired))) return "unpaired";
+    if (!(await stillPaired(job, paired))) return { why: "unpaired" };
     let sent;
     try {
       sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), [field]: file } });
     } catch {
-      return "lost";
+      return { why: "lost" };
     }
-    if (sent.ok) return null;
-    if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return "big";
+    if (sent.ok) return { id: idOf(sent) };
+    if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return { why: "big" };
     // a photo Telegram will not take as one goes as a document; any
     // other refusal (the chat unreachable, the bot refused) ends it
-    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return "lost";
+    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return { why: "lost" };
   }
-  return "lost";
+  return { why: "lost" };
 }
 
 // What its owner is told of a reply's file that did not reach Telegram:
@@ -442,6 +534,7 @@ export class App extends DurableObject {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (chat, message))");
   }
 
   get(k) {
@@ -478,7 +571,8 @@ export class App extends DurableObject {
       await job.call("known", { error: `Telegram didn't take that bot token (${me.description}).`, ...said });
       return { connected: false };
     }
-    const query = new URLSearchParams({ url: inbox, allowed_updates: JSON.stringify(["message"]) }).toString();
+    // its owner's messages, and their edits of them
+    const query = new URLSearchParams({ url: inbox, allowed_updates: JSON.stringify(["message", "edited_message"]) }).toString();
     const hook = await telegram(job, base, "setWebhook", { query: `${query}&secret_token={{TELEGRAM_WEBHOOK_SECRET}}` });
     if (!hook.ok) {
       await job.call("known", { error: `Telegram didn't take its webhook (${hook.description}).`, ...said });
@@ -497,11 +591,12 @@ export class App extends DurableObject {
     }
     this.put("error", null);
     // another bot: the account paired with the one before is no one here,
-    // and its update ids are another bot's
+    // and its update and message ids are another bot's
     if (this.get("bot")?.id !== bot.id) {
       this.put("paired", null);
       this.put("pairing", null);
       this.ctx.storage.sql.exec("DELETE FROM seen");
+      this.ctx.storage.sql.exec("DELETE FROM said");
     }
     this.put("bot", { id: bot.id, username: String(bot.username).slice(0, 64) });
     this.put("api", api);
@@ -583,6 +678,25 @@ export class App extends DurableObject {
     return { fresh };
   }
 
+  // Telegram messages of chat `chat` that are chat record `seq`: its
+  // owner's message relayed, or the messages an agent's reply went in.
+  // The newest SAID_MAX are kept, by message id (Telegram counts a chat's
+  // messages up); an edit's record takes its message's place.
+  said({ chat, messages, seq }) {
+    for (const message of messages) {
+      this.ctx.storage.sql.exec("INSERT INTO said (chat, message, seq) VALUES (?, ?, ?) ON CONFLICT (chat, message) DO UPDATE SET seq = excluded.seq", chat, message, seq);
+    }
+    this.ctx.storage.sql.exec("DELETE FROM said WHERE rowid NOT IN (SELECT rowid FROM said ORDER BY message DESC LIMIT ?)", SAID_MAX);
+    return { ok: true };
+  }
+
+  // the chat record Telegram message `message` is, or null: one this
+  // connector relayed or sent, while it is kept
+  quoted({ chat, message }) {
+    const row = this.ctx.storage.sql.exec("SELECT seq FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
+    return { seq: row ? row.seq : null };
+  }
+
   // a relayed message the agent owes an answer: `typing` shows it working
   // while this one is the latest owed and unanswered (a newer message
   // takes over; the next answer `mirror` sends ends it)
@@ -613,15 +727,18 @@ export class App extends DurableObject {
     // its inbox's trigger alone: a member who calls it relays nothing
     if (job.via !== "channel") return { ignored: "only its inbox's trigger" };
     const update = record?.body?.payload;
-    const m = update?.message;
+    // a message, or its sender's edit of one (`edited_message`)
+    const edit = update?.message == null && update?.edited_message != null;
+    const m = edit ? update.edited_message : update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
     const { api, paired } = await job.call("route", {});
-    // its words: its text, or a photo's or a file's caption
-    const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
-    // a pairing's answers are their own words alone: a forwarded `/start`
-    // or code is someone else's
-    const own = forwarded(m) === null && !m.via_bot && typeof m.text === "string" ? text : null;
+    // its words: its text, or a photo's or a file's caption, each with its
+    // hidden links
+    const text = (typeof m.text === "string" ? linked(m.text, m.entities) : typeof m.caption === "string" ? linked(m.caption, m.caption_entities) : "").trim();
+    // a pairing's answers are their own words alone, as they sent them: a
+    // forwarded `/start` or code is someone else's, an edited one no answer
+    const own = !edit && forwarded(m) === null && !m.via_bot && typeof m.text === "string" ? m.text.trim() : null;
     const start = own === null ? null : /^\/start(?:@\w+)?\s+([0-9a-f]{32})$/.exec(own);
     if (start) return answerPairing(job, api, m, { nonce: start[1] });
     // anyone but the account its owner confirmed is no one here, but for
@@ -637,13 +754,18 @@ export class App extends DurableObject {
       }
       return { ignored: "not its owner's" };
     }
+    // an edit carries its words alone (its file went with the message), and
+    // one with none (a live location moving, a caption taken away) says
+    // nothing new
+    if (edit && !text) return { ignored: "an edit with no words" };
     // a video message is not carried, so nothing spoken in it is half heard
     if (m.video_note != null) {
       await send(job, api, m.chat.id, NO_VIDEO_NOTE);
       return { ignored: "a video message" };
     }
-    const file = fileOf(m);
-    if (!text && !file) {
+    const file = edit ? null : fileOf(m);
+    const words = text || described(m) || "";
+    if (!words && !file) {
       await send(job, api, m.chat.id, NOT_CARRIED);
       return { ignored: "not text or a file" };
     }
@@ -652,11 +774,17 @@ export class App extends DurableObject {
       await tell(job, api, m.chat.id, "This chat isn't linked to your agent.");
       return { ignored: "not linked" };
     }
-    // whose words they are, said (`marked`): at most TEXT_MAX characters of
-    // Telegram's text, QUOTE_MAX of a quote, a mark a line and a header:
-    // within a record's text (the bridge's MESSAGE_TEXT_MAX_BYTES, 32 KiB)
-    const said = [...text].slice(0, TEXT_MAX).join("");
-    const relayed = marked(m, said, file) ?? said;
+    // whose words they are, said (`marked`): at most WORDS_MAX_BYTES of
+    // its words, links and all, QUOTE_MAX characters of a quote, a mark a
+    // line and a header: within a record's text (the bridge's
+    // MESSAGE_TEXT_MAX_BYTES, 32 KiB)
+    const said = within(words, WORDS_MAX_BYTES);
+    const mine = marked(m, said, file) ?? said;
+    const relayed = edit ? edited("Telegram", mine) : mine;
+    // the message of this chat it quotes, as the chat's record of it: the
+    // one it replies to, or the one an edit corrects (none it never saw)
+    const quotes = edit ? m.message_id : m.reply_to_message?.message_id;
+    const replyTo = Number.isInteger(quotes) ? (await job.call("quoted", { chat: m.chat.id, message: quotes })).seq : null;
     // its file, kept here before it is published: one too big for
     // Telegram to hand over is asked for not at all; one that does not
     // come is said so, and nothing of its message goes
@@ -671,7 +799,8 @@ export class App extends DurableObject {
     }
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
-    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
+    const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}), ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) }, "message");
+    if (Number.isInteger(m.message_id) && Number.isInteger(seq)) await job.call("said", { chat: m.chat.id, messages: [m.message_id], seq });
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
@@ -725,21 +854,26 @@ export class App extends DurableObject {
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
-    if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
+    if (isWork) return { sent: (await sendPlain(job, api, paired.chat, text)).length };
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
-    let sent = text ? await sendRich(job, api, paired.chat, text) : 0;
+    const words = text ? await sendRich(job, api, paired.chat, text) : [];
+    let sent = words.length;
     let carried = 0;
+    const went = [...words];
     const missed = [];
     // its account unpaired, or another paired, meanwhile: nothing more goes
     const gone = () => ({ sent: sent + carried, files: carried, why: "no longer paired" });
     // bounded: FILES_OUT_MAX files, each at most two sends
     for (const a of files.slice(0, FILES_OUT_MAX)) {
       const f = outgoing(a);
-      const why = f ? await sendFile(job, api, paired, f) : "lost";
-      if (why === "unpaired") return gone();
-      if (why) missed.push(NOT_SENT(f, why));
-      else carried += 1;
+      const out = f ? await sendFile(job, api, paired, f) : { why: "lost" };
+      if (out.why === "unpaired") return gone();
+      if (out.why) missed.push(NOT_SENT(f, out.why));
+      else {
+        carried += 1;
+        went.push(out.id);
+      }
     }
     if (files.length > FILES_OUT_MAX) missed.push(MORE_FILES(files.length - FILES_OUT_MAX));
     if (missed.length) {
@@ -747,6 +881,10 @@ export class App extends DurableObject {
       await send(job, api, paired.chat, missed.join("\n"));
       sent += 1;
     }
+    // the messages its reply went in are its record, so a reply to one of
+    // them in Telegram quotes it
+    const ids = went.filter(Number.isInteger);
+    if (ids.length && Number.isInteger(record.seq)) await job.call("said", { chat: paired.chat, messages: ids, seq: record.seq });
     return { sent: sent + carried, ...(files.length ? { files: carried } : {}) };
   }
 }
