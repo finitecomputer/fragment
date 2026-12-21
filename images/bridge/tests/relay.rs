@@ -523,6 +523,96 @@ async fn a_voice_memo_answer_brings_hermes_its_audio() {
     bridge.stop().await;
 }
 
+/// Goal (the review of #1936, 2026-12-21: a voice message sent as the
+/// reply to an open card closed it with `voice.ogg`, and Hermes was given
+/// the file's line alone): a clarify's card answered by its owner's voice
+/// memo alone, sent as a message, gives Hermes `other`, then the memo with
+/// its audio as its media, as a question in words' answer does, which
+/// Hermes transcribes and answers its clarify with; the card closes saying
+/// a voice message answered it. Method: the scripted gateway's card, an
+/// Ogg said as a message; what Hermes heard after the answer, and its
+/// media fetched as Hermes fetches it.
+#[tokio::test]
+async fn a_card_answered_by_a_voice_memo_brings_hermes_its_audio() {
+    let (fake, bridge, hermes, dir) = setup("relay-card-voice", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let bytes = bytes::Bytes::from_static(b"OggS a voice memo saying blue");
+    let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("audio/ogg".into(), bytes.clone())));
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
+    let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+    fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
+    fake.say(&chat, &person("paul"), json!({ "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "audio/ogg", "name": "voice.ogg" }] }));
+    fake.until(WAIT, "the turn's end", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
+    fake.with(|w| {
+        let closed = &work_of(w, &chat, &turn, "turn.prompt.closed")[0];
+        assert_eq!((&closed["outcome"], &closed["option"], &closed["text"]), (&json!("answered"), &json!("other"), &json!("Voice message")), "{closed}");
+        assert_eq!(w.bodies(&chat, "work", "turn.start").len(), 1, "the answer started no turn");
+    });
+    let heard = hermes.with(|s| {
+        let at = s.heard.iter().position(|e| e["prompt_response"]["option_id"] == "other").expect("the card's Other");
+        s.heard.get(at + 1).cloned()
+    });
+    let heard = heard.expect("the memo right after it, in its chat");
+    let media = heard["media"].as_array().cloned().unwrap_or_default();
+    assert_eq!(media.len(), 1, "its audio is its media: {heard}");
+    assert_eq!(media[0]["mime"], "audio/ogg", "{heard}");
+    let url = media[0]["url"].as_str().unwrap_or("");
+    let addr: std::net::SocketAddr = url.strip_prefix("http://").and_then(|r| r.split_once('/')).and_then(|(a, _)| a.parse().ok()).expect("the relay's own address");
+    assert_eq!(support::hermes::download_from(addr, "computer-test", SECRET, url).await.as_deref(), Some(&bytes[..]), "the memo itself, at {url}");
+    let told = format!("[paul sent a file: 'voice.ogg' (audio/ogg). It is on your computer at: {}]", dir.join("media").join(&sha).display());
+    assert_eq!(heard["text"], json!(told), "its words still name the file: {heard}");
+    bridge.stop().await;
+}
+
+/// Goal (the review of #1936's fix, 2026-12-21): a card's voice memo
+/// Hermes hears nothing in leaves its clarify waiting, so the bridge keeps
+/// the question open: the owner's next message, in words, answers it, and
+/// starts no turn; and a Stop meanwhile says `skip` to the waiting clarify,
+/// so the turn ends (Hermes' `✏️ Type your answer:` after its "Other" is no
+/// going on). Method: the scripted gateway's card, a memo it hears as
+/// nothing (`silence.ogg`), then words, or a Stop.
+#[tokio::test]
+async fn a_cards_voice_memo_heard_as_nothing_is_answered_again_or_stopped() {
+    let (fake, bridge, hermes, _dir) = setup("relay-card-silence", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let bytes = bytes::Bytes::from_static(b"OggS a voice memo saying nothing");
+    let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("audio/ogg".into(), bytes.clone())));
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
+    let silence = json!({ "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "audio/ogg", "name": "silence.ogg" }] });
+    let heard_silence = |s: &support::hermes::Seen| s.heard.iter().filter(|e| e["text"].as_str().is_some_and(|t| t.contains("'silence.ogg'"))).count();
+    for stop in [false, true] {
+        let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
+        let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+        fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
+        let before = hermes.with(|s| heard_silence(s));
+        fake.say(&chat, &person("paul"), silence.clone());
+        let t = std::time::Instant::now();
+        while hermes.with(|s| heard_silence(s)) == before {
+            assert!(t.elapsed() < std::time::Duration::from_millis(WAIT), "Hermes heard the memo");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if stop {
+            fake.say(&chat, &person("paul"), json!({ "kind": "stop", "turn": turn }));
+            fake.until(WAIT, "the stopped turn's end", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
+            hermes.with(|s| assert_eq!(s.heard.last().map(|e| e["text"].clone()), Some(json!("skip")), "the Stop let the waiting clarify go: {:?}", s.heard.last()));
+            fake.with(|w| assert_eq!(work_of(w, &chat, &turn, "turn.end")[0]["outcome"], "stopped"));
+        } else {
+            fake.say(&chat, &person("paul"), json!({ "text": "blue" }));
+            fake.until(WAIT, "the turn's end", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
+            fake.with(|w| {
+                let said: Vec<String> = replies(w, &chat).iter().filter(|r| r["turn"] == turn.as_str()).map(|r| r["text"].as_str().unwrap_or("").to_string()).collect();
+                assert_eq!(said, vec!["echo: [paul] clarify a color (chose: blue)"], "the retry answered the clarify");
+                assert_eq!(w.bodies(&chat, "work", "turn.start").len(), 1, "the retry started no turn");
+            });
+        }
+    }
+    bridge.stop().await;
+}
+
 /// Goal: Stop is `interrupt_inbound` to Hermes; its turn ends stopped with
 /// no reply, and the chat's draft is stopped.
 #[tokio::test]
