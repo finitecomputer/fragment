@@ -811,6 +811,8 @@ struct RuntimeOf {
     /// Work it still owns outside its parent chat turns. A restart runs
     /// none of that process's children.
     working: bool,
+    /// It hears a voice memo given as an answer (`Runtime::hears`).
+    hears: bool,
 }
 
 /// The turn an agent's notices in a chat belong to, and how many it posted.
@@ -902,8 +904,16 @@ impl Engine {
         assert!(crate::runtime::valid_name(name), "a runtime's name: {name:?}");
         assert!(menu.iter().all(|m| records::valid_command(m.name)), "a menu names its commands");
         assert!(self.runtimes.len() < limits::RUNTIMES_MAX, "a bridge runs at most {} runtimes", limits::RUNTIMES_MAX);
-        let had = self.runtimes.insert(name.to_string(), RuntimeOf { menu, connected: false, working: false });
+        let had = self.runtimes.insert(name.to_string(), RuntimeOf { menu, connected: false, working: false, hears: false });
         assert!(had.is_none(), "a runtime is run once: {name}");
+        self
+    }
+
+    /// The runtime `name` (run already: `with_runtime`) hears a voice memo
+    /// given as an answer (`Runtime::hears`), so one is told it as a voice
+    /// answer, its question open while it is heard.
+    pub fn hearing(mut self, name: &str) -> Engine {
+        self.runtimes.get_mut(name).expect("a runtime it runs").hears = true;
         self
     }
 
@@ -2288,12 +2298,16 @@ impl Engine {
         // they were, since Hermes answers a clarify heard in audio with
         // the audio's words alone)
         // within Hermes' media cap, as the relay hosts it: a larger one
-        // is its file's line, a written answer
-        let voice = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
+        // is its file's line, a written answer; and to a runtime that
+        // hears it (`Runtime::hears`): one that does not takes its file's
+        // line, and asks nothing more
+        let memo = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
+        let hears = |e: &Self, turn: &str| e.handed.get(turn).and_then(|r| e.runtimes.get(r)).is_some_and(|r| r.hears);
         if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), self.who_answers(t), here(&t))) {
             if answers != principal || !here {
                 return false;
             }
+            let voice = memo && hears(self, &id);
             let t = self.state.turns.get_mut(&id).expect("found");
             t.asking = voice;
             t.hearing = voice;
@@ -2313,7 +2327,11 @@ impl Engine {
         // what the card shows it was answered with: the words, the files'
         // names, or a voice message (the review of #1936, 2026-12-21: a
         // memo alone answered with its file's name, never heard), which its
-        // runtime is given to hear, as a question in words is (`fenced`)
+        // runtime is given to hear, as a question in words is (`fenced`):
+        // its question open while it is heard, for its owner's next message
+        // to answer again, so only where the turn asks its owner (not a
+        // teammate's turn, whose question its asker answers)
+        let voice = memo && hears(self, &id) && self.state.turns.get(&id).is_some_and(|t| self.who_answers(t) == principal);
         let shown = if voice {
             VOICE_ANSWER.to_string()
         } else if text.trim().is_empty() {
@@ -2575,8 +2593,9 @@ impl Engine {
         // a voice answer its runtime hears or not: the turn asks still
         // until it goes on, as a question in words answered so does
         // (`Turn::hearing`), so a memo heard as nothing, its clarify kept,
-        // is answered again by its owner's next message
-        if matches!(answer, Command::Answer { voice: true, .. }) {
+        // is answered again by its owner's next message; a turn stopping
+        // asks nothing (its next message is a turn)
+        if matches!(answer, Command::Answer { voice: true, .. }) && !t.stop_requested {
             t.asking = true;
             t.hearing = true;
             self.dirty = true;

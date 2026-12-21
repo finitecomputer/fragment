@@ -300,6 +300,9 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let marks = Marks::new(held_rx.clone());
     for (serves, runtime) in runtimes.into_inner() {
         engine = engine.with_runtime(&serves, runtime.menu());
+        if runtime.hears() {
+            engine = engine.hearing(&serves);
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(256);
         let (event_tx, mut event_rx) = mpsc::channel::<Event>(1024);
         let (name, memory) = (runtime.name(), runtime.memory());

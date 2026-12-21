@@ -28,7 +28,7 @@ fn heard(event: Event) -> Input {
 
 /// A fresh engine whose runtime can take turns.
 fn engine(agents: &[Agent]) -> Engine {
-    let mut e = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]);
+    let mut e = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]).hearing(crate::runtime::DEFAULT);
     e.step(Input::Agents(agents.to_vec()), T0);
     e.recover(T0);
     e.step(heard(Event::Connected(true)), T0);
@@ -1890,6 +1890,62 @@ fn a_voice_memo_answers_a_card_that_takes_words() {
     assert_eq!(posts(&large), vec![closed("q.5", "long.wav")]);
     assert!(matches!(&commands(&large)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&large));
     assert_eq!(asks(&e), (false, false), "too large to hear: its file's line, a written answer");
+}
+
+/// Goal (Codex on #1937, 2026-12-21): a memo answering a card is a voice
+/// answer only where its question, kept open while it is heard, is its
+/// answerer's to answer again, and a runtime hears it; elsewhere it is
+/// the written answer it was (its file's line), and the turn asks nothing
+/// after it. Invalid: a teammate's turn, whose question its asker answers
+/// (the owner's retry would wait, and the teammate's words answer it); a
+/// runtime that hears no audio (Claude's, Codex's: a message to a question
+/// it never asked is dropped); a turn stopped while its answer's closure
+/// is posted (its next message is a turn of its own).
+#[test]
+fn a_cards_voice_memo_is_a_written_answer_where_it_cannot_be_heard() {
+    let a = agent("juniper");
+    let v = view(&[&a]);
+    let options = || vec![PromptOption { id: "c0".into(), label: "Basil".into(), style: None, words: false, computer: false }, PromptOption { id: "other".into(), label: "Other".into(), style: None, words: true, computer: false }];
+    let ogg = || json!({ "sha256": "d".repeat(64), "size": 1, "type": "audio/ogg", "name": "voice.ogg" });
+    let carded = |e: &mut Engine, asker: &str, seq: u64, now: u64| {
+        let turn = started(&said(e, &a, &v, seq, asker, json!({ "text": "what should I plant?" }), now)).expect("started").turn;
+        ev(e, Event::Prompt { turn: turn.clone(), prompt: "q.1".into(), text: "What should I plant?".into(), options: options(), ttl_ms: None }, now + 1);
+        turn
+    };
+    let closed_text = |s: &Step| posts(s).iter().find(|(_, b)| b["kind"] == "turn.prompt.closed").map(|(_, b)| b["text"].clone());
+    let asks = |e: &Engine, turn: &str| (e.state().turns[turn].asking, e.state().turns[turn].hearing);
+
+    // a teammate's turn: its question is its asker's
+    let mut e = engine(std::slice::from_ref(&a));
+    let turn = carded(&mut e, "npub1skyler", 1, T0);
+    let owners = said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
+    assert_eq!(closed_text(&owners), Some(json!("voice.ogg")));
+    assert!(matches!(&commands(&owners)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&owners));
+    assert_eq!(asks(&e, &turn), (false, false), "its owner answered: nothing more asked");
+
+    // a runtime that hears no audio
+    let mut deaf = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]);
+    deaf.step(Input::Agents(vec![a.clone()]), T0);
+    deaf.recover(T0);
+    deaf.step(heard(Event::Connected(true)), T0);
+    let turn = carded(&mut deaf, "npub1paul", 1, T0);
+    let memo = said(&mut deaf, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
+    assert_eq!(closed_text(&memo), Some(json!("voice.ogg")));
+    assert!(matches!(&commands(&memo)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&memo));
+    assert_eq!(asks(&deaf, &turn), (false, false), "no question kept open for a runtime that hears no audio");
+    ev(&mut deaf, Event::Asked { turn: turn.clone() }, T0 + 3);
+    let told = said(&mut deaf, &a, &v, 3, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 4);
+    assert!(matches!(&commands(&told)[..], [Command::Tell { voice: false, .. }]), "a question in words, too: {:?}", commands(&told));
+    assert_eq!(asks(&deaf, &turn), (false, false));
+
+    // stopped while its answer's closure is posted
+    let mut e = engine(std::slice::from_ref(&a));
+    let turn = carded(&mut e, "npub1paul", 1, T0);
+    let memo = e.step(Input::Record { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: rec(2, "npub1paul", json!({ "attachments": [ogg()] })), view: Some(v.clone()), since: 0 }, T0 + 2);
+    assert!(memo.effects.iter().any(|x| matches!(x, Effect::Fence { .. })), "its closure posted");
+    said(&mut e, &a, &v, 3, "npub1paul", json!({ "kind": "stop", "turn": turn }), T0 + 3);
+    e.step(Input::Fenced { turn: turn.clone(), prompt: "q.1".into(), answer: ClaimAnswer::Ours { seq: None } }, T0 + 4);
+    assert_eq!(asks(&e, &turn), (false, false), "a turn stopping asks nothing");
 }
 
 // ---- commands: the runtime's menu, from the agent's owner ----

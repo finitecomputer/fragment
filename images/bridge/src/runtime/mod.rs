@@ -633,6 +633,14 @@ pub trait Runtime: Send + 'static {
     fn menu(&self) -> &'static [MenuItem] {
         &[]
     }
+    /// It hears a voice memo given as an answer (`Command::Tell`'s and
+    /// `Command::Answer`'s `voice`): it answers with what it hears in it,
+    /// or, hearing nothing, keeps its question waiting (the relay's: Hermes
+    /// transcribes it). One that does not (by default) takes the memo as
+    /// its file's line, a written answer.
+    fn hears(&self) -> bool {
+        false
+    }
     /// Where it keeps an agent's memory of its chats, by the agent's
     /// fragment: the bridge keeps what it last handed it in each chat there
     /// (crate::seen), so a rollback or a loss of that memory takes the

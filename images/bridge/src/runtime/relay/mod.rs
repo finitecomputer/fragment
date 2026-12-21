@@ -339,6 +339,10 @@ impl Runtime for Relay {
         menu::MENU
     }
 
+    fn hears(&self) -> bool {
+        true
+    }
+
     fn memory(&self) -> Option<crate::runtime::Memory> {
         let home = self.config.home.clone()?;
         Some(std::sync::Arc::new(move |agent: &str| wire::profile_dir(&home, agent)))
@@ -1004,6 +1008,10 @@ impl Loop {
             }
         }
         match &action {
+            // "Other"'s ask for words, which went with its answer, is no
+            // going on: a voice answer told after it is not heard yet, and
+            // a Stop still says `skip` to the clarify waiting on it
+            Action::Send { chat, content, .. } if self.by_chat.get(chat).and_then(|t| self.inflight.get(t)).is_some_and(|f| f.worded && content.trim_start().starts_with("✏️")) => {}
             Action::Send { chat, .. } | Action::Edit { chat, .. } | Action::Draft { chat, .. } | Action::Prompt { chat, .. } | Action::SendMedia { chat, .. } => self.spoke(chat),
             _ => {}
         }
@@ -1044,6 +1052,7 @@ impl Loop {
                     self.emit(Event::Notice { agent, fragment, category, text }).await;
                 } else if f.worded && text.trim_start().starts_with("✏️") {
                     // "Other"'s ask for words, which went with its answer
+                    f.said = true;
                     f.worded = false;
                     f.take_message(id.clone());
                     crate::ev!("relay.worded", { "turn": turn });
