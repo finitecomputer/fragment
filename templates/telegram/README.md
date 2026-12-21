@@ -114,12 +114,22 @@ where that frame can't sign in, in a tab.
   a sticker, and anything else that is neither words nor a file; none of
   it goes on.
 - **Replies and files out:** `mirror` sends each reply an agent posts
-  here (not its interim words) via Telegram's native Markdown
-  (`sendRichMessage`, falling back once to plain `sendMessage` if
-  Telegram rejects the rich payload), and each question it asks its
-  owner (a card on `work`, worded literally by `applib/question.mjs`, the
-  SimpleX connector's), to the paired chat, while the door is open. A
-  reply's files follow its words, each from this chat's blobs (its agent
+  here (not its interim words), and each question it asks its owner (a
+  card on `work`, worded literally by `applib/question.mjs`, the SimpleX
+  connector's), to the paired chat, while the door is open, in Telegram's
+  native Markdown (`sendRichMessage`), and as an answer to the message
+  its turn answers, as Telegram shows one (`reply_parameters`: `intake`
+  keeps each relayed message's id under its turn's, the id
+  `applib/turn.mjs` gives it, Slack's too; one from a chat no longer
+  paired answers none). A reply goes whole: past a message's length, in
+  marked parts cut where a reader would, a code block closed and opened
+  again across a cut (`applib/parts.mjs`, Slack's too); a part Telegram
+  refuses as formatted goes as plain text (`sendMessage`), in parts of
+  its own. A `#` that starts a line's words (`#89`) goes escaped, since
+  Telegram would show it as a heading, and a part with an email-shaped
+  token goes with Telegram's link detection off, which would otherwise
+  refuse the whole message (Hermes sends both so). A reply's files
+  follow its words, each from this chat's blobs (its agent
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
   image up to 10 MB as a photo (`sendPhoto`, which Telegram compresses

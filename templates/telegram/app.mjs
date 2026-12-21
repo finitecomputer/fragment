@@ -24,11 +24,13 @@
 //   it does not carry, is answered so there.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
-//   account, while the door is open: a reply's words, then each of its
-//   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
-//   photo, a voice message, an audio file, or a document by its name);
-//   one that cannot go is said so, in a line after them. Their next message answers a question that takes
-//   words.
+//   account, while the door is open, as an answer to the message its turn
+//   answers (`took`, kept as `intake` publishes it): a reply's words, whole
+//   (`say`, in parts past a message's length), then each of its files
+//   (`sendFile`), from this chat's blobs, as Telegram shows it (a photo, a
+//   voice message, an audio file, or a document by its name); one that
+//   cannot go is said so, in a line after them. Their next message answers
+//   a question that takes words.
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
 //   for at most TYPING_ROUNDS_MAX rounds.
@@ -41,7 +43,9 @@
 // end-to-end encrypted. Direct messages only; text, voice messages, photos
 // and files in, and out.
 import { DurableObject } from "cloudflare:workers";
+import { parts, prose } from "./applib/parts.mjs";
 import { asked } from "./applib/question.mjs";
+import { continuations, turnOf } from "./applib/turn.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -64,17 +68,18 @@ const LINK_EXPIRED = "That link has expired. Start again from the page.";
 // Telegram's Start with no link (the bot opened from search, say), from an
 // account not paired: where the code is.
 const HOW_TO_PAIR = `To pair this Telegram, send the ${CODE_DIGITS}-digit code shown in Finite's Telegram setup.`;
-// Telegram's limit on one plain `sendMessage` and one `sendRichMessage`.
+// Telegram's limit on one plain `sendMessage`; a reply's words go in parts
+// of at most half a `sendRichMessage`'s 32,768, room for `literal` to
+// escape every `#` of one.
 const TEXT_MAX = 4096;
-const RICH_TEXT_MAX = 32_768;
-// A plain reply goes in at most this many messages; the rest is the chat's.
-const PARTS_MAX = 4;
-const MORE_NOTE = "(The rest is in the chat.)";
+const RICH_PART_MAX = 16_384;
 // 400s that mean the recipient cannot be reached, so falling back to plain
 // `sendMessage` would only repeat the same refusal.
 const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
-// Updates remembered, so a delivery Telegram sends again is taken once.
+// Updates remembered, so a delivery Telegram sends again is taken once;
+// turns, so a reply answers the message its turn does.
 const SEEN_MAX = 2000;
+const TURNS_MAX = 1000;
 // Connect attempts whose answer is kept, the latest last, so a page sees its
 // own however many answered between its polls.
 const ANSWERED_MAX = 16;
@@ -324,43 +329,55 @@ async function keep(job, api, f) {
   return { attachment: { sha256: r.blob.sha256, size: r.blob.size, type: f.type, name: f.name } };
 }
 
-async function send(job, api, chat, text) {
-  const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
+async function send(job, api, chat, text, extra = {}) {
+  const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text, ...extra } });
   if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
 }
 
-async function sendPlain(job, api, chat, text) {
-  const chars = [...text];
-  const more = `\n\n${MORE_NOTE}`;
-  const step = TEXT_MAX - 64;
-  let parts = 0;
-  // bounded: PARTS_MAX messages; what is past them stays in the chat
-  for (let at = 0; at < chars.length && parts < PARTS_MAX; at += step) {
-    const last = parts === PARTS_MAX - 1 && at + step < chars.length;
-    await send(job, api, chat, chars.slice(at, at + step).join("") + (last ? more : ""));
-    parts += 1;
-  }
-  return parts;
-}
+// What makes a message an answer to `message` (its turn's, from this chat),
+// as Telegram shows one: above it, quoted. One deleted meanwhile is no
+// reason not to send.
+const answering = (message) => (Number.isInteger(message) ? { reply_parameters: { message_id: message, allow_sending_without_reply: true } } : {});
 
-// Bound a Markdown reply for Telegram's `sendRichMessage` (32,768 UTF-8 chars),
-// its truncation note kept at the end.
-function boundedRich(said) {
-  const more = `\n\n${MORE_NOTE}`;
-  const chars = [...said];
-  if (chars.length <= RICH_TEXT_MAX) return said;
-  return chars.slice(0, RICH_TEXT_MAX - more.length).join("") + more;
-}
+// An email-shaped token (`openai:user@example.com` too): Telegram's own
+// links in a rich message take it for an email it cannot link, and refuse
+// the whole message (RICH_MESSAGE_EMAIL_INVALID), so a part with one goes
+// with that detection off, as Hermes sends it. A match starts only where a
+// token does, so a long run with no `@` is read once.
+const EMAIL = /(?<![A-Z0-9.!#$%&'*+/=?^_`{|}~-])[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+/i;
+// A `#` that starts a line's words (`#89`, `#tag`, in a quote or a list
+// too): Telegram's rich Markdown reads it as a heading even with no space
+// after it, so it goes escaped (`\#`), as Hermes sends it. A heading
+// (`# Title`) stays one, and a code block's lines are its own.
+// Each mark of a quote or list item takes no space after it, so a line of
+// many is read once, never tried every way its spaces could split.
+const HASHED = /^((?:[ \t]*(?:>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*)(#+)(?=[^\s#])/;
+const literal = (text) => prose(text, (line) => line.replace(HASHED, (_, lead, hashes) => lead + "\\#".repeat(hashes.length)));
 
-// Send an agent reply via Telegram's native Markdown (`sendRichMessage`),
-// falling back once to plain `sendMessage` on a 400 formatting/limit refusal.
-async function sendRich(job, api, chat, said) {
-  const sent = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: { markdown: boundedRich(said) } } });
-  if (sent.ok) return 1;
-  if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
-    return sendPlain(job, api, chat, said);
+/// A reply's words, whole: in parts of Telegram's rich Markdown
+/// (`sendRichMessage`, applib/parts.mjs), the first an answer to `message`;
+/// a part Telegram refuses as formatted (a 400 its Markdown or its size
+/// earns) goes as plain text instead, in parts of `sendMessage`'s.
+/// Bounded by its record (at most 56 KiB), each part at least half a
+/// part's room: at most 8 rich parts, each at most 9 plain ones, within a
+/// run's steps. How many messages went.
+async function say(job, api, chat, text, message) {
+  let sent = 0;
+  const reply = () => (sent === 0 ? answering(message) : {});
+  for (const part of parts(text, RICH_PART_MAX)) {
+    const rich = { markdown: literal(part), ...(EMAIL.test(part) ? { skip_entity_detection: true } : {}) };
+    const r = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: rich, ...reply() } });
+    if (r.ok) {
+      sent += 1;
+      continue;
+    }
+    if (r.status !== 400 || r.code !== 400 || NO_FALLBACK.test(r.description)) throw new Error(`sendRichMessage: ${r.description}`);
+    for (const plain of parts(part, TEXT_MAX)) {
+      await send(job, api, chat, plain, reply());
+      sent += 1;
+    }
   }
-  throw new Error(`sendRichMessage: ${sent.description}`);
+  return sent;
 }
 
 // A reply's file as `sendFile` sends it, or null: one of this chat's blobs
@@ -399,13 +416,16 @@ function sendsAs(f) {
 /// one Telegram will not take as its kind (a photo too wide, a voice
 /// message its account takes from no bot) goes as a document, its name
 /// and type kept. Each send comes after a look that its account is still
-/// paired, the first after the chat action Telegram shows while it goes.
+/// paired, the first after the chat action Telegram shows while it goes;
+/// a reply's first message (no words before it) answers `message`.
 /// Null once it went, else why not (`big`: past what a bot sends;
 /// `unpaired`: its account no longer the one paired; `lost`: anything
 /// else, Telegram's refusal or a step that failed).
-async function sendFile(job, api, paired, f) {
+async function sendFile(job, api, paired, f, message = null) {
   if (f.size > SEND_MAX) return "big";
   const file = { blob: f.sha256, name: f.name, type: f.type };
+  // a form's fields are text: its answer's, as JSON
+  const reply = Object.entries(answering(message)).map(([k, v]) => [k, JSON.stringify(v)]);
   const kind = sendsAs(f);
   // bounded: at most its kind's send, then a document's
   for (const [method, field, action] of kind === DOCUMENT ? [DOCUMENT] : [kind, DOCUMENT]) {
@@ -413,7 +433,7 @@ async function sendFile(job, api, paired, f) {
     if (method === kind[0]) await showing(job, api, paired.chat, action);
     let sent;
     try {
-      sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), [field]: file } });
+      sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), ...Object.fromEntries(reply), [field]: file } });
     } catch {
       return "lost";
     }
@@ -469,6 +489,7 @@ export class App extends DurableObject {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS turns (turn TEXT PRIMARY KEY, chat INTEGER NOT NULL, message INTEGER NOT NULL, at INTEGER NOT NULL)");
   }
 
   get(k) {
@@ -529,6 +550,7 @@ export class App extends DurableObject {
       this.put("paired", null);
       this.put("pairing", null);
       this.ctx.storage.sql.exec("DELETE FROM seen");
+      this.ctx.storage.sql.exec("DELETE FROM turns");
     }
     this.put("bot", { id: bot.id, username: String(bot.username).slice(0, 64) });
     this.put("api", api);
@@ -630,6 +652,22 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
+  // the Telegram message a turn answers, from the chat it came from, kept
+  // as `intake` publishes it (the turn's id is its record's), the latest
+  // TURNS_MAX
+  took({ turn, chat, message }) {
+    this.ctx.storage.sql.exec("INSERT INTO turns (turn, chat, message, at) VALUES (?, ?, ?, ?) ON CONFLICT (turn) DO NOTHING", String(turn), chat, message, Date.now());
+    this.ctx.storage.sql.exec("DELETE FROM turns WHERE turn NOT IN (SELECT turn FROM turns ORDER BY at DESC, turn LIMIT ?)", TURNS_MAX);
+    return { ok: true };
+  }
+
+  // the message turn `turn`'s reply answers, if it came from Telegram:
+  // `{chat, message}`, else nulls
+  answers({ turn }) {
+    const row = this.ctx.storage.sql.exec("SELECT chat, message FROM turns WHERE turn = ?", String(turn)).toArray()[0];
+    return { chat: row?.chat ?? null, message: row?.message ?? null };
+  }
+
   // where its runs talk to Telegram, and with whom
   route() {
     const paired = this.get("paired");
@@ -698,7 +736,10 @@ export class App extends DurableObject {
     }
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
-    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
+    const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
+    // the message its turn's replies answer, known as soon as its record is
+    const turn = await turnOf(job.door.relayed.agent, job.fragment, seq);
+    if (Number.isInteger(m.message_id)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat: m.chat.id, message: m.message_id });
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
@@ -752,10 +793,14 @@ export class App extends DurableObject {
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
-    if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
+    // as an answer to the message its turn answers, if that came from the
+    // chat paired now
+    const to = typeof b.turn === "string" ? await job.call("answers", { turn: b.turn }) : {};
+    const message = to.chat === paired.chat ? to.message : null;
+    if (isWork) return { sent: await say(job, api, paired.chat, text, message) };
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
-    let sent = text ? await sendRich(job, api, paired.chat, text) : 0;
+    let sent = text ? await say(job, api, paired.chat, text, message) : 0;
     let carried = 0;
     const missed = [];
     // its account unpaired, or another paired, meanwhile: nothing more goes
@@ -763,7 +808,7 @@ export class App extends DurableObject {
     // bounded: FILES_OUT_MAX files, each at most two sends
     for (const a of files.slice(0, FILES_OUT_MAX)) {
       const f = outgoing(a);
-      const why = f ? await sendFile(job, api, paired, f) : "lost";
+      const why = f ? await sendFile(job, api, paired, f, sent + carried === 0 ? message : null) : "lost";
       if (why === "unpaired") return gone();
       if (why) missed.push(NOT_SENT(f, why));
       else carried += 1;

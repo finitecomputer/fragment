@@ -15,7 +15,8 @@ const HOOKS = `export async function resolve(specifier, context, next) {
   return next(specifier, context);
 }`;
 register("data:text/javascript," + encodeURIComponent(HOOKS));
-const { App, readable, taken, continuations } = await import(new URL("../../../templates/slack/app.mjs", import.meta.url).href);
+const { App, readable, taken } = await import(new URL("../../../templates/slack/app.mjs", import.meta.url).href);
+const { continuations } = await import(new URL("../../../templates/slack/applib/turn.mjs", import.meta.url).href);
 
 const TEAM = "T0TEAM";
 const BOT = "U0BOT";
@@ -304,12 +305,15 @@ test("a thread's context is read up to its mention, its newest lines kept", asyn
   assert.deepEqual([context.length, context[0].text, context.at(-1).text], [20, "line 10", "line 29"]);
 });
 
-test("a long reply goes in at most 4 messages, the rest in the chat", async () => {
+test("a long reply goes whole, in marked parts within Slack's length, cut at its paragraphs (applib/parts.mjs)", async () => {
   const w = await paired(await connected(world()));
-  const out = await w.app.mirror({ record: { principal: "npub1juniper", body: { kind: "message", turn: "t", text: "x".repeat(60_000) } } }, w.job());
-  assert.equal(out.sent, 4);
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `${i} ${"word ".repeat(1000)}`.trim());
+  const text = paragraphs.join("\n\n");
+  const out = await w.app.mirror({ record: { principal: "npub1juniper", body: { kind: "message", turn: "t", text } } }, w.job());
   const sent = w.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.body.markdown_text);
-  assert.ok(sent.every((t) => t.length <= 12_000) && sent[3].endsWith("(The rest is in its owner's chat.)"));
+  assert.equal(out.sent, sent.length);
+  assert.ok(sent.length > 4 && sent.every((t, i) => t.length <= 12_000 && t.endsWith(`\n\n(${i + 1}/${sent.length})`)), sent.map((t) => t.length).join());
+  assert.equal(sent.map((t) => t.replace(/\n\n\(\d+\/\d+\)$/, "")).join("\n\n"), text, "every word goes, none cut, each part whole paragraphs");
 });
 
 test("another workspace's token forgets the account paired and what it remembered", async () => {

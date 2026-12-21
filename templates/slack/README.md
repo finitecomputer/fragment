@@ -75,8 +75,9 @@ from Settings, its secrets theirs, a fork no door again.
   not interim): in the thread of the message its turn answers (`took`,
   kept as its record is published: the turn's id is the record's), 👀
   off once it goes; a reply whose turn it doesn't know, in its `room`, or
-  else its owner's DM. As Markdown (`markdown_text`), at most 4 messages
-  of 12,000 characters; the rest, and any file, stays in this chat.
+  else its owner's DM. As Markdown (`markdown_text`), whole: a reply past
+  Slack's 12,000 characters goes in marked parts, cut where a reader would
+  (`applib/parts.mjs`, Telegram's too); any file stays in this chat.
   A question the agent asks its owner (a card on `work`, worded by
   `applib/question.mjs`, every connector's) goes where their answer
   counts: its turn's thread (their words in a room answer only a question

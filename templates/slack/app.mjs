@@ -38,6 +38,8 @@
 // member of a room reads what the agent says there. Text only, for now.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
+import { parts } from "./applib/parts.mjs";
+import { continuations, turnOf } from "./applib/turn.mjs";
 
 const SLACK = "https://slack.com";
 const PAIRING_MS = 10 * 60_000;
@@ -51,11 +53,10 @@ const PAIRING_TEXT_MAX = 64;
 // What one message's text is cut to: in, 4,000 characters (at most 16 KB
 // of UTF-8, with its context's CONTEXT_MAX_BYTES well within a record's
 // RECORD_BODY_MAX_BYTES, 64 KiB, and the bridge's MESSAGE_TEXT_MAX_BYTES,
-// 32 KiB); out, Slack's own limit on a message's `markdown_text`.
+// 32 KiB); out, Slack's own limit on a message's `markdown_text`, a
+// longer reply going in parts of it (applib/parts.mjs).
 const TEXT_IN_MAX = 4000;
 const TEXT_OUT_MAX = 12_000;
-// A reply goes in at most this many messages; the rest is the chat's.
-const PARTS_MAX = 4;
 // What it remembers, each bounded, the oldest let go first.
 const SEEN_MAX = 2000;
 const NAMES_MAX = 2000;
@@ -145,20 +146,6 @@ const atOf = (ts) => {
   return Number.isFinite(s) ? Math.round(s * 1000) : undefined;
 };
 
-const sha24 = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))).slice(0, 24);
-
-/// A turn's id, as docs/chat-records.md defines it: the agent's, of the
-/// record that started it.
-export const turnOf = (agent, fragment, seq) => sha24(`${agent}|${fragment}/chat/${seq}`);
-
-/// The turn a restart's cut makes of `turn` (docs/chat-records.md,
-/// "Turns"; the bridge continues a turn once): its replies go where its do.
-const CONTINUATIONS = 1;
-export async function continuations(turn) {
-  const out = [];
-  for (let t = turn; out.length < CONTINUATIONS; ) out.push((t = await sha24(`continue\0${t}`)));
-  return out;
-}
 
 /// A Web API call, the bot's token filled at the platform's egress point,
 /// toward Slack's host alone (its secret's): a read as GET with its query,
@@ -520,17 +507,11 @@ export class App extends DurableObject {
     // a channel sends the bot only what mentions it: an answer there must
     const words = Array.isArray(b.options) && b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true);
     if (record.channel === "work" && words && !to.channel.startsWith("D")) text = `${text}\n\n(Answer here by mentioning @${bot?.name ?? "me"}.)`;
-    const chars = [...text];
-    const size = TEXT_OUT_MAX - 64;
-    let parts = 0;
-    // bounded: PARTS_MAX messages; what is past them stays in the chat
-    for (let at = 0; at < chars.length && parts < PARTS_MAX; at += size) {
-      const last = parts === PARTS_MAX - 1 && at + size < chars.length;
-      await post(job, api, to.channel, to.thread, chars.slice(at, at + size).join("") + (last ? "\n\n(The rest is in its owner's chat.)" : ""));
-      parts += 1;
-    }
+    // bounded: a reply's parts (applib/parts.mjs), its record's at most
+    const said = parts(text, TEXT_OUT_MAX);
+    for (const part of said) await post(job, api, to.channel, to.thread, part);
     // its answer (a question is none): 👀 off
     if (to.ts && record.channel !== "work") await maybe(() => slack(job, api, "reactions.remove", { body: { channel: to.channel, timestamp: to.ts, name: "eyes" } }));
-    return { sent: parts };
+    return { sent: said.length };
   }
 }

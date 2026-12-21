@@ -29,7 +29,8 @@ pub const BOT_USERNAME: &str = "e2e_fragment_bot";
 struct World {
     /// The webhook's URL and `secret_token`, as `setWebhook` set them last.
     webhook: Option<(String, String)>,
-    /// What the bot sent: `{chat_id, text}`.
+    /// What the bot sent: `{chat_id, text, reply_to}`, `reply_to` the
+    /// message it answers (`reply_parameters`), null for none.
     sent: Vec<Value>,
     /// Its chat actions: `{chat_id, action, after}`, `after` how many
     /// messages it had sent before it.
@@ -120,14 +121,14 @@ impl Telegram {
                     answer(json!(true))
                 }
                 "sendMessage" => {
-                    let sent = json!({ "chat_id": body["chat_id"], "text": body["text"] });
+                    let sent = json!({ "chat_id": body["chat_id"], "text": body["text"], "reply_to": body["reply_parameters"]["message_id"] });
                     let mut world = w.lock().expect("telegram");
                     world.sent.push(sent);
                     answer(json!({ "message_id": world.sent.len() }))
                 }
                 "sendRichMessage" => {
                     let text = body["rich_message"]["markdown"].clone();
-                    let sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"] });
+                    let sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "reply_to": body["reply_parameters"]["message_id"] });
                     let mut world = w.lock().expect("telegram");
                     world.sent.push(sent);
                     answer(json!({ "message_id": world.sent.len() }))
