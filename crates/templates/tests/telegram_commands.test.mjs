@@ -313,3 +313,22 @@ test("choices too long for a button are numbered, each in full in the question, 
   assert.deepEqual(m.reply_markup.inline_keyboard.map((row) => row[0].callback_data), ["q:1:0", "q:1:1"]);
   assert.deepEqual(await w.deliver(taps("q:1:1")), { answered: "stage" });
 });
+
+// --- the review's second round ---
+
+test("a tap that comes while its message is still being kept is told to tap again, and its next tap answers it", async () => {
+  let early = null;
+  const w = await paired({ onSend: async (w, body) => { if (body.reply_markup && !early) early = await w.deliver(taps("q:1:0", { message: 101 })); } });
+  assert.deepEqual(await w.mirror(card()), { sent: 1 });
+  assert.deepEqual(early, { ignored: "a question not sent yet" });
+  assert.equal(w.calls("answerCallbackQuery").at(-1).text, "One moment: tap it again.");
+  assert.deepEqual(w.published, []);
+  assert.deepEqual(await w.deliver(taps("q:1:0", { message: 101 })), { answered: "once" });
+});
+
+test("closures of questions never shown with buttons crowd out no open card", async () => {
+  const w = await paired();
+  await w.mirror(card());
+  for (let i = 0; i < 70; i++) await w.mirror(closed("answered", { prompt: `w-${i}` }));
+  assert.deepEqual(await w.deliver(taps("q:1:0")), { answered: "once" });
+});

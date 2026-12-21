@@ -99,7 +99,7 @@ const TAP_SAID_MAX = 200;
 const BOT_COMMAND = /^[a-z0-9_]{1,32}$/;
 // What a tap is answered with, but its own question's answer.
 const NOT_YOURS = "Only the Telegram account paired with your agent answers its questions.";
-const TAP_STALE = { answered: "This question was already answered.", expired: "This question has expired." };
+const TAP_STALE = { answered: "This question was already answered.", expired: "This question has expired.", "not sent yet": "One moment: tap it again." };
 const TAP_CLOSED = "This question is closed.";
 // Connect attempts whose answer is kept, the latest last, so a page sees its
 // own however many answered between its polls.
@@ -574,6 +574,13 @@ async function tapped(job, update) {
   return { answered: c.option };
 }
 
+/// The cards kept: the newest CARDS_MAX still open and the newest
+/// CARDS_MAX closed, so closures (most of them of questions never shown
+/// with buttons) never push out a card still open.
+function prune(sql) {
+  for (const which of ["closed IS NULL", "closed IS NOT NULL"]) sql.exec(`DELETE FROM cards WHERE n IN (SELECT n FROM cards WHERE ${which} ORDER BY n DESC LIMIT -1 OFFSET ?)`, CARDS_MAX);
+}
+
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -781,7 +788,7 @@ export class App extends DurableObject {
     let row = find();
     if (!row) {
       sql.exec("INSERT INTO cards (agent, turn, prompt, options, expires, chat) VALUES (?, ?, ?, ?, ?, ?)", agent, turn, prompt, JSON.stringify(kept), int(expires), int(chat));
-      sql.exec("DELETE FROM cards WHERE n NOT IN (SELECT n FROM cards ORDER BY n DESC LIMIT ?)", CARDS_MAX);
+      prune(sql);
       row = find();
     }
     if (int(message) !== null) sql.exec("UPDATE cards SET message = ? WHERE n = ?", message, row.n);
@@ -796,7 +803,11 @@ export class App extends DurableObject {
   tap({ n, i, agent, chat, message }) {
     const sql = this.ctx.storage.sql;
     const row = Number.isInteger(n) ? sql.exec("SELECT * FROM cards WHERE n = ?", n).toArray()[0] : undefined;
-    if (!row || row.agent !== agent || row.chat !== chat || row.message === null || row.message !== message) return { why: "gone" };
+    if (!row || row.agent !== agent || row.chat !== chat) return { why: "gone" };
+    // shown, its message not kept yet (`ask` keeps it once Telegram
+    // answers): its owner taps again, and not on another message for it
+    if (row.message === null && row.closed === null) return { why: "not sent yet" };
+    if (row.message !== message) return { why: "gone" };
     if (row.closed !== null) return { why: row.closed };
     if (row.tapped !== null) return { why: "answered" };
     if (row.expires !== null && Date.now() >= row.expires) return { why: "expired" };
@@ -815,11 +826,12 @@ export class App extends DurableObject {
     const row = sql.exec("SELECT n, chat, message, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", agent, turn, prompt).toArray()[0];
     if (!row) {
       sql.exec("INSERT INTO cards (agent, turn, prompt, options, closed) VALUES (?, ?, ?, '[]', ?)", agent, turn, prompt, String(outcome).slice(0, 32));
-      sql.exec("DELETE FROM cards WHERE n NOT IN (SELECT n FROM cards ORDER BY n DESC LIMIT ?)", CARDS_MAX);
+      prune(sql);
       return { chat: null, message: null };
     }
     if (row.closed !== null) return { chat: null, message: null };
     sql.exec("UPDATE cards SET closed = ? WHERE n = ?", String(outcome).slice(0, 32), row.n);
+    prune(sql);
     return { chat: row.chat, message: row.message };
   }
 
