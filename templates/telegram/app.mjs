@@ -622,11 +622,14 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // an update taken once: Telegram sends one again until it hears a 2xx
+  // an update taken once: Telegram sends one again until it hears a 2xx.
+  // With the bot connected as it is taken, whose chat its message's id is
+  // in: a step's answer, so a run restarted after another bot connected
+  // still reads the one it took it with
   seen({ update }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (update_id) VALUES (?) ON CONFLICT DO NOTHING RETURNING update_id", update).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE update_id NOT IN (SELECT update_id FROM seen ORDER BY update_id DESC LIMIT ?)", SEEN_MAX);
-    return { fresh };
+    return { fresh, bot: this.get("bot")?.id ?? null };
   }
 
   // a relayed message the agent owes an answer: `typing` shows it working
@@ -670,7 +673,7 @@ export class App extends DurableObject {
   // where its runs talk to Telegram, and with whom
   route() {
     const paired = this.get("paired");
-    return { api: this.get("api") ?? TELEGRAM, bot: this.get("bot")?.id ?? null, paired: paired ? { user: paired.user, chat: paired.chat } : null };
+    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null };
   }
 
   async intake({ record } = {}, job) {
@@ -679,8 +682,9 @@ export class App extends DurableObject {
     const update = record?.body?.payload;
     const m = update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
-    if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-    const { api, paired, bot } = await job.call("route", {});
+    const taken = await job.call("seen", { update: update.update_id });
+    if (!taken.fresh) return { ignored: "taken already" };
+    const { api, paired } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption
     const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
     // a pairing's answers are their own words alone: a forwarded `/start`
@@ -738,7 +742,7 @@ export class App extends DurableObject {
     const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
     // the message its turn's replies answer, known as soon as its record is
     const turn = await turnOf(job.door.relayed.agent, job.fragment, seq);
-    if (Number.isInteger(m.message_id) && Number.isInteger(bot)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat: m.chat.id, message: m.message_id, bot });
+    if (Number.isInteger(m.message_id) && Number.isInteger(taken.bot)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat: m.chat.id, message: m.message_id, bot: taken.bot });
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }

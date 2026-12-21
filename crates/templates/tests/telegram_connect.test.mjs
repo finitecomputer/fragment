@@ -353,6 +353,34 @@ test("a message relayed as another bot connects (and its account pairs with that
   assert.deepEqual(at.app.answers({ turn: turnFor(2) }), { chat: CHAT.id, message: 1002 });
 });
 
+test("…and so does one whose run restarts after the switch: the bot it was taken with is a step's answer, read back as it was (FIN-1294)", async () => {
+  const at = inbox();
+  // a run's steps as the platform keeps them: a call's or a publish's
+  // answer read back on a restart, a query's (`route`) asked again
+  const kept = [];
+  let step = 0;
+  const keep = async (op, f) => {
+    const i = step++;
+    if (i < kept.length && op !== "route") return kept[i];
+    return (kept[i] = await f());
+  };
+  const job = { ...at.job, call: (op, input) => keep(op, () => at.app[op](input, { agent: null })), publish: (...args) => keep("publish", () => at.job.publish(...args)) };
+  const record = { body: { payload: { update_id: 5000, message: { message_id: 5001, from: OWNER, chat: CHAT, date: 1790000000, text: "before the restart" } } } };
+  // its record published, bot 8 connects, the same account pairs with it,
+  // and a deploy restarts the run before its next step
+  const first = { ...job, publish: async (...args) => {
+    const done = await job.publish(...args);
+    at.app.known({ bot: { id: 8, username: "wren_bot" }, api: "https://tg.example" }, { agent: null });
+    at.app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 8 });
+    throw new Error("run.restarted");
+  } };
+  await assert.rejects(at.app.intake({ record }, first), /run.restarted/);
+  step = 0;
+  assert.equal((await at.app.intake({ record }, job)).relayed, true);
+  assert.equal(at.published.length, 1, "published once");
+  assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: null, message: null }, "bot 7's message id is no message of bot 8's");
+});
+
 test("an account unpaired, or another paired, while a long reply goes gets none of the rest of it: no part after, no plain text for a part refused as formatted (FIN-1294)", async () => {
   const text = Array.from({ length: 10 }, (_, i) => `**${i}.** ${"word ".repeat(800).trim()}`).join("\n\n");
   // unpaired as its first part goes
