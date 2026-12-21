@@ -26,6 +26,7 @@
     "gather": { "kind": "mutation", "input": { "type": "object", "required": ["update", "chat", "part", "bytes", "files"], "properties": { "update": { "type": "integer" }, "chat": { "type": "integer" }, "part": { "type": "object" }, "bytes": { "type": "integer", "minimum": 0 }, "files": { "type": "integer", "minimum": 0, "maximum": 1 } }, "additionalProperties": false } },
     "kept": { "kind": "mutation", "input": { "type": "object", "required": ["update"], "properties": { "update": { "type": "integer" }, "attachment": { "type": "object" } }, "additionalProperties": false } },
     "take": { "kind": "mutation", "input": { "type": "object", "required": ["batch"], "properties": { "batch": { "type": "integer" }, "last": { "type": "boolean" } }, "additionalProperties": false } },
+    "went": { "kind": "mutation", "input": { "type": "object", "required": ["batch"], "properties": { "batch": { "type": "integer" } }, "additionalProperties": false } },
     "quoted": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["chat", "message"], "properties": { "chat": { "type": "integer" }, "message": { "type": "integer" } }, "additionalProperties": false } },
     "route": { "kind": "query", "role": "editor" },
     "owe": { "kind": "mutation" },

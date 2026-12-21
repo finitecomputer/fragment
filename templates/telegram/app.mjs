@@ -130,16 +130,25 @@ const FILES_OUT_MAX = 8;
 // most, and at most what one message carries: BATCH_PARTS_MAX parts
 // (Telegram's album is 10), BATCH_FILES_MAX files (limits::
 // FILES_PER_MESSAGE) and BATCH_TEXT_MAX_BYTES of words (the bridge's 32
-// KiB); a part past any of them opens the next batch, which goes after
-// it. A file still coming holds its batch GATHER_READY_MS after the last
-// part at most; one later than that goes as a message of its own.
+// KiB); a part past any of them, or a reply to another message than the
+// batch's, opens the next batch, which goes after it (a batch taken is
+// kept until it went, `went`). Another part's file still coming holds its
+// batch GATHER_READY_MS after the last part at most; one later than that
+// goes as a message of its own. The leader's own file holds it while it
+// comes (the platform's fetch, two minutes a try at most).
 const GATHER_QUIET_MS = 1500;
 const GATHER_OPEN_MS = 6000;
 const GATHER_READY_MS = 60_000;
+// A batch waits for the one before it this long after it opened, at most
+// (that one's leader's own file, two fetches, and its minute for others');
+// one older than that, its run lost, holds no one.
+const GATHER_BEFORE_MS = 5 * 60_000;
 // The leader's looks at its batch, at most (two steps each): its waits
-// grow with the time the batch has been quiet, so this covers
-// GATHER_READY_MS well within a run's JOB_STEPS_MAX.
-const GATHER_ROUNDS_MAX = 24;
+// grow with how long it has waited, to 10 s, so this covers
+// GATHER_BEFORE_MS and GATHER_READY_MS well within a run's JOB_STEPS_MAX.
+const GATHER_ROUNDS_MAX = 64;
+// a wait that grows with how long it has waited (`since`), 1 s to 10 s
+const grown = (since) => Math.min(Math.max(since, 1000), 10_000);
 const BATCH_PARTS_MAX = 10;
 const BATCH_FILES_MAX = 8;
 const BATCH_TEXT_MAX_BYTES = 30 * 1024;
@@ -483,7 +492,7 @@ const idOf = (sent) => (Number.isInteger(sent.result?.message_id) ? sent.result.
 /// paragraphs, their files, the message the first that quotes one quotes;
 /// each Telegram message of it is that record from then on, and "typing…"
 /// shows while the agent owes its answer.
-async function relay(job, chat, parts) {
+async function relay(job, chat, parts, batch = null) {
   const text = parts.map((p) => p.text).filter(Boolean).join(PART_BREAK);
   const attachments = parts.flatMap((p) => (p.attachment ? [p.attachment] : []));
   const replyTo = parts.find((p) => Number.isInteger(p.reply_to))?.reply_to;
@@ -494,6 +503,7 @@ async function relay(job, chat, parts) {
   // none of them says nothing new
   const messages = parts.filter((p) => Number.isInteger(p.message)).map((p) => ({ id: p.message, ...(typeof p.words === "string" ? { words: p.words } : {}) }));
   if (messages.length && Number.isInteger(seq)) await job.call("said", { chat, messages, seq });
+  if (batch !== null) await job.call("went", { batch });
   const typing = await job.call("typing", { chat, id });
   return { relayed: true, file: attachments.length > 0, typing: typing.run, ...(parts.length > 1 ? { parts: parts.length } : {}) };
 }
@@ -625,9 +635,11 @@ export class App extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, words TEXT, PRIMARY KEY (chat, message))");
     // what its owner sends together, until it goes as one message
     // (`gather`); a batch's id is never another's after it went
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, lead INTEGER NOT NULL, opened INTEGER NOT NULL, last INTEGER NOT NULL, joinable INTEGER NOT NULL)");
-    // `ready`: 0 its file still coming, 1 ready to go, -1 its file lost
-    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS parts (update_id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, ready INTEGER NOT NULL, bytes INTEGER NOT NULL, files INTEGER NOT NULL, part TEXT NOT NULL)");
+    // `taken`: its parts taken, the batch kept until it went (`went`)
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, lead INTEGER NOT NULL, opened INTEGER NOT NULL, last INTEGER NOT NULL, joinable INTEGER NOT NULL, taken INTEGER NOT NULL DEFAULT 0)");
+    // `ready`: 0 its file still coming, 1 ready to go, -1 its file lost;
+    // `message`, `reply_to`: its part's Telegram message, and the record it quotes
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS parts (update_id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, ready INTEGER NOT NULL, bytes INTEGER NOT NULL, files INTEGER NOT NULL, message INTEGER, reply_to INTEGER, part TEXT NOT NULL)");
   }
 
   get(k) {
@@ -787,8 +799,12 @@ export class App extends DurableObject {
   // the chat record Telegram message `message` is, or null, and the digest
   // of what it said: one this connector relayed or sent, while it is kept
   quoted({ chat, message }) {
-    const row = this.ctx.storage.sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
-    return { seq: row ? row.seq : null, words: row?.words ?? null };
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
+    // its words as they will go, if a batch holds it (an edit not gone yet)
+    const coming = sql.exec("SELECT p.part FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.message = ? ORDER BY p.update_id DESC LIMIT 1", chat, message).toArray()[0];
+    const words = coming ? JSON.parse(coming.part).words : row?.words;
+    return { seq: row ? row.seq : null, words: typeof words === "string" ? words : null };
   }
 
   // A message of its owner's, update `update` of chat `chat`, as a part of
@@ -810,7 +826,9 @@ export class App extends DurableObject {
     let open = sql.exec("SELECT id, opened FROM batches WHERE chat = ? AND joinable = 1 ORDER BY id DESC LIMIT 1", chat).toArray()[0];
     if (open) {
       const held = sql.exec("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(files), 0) AS files FROM parts WHERE batch = ? AND ready >= 0", open.id).toArray()[0];
-      const fits = now - open.opened < GATHER_OPEN_MS && held.n < BATCH_PARTS_MAX && held.files + files <= BATCH_FILES_MAX && held.bytes + bytes + PART_BREAK.length * held.n <= BATCH_TEXT_MAX_BYTES;
+      // one message quotes one record: a reply to another is the next's
+      const quotes = Number.isInteger(part.reply_to) && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND ready >= 0 AND reply_to IS NOT NULL AND reply_to != ? LIMIT 1", open.id, part.reply_to).toArray().length > 0;
+      const fits = !quotes && now - open.opened < GATHER_OPEN_MS && held.n < BATCH_PARTS_MAX && held.files + files <= BATCH_FILES_MAX && held.bytes + bytes + PART_BREAK.length * held.n <= BATCH_TEXT_MAX_BYTES;
       if (!fits) {
         sql.exec("UPDATE batches SET joinable = 0 WHERE id = ?", open.id);
         open = null;
@@ -818,7 +836,8 @@ export class App extends DurableObject {
     }
     const batch = open ? open.id : sql.exec("INSERT INTO batches (chat, lead, opened, last, joinable) VALUES (?, ?, ?, ?, 1) RETURNING id", chat, update, now, now).toArray()[0].id;
     if (open) sql.exec("UPDATE batches SET last = ? WHERE id = ?", now, batch);
-    sql.exec("INSERT INTO parts (update_id, batch, ready, bytes, files, part) VALUES (?, ?, ?, ?, ?, ?)", update, batch, files > 0 ? 0 : 1, bytes, files, JSON.stringify(part));
+    const of = (n) => (Number.isInteger(n) ? n : null);
+    sql.exec("INSERT INTO parts (update_id, batch, ready, bytes, files, message, reply_to, part) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", update, batch, files > 0 ? 0 : 1, bytes, files, of(part.message), of(part.reply_to), JSON.stringify(part));
     return led(batch);
   }
 
@@ -834,26 +853,34 @@ export class App extends DurableObject {
   }
 
   // batch `batch`'s parts ready to go, in the order Telegram sent them,
-  // once it may go (above), the batch let go; else how long to `wait`.
-  // `last`: its leader's last look, which takes what is ready.
+  // once it may go (above), the batch kept until it went (`went`); else
+  // how long to `wait`. `last`: its leader's last look, which takes what
+  // is ready.
   take({ batch, last = false }) {
     const sql = this.ctx.storage.sql;
     const now = Date.now();
-    const b = sql.exec("SELECT chat, opened, last, joinable FROM batches WHERE id = ?", batch).toArray()[0];
-    if (!b) return { parts: [] };
+    const b = sql.exec("SELECT chat, opened, last, joinable, taken FROM batches WHERE id = ?", batch).toArray()[0];
+    if (!b || b.taken === 1) return { parts: [] };
     if (!last) {
-      // the batch before it goes first
-      const before = sql.exec("SELECT id FROM batches WHERE chat = ? AND id < ? LIMIT 1", b.chat, batch).toArray().length > 0;
-      if (before && now - b.opened < GATHER_READY_MS) return { wait: GATHER_QUIET_MS };
+      // the batch before it goes first, until it went: one a run lost
+      // (older than GATHER_BEFORE_MS) holds no one
+      const before = sql.exec("SELECT 1 FROM batches WHERE chat = ? AND id < ? AND opened > ? LIMIT 1", b.chat, batch, now - GATHER_BEFORE_MS).toArray().length > 0;
+      if (before && now - b.opened < GATHER_BEFORE_MS) return { wait: grown(now - b.opened) };
       const quiet = b.last + GATHER_QUIET_MS - now;
       if (b.joinable === 1 && now - b.opened < GATHER_OPEN_MS && quiet > 0) return { wait: quiet };
       const coming = sql.exec("SELECT COUNT(*) AS n FROM parts WHERE batch = ? AND ready = 0", batch).toArray()[0].n;
-      if (coming > 0 && now - b.last < GATHER_READY_MS) return { wait: Math.min(Math.max(now - b.last, 1000), 10_000) };
+      if (coming > 0 && now - b.last < GATHER_READY_MS) return { wait: grown(now - b.last) };
     }
     const parts = sql.exec("SELECT part FROM parts WHERE batch = ? AND ready = 1 ORDER BY update_id", batch).toArray().map((r) => JSON.parse(r.part));
     sql.exec("DELETE FROM parts WHERE batch = ?", batch);
-    sql.exec("DELETE FROM batches WHERE id = ?", batch);
+    sql.exec("UPDATE batches SET joinable = 0, taken = 1 WHERE id = ?", batch);
     return { parts };
+  }
+
+  // batch `batch` went (or had nothing to go): the next may go
+  went({ batch }) {
+    this.ctx.storage.sql.exec("DELETE FROM batches WHERE id = ?", batch);
+    return { ok: true };
   }
 
   // a relayed message the agent owes an answer: `typing` shows it working
@@ -976,8 +1003,11 @@ export class App extends DurableObject {
       got = await job.call("take", { batch, last: round >= GATHER_ROUNDS_MAX });
     }
     // its own file lost, and nothing else came with it
-    if (got.parts.length === 0) return { ignored: lost ?? "nothing came" };
-    return relay(job, m.chat.id, got.parts);
+    if (got.parts.length === 0) {
+      await job.call("went", { batch });
+      return { ignored: lost ?? "nothing came" };
+    }
+    return relay(job, m.chat.id, got.parts, batch);
   }
 
   // "typing…" in the paired chat while the agent owes message `id` its

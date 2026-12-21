@@ -64,6 +64,13 @@ function world() {
     door: { to: AGENT, relayed: RELAYED },
     call: async (op, input) => (op === "typing" ? { run: 9 } : w.app[op](input, { agent: null })),
     publish: async (channel, body, kind) => {
+      // `w.stall()`: the next publish waits until released, as a step the
+      // platform is slow to answer does
+      if (w.stalled) {
+        const until = w.stalled;
+        w.stalled = null;
+        await parked(until);
+      }
       w.published.push({ channel, body, kind });
       return { seq: 100 + w.published.length };
     },
@@ -87,6 +94,11 @@ function world() {
     },
   };
   w.job = job;
+  w.stall = () => {
+    let release;
+    w.stalled = new Promise((r) => (release = r));
+    return () => release();
+  };
   w.deliver = (u) => {
     w.active += 1;
     return w.app.intake({ record: { body: { payload: u } } }, job).finally(() => (w.active -= 1));
@@ -231,6 +243,63 @@ test("a batch carries at most what one message does: ten parts, eight files; pas
   const eleventh = w.deliver(message(70, { text: "t10" }));
   await w.until(Promise.all([texts, eleventh]));
   assert.deepEqual(w.published.slice(2).map((p) => p.body.text.split("\n\n").length), [10, 1]);
+});
+
+test("a batch goes only after the one before it went: its photo slow to come, or its publishing slow, the next waits", async () => {
+  const w = world();
+  // a nine-photo album whose second photo takes 50 s to come
+  const slow = w.gate("f141");
+  const first = w.deliver(item(140, "g14", { caption: "which?" }));
+  await w.asleep();
+  const second = w.deliver(item(141, "g14"));
+  for (let n = 142; n <= 147; n++) assert.deepEqual(await w.deliver(item(n, "g14")), { gathered: 1 });
+  const ninth = w.deliver(item(148, "g14"));
+  await w.settle();
+  const started = clock;
+  while (clock - started < 50_000) await w.pass();
+  assert.deepEqual(w.published, [], "the second batch waits for the first");
+  slow();
+  assert.deepEqual(await second, { gathered: 1 });
+  const [a, b] = await w.until(Promise.all([first, ninth]));
+  assert.deepEqual([a.parts, b.parts], [8, undefined]);
+  assert.deepEqual(w.published.map((p) => p.body.attachments.length), [8, 1], "in the order Telegram sent them");
+  // the first batch taken, its publishing slow: the next still waits for it
+  const release = w.stall();
+  const third = w.deliver(item(150, "g15", { caption: "and?" }));
+  await w.asleep();
+  for (let n = 151; n <= 157; n++) await w.deliver(item(n, "g15"));
+  const fourth = w.deliver(item(158, "g15"));
+  await w.settle();
+  for (let i = 0; i < 12; i++) if (w.sleeps.length) await w.pass();
+  assert.equal(w.published.length, 2, "nothing of the second album has gone");
+  release();
+  await w.until(Promise.all([third, fourth]));
+  assert.deepEqual(w.published.slice(2).map((p) => p.body.attachments.length), [8, 1]);
+});
+
+test("one message quotes one record: replies to two messages, sent together, go as two", async () => {
+  const w = world();
+  for (const [n, text] of [[160, "first?"], [161, "second?"]]) await w.until(w.deliver(message(n, { text })));
+  const yes = w.deliver(message(162, { text: "yes", reply_to_message: { message_id: 160, from: FROM, chat: CHAT, date: 1, text: "first?" } }));
+  await w.asleep();
+  const no = w.deliver(message(163, { text: "no", reply_to_message: { message_id: 161, from: FROM, chat: CHAT, date: 1, text: "second?" } }));
+  // a part with no quote joins whichever is open
+  await w.settle();
+  await w.until(Promise.all([yes, no]));
+  assert.deepEqual(w.published.slice(2).map((p) => [p.body.text, p.body.reply_to]), [["yes", 101], ["no", 102]]);
+});
+
+test("an edit back to what was relayed, while the edit before it has not gone yet, is a correction too", async () => {
+  const w = world();
+  await w.until(w.deliver(message(170, { text: "Use 5pm" })));
+  const correction = (update, text) => ({ update_id: update, edited_message: { message_id: 170, date: 1_790_000_000, edit_date: 1_790_000_000 + update, from: FROM, chat: CHAT, text } });
+  const lead = w.deliver(correction(171, "Use 3pm"));
+  await w.asleep();
+  assert.deepEqual(await w.deliver(correction(172, "Use 5pm")), { gathered: 2 });
+  await w.until(lead);
+  assert.equal(w.published[1].body.text, "[Telegram: I edited an earlier message. It now says:]\nUse 3pm\n\n[Telegram: I edited an earlier message. It now says:]\nUse 5pm");
+  // once gone, the same words again are nothing new
+  assert.deepEqual(await w.deliver(correction(173, "Use 5pm")), { ignored: "an edit that changed none of its words" });
 });
 
 test("words past what a message carries open the next batch, so none is cut", async () => {

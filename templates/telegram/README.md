@@ -128,10 +128,15 @@ where that frame can't sign in, in a tab.
   Telegram's order) and files. The run of the part that opened it waits
   (`job.sleep`, a step that outlives a restart) and takes it (`take`).
   A batch takes parts for 6 s at most, and at most what one message
-  carries (10 parts, 8 files, 30 KiB of words); a part past that opens
-  the next batch, which goes after it. A file still coming holds its
-  batch a minute at most; one later goes on its own. So every message
-  waits about 1.5 s before its agent sees it.
+  carries (10 parts, 8 files, 30 KiB of words, one quoted message); a
+  part past that opens the next batch, which goes only once the one
+  before it went (`went`; one a lost run left holds no one after 5
+  minutes). Another part's file still coming holds its batch a minute
+  at most, and one later goes on its own; the leader's own file holds
+  it while it comes (the platform's fetch, two minutes a try). An edit
+  is compared with the words its message will go with, if it has not
+  gone yet. So every message waits about 1.5 s before its agent sees
+  it.
 - **Files in:** a photo, voice message, or document, video or audio file,
   they send the bot reaches their agent as a file attached in the chat
   does: the connector asks Telegram for it (`getFile`, then its file
