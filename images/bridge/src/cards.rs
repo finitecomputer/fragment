@@ -38,15 +38,21 @@ pub struct Fresh {
 /// `answer`, an owner's `prompt_response` on `chat`, against the agent's
 /// records on `work` back to its card's turn's start and `chat` back to
 /// the card, both from the answer on; `cause`, the record that started the
-/// card's turn, when it was read; `name`, what the chat calls a principal.
+/// card's turn, when it was read; `name`, what the chat calls a principal;
+/// `owners`, whether a record of the chat is its owner's own act, posted
+/// as them or relayed through one of the agent's doors
+/// (`ChatView::owners`).
 /// `None`: nothing to do (not the owner's, not its card's option, or the
 /// card closed already). Only a closure this path wrote (`answerSeq`, the
 /// answer's seq) lets its answer rebuild the fresh turn again (a retry
 /// after a restart, whose claim is the same): a card answered live, then
 /// rolled back past, never runs again.
-pub fn resolve(agent: &Agent, answer: &Record, work: &[Record], chat: &[Record], cause: Option<&Record>, name: impl Fn(&str) -> String, now: u64) -> Result<Option<Resolved>, Unavailable> {
+#[allow(clippy::too_many_arguments)]
+pub fn resolve(agent: &Agent, answer: &Record, work: &[Record], chat: &[Record], cause: Option<&Record>, name: impl Fn(&str) -> String, owners: impl Fn(&Record) -> bool, now: u64) -> Result<Option<Resolved>, Unavailable> {
     let Said::PromptResponse { prompt, option, text, card } = records::said(&answer.body) else { return Ok(None) };
-    if !answer.by(&agent.owner) || card.as_ref().is_some_and(|c| c.agent != agent.identity) {
+    // `who`'s own act: the owner's, however it came
+    let by = |r: &Record, who: &str| if who == agent.owner { owners(r) } else { r.by(who) };
+    if !owners(answer) || card.as_ref().is_some_and(|c| c.agent != agent.identity) {
         return Ok(None);
     }
     let of = |r: &Record, kind: &str| r.principal == agent.identity && r.body["kind"] == kind;
@@ -79,7 +85,7 @@ pub fn resolve(agent: &Agent, answer: &Record, work: &[Record], chat: &[Record],
     let closed = |how: Closed| records::turn_prompt_closed(turn, &prompt, how, None);
     // the first of its owner's answers given in its life wins, however late read
     let valid = |r: &&Record| {
-        r.channel == records::CHAT && r.by(&agent.owner) && r.at >= asked.at && r.at < expires
+        r.channel == records::CHAT && owners(r) && r.at >= asked.at && r.at < expires
             && matches!(records::said(&r.body), Said::PromptResponse { prompt: p, option: o, card: c, .. } if p == prompt && c.as_ref().is_none_or(|c| c.agent == agent.identity && c.turn == turn) && options.iter().any(|x| x["id"] == o.as_str()))
     };
     match chat.iter().filter(valid).min_by_key(|r| r.seq) {
@@ -96,7 +102,7 @@ pub fn resolve(agent: &Agent, answer: &Record, work: &[Record], chat: &[Record],
         Value::String(r) if records::valid_token(r, 64) => Some(r.clone()),
         _ => return Err(Unavailable::Corrupt),
     };
-    if chat.iter().any(|r| r.channel == records::CHAT && r.seq < answer.seq && r.at >= asked.at && r.by(asker) && matches!(records::said(&r.body), Said::Stop { turn: Some(t) } if t == turn)) {
+    if chat.iter().any(|r| r.channel == records::CHAT && r.seq < answer.seq && r.at >= asked.at && by(r, asker) && matches!(records::said(&r.body), Said::Stop { turn: Some(t) } if t == turn)) {
         return Ok(Some(Resolved { closed: closed(Closed::Stopped), fresh: None }));
     }
     let cut = note::turn(work, &agent.identity, turn).ok_or(Unavailable::Corrupt)?;
@@ -113,7 +119,7 @@ pub fn resolve(agent: &Agent, answer: &Record, work: &[Record], chat: &[Record],
     let by_code = start.body["code"] == true || cause.is_some_and(Record::by_code);
     let asker_name = if by_code { records::CODE_SAYS.to_string() } else { name(asker) };
     let note = note::late(&cut, &asker_name, cause.and_then(note::asked).as_deref(), &note::replies(chat, &agent.identity, turn));
-    let mut closed = records::turn_prompt_closed(turn, &prompt, Closed::Answered, Some((&option, &answer.principal, words.as_deref())));
+    let mut closed = records::turn_prompt_closed(turn, &prompt, Closed::Answered, Some((&option, &agent.owner, words.as_deref())));
     closed["answerSeq"] = json!(answer.seq);
     let late = crate::runtime::LateCard { prompt: prompt.clone(), option: option.clone(), request: cause.and_then(note::asked) };
     Ok(Some(Resolved { closed, fresh: Some(Fresh { text, note, late, room }) }))
@@ -158,8 +164,13 @@ mod tests {
         if p == "npub1guest" { "Robin".into() } else { "Paul".into() }
     }
 
+    /// The owner's own acts, as posted (no door here).
+    fn own(r: &Record) -> bool {
+        r.by(OWNER)
+    }
+
     fn late(work: &[Record], chat: &[Record], answer: &Record, now: u64) -> Result<Option<Resolved>, Unavailable> {
-        resolve(&agent(), answer, work, chat, Some(&chat[0]), name, now)
+        resolve(&agent(), answer, work, chat, Some(&chat[0]), name, own, now)
     }
 
     /// Goal: a realistic turn's late answer starts a fresh turn whose
@@ -187,18 +198,18 @@ mod tests {
         let words = rec("chat", 3, 20, OWNER, json!({ "kind": "prompt_response", "prompt": "p", "option": "other", "text": "only the summary", "agent": ME, "turn": "old" }));
         let r = late(&work, &[chat[0].clone(), chat[1].clone(), words.clone()], &words, 20).unwrap().unwrap();
         assert_eq!(r.fresh.unwrap().text, "Answer to your earlier question “Publish?”: only the summary");
-        let no_cause = resolve(&agent(), &chat[2], &work, &chat, None, name, 20).unwrap().unwrap();
+        let no_cause = resolve(&agent(), &chat[2], &work, &chat, None, name, own, 20).unwrap().unwrap();
         let no_cause = no_cause.fresh.unwrap();
         assert!(no_cause.note.contains("It was answering Robin; what they asked is not in this chat's record."));
         assert_eq!(no_cause.late.request, None, "no request it was not told");
         // FIN-615: a turn app code's words started was asked by no one, whoever they name
         let code = Record { author: Some(records::CODE.into()), ..chat[0].clone() };
-        let by_code = resolve(&agent(), &chat[2], &work, &chat, Some(&code), name, 20).unwrap().unwrap().fresh.unwrap();
+        let by_code = resolve(&agent(), &chat[2], &work, &chat, Some(&code), name, own, 20).unwrap().unwrap().fresh.unwrap();
         assert!(by_code.note.contains("It was answering app code: “Publish my draft") && !by_code.note.contains("Robin"), "{}", by_code.note);
         // and its start says so when its cause cannot be read (round two of #1444)
         let mut coded = work.clone();
         coded[0].body["code"] = json!(true);
-        let unread = resolve(&agent(), &chat[2], &coded, &chat, None, name, 20).unwrap().unwrap().fresh.unwrap();
+        let unread = resolve(&agent(), &chat[2], &coded, &chat, None, name, own, 20).unwrap().unwrap().fresh.unwrap();
         assert!(unread.note.contains("It was answering app code; what they asked is not in this chat's record.") && !unread.note.contains("Robin"), "{}", unread.note);
         // FIN-508: a card asked in a room is answered in that room
         assert_eq!(late(&work, &chat, &chat[2], 20).unwrap().unwrap().fresh.unwrap().room, None, "the chat's own: no room");

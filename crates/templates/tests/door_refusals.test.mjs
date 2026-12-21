@@ -108,6 +108,13 @@ test("Telegram: a question or a turn's failure its owner is told meets the same 
   const out = await t.app.mirror({ record: { channel: "work", seq: 4, principal: DOOR.to, body: prompt } }, t.job());
   assert.deepEqual(out, { sent: 0, why: "refused", refused: TOKEN });
   assert.equal(t.app.state().refused, TOKEN);
+  // its choices as buttons, where its webhook takes their taps: the same
+  const b = connected(telegram({ answer: (method) => (method === "sendMessage" ? refusal(403, "Forbidden: bot was blocked by the user") : null) }));
+  b.app.put("updates", ["message", "callback_query"]);
+  const card = { ...prompt, options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] };
+  assert.deepEqual(await b.app.mirror({ record: { channel: "work", seq: 5, principal: DOOR.to, body: card } }, b.job()), { sent: 0, why: "refused", refused: BLOCKED });
+  assert.ok(b.sent.some((x) => x.method === "sendMessage" && x.reply_markup?.inline_keyboard?.length === 2), "it went as buttons");
+  assert.equal(b.app.state().refused, BLOCKED);
 });
 
 test("Telegram: anything else still fails its step, to be tried again, and is no trouble of its door's", async () => {

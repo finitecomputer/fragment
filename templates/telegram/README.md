@@ -142,7 +142,7 @@ where that frame can't sign in, in a tab.
   8 go, as many as one message carries. A file past what a bot may send
   (50 MB), or one Telegram refuses, is named in a line after them, which
   says it is in the agent's chat in Finite. Their next message answers a
-  question that takes words; one that needs a button says so. While the agent works on a message relayed from Telegram,
+  question that takes words. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
   until `mirror` sends the agent's answer, a newer message takes over, or
@@ -151,6 +151,30 @@ where that frame can't sign in, in a tab.
   relayed or sent (the inbox still keeps what Telegram delivers, as any
   inbox does); unlinked, Telegram is told so, and the agent stays a
   viewer of the chat, its words there going nowhere else.
+- **Commands and its menu:** a line its owner types that starts with `/`
+  and names a command on their agent's menu (`/usage`, `/model opus`,
+  `/stop`, or `/usage@<bot>`; `applib/command.mjs`) goes as that command
+  (a `command` record, relayed), as typed in the chat; anything else
+  starting with `/` (a command off the menu, another bot's) is words, as
+  is a forwarded one. The agent's menu, as it posts it (a `commands`
+  record on `work`, once a life as it first runs in the chat), is the
+  bot's `/` menu in Telegram (`setMyCommands`), less a name Telegram
+  won't take (one with a `-`, which still runs typed); until its agent
+  has run once here there is no menu, and a `/` line is words.
+- **Buttons:** a question's options go as Telegram buttons under its
+  words (an inline keyboard; `ask`), and a tap on one by the paired
+  account answers it as tapping it in the chat does (a `prompt_response`,
+  relayed), Telegram showing "Sent: <its label>"; choices too long for a
+  button are numbered, each in full in the question; a question that also
+  takes words says so, and their next message answers it. Once the
+  question closes, however it was answered, its buttons go; a tap on one
+  still shown says it was answered or expired, and a tap from anyone else
+  answers nothing. A question with an option done on the agent's
+  computer goes in words, as before. A connector connected before
+  buttons came takes no taps (its webhook was not told to bring them):
+  its questions go in words, and one that needs a button says to answer
+  it in the chat, until its owner connects again (Settings, Set up, New
+  token, the same token).
 - **Marked so:** its setup page and Settings tag it "Experimental" and "Less secure" (Paul,
   2026-10-31), the latter literally: Telegram's servers read its messages,
   where SimpleX's (tagged "Secure" in Settings) are end to end.
