@@ -827,6 +827,9 @@ iframe[data-blocked] { display: none; }
 /* a connector's tags hug its one line (spacing by proximity, Paul,
    2026-11-04), which sits nearer its agents' rows than they sit apart */
 .settings-section > .connector-tags + p { padding: 6px 2px 4px; }
+/* a door's health under its agent's name (connections.js `healthOf`): its trouble, a pause */
+.connector-who { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.connector-health { font: var(--type-body-sm); color: var(--danger-text); overflow-wrap: anywhere; }
 .settings-section .settings-line { font: var(--type-body); display: flex; align-items: center; gap: 18px; width: 100%; padding: 15px 2px; margin: 0; border-bottom: 1px solid var(--border-strong); }
 .settings-line:last-child { border-bottom: 0; }
 /* a row: its label above its content, its actions (when it has any) anchored on the right */

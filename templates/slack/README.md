@@ -71,6 +71,18 @@ from Settings, its secrets theirs, a fork no door again.
   the first says once that the agent is resting, and the rest are left
   until the hour turns. Its owner's are never counted. Its owner pauses
   it all as any fragment's runs pause, or unlinks it.
+- **When it stops working** (FIN-1294): a post Slack refuses for good
+  (its token: `invalid_auth`, `token_revoked`, `account_inactive`, …; a
+  room that won't take it: `not_in_channel`, `channel_not_found`,
+  `is_archived`) ends `mirror`'s run, which returns saying so and keeps
+  it as the door's trouble (`refused`, `state`'s `refused`,
+  `applib/refusals.mjs`, Telegram's), never fails it, so its triggers are
+  never paused for it. Settings says it under its agent's name until
+  what mends it: a connect, for its token; anything Slack delivers next,
+  for a room. A pairing's answers are tried and never fail `intake`'s
+  run. Anything else past the platform's tries still holds its run, and
+  five in ten minutes pause its triggers: Settings then says it is
+  paused, with Resume, and its Set up resumes it too.
 - **What goes out** (`mirror`, each reply its bound agent posts here,
   not interim): in the thread of the message its turn answers (`took`,
   kept as its record is published: the turn's id is the record's), 👀

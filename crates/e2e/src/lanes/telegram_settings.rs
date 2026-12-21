@@ -14,6 +14,12 @@
 //!   is its chat, just a chat; and where the frame can't sign in (a browser
 //!   that keeps no third-party cookie, as Safari 18.5–26.1), the dialog
 //!   opens that setup page in a tab.
+//! - `says_so` (FIN-1294, B2), after it: its bot's token revoked, its
+//!   agent's reply refused ends its run, which succeeds saying so, never
+//!   held, and keeps it as its door's trouble; its triggers paused anyway
+//!   (as an outage's held runs pause them), Settings says both under its
+//!   agent's name, with Resume, light and dark; Resume resumes it; a
+//!   connect with its token again mends its trouble, and it relays again.
 //! - `from_settings`: an agent with no Telegram chat, Set up makes one,
 //!   bound as its door, and its setup in the dialog, step by step: the bot
 //!   its owner's Vault holds for it (moved from finite.computer, FIN-463
@@ -297,6 +303,80 @@ pub(super) fn after_a_release(s: &mut Suite, api: &Api, c: &Connector<'_>, name:
     );
     shoot(&mut b, &page, &shots, "a6-dialog-cannot-sign-in", None)?;
     b.close(page)?;
+    says_so(s, api, c, name, hook, &mut b, &shots)
+}
+
+/// What Settings says under `agent`'s Telegram row: its door's health.
+fn health(agent: &str) -> String {
+    format!("(() => {{ const line = document.querySelector('#settings-telegram [data-telegram-for={agent:?}]')?.closest('.settings-line'); return line ? [...line.querySelectorAll('.connector-health')].map((x) => x.textContent) : null; }})()")
+}
+
+/// A door that stops working says so: see the module's.
+fn says_so(s: &mut Suite, api: &Api, c: &Connector<'_>, name: &str, hook: &str, b: &mut Browser, shots: &Path) -> Result<()> {
+    const REFUSED: &str = "Telegram refused your bot's token: set it up again.";
+    const PAUSED: &str = "Paused: nothing is relayed until you resume it.";
+    let token = |value: &str| api.signed(c.owner, "PUT", &format!("/api/f/{name}/secrets/TELEGRAM_BOT_TOKEN"), Some(&json!({ "value": value, "hosts": ["127.0.0.1"] })));
+    let mirrors = || api.signed(c.owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).map(|r| r.body.clone()).unwrap_or_default();
+    let held = |runs: &Value| runs["counts"]["held"].as_u64().unwrap_or(0);
+    let before = held(&mirrors());
+    // BotFather's new token, say: the fake refuses any but its bot's (401)
+    anyhow::ensure!(token("7001000:revoked-in-botfather")?.status == 200, "its token replaced");
+    let text = "after its token was revoked";
+    let run = ran(api, c, name, &deliver(api, name, Telegram::message(90, PAUL, "Paul", text), hook)?);
+    let mut refused = Value::Null;
+    s.eventually(c.wake, || {
+        refused = mirrors()["runs"].as_array().and_then(|l| l.iter().find(|r| r["output"]["refused"] == REFUSED).cloned()).unwrap_or(Value::Null);
+        !refused.is_null()
+    });
+    let after = mirrors();
+    let trouble = state(api, c, name)["refused"].clone();
+    s.ok(
+        "its bot's token revoked, its agent's reply that Telegram refuses (401) ends its run, which succeeds saying so, never held (five held would pause its triggers), and keeps it as its door's trouble",
+        run["output"]["relayed"] == true && refused["status"] == "succeeded" && refused["output"] == json!({ "sent": 0, "why": "refused", "refused": REFUSED }) && held(&after) == before && trouble == REFUSED,
+        json!({ "intake": run, "mirror": refused, "held": [before, held(&after)], "refused": trouble }),
+    );
+
+    // its triggers paused anyway, as five held runs of an outage pause them
+    let paused = api.signed(c.owner, "POST", &format!("/api/f/{name}/pause"), Some(&json!({ "op": "intake", "paused": true })))?;
+    anyhow::ensure!(paused.status == 200, "intake paused: {paused}");
+    let (page, seen) = settings(s, b, api, c.agent, &["Resume", "Open", "Set up"])?;
+    let said = b.eval(&page, &health(c.agent))?;
+    s.ok(
+        "Settings says its door's trouble and its pause under its agent's name, in plain words, with Resume",
+        seen["buttons"] == json!(["Resume", "Open", "Set up"]) && said == json!([REFUSED, PAUSED]),
+        json!({ "row": seen, "said": said }),
+    );
+    shoot(b, &page, shots, "a7-door-says-so", Some("#settings-telegram"))?;
+    b.color_scheme(&page, "dark")?;
+    std::thread::sleep(Duration::from_millis(500));
+    shoot(b, &page, shots, "a8-door-says-so-dark", Some("#settings-telegram"))?;
+    b.color_scheme(&page, "light")?;
+
+    // Resume: its triggers start runs again, its trouble still said
+    b.eval(&page, &format!("(document.querySelector('#settings-telegram [data-telegram-resume={name:?}]')?.click(), true)"))?;
+    let mut now = Value::Null;
+    let resumed = s.eventually(WAIT, || {
+        now = json!({ "row": b.eval(&page, &row(c.agent)).unwrap_or_default()["buttons"], "said": b.eval(&page, &health(c.agent)).unwrap_or_default() });
+        now == json!({ "row": ["Open", "Set up"], "said": [REFUSED] })
+    });
+    let triggers = api.signed(c.owner, "GET", &format!("/api/f/{name}/triggers"), None)?;
+    s.ok("its Resume resumes it: nothing of its paused, its trouble still said", resumed && triggers.body["paused"] == json!([]), json!({ "now": now, "paused": triggers.body["paused"] }));
+    shoot(b, &page, shots, "a9-resumed", Some("#settings-telegram"))?;
+    b.close(page)?;
+
+    // its token again, and a connect: its trouble mended, relaying again
+    anyhow::ensure!(token(c.token)?.status == 200, "its token put back");
+    let r = api.op(c.owner, name, "connect", "connect-after-revoke", json!({ "platform": api.base, "api": c.tg.url }))?;
+    let mended = s.eventually(c.wake, || state(api, c, name)["refused"].is_null());
+    let (page, seen) = settings(s, b, api, c.agent, &["Open", "Set up"])?;
+    let said = b.eval(&page, &health(c.agent))?;
+    b.close(page)?;
+    let relayed = relays(s, api, c, name, 91, "after its token was put right", hook)?;
+    s.ok(
+        "a connect with its token again mends its door's trouble: Settings says nothing more of it, and its owner's message from Telegram reaches its agent, the reply going back",
+        r.status == 200 && mended && seen["buttons"] == json!(["Open", "Set up"]) && said == json!([]) && relayed["ok"] == true,
+        json!({ "connect": r.body, "row": seen, "said": said, "relayed": relayed }),
+    );
     Ok(())
 }
 

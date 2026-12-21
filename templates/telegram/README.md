@@ -59,6 +59,20 @@ where that frame can't sign in, in a tab.
   New token, and the token pasted again. The webhook's secret is kept, so
   Telegram's deliveries still come in while a token it refused is put
   right; the same bot keeps its account paired, another forgets it.
+- **When it stops working** (FIN-1294): a send Telegram refuses for good
+  (its token revoked: 401; the bot blocked, or the account gone: 403;
+  its chat not found: 400) ends `mirror`'s run, which returns saying so
+  and keeps it as the door's trouble (`refused`, `state`'s `refused`,
+  `applib/refusals.mjs`), never fails it: a held run counts toward
+  pausing its triggers (five in ten minutes), and Telegram would refuse
+  it again however often it was tried. Settings says the trouble under
+  its agent's name ("Telegram refused your bot's token: set it up
+  again."), until what mends it: a connect, for its token; Telegram
+  delivering again, or a pairing, for the rest. `intake`'s own words to
+  Telegram (a pairing's answers, a "not carried" note) are tried and
+  never fail its run. Any other failure past the platform's tries (an
+  outage) still holds its run, and five pause its triggers: Settings
+  then says it is paused, with Resume, and its Set up resumes it too.
 - **Pairing:** `pair` makes one pairing, single-use, for ten minutes, and
   the setup page offers both ways to answer it at once (Paul, 2026-12-18,
   FIN-1286): on a phone, its link, which opens the bot (`/start <nonce>`);
