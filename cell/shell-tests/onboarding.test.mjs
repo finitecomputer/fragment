@@ -891,7 +891,8 @@ const madeBeside = (world, shared) => {
   assert.equal(own.length, 1, `one chat of theirs: ${own.map((f) => f.name)}`);
   const id = world.computer().agents.find((a) => a.fragment === made[0].name)?.identity;
   assert.ok(id && world.members(own[0].name).has(id), "it is in its own chat");
-  assert.deepEqual([...world.members(shared)], ["npub1theirs"], "the shared chat as it was");
+  // (the platform's agents follow their person in it: decision 64; the making joins nothing there)
+  assert.deepEqual([...world.members(shared)], ["npub1theirs"], "the making joined nothing to the shared chat");
   return own[0].name;
 };
 

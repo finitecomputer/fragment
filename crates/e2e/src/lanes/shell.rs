@@ -4626,7 +4626,9 @@ fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: 
     });
     let rows = list["fragments"].as_array().cloned().unwrap_or_default();
     let own = rows.iter().find(|f| f["kind"] == "chat" && f["role"] == "owner").and_then(|f| f["name"].as_str()).unwrap_or("").to_string();
-    let as_was = rows.iter().any(|f| f["name"] == chat.as_str() && f["role"] == "editor" && f["agents"].as_array().is_some_and(|a| a.is_empty()));
+    // still theirs as an editor, beside their own (their agent follows
+    // them in it, as a person's agents follow their role: decision 64)
+    let as_was = rows.iter().any(|f| f["name"] == chat.as_str() && f["role"] == "editor" && f["title"] == "Plans") && own != chat;
     let open = b.until(&page, &format!("{} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes('Plans'))", shown(&own)), wait);
     let said = b.eval(&page, MADE)?;
     let _ = b.screenshot(&page, &shots.join("first-run-beside-shared.png"));
@@ -4634,7 +4636,7 @@ fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: 
     std::thread::sleep(settle);
     let _ = b.screenshot(&page, &shots.join("first-run-beside-shared-390.png"));
     s.ok(
-        "a seat whose only chat is shared with them, opened at home: their first agent is made (\"Making your agent…\") as its own new chat, open, the shared chat as it was, in the sidebar",
+        "a seat whose only chat is shared with them, opened at home: their first agent is made (\"Making your agent…\") as its own new chat, open, the shared chat still theirs to edit, in the sidebar",
         made && said["makingSaid"] == true && open && as_was,
         json!({ "said": said, "list": list }),
     );
@@ -4692,6 +4694,10 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     std::thread::sleep(settle);
     let made = b.eval(&page, MADE)?;
     let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new-390.png"));
+    b.viewport(&page, 1280, 800, false)?;
     s.ok(
         "someone with no chats whose computer is unread has no first run yet: it says it couldn't check for their agent, with Try again, the line beside it",
         unchecked && made["makingSaid"] == false && made["makes"] == 0,
