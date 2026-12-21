@@ -78,8 +78,8 @@ from Settings, its secrets theirs, a fork no door again.
   it as the door's trouble (`refused`, `state`'s `refused`,
   `applib/refusals.mjs`, Telegram's), never fails it, so its triggers are
   never paused for it. Settings says it under its agent's name until
-  what mends it: a connect, for its token; anything Slack delivers next,
-  for a room. A pairing's answers are tried and never fail `intake`'s
+  what mends it: a connect, for its token; what Slack delivers next
+  from that room, for a room's. A pairing's answers are tried and never fail `intake`'s
   run. Anything else past the platform's tries still holds its run, and
   five in ten minutes pause its triggers: Settings then says it is
   paused, with Resume, and its Set up resumes it too.

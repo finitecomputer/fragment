@@ -68,7 +68,7 @@ where that frame can't sign in, in a tab.
   it again however often it was tried. Settings says the trouble under
   its agent's name ("Telegram refused your bot's token: set it up
   again."), until what mends it: a connect, for its token; Telegram
-  delivering again, or a pairing, for the rest. `intake`'s own words to
+  delivering again from the paired chat, or a pairing, for the rest. `intake`'s own words to
   Telegram (a pairing's answers, a "not carried" note) are tried and
   never fail its run. Any other failure past the platform's tries (an
   outage) still holds its run, and five pause its triggers: Settings

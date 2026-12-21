@@ -142,6 +142,9 @@ test("Telegram: the same refusal again is the same trouble, ended by what mends 
   await t.reply();
   assert.equal(t.app.state().refused, BLOCKED);
   refused = null;
+  // anyone else's message says nothing of its owner's chat
+  assert.deepEqual(await t.deliver(SAM, SAM_CHAT, "hi"), { ignored: "not its owner's" });
+  assert.equal(t.app.state().refused, BLOCKED, "a stranger's message mends no trouble of its owner's chat");
   assert.equal((await t.deliver(PAUL, PAUL_CHAT, "unblocked")).relayed, true);
   assert.equal(t.app.state().refused, null);
   // a pairing mends no token
@@ -272,6 +275,22 @@ test("Slack: the same refusal again is the same trouble, ended by what mends it 
   assert.equal(s.app.state().refused, null);
 });
 
+test("Slack: a room's refusal is that room's: a message from anywhere else mends nothing, one from it does", async () => {
+  let error = "not_in_channel";
+  const s = await slackPaired(slack({ answer: (m) => (error && m === "chat.postMessage" ? { ok: false, error } : null) }));
+  const mention = (channel, ts) => s.app.intake({ record: { body: { source: "external", payload: { type: "event_callback", team_id: TEAM, event_id: `Ev${ts}`, event: { type: "app_mention", user: SPAUL, text: `<@${BOT}> status?`, ts, channel, channel_type: "channel" } } } } }, s.job());
+  // its reply in #deploy, refused there
+  const there = await s.app.mirror({ record: { channel: "chat", seq: 9, principal: "npub1juniper", body: { turn: "t9", text: "Done.", room: "C0DEPLOY" } } }, s.job());
+  assert.deepEqual(there, { sent: 0, why: "refused", refused: SLACK_ROOM });
+  error = null;
+  assert.equal((await s.dm("hello", "1790000011.000100")).relayed, true);
+  assert.equal(s.app.state().refused, SLACK_ROOM, "a DM mends nothing of #deploy");
+  assert.equal((await mention("C0OTHER", "1790000012.000100")).relayed, true);
+  assert.equal(s.app.state().refused, SLACK_ROOM, "nor another room");
+  assert.equal((await mention("C0DEPLOY", "1790000013.000100")).relayed, true);
+  assert.equal(s.app.state().refused, null, "#deploy reaching it again does");
+});
+
 test("Slack: intake's own words to Slack, refused, end its run quietly and keep no trouble", async () => {
   const s = slack({ answer: (m) => (m === "chat.postMessage" ? { ok: false, error: "invalid_auth" } : null) });
   await s.app.connect({ api: "https://slack.example" }, s.job("call"));
@@ -286,7 +305,7 @@ test("each connector that meets such refusals declares its door's trouble alike,
   for (const c of ["telegram", "slack"]) {
     const m = JSON.parse(readFileSync(at(`${c}/fragment.json`), "utf8"));
     const { kind, input } = m.operations.refused;
-    assert.deepEqual({ kind, input }, { kind: "mutation", input: { type: "object", required: ["error"], properties: { error: { type: "string", maxLength: 300 } }, additionalProperties: false } }, c);
+    assert.deepEqual({ kind, input }, { kind: "mutation", input: { type: "object", required: ["error"], properties: { error: { type: "string", maxLength: 300 }, at: { type: "string", maxLength: 64 } }, additionalProperties: false } }, c);
     assert.match(m.operations.state.description, /refused/, `${c}'s state says it`);
     assert.equal(readFileSync(at(`${c}/applib/refusals.mjs`), "utf8"), readFileSync(at("telegram/applib/refusals.mjs"), "utf8"), c);
   }

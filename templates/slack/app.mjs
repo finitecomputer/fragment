@@ -28,7 +28,8 @@
 //   token, or a room that will not take it) ends its run, which returns
 //   saying so and keeps it as this door's trouble (`refused`,
 //   applib/refusals.mjs), never thrown, so its trigger is never paused
-//   for it; a connect mends a token, anything Slack delivers next a room.
+//   for it; a connect mends a token, and what Slack delivers next from
+//   that room a room's.
 //
 // Anyone in a room the bot was added to, and anyone who DMs it, may ask
 // (decision 5), on its owner's computer and credits: a room takes at most
@@ -205,7 +206,9 @@ const REFUSALS = {
 async function post(job, api, channel, thread, text) {
   const sent = await slack(job, api, "chat.postMessage", { body: { channel, markdown_text: text, ...(thread ? { thread_ts: thread } : {}) } });
   if (sent.ok) return;
-  throw Object.hasOwn(REFUSALS, sent.error) ? new Refused(REFUSALS[sent.error]) : new Error(`chat.postMessage: ${sent.error}`);
+  if (!Object.hasOwn(REFUSALS, sent.error)) throw new Error(`chat.postMessage: ${sent.error}`);
+  // a token's refusal is no one room's
+  throw new Refused(REFUSALS[sent.error], REFUSALS[sent.error] === TOKEN_REFUSED ? null : channel);
 }
 
 /// What a run says to Slack when it may: a connector whose door is shut
@@ -284,11 +287,12 @@ export class App extends DurableObject {
     return { bot: bot ? { name: bot.name, team: bot.teamName } : null, error: this.get("error"), verified: this.get("verified") === true, paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], refused: this.get("refused") };
   }
 
-  // its door's trouble (applib/refusals.mjs), in its owner's words, until
-  // what mends it: a connect, for its token; anything Slack delivers, for
-  // a room
-  refused({ error }) {
+  // its door's trouble (applib/refusals.mjs), in its owner's words, and
+  // the room that refused it (`at`; none for its token), until what mends
+  // it: a connect, for its token; that room reaching it again, for a room
+  refused({ error, at = null }) {
     this.put("refused", String(error).slice(0, 300));
+    this.put("refused_at", at === null ? null : String(at).slice(0, 64));
     return { ok: true };
   }
 
@@ -325,6 +329,7 @@ export class App extends DurableObject {
     this.put("bot", { team: bot.team, teamName: oneLine(bot.teamName), user: bot.user, name: oneLine(bot.name) });
     this.put("api", api);
     this.put("refused", null);
+    this.put("refused_at", null);
     return { ok: true };
   }
 
@@ -371,13 +376,17 @@ export class App extends DurableObject {
   }
 
   // a message taken once (`<channel>:<ts>`): Slack sends one again until it
-  // hears a 2xx, and a DM's mention as two events. One new mends its
-  // door's trouble but a token refused (a connect mends that; the next
-  // refusal says any other again)
-  seen({ key }) {
+  // hears a 2xx, and a DM's mention as two events. One new, from
+  // `channel`, mends its door's trouble met there; a token refused, met in
+  // no room, only a connect mends (the next refusal says any other again)
+  seen({ key, channel }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (key, at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING key", String(key).slice(0, 200), Date.now()).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE key NOT IN (SELECT key FROM seen ORDER BY at DESC, key LIMIT ?)", SEEN_MAX);
-    if (fresh && this.get("refused") !== TOKEN_REFUSED) this.put("refused", null);
+    const where = this.get("refused_at");
+    if (fresh && where !== null && where === channel) {
+      this.put("refused", null);
+      this.put("refused_at", null);
+    }
     return { fresh };
   }
 
@@ -455,7 +464,7 @@ export class App extends DurableObject {
     if (p.team_id !== bot.team) return { ignored: "another workspace's" };
     const m = taken(p.event, bot);
     if (!m) return { ignored: "not a message to the agent" };
-    if (!(await job.call("seen", { key: `${m.channel}:${m.ts}` })).fresh) return { ignored: "taken already" };
+    if (!(await job.call("seen", { key: `${m.channel}:${m.ts}`, channel: m.channel })).fresh) return { ignored: "taken already" };
     // a reply in the thread of a channel's message; in a DM, in its thread
     // if it has one
     const thread = m.dm ? m.thread : (m.thread ?? m.ts);

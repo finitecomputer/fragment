@@ -39,7 +39,8 @@
 //   blocked, the account gone) ends its run, which returns saying so and
 //   keeps it as this door's trouble (`refused`, applib/refusals.mjs),
 //   never thrown, so its trigger is never paused for it; what Telegram
-//   delivers next, or a connect or a pairing, ends it.
+//   delivers next from the chat that refused it, or a pairing, ends a
+//   chat's, and a connect any.
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
 //   for at most TYPING_ROUNDS_MAX rounds.
@@ -102,9 +103,9 @@ function refusal(sent) {
 // What a send Telegram refused throws: a refusal no retry mends, said
 // (applib/refusals.mjs ends its run with it), or any other, which fails
 // its step, to be tried again.
-function failure(method, sent) {
+function failure(method, sent, chat) {
   const said = refusal(sent);
-  return said ? new Refused(said) : new Error(`${method}: ${sent.description}`);
+  return said ? new Refused(said, said === TOKEN_REFUSED ? null : chat) : new Error(`${method}: ${sent.description}`);
 }
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
@@ -374,7 +375,7 @@ async function keep(job, api, f) {
 
 async function send(job, api, chat, text) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
-  if (!sent.ok) throw failure("sendMessage", sent);
+  if (!sent.ok) throw failure("sendMessage", sent, chat);
 }
 
 async function sendPlain(job, api, chat, text) {
@@ -408,7 +409,7 @@ async function sendRich(job, api, chat, said) {
   if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
     return sendPlain(job, api, chat, said);
   }
-  throw failure("sendRichMessage", sent);
+  throw failure("sendRichMessage", sent, chat);
 }
 
 // A reply's file as `sendFile` sends it, or null: one of this chat's blobs
@@ -517,7 +518,7 @@ async function ask(job, api, paired, record, q) {
   const text = chars.length <= TEXT_MAX ? said : chars.slice(0, TEXT_MAX - more.length).join("") + more;
   const inline_keyboard = q.buttons.map((o, i) => [{ text: label(o, i), callback_data: `q:${n}:${i}` }]);
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: paired.chat, text, reply_markup: { inline_keyboard } } });
-  if (!sent.ok) throw failure("sendMessage", sent);
+  if (!sent.ok) throw failure("sendMessage", sent, paired.chat);
   const message = Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null;
   const { closed } = await job.call("card", { ...card, message });
   if (closed && message !== null) await unbutton(job, api, paired.chat, message);
@@ -576,7 +577,7 @@ async function menuSynced(job, record) {
 async function tapped(job, update) {
   const q = update.callback_query;
   if (typeof q?.id !== "string" || !Number.isInteger(q?.from?.id) || q.from.is_bot) return { ignored: "not a tap" };
-  if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+  if (!(await job.call("seen", { update: update.update_id, chat: q.message?.chat?.id })).fresh) return { ignored: "taken already" };
   const { api, paired } = await job.call("route", {});
   const answer = async (text) => {
     try {
@@ -645,18 +646,23 @@ export class App extends DurableObject {
     return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true, refused: this.get("refused") };
   }
 
-  // its door's trouble (applib/refusals.mjs), in its owner's words, until
-  // Telegram delivers again or its owner connects or pairs again
-  refused({ error }) {
+  // its door's trouble (applib/refusals.mjs), in its owner's words, and
+  // the chat that refused it (`at`; none for its token), until that chat
+  // reaches it again or its owner connects or pairs again
+  refused({ error, at = null }) {
     this.put("refused", String(error).slice(0, 300));
+    this.put("refused_at", at === null ? null : String(at).slice(0, 64));
     return { ok: true };
   }
 
-  // what Telegram reaching this door again, or a pairing, mends of its
-  // trouble: all but a token refused, which only a connect mends (the
-  // next refusal says any other again)
-  mend() {
-    if (this.get("refused") !== TOKEN_REFUSED) this.put("refused", null);
+  // what mends its trouble met in a chat: that chat reaching it again
+  // (`at`), or a pairing (any); a token refused, met in none, only a
+  // connect mends (the next refusal says any other again)
+  mend(at) {
+    const where = this.get("refused_at");
+    if (where === null || (at !== undefined && where !== String(at))) return;
+    this.put("refused", null);
+    this.put("refused_at", null);
   }
 
   async connect({ platform, api = TELEGRAM, attempt } = {}, job) {
@@ -702,6 +708,7 @@ export class App extends DurableObject {
     this.put("api", api);
     this.put("held", null);
     this.put("refused", null);
+    this.put("refused_at", null);
     // what its webhook takes now, as `connect` set it
     this.put("updates", Array.isArray(updates) ? updates.filter((u) => typeof u === "string").slice(0, 16) : null);
     return { ok: true };
@@ -776,11 +783,11 @@ export class App extends DurableObject {
   }
 
   // an update taken once: Telegram sends one again until it hears a 2xx;
-  // one new is Telegram reaching this door again (`mend`)
-  seen({ update }) {
+  // one new, from `chat`, is that chat reaching this door again (`mend`)
+  seen({ update, chat }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (update_id) VALUES (?) ON CONFLICT DO NOTHING RETURNING update_id", update).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE update_id NOT IN (SELECT update_id FROM seen ORDER BY update_id DESC LIMIT ?)", SEEN_MAX);
-    if (fresh) this.mend();
+    if (fresh && Number.isInteger(chat)) this.mend(chat);
     return { fresh };
   }
 
@@ -890,7 +897,7 @@ export class App extends DurableObject {
     if (Number.isInteger(update?.update_id) && update.callback_query) return tapped(job, update);
     const m = update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
-    if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+    if (!(await job.call("seen", { update: update.update_id, chat: m.chat.id })).fresh) return { ignored: "taken already" };
     const { api, paired, bot, menu } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption
     const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
