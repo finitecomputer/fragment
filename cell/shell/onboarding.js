@@ -645,6 +645,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       history.replaceState(null, "", "/");
       if (!setup?.chat || !hasFrame(setup.chat)) makingSaid = notice("Making your agent…");
     }
+    let left = false;
     setupRun = (async () => {
       // One making at a time among this person's tabs (the browser's Web
       // Locks); the first run's asks again as it starts whether it is still
@@ -668,8 +669,12 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       });
       if (!made) {
         setup = null;
-        // made meanwhile (another tab), and "Making your agent…" still all
-        // that is shown: its chat opens, as a page at home opens one
+        // made meanwhile (another tab): what that making left (its joining,
+        // its hello) is finished as an arrival home finishes it, once this
+        // one has let go (`resumeFirstRun`)
+        left = owed === NOT_OWED;
+        // and "Making your agent…" still all that is shown: its chat opens,
+        // as a page at home opens one
         if (noticeCurrent(makingSaid)) {
           hideNotice();
           const agent = owed === NOT_OWED && atHome() ? primaryAgent() : null;
@@ -720,6 +725,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     }).finally(() => {
       setupRun = null;
       offerChanged();
+      if (left) {
+        firstRunPutOff = true;
+        resumeFirstRun().catch(() => {});
+      }
     });
     offerChanged();
     return setupRun;

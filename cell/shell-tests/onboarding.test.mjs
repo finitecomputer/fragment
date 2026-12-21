@@ -686,6 +686,28 @@ test("two tabs opened at home at once: one makes the first agent, the other open
   assert.deepEqual(b.frames(), [chat], "the other tab shows its chat, not an empty home");
 });
 
+// Codex on e0ca502f3 (FIN-1287): the other tab, waiting its turn, finds
+// the agent made and on their computer, so none is owed; what the first
+// tab left (its joining, failed) is finished as any arrival home finishes
+// it (`resumeAdd`), once the making has let go.
+test("two tabs at home: one's joining fails while the other waits its turn; the other finishes it", async () => {
+  const world = platform({ first: false });
+  // the other tab opens while the first's agent is not yet on their computer: owed there too
+  world.hold((method, path) => method === "PUT" && /^\/api\/computers\/c1\/agents\//.test(path));
+  const a = page(world);
+  const making = a.opened();
+  await until(() => world.holding() === 1);
+  const b = page(world);
+  const waiting = b.opened();
+  await new Promise((r) => setTimeout(r, 20));
+  // then its agent is on their computer, and its joining fails
+  world.cut(at(/\/members\/npub1[^/]*$/, "PUT"));
+  world.release();
+  await Promise.all([making, waiting]);
+  await world.quiet();
+  firstRunMade(world);
+});
+
 test("Try again after another tab made the first agent makes no second agent or chat", async () => {
   const world = platform({ first: false });
   const random = Math.random;
