@@ -346,7 +346,9 @@ mod tests {
     /// Telegram's and Slack's are links to SimpleX's), imports it, and runs
     /// its mirror on those kinds of `work` alone (`kinds`), not each step
     /// of its turns, from no kind of member (`from`), since the platform's
-    /// card is written as the fragment itself.
+    /// card is written as the fragment itself: a door that shows buttons
+    /// (Telegram) on their closures too, which take its buttons off, and on
+    /// its agent's menu (FIN-1294).
     #[test]
     fn every_connector_tells_one_way() {
         let module = |c: &str, path: &str| {
@@ -365,7 +367,8 @@ mod tests {
             assert_eq!(on_work.len(), 1, "{c} has one trigger on work");
             let (run, from, kinds) = (on_work[0].run.as_str(), on_work[0].from, &on_work[0].kinds);
             assert_eq!((run, from), ("mirror", None), "{c}'s mirror runs on work, whoever wrote the record");
-            for k in ["turn.prompt", "turn.end", "ask"] {
+            let buttons: &[&str] = if *c == "telegram" { &["turn.prompt.closed", "commands"] } else { &[] };
+            for k in ["turn.prompt", "turn.end", "ask"].iter().chain(buttons) {
                 assert!(kinds.iter().any(|x| x == k), "{c}'s mirror runs on {k}");
             }
             // one run a turn, never one a step

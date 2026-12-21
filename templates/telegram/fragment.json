@@ -28,6 +28,10 @@
     "owed": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } } },
     "answered": { "kind": "mutation", "input": { "type": "object", "properties": { "turn": { "type": "string", "maxLength": 64 } } } },
     "started": { "kind": "mutation", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string", "maxLength": 64 } } } },
+    "menu": { "kind": "mutation", "input": { "type": "object", "required": ["agent", "commands"], "properties": { "agent": { "type": "string", "maxLength": 128 }, "commands": { "type": "array", "maxItems": 100 } } } },
+    "card": { "kind": "mutation", "input": { "type": "object", "required": ["agent", "turn", "prompt", "options"], "properties": { "agent": { "type": "string", "maxLength": 128 }, "turn": { "type": "string", "maxLength": 128 }, "prompt": { "type": "string", "maxLength": 64 }, "options": { "type": "array", "maxItems": 8 } } } },
+    "tap": { "kind": "mutation", "input": { "type": "object", "required": ["n", "i", "agent"], "properties": { "n": { "type": "integer" }, "i": { "type": "integer" }, "agent": { "type": "string", "maxLength": 128 } } } },
+    "close": { "kind": "mutation", "input": { "type": "object", "required": ["agent", "turn", "prompt"], "properties": { "agent": { "type": "string", "maxLength": 128 }, "turn": { "type": "string", "maxLength": 128 }, "prompt": { "type": "string", "maxLength": 64 }, "outcome": { "type": "string", "maxLength": 32 } } } },
     "intake": { "kind": "job" },
     "typing": { "kind": "job" },
     "mirror": { "kind": "job" }
@@ -35,7 +39,7 @@
   "triggers": [
     { "channel": "inbox", "run": "intake" },
     { "channel": "chat", "from": "agent", "run": "mirror" },
-    { "channel": "work", "kinds": ["turn.start", "turn.prompt", "turn.end", "ask"], "run": "mirror" }
+    { "channel": "work", "kinds": ["turn.start", "turn.prompt", "turn.prompt.closed", "turn.end", "ask", "commands"], "run": "mirror" }
   ],
   "meta": { "title": "Telegram", "description": "A chat with your agent that you also reach from Telegram: your direct messages to your own bot come here as yours, and its replies go back. Telegram carries them as plain text, not end-to-end encrypted." }
 }

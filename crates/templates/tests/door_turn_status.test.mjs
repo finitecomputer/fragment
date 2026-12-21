@@ -80,6 +80,12 @@ test("a door takes its bound agent's own turns and the platform's own card, neve
   assert.deepEqual(on(work(9, { kind: "turn.end", outcome: "idle" })), { why: "not a turn's" });
   assert.deepEqual(on(work(10, { kind: "turn.step", turn: "t1" })), { why: "nothing its door tells" });
   assert.deepEqual(status.onWork(ask(11).record, d, undefined), { why: "not the platform's card" }, "a run that names no key of its own takes no card");
+  // a door that shows buttons and a menu (Telegram's): its agent's closures and menu, never another's
+  assert.deepEqual(on(work(12, { kind: "turn.prompt.closed", turn: "t1", prompt: "p-1", outcome: "answered" })), { kind: "closed", turn: "t1" });
+  assert.deepEqual(on(work(13, { kind: "turn.prompt.closed", turn: "t1", prompt: "p-1" }, "npub1other")), { why: "not its bound agent's" });
+  assert.deepEqual(on(work(14, { kind: "commands", agent: AGENT, commands: [] })), { kind: "menu" });
+  assert.deepEqual(on(work(15, { kind: "commands", agent: "npub1other", commands: [] }, "npub1other")), { why: "not its bound agent's" });
+  assert.deepEqual(on(work(16, { kind: "commands", agent: AGENT, commands: [] }, SELF)), { why: "not its bound agent's" }, "the platform writes no menu");
 });
 
 test("every connector's mirror runs on its agent's questions, turns' ends and the platform's card, from whoever wrote them (the platform's card is no member's)", () => {

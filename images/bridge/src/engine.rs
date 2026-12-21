@@ -570,6 +570,36 @@ impl ChatView {
     pub fn lead(&self) -> Option<&str> {
         self.agents.first().map(String::as_str)
     }
+
+    /// Whether `record` relays `agent`'s owner through `agent`'s own door,
+    /// carried by that door (docs/api.md, "An agent's doors"): their words,
+    /// their Stop, a command, or their answer to a card (`records::relayed`).
+    ///
+    /// - **the agent itself**: its SimpleX door's, which the platform took
+    ///   only signed by the door key its owner's ticket registered;
+    /// - **a hosted door**: a key none of the chat's members (a connector
+    ///   publishes as its own fragment), in a chat whose members mark the
+    ///   agent's row as that door (`door`), whose `via` it is.
+    ///
+    /// Any other key that is none of the chat's members (the chat's own,
+    /// firing a record one of its editors scheduled, which the platform
+    /// took until it refused relaying schedules; or one no one holds)
+    /// speaks for no one: the record is its carrier's, without the mark.
+    pub fn relays(&self, agent: &Agent, record: &Record) -> bool {
+        let Some(r) = records::relayed(&record.body).filter(|r| r.for_ == agent.owner && r.agent == agent.fragment) else { return false };
+        if record.principal == agent.identity {
+            return true;
+        }
+        let member = self.agents.contains(&record.principal) || self.people.contains(&record.principal);
+        !member && self.door.as_deref() == Some(r.via.as_str())
+    }
+
+    /// Whether `record` is `agent`'s owner's own act: theirs, as they
+    /// posted it, or relayed through one of the agent's doors (`relays`);
+    /// never app code's, whoever it names.
+    pub fn owners(&self, agent: &Agent, record: &Record) -> bool {
+        !record.by_code() && (record.principal == agent.owner || self.relays(agent, record))
+    }
 }
 
 /// What the engine is told.
@@ -1242,10 +1272,13 @@ impl Engine {
         if let Some(v) = &view {
             self.views.insert(fragment.to_string(), v.clone());
         }
-        let names = self.views.get(fragment).map(|v| v.names.clone()).unwrap_or_default();
-        let name = |p: &str| names.get(p).cloned().unwrap_or_else(|| "someone".into());
-        let resolved = history.and_then(|j| crate::cards::resolve(&a, &record, &j.work, &j.chat, j.cause.as_ref(), name, self.now));
-        let (seq, at, asker, mandate) = (record.seq, record.at, record.principal.clone(), record.mandate.clone());
+        let chat = self.views.get(fragment).cloned().unwrap_or_default();
+        let name = |p: &str| chat.names.get(p).cloned().unwrap_or_else(|| "someone".into());
+        // its owner's acts: posted as them, or relayed through the agent's door
+        let owners = |r: &Record| chat.owners(&a, r);
+        let resolved = history.and_then(|j| crate::cards::resolve(&a, &record, &j.work, &j.chat, j.cause.as_ref(), name, owners, self.now));
+        // a fresh turn is its owner's ask (`resolve` takes none but theirs)
+        let (seq, at, asker, mandate) = (record.seq, record.at, a.owner.clone(), record.mandate.clone());
         self.record(agent, fragment, record, view, since);
         match resolved {
             Ok(None) => {}
@@ -1290,39 +1323,16 @@ impl Engine {
     }
 
     /// Whether `record` relays `agent`'s owner through `agent`'s own door,
-    /// carried by that door (docs/api.md, "An agent's doors"):
-    ///
-    /// - **the agent itself**: its SimpleX door's, which the platform took
-    ///   only signed by the door key its owner's ticket registered;
-    /// - **a hosted door**: a key none of the chat's members (a connector
-    ///   publishes as its own fragment), in a chat whose members mark the
-    ///   agent's row as that door (`ChatView::door`), whose `via` it is.
-    ///
-    /// Any other key that is none of the chat's members (the chat's own,
-    /// firing a record one of its editors scheduled, which the platform
-    /// took until it refused relaying schedules; or one no one holds)
-    /// speaks for no one: the record is its carrier's, without the mark,
-    /// and is logged as such.
+    /// carried by that door, as this chat's view says (`ChatView::relays`);
+    /// one carried by any other key is logged as its carrier's.
     fn relayed_for(&self, agent: &Agent, fragment: &str, record: &Record) -> bool {
         let Some(r) = records::relayed(&record.body).filter(|r| r.for_ == agent.owner && r.agent == agent.fragment) else { return false };
-        if record.principal == agent.identity {
-            return true;
-        }
-        let door = self.door_carried(fragment, record, &r.via);
+        let unread = ChatView::default();
+        let door = self.views.get(fragment).unwrap_or(&unread).relays(agent, record);
         if !door {
             crate::ev!("relayed.untrusted", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "principal": record.principal, "via": r.via, "why": "carried by a key none of the chat's members, in a chat whose members mark no such door on its agent's row: its carrier's, never its owner's" });
         }
         door
-    }
-
-    /// Whether `record` was carried by the agent's hosted door `via`: a key
-    /// none of the chat's members (a connector publishes as its own
-    /// fragment), in a chat whose members mark the agent's row as that door
-    /// (`ChatView::door`).
-    fn door_carried(&self, fragment: &str, record: &Record, via: &str) -> bool {
-        let Some(v) = self.views.get(fragment) else { return false };
-        let member = v.agents.contains(&record.principal) || v.people.contains(&record.principal);
-        !member && v.door.as_deref() == Some(via)
     }
 
     /// Whether this chat is the agent's door `via`, as its members list

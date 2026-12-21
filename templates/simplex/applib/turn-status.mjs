@@ -16,6 +16,9 @@
 // - A turn that started (`turn.start`), for a door that says when its
 //   agent hasn't picked a message up (`NOT_PICKED_UP`, the chat page's
 //   line).
+// - A question that closed (`turn.prompt.closed`) and its agent's menu
+//   (`commands`), for a door that shows buttons and a menu (Telegram):
+//   taken here as its agent's, worded by that door.
 //
 // Whose record it is is decided here, once, for every door: its bound
 // agent's own records, and the card the platform writes as the fragment
@@ -85,6 +88,9 @@ export function waiting(body) {
 /// - `start`: its agent's turn `turn` started.
 /// - `end`: its agent's turn `turn` ended; `text` says how, or is null.
 /// - `ask`: the platform's card asking its owner for its agent (`text`).
+/// - `closed`: its agent's question `turn` closed, for a door that shows
+///   its choices as buttons (Telegram's), which go then.
+/// - `menu`: its agent's menu, for a door that shows one (Telegram's `/`).
 export function onWork(record, door, self, name) {
   const b = record?.body;
   if (b?.kind === "ask") {
@@ -94,6 +100,7 @@ export function onWork(record, door, self, name) {
     return { kind: "ask", text: waiting(b) };
   }
   if (record?.principal !== door.to) return { why: "not its bound agent's" };
+  if (b?.kind === "commands") return { kind: "menu" };
   if (typeof b?.turn !== "string") return { why: "not a turn's" };
   switch (b.kind) {
     case "turn.prompt": {
@@ -106,6 +113,8 @@ export function onWork(record, door, self, name) {
       return { kind: "start", turn: b.turn };
     case "turn.end":
       return { kind: "end", turn: b.turn, text: ended(b, name) };
+    case "turn.prompt.closed":
+      return { kind: "closed", turn: b.turn };
     default:
       return { why: "nothing its door tells" };
   }
