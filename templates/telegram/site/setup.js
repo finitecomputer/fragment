@@ -194,7 +194,7 @@ export async function setup(root) {
       });
       return say(
         el("p", null, "Your bot is ready to connect."),
-        el("p", null, "Direct messages with you carry over, text, photos and files; resend anything sent during the move. Other approved users, groups, voice messages and Telegram routines don't carry over."),
+        el("p", null, "Direct messages with you carry over, text, voice messages, photos and files; resend anything sent during the move. Other approved users, groups and Telegram routines don't carry over."),
         row(go, other),
       );
     }
