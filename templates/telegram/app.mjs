@@ -120,9 +120,10 @@ const TYPING_EVERY_MS = 4000;
 // with no answer here (an error, a card, silence) stops it.
 const TYPING_ROUNDS_MAX = 60;
 const TYPING_MS_MAX = TYPING_ROUNDS_MAX * TYPING_EVERY_MS;
-// Its agent's turns ended here, the newest kept, so a start heard after its
-// own end (their runs raced) starts nothing.
-const ENDED_MAX = 8;
+// Whether a turn's record at `seq` on `work` is older than the newest one
+// heard (`k`, the turns kept): its run came late, as a menu's may, so it
+// changes nothing.
+const late = (k, seq) => Number.isInteger(k?.seq) && Number.isInteger(seq) && seq <= k.seq;
 // The most of a file the Bot API hands a bot (`getFile`): Telegram's own
 // bound, below what a person may attach in the chat
 // (docs/chat-records.md, "Attachments").
@@ -495,17 +496,17 @@ async function mirrorWork(record, job) {
   if (w.kind === "menu") return menuSynced(job, record);
   if (w.kind === "closed") return cardClosed(job, record);
   if (w.kind === "start") {
-    const { again } = await job.call("started", { turn: w.turn });
+    const { again } = await job.call("started", { turn: w.turn, seq: record.seq });
     if (again) await job.call("typing", again);
     return { sent: 0, started: true, typing: again !== null };
   }
-  if (w.kind === "end") await job.call("ended", { turn: w.turn });
+  if (w.kind === "end") await job.call("ended", { turn: w.turn, seq: record.seq });
   const ended = w.kind === "end" ? { ended: true } : {};
   if (!w.text) return { sent: 0, ...ended };
   const { api, paired, buttons } = await job.call("route", {});
   if (!paired) return { sent: 0, why: "no account paired" };
   if (w.kind === "question") {
-    await job.call("answered", {});
+    await job.call("answered", { turn: w.turn });
     const q = buttoned(record.body);
     if (buttons && q.buttons.length && typeof record.body.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
   }
@@ -785,18 +786,19 @@ export class App extends DurableObject {
     return { fresh };
   }
 
-  // a relayed message the agent owes an answer: `typing` shows it working
-  // while this one is the latest owed (a newer message takes over), from
-  // now: at work at once if a turn of its agent's runs here (it waits its
-  // turn, or that turn takes it: an answer in words), else waiting on it
-  owe() {
+  // a relayed message the agent owes an answer, from chat `chat`: `typing`
+  // shows it working while this one is the latest owed (a newer message
+  // takes over), from now: at work at once if a turn of its agent's runs
+  // here (it waits its turn, or that turn takes it: an answer in words),
+  // else waiting on it
+  owe({ chat } = {}) {
     const id = (this.get("typing")?.id ?? 0) + 1;
-    this.put("typing", { id, at: Date.now(), phase: this.get("turns")?.running ? "working" : "waiting" });
+    this.put("typing", { id, chat: Number.isInteger(chat) ? chat : null, at: Date.now(), phase: this.get("turns")?.running ? "working" : "waiting" });
     return { id };
   }
 
-  // whether `typing` shows owed message `id` worked on, to the account it
-  // came from (`chat`: none unpaired since, nor another paired), and
+  // whether `typing` run `id` shows its message worked on, to the account
+  // it came from (`chat`: none unpaired since, nor another paired), and
   // whether its agent is still to start on anything since it came
   owed({ id, chat }) {
     const t = this.get("typing");
@@ -808,37 +810,48 @@ export class App extends DurableObject {
     return { typing: true, waiting };
   }
 
-  // its agent said something to them: a reply, or a question it waits on
-  answered() {
+  // its agent said something to them, in turn `turn`: a reply, or a
+  // question it waits on. One of a turn before the one running now (its
+  // run came late) stops nothing.
+  answered({ turn } = {}) {
     const t = this.get("typing");
-    if (t) this.put("typing", { ...t, phase: "idle" });
+    const running = this.get("turns")?.running;
+    if (t && !(running && typeof turn === "string" && turn !== running)) this.put("typing", { ...t, phase: "idle" });
     return { ok: true };
   }
 
-  // a turn of its agent's started here: it works (on the message owed, or
-  // on the turn before it, or a cut one's continuation), and typing that
-  // stopped as the turn before ended shows again (`again`: its `typing`'s
-  // input), within its cap; a start heard after its own end is none
-  started({ turn }) {
-    const k = this.get("turns") ?? { running: null, ended: [] };
-    if (k.ended.includes(turn)) return { again: null };
-    this.put("turns", { ...k, running: turn });
+  // a turn of its agent's started here (its record `seq` on `work`): it
+  // works (on the message owed, or on the turn before it, or a cut one's
+  // continuation), and typing that stopped as the turn before ended shows
+  // again, to the account its message came from, within its cap: a new
+  // run (`again`: its input), under a new id, so none before it still
+  // shows. A start older than what was heard since (its run came late)
+  // changes nothing.
+  started({ turn, seq }) {
+    const k = this.get("turns");
+    if (late(k, seq)) return { again: null };
+    this.put("turns", { running: turn, seq: Number.isInteger(seq) ? seq : null });
     const t = this.get("typing");
     if (!t) return { again: null };
-    const was = phaseOf(t);
-    this.put("typing", { ...t, phase: "working" });
-    const chat = this.get("paired")?.chat;
-    const live = !Number.isInteger(t.at) || Date.now() - t.at < TYPING_MS_MAX;
-    return { again: was === "idle" && live && Number.isInteger(chat) ? { chat, id: t.id } : null };
+    const live = Number.isInteger(t.at) && Date.now() - t.at < TYPING_MS_MAX && Number.isInteger(t.chat) && this.get("paired")?.chat === t.chat;
+    if (phaseOf(t) !== "idle" || !live) {
+      this.put("typing", { ...t, phase: "working" });
+      return { again: null };
+    }
+    const id = t.id + 1;
+    this.put("typing", { ...t, id, phase: "working" });
+    return { again: { chat: t.chat, id } };
   }
 
-  // a turn of its agent's ended here: its work here ends, unless another
-  // started since (their runs raced)
-  ended({ turn }) {
-    const k = this.get("turns") ?? { running: null, ended: [] };
-    this.put("turns", { running: k.running === turn ? null : k.running, ended: [...k.ended.filter((e) => e !== turn), turn].slice(-ENDED_MAX) });
+  // a turn of its agent's ended here (its record `seq` on `work`): its work
+  // here ends (a chat's turns run one at a time), unless what was heard
+  // since is newer (its run came late)
+  ended({ seq }) {
+    const k = this.get("turns");
+    if (late(k, seq)) return { ok: true };
+    this.put("turns", { running: null, seq: Number.isInteger(seq) ? seq : null });
     const t = this.get("typing");
-    if (t && (k.running === turn || k.running === null)) this.put("typing", { ...t, phase: "idle" });
+    if (t) this.put("typing", { ...t, phase: "idle" });
     return { ok: true };
   }
 
@@ -991,7 +1004,7 @@ export class App extends DurableObject {
       attachment = kept.attachment;
     }
     // owed before it is published, so an answer however quick ends it
-    const { id } = await job.call("owe", {});
+    const { id } = await job.call("owe", { chat: m.chat.id });
     await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
     const typing = await job.call("typing", { chat: m.chat.id, id });
     return { relayed: true, file: attachment !== null, typing: typing.run };
@@ -1046,7 +1059,7 @@ export class App extends DurableObject {
     const { api, paired } = await job.call("route", {});
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer: "typing…" stops, before it goes
-    await job.call("answered", {});
+    await job.call("answered", { turn: b.turn });
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
     let sent = text ? await sendRich(job, api, paired.chat, text) : 0;

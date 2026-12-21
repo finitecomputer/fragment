@@ -171,10 +171,11 @@ test("typing follows its agent's work here, whichever turn it is: a message sent
   assert.equal(w.typing(second), false, "between turns, no work shows");
   const from = w.ops.length;
   assert.deepEqual(await w.app.mirror(start(6, turnOf(2)), w.job()), { sent: 0, started: true, typing: true });
-  assert.deepEqual(w.typed(from), [{ id: second, chat: CHAT_TG.id }], "its turn starting shows it typing again");
-  assert.equal(w.typing(second), true);
+  const again = second + 1;
+  assert.deepEqual(w.typed(from), [{ id: again, chat: CHAT_TG.id }], "its turn starting shows it typing again, in a run of its own");
+  assert.equal(w.typing(again), true);
   await w.app.mirror(end(7, turnOf(2)), w.job());
-  assert.equal(w.typing(second), false, "its turn's end stops it");
+  assert.equal(w.typing(again), false, "its turn's end stops it");
   assert.deepEqual(w.texts(), [], "nothing said of turns that ended as asked");
 });
 
@@ -202,10 +203,11 @@ test("a turn a restart cut, then continued: its end says so as the chat's page d
   assert.equal(w.typing(id), false);
   const from = w.ops.length;
   await w.app.mirror(start(4, continued(turnOf(1))), w.job());
-  assert.deepEqual(w.typed(from), [{ id, chat: CHAT_TG.id }]);
-  assert.equal(w.typing(id), true, "its continuation works on it");
+  assert.deepEqual(w.typed(from), [{ id: id + 1, chat: CHAT_TG.id }]);
+  assert.equal(w.typing(id + 1), true, "its continuation works on it");
+  assert.equal(w.typing(id), false, "under a new run: the one its cut turn's end stopped shows nothing more");
   await w.app.mirror({ record: { channel: "chat", seq: 5, principal: AGENT, body: { turn: continued(turnOf(1)), text: "done after all" } } }, w.job());
-  assert.equal(w.typing(id), false);
+  assert.equal(w.typing(id + 1), false);
   assert.deepEqual(w.texts(), ["Your agent could not finish: lost when the computer restarted."]);
 });
 
@@ -217,6 +219,48 @@ test("a turn's end heard before its start (their runs raced) still ends it: the 
   assert.deepEqual(await w.app.mirror(start(2, turnOf(1)), w.job()), { sent: 0, started: true, typing: false });
   assert.deepEqual(w.typed(from), []);
   assert.equal(w.typing(id), false);
+});
+
+test("turns' records heard out of order (their runs raced) change nothing of the newest: a late start or end of the turn before, or a late reply of its, leaves the running turn's typing on (Codex)", async () => {
+  const w = telegram();
+  const id = await w.say("hello");
+  await w.app.mirror(start(5, "b0000000000000000000000b"), w.job());
+  await w.app.mirror(start(3, "a0000000000000000000000a"), w.job());
+  await w.app.mirror(end(4, "a0000000000000000000000a"), w.job());
+  assert.equal(w.typing(id), true, "turn b still runs");
+  await w.app.mirror({ record: { channel: "chat", seq: 2, principal: AGENT, body: { turn: "a0000000000000000000000a", text: "a's late answer" } } }, w.job());
+  assert.equal(w.typing(id), true, "an answer of the turn before stops nothing of b's");
+  await w.app.mirror({ record: { channel: "chat", seq: 3, principal: AGENT, body: { turn: "b0000000000000000000000b", text: "b's answer" } } }, w.job());
+  assert.equal(w.typing(id), false, "b's own does");
+});
+
+test("typing shown again is one run: the run its turn's end stopped stays stopped, and a row an older release kept, or a message from an account paired no longer, shows nothing again (Codex)", async () => {
+  const w = telegram();
+  const id = await w.say("hello");
+  await w.app.mirror(start(2, turnOf(1)), w.job());
+  await w.app.mirror(end(3, turnOf(1)), w.job());
+  await w.app.mirror(start(4, continued(turnOf(1))), w.job());
+  w.sent.length = 0;
+  assert.deepEqual(await w.app.typing({ chat: CHAT_TG.id, id }, w.job("job")), { rounds: 0, why: "answered" }, "the first run, waking from its sleep, stops: the new one shows it");
+  assert.deepEqual(w.sent, []);
+
+  // an older release's row: no time, no chat
+  const old = telegram();
+  old.app.put("typing", { id: 9, answered: true });
+  const from = old.ops.length;
+  assert.deepEqual(await old.app.mirror(start(2, turnOf(1)), old.job()), { sent: 0, started: true, typing: false });
+  assert.deepEqual(old.typed(from), [], "a message from before this release is no message worked on now");
+
+  // its account unpaired, another paired, then a continuation
+  const re = telegram();
+  const mine = await re.say("hello");
+  await re.app.mirror(end(2, turnOf(1)), re.job());
+  re.app.unpair({}, { agent: null });
+  re.app.put("paired", { user: 77, chat: 77, name: "Sam", bot: 7 });
+  const at = re.ops.length;
+  assert.deepEqual(await re.app.mirror(start(3, continued(turnOf(1))), re.job()), { sent: 0, started: true, typing: false });
+  assert.deepEqual(re.typed(at), [], "the account paired now never sees typing for another's message");
+  assert.equal(re.app.owed({ id: mine, chat: CHAT_TG.id }).typing, false);
 });
 
 test("typing for an account unpaired meanwhile stops, and tells it nothing (Codex)", async () => {
