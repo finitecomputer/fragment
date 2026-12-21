@@ -5018,7 +5018,8 @@ fn a_door_carries_its_owners_commands_stops_and_answers() {
     ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "p1".into(), text: "Run rm?".into(), options, ttl_ms: None }, T0 + 10);
     let tap = |option: &str| through_door(&a, json!({ "kind": "prompt_response", "prompt": "p1", "option": option, "agent": a.identity, "turn": turn }));
     let s = said_by_door(&mut e, &a, &door, 7, CONNECTOR, tap("once"), T0 + 11);
-    assert_eq!(commands(&s), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: Some("once".into()), seq: 7, by: "npub1paul".into(), words: None, attached: None }]);
+    let told = commands(&s);
+    assert!(matches!(told.as_slice(), [Command::Answer { turn: t, prompt, option: Some(o), seq: 7, by, words: None, attached: None, .. }] if *t == turn && prompt == "p1" && o == "once" && by == "npub1paul"), "{told:?}");
     assert_eq!(posts(&s)[0].1, json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "p1", "outcome": "answered", "option": "once", "by": "npub1paul" }));
     assert_eq!(said_by_door(&mut e, &a, &door, 7, CONNECTOR, tap("once"), T0 + 12), Step::default(), "the same tap read again: nothing");
     assert!(commands(&said_by_door(&mut e, &a, &door, 8, CONNECTOR, tap("deny"), T0 + 13)).is_empty(), "a second tap: the first answer won");

@@ -2508,47 +2508,160 @@ struct Doors<'a> {
 /// Telegram's delivery of an update to a connector's inbox, with or without its webhook's secret.
 type Deliver<'a> = &'a dyn Fn(Value, Option<&str>) -> Result<crate::api::Reply>;
 
-/// Its agent's questions (FIN-747): a card of choices goes to Telegram as
-/// the computer's own SimpleX words one (applib/question.mjs), and its
-/// owner's next message there answers it, once, the turn going on with
-/// their words and no turn of their message's own; a card that needs a
-/// button says so there, and pressed in the chat, the turn's answer goes
-/// to Telegram too.
+/// Its agent's questions (FIN-747) and commands (FIN-1294): its connect
+/// asked Telegram for taps too; a card of choices goes to Telegram with
+/// them as buttons, saying it takes words too, and its owner's next
+/// message there answers it, once, the turn going on with their words and
+/// no turn of their message's own, its buttons gone; a card that needs a
+/// button goes with its buttons, a stranger's tap answers nothing, and its
+/// owner's tap answers it as pressing it in the chat does, once (the same
+/// update again, a second tap, each answered so). Its agent's menu is the
+/// bot's `/` menu, and its owner's `/usage` and `/model opus` there are
+/// those commands, run as theirs, the answers going back; the chat shows
+/// the command as its owner's, via Telegram, at 1280 and 390.
 fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
     use fragment_fakes::telegram::Telegram;
-    let said = |text: &str| tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"] == text);
+    const STRANGER: i64 = 999_001;
+    // a message the bot sent its owner, with its id (the fake numbers each as it takes it)
+    let shown = |text: &str| tg.sent().into_iter().enumerate().find(|(_, m)| m["chat_id"] == paul && m["text"] == text).map(|(i, m)| (i as i64 + 1, m));
+    let sent = |text: &str| tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains(text)));
+    let keys = |m: &Value| m["reply_markup"]["inline_keyboard"].as_array().map(|rows| rows.iter().map(|row| (row[0]["text"].as_str().unwrap_or("").to_string(), row[0]["callback_data"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>()).unwrap_or_default();
     let card_of = |text: &str| records(api, c.owner, name, "work").into_iter().find(|r| r["body"]["kind"] == "turn.prompt" && r["body"]["text"] == text).unwrap_or_default();
+    let closures = |prompt: &Value| records(api, c.owner, name, "work").into_iter().filter(|r| r["body"]["kind"] == "turn.prompt.closed" && r["body"]["prompt"] == *prompt).collect::<Vec<_>>();
+    let unbuttoned = |message: i64| tg.unbuttoned().iter().any(|u| u["chat_id"] == paul && u["message_id"] == message && u["reply_markup"] == json!({ "inline_keyboard": [] }));
+    let ran = |r: &crate::api::Reply| super::jobs::settle(api, c.owner, name, r.body["runs"][0].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
+    let relayed = json!({ "via": "telegram", "for": c.owner_id, "agent": c.agent });
+    s.ok("its connect asks Telegram for its owner's taps on buttons as well as their messages", tg.allowed() == Some(json!(["message", "callback_query"])), json!(tg.allowed()));
+
     deliver(Telegram::message(15, paul, "Paul", "choose a plant"), Some(hook))?;
-    let question = "What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)";
-    let shown = s.eventually(wake, || said(question));
+    let question = "What should I plant?\n\n(Tap one, or answer in your own words.)";
+    let asked = s.eventually(wake, || shown(question).is_some());
+    let (plant, m) = shown(question).unwrap_or_default();
     let card = card_of("What should I plant?");
+    let labels: Vec<String> = keys(&m).into_iter().map(|(l, _)| l).collect();
     s.ok(
-        "its agent's question goes to Telegram, its choices named and how to answer, as the computer's own SimpleX words it",
-        shown && card["body"]["asks"] == c.owner_id,
+        "its agent's question goes to Telegram with its choices as buttons, saying it takes words too",
+        asked && card["body"]["asks"] == c.owner_id && labels == ["Basil", "Mint"] && keys(&m).iter().all(|(_, d)| d.starts_with("q:")),
         json!({ "sent": tg.sent(), "card": card }),
     );
     deliver(Telegram::message(16, paul, "Paul", "Mint"), Some(hook))?;
-    let chose = s.eventually(wake, || tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains("choose a plant (chose: Mint)"))));
-    let closed: Vec<Value> = records(api, c.owner, name, "work").into_iter().filter(|r| r["body"]["kind"] == "turn.prompt.closed" && r["body"]["prompt"] == card["body"]["prompt"]).collect();
+    let chose = s.eventually(wake, || sent("choose a plant (chose: Mint)"));
+    let gone = s.eventually(wake, || unbuttoned(plant));
+    let closed = closures(&card["body"]["prompt"]);
     let replies = agent_replies(&records(api, c.owner, name, "chat"), c.identity);
     let own_turn = replies.iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.ends_with("] Mint")));
     s.ok(
-        "its owner's next message from Telegram answers it, once: the card closed with their words, its turn going on with them, and no turn of its own",
-        chose && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == c.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn,
-        json!({ "closed": closed, "replies": replies, "sent": tg.sent() }),
+        "its owner's next message from Telegram answers it, once: the card closed with their words, its turn going on with them, no turn of its own, and its buttons gone",
+        chose && gone && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == c.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn,
+        json!({ "closed": closed, "replies": replies, "sent": tg.sent(), "unbuttoned": tg.unbuttoned() }),
     );
+
     deliver(Telegram::message(17, paul, "Paul", "approve this"), Some(hook))?;
-    let pressed = "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)";
-    let told = s.eventually(wake, || said(pressed));
-    let card = card_of("Run `rm -rf ./scratch`?");
-    let answer = json!({ "id": "e2e-tg-press", "body": { "kind": "prompt_response", "prompt": card["body"]["prompt"], "option": "once", "agent": c.identity, "turn": card["body"]["turn"], "answers": { "channel": "work", "seq": card["seq"] } } });
-    let r = api.signed(c.owner, "POST", &format!("/api/f/{name}/channels/chat"), Some(&answer))?;
-    let approved = s.eventually(wake, || tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains("approve this (approved)"))));
+    let pressed = "Run `rm -rf ./scratch`?";
+    let asked = s.eventually(wake, || shown(pressed).is_some());
+    let (approval, m) = shown(pressed).unwrap_or_default();
+    let card = card_of(pressed);
+    let buttons = keys(&m);
+    let data = |label: &str| buttons.iter().find(|(l, _)| l == label).map(|(_, d)| d.clone()).unwrap_or_default();
+    let stranger = ran(&deliver(Telegram::tap(19, STRANGER, "Mallory", approval, &data("Allow once")), Some(hook))?);
+    let tap = ran(&deliver(Telegram::tap(20, paul, "Paul", approval, &data("Allow once")), Some(hook))?);
+    let approved = s.eventually(wake, || sent("approve this (approved)"));
+    let gone = s.eventually(wake, || unbuttoned(approval));
+    let answers = || records(api, c.owner, name, "chat").into_iter().filter(|r| r["body"]["kind"] == "prompt_response" && r["body"]["prompt"] == card["body"]["prompt"]).collect::<Vec<_>>();
+    let answered = answers();
+    let closed = closures(&card["body"]["prompt"]);
+    let told = |id: &str| tg.answers().into_iter().filter(|a| a["callback_query_id"] == id).filter_map(|a| a["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
     s.ok(
-        "a question that needs a button says so in Telegram; pressed in the chat, its turn's answer goes to Telegram",
-        told && r.status == 200 && approved,
-        json!({ "pressed": { "status": r.status, "body": r.body }, "card": card, "sent": tg.sent() }),
+        "a question that needs a button goes to Telegram with its buttons: a stranger's tap answers nothing, and its owner's answers it as pressing it in the chat does (relayed as theirs, the card closed by them), Telegram showing what was sent, its buttons gone",
+        asked
+            && buttons.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>() == ["Allow once", "Deny"]
+            && stranger["output"]["ignored"] == "not its owner's"
+            && told("cq-19") == ["Only the Telegram account paired with your agent answers its questions."]
+            && tap["output"]["answered"] == "once"
+            && told("cq-20") == ["Sent: Allow once"]
+            && answered.len() == 1
+            && answered[0]["body"]["relayed"] == relayed
+            && answered[0]["body"]["option"] == "once"
+            && answered[0]["body"]["answers"].is_null()
+            && approved
+            && gone
+            && closed.len() == 1
+            && closed[0]["body"]["outcome"] == "answered"
+            && closed[0]["body"]["by"] == c.owner_id
+            && closed[0]["body"]["option"] == "once",
+        json!({ "stranger": stranger, "tap": tap, "answers": answered, "closed": closed, "told": tg.answers(), "sent": tg.sent() }),
     );
+    // Telegram's own delivery again, and a second tap once it is answered
+    let again = ran(&deliver(Telegram::tap(20, paul, "Paul", approval, &data("Allow once")), Some(hook))?);
+    let late = ran(&deliver(Telegram::tap(21, paul, "Paul", approval, &data("Deny")), Some(hook))?);
+    s.ok(
+        "the same tap again is taken once, and a second tap on an answered question says so: nothing more is answered",
+        again["output"]["ignored"] == "taken already"
+            && late["output"]["ignored"] == "a question answered"
+            && told("cq-21") == ["This question was already answered."]
+            && answers().len() == 1
+            && closures(&card["body"]["prompt"]).len() == 1
+            && !sent("approve this (denied)"),
+        json!({ "again": again, "late": late, "told": tg.answers() }),
+    );
+
+    // its agent's menu (the scripted runtime's), as it posted it on its
+    // first turn here, is the bot's `/` menu
+    let menu = json!([
+        { "command": "usage", "description": "Say what it has done" },
+        { "command": "model", "description": "Show or change the model" },
+        { "command": "new", "description": "Start over in this chat" },
+        { "command": "stop", "description": "Stop what it is doing here" },
+        { "command": "steer", "description": "Tell the running turn something" },
+        { "command": "queue", "description": "Queue a message for its next turn" },
+        { "command": "btw", "description": "Ask something beside what it does" },
+    ]);
+    let set = s.eventually(wake, || tg.commands().as_ref() == Some(&menu));
+    s.ok("its agent's menu, as it posts it, is the bot's `/` menu in Telegram", set, json!({ "commands": tg.commands() }));
+    let usage = ran(&deliver(Telegram::message(22, paul, "Paul", "/usage"), Some(hook))?);
+    let ran_usage = s.eventually(wake, || sent("ran /usage"));
+    let model = ran(&deliver(Telegram::message(23, paul, "Paul", "/model opus"), Some(hook))?);
+    let ran_model = s.eventually(wake, || sent("ran /model opus"));
+    let chat = records(api, c.owner, name, "chat");
+    let command = |n: &str| chat.iter().find(|r| r["body"]["kind"] == "command" && r["body"]["command"] == n).map(|r| r["body"].clone()).unwrap_or_default();
+    let reply = agent_replies(&chat, c.identity).into_iter().find(|r| r["body"]["text"] == "ran /usage").unwrap_or_default();
+    let start = records(api, c.owner, name, "work").into_iter().find(|r| r["body"]["kind"] == "turn.start" && r["body"]["turn"] == reply["body"]["turn"]).unwrap_or_default();
+    s.ok(
+        "its owner's `/usage` and `/model opus` from Telegram are those commands, as typed in the chat: relayed as theirs, asked as them, their answers going back to Telegram",
+        usage["output"]["command"] == "usage"
+            && model["output"]["command"] == "model"
+            && command("usage") == json!({ "kind": "command", "command": "usage", "to": [c.identity], "relayed": relayed })
+            && command("model") == json!({ "kind": "command", "command": "model", "args": "opus", "to": [c.identity], "relayed": relayed })
+            && ran_usage
+            && ran_model
+            && start["body"]["asker"] == c.owner_id,
+        json!({ "usage": usage, "model": model, "commands": [command("usage"), command("model")], "turn.start": start, "sent": tg.sent() }),
+    );
+
+    // the command in its owner's chat, as they see it: theirs, via Telegram
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the Telegram chat's commands (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let session = api.sign_in(&Api::email_of(c.owner))?;
+    let shots = s.dir("telegram-commands");
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = b.open(&format!("{}/?chat={name}", api.base))?;
+    let site_url = api.site_url(name, "");
+    let row = "(() => { const c = [...document.querySelectorAll('.bubble.command')].find((x) => x.querySelector('.command-name')?.textContent === '/usage'); const m = c?.closest('[data-seq]'); return c ? { via: m?.querySelector('.actions .via')?.textContent ?? null, byline: !!m?.querySelector('.who') } : null; })()";
+    let mut seen = Value::Null;
+    s.eventually(wake, || {
+        seen = b.eval_in_isolated_frame(&site_url, row).unwrap_or(Value::Null);
+        seen == json!({ "via": "via Telegram", "byline": false })
+    });
+    let _ = b.eval_in_isolated_frame(&site_url, "([...document.querySelectorAll('.bubble.command')].pop()?.scrollIntoView({ block: 'center' }), true)");
+    super::telegram_settings::shoot(&mut b, &page, &shots, "c1-commands", None)?;
+    b.color_scheme(&page, "dark")?;
+    std::thread::sleep(Duration::from_millis(500));
+    super::telegram_settings::shoot(&mut b, &page, &shots, "c2-commands-dark", None)?;
+    b.color_scheme(&page, "light")?;
+    s.ok("its owner's chat shows the command from Telegram as theirs, via Telegram, as a message relayed from there shows", seen == json!({ "via": "via Telegram", "byline": false }), &seen);
+    b.close(page)?;
     Ok(())
 }
 
