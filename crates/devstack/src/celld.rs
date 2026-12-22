@@ -776,7 +776,7 @@ mod tests {
         }
         let e = celld_config(&dir).unwrap_err().to_string();
         assert!(e.contains("wrangler.local.jsonc"), "{e}");
-        crate::write_local_config(&dir, &[("HOST_SECRET".to_string(), "fragment-host-secret")], &[], &[], true, false, false).unwrap();
+        crate::write_local_config(&dir, &[("HOST_SECRET".to_string(), "fragment-host-secret")], &[], &[], true, false, None, false).unwrap();
         let local = json(&crate::local_config(&dir));
         let admin_local = json(&crate::admin_local_config(&dir));
         let cleaner_local = json(&crate::cleaner_local_config(&dir));

@@ -51,8 +51,8 @@ where that frame can't sign in, in a tab.
   pairing is still its one Start tap. Messages sent between the old agent
   stopping and pairing here are dropped (the account isn't paired yet), so
   the Vault offer line and the import report tell the owner to resend them
-  and what didn't carry over (other approved users, groups, voice messages
-  and Telegram routines). Use another bot asks for a token.
+  and what didn't carry over (other approved users, groups and Telegram
+  routines). Use another bot asks for a token.
   In a tab of its own (a frame that cannot sign in) there is no Settings
   to ask, so it asks for a token (docs/technical-debt-ledger.md).
 - **Reconnecting** (the bot stopped, or another bot): Settings, Set up,
@@ -98,18 +98,41 @@ where that frame can't sign in, in a tab.
   reads as theirs; a reply to another chat's message keeps their words
   theirs, after a line naming where the message came from and the part
   they quoted, quoted so. Only their own `/start` pairs.
-- **Files in:** a photo, or a document, video or audio file, they send
-  the bot reaches their agent as a file attached in the chat does: the
-  connector asks Telegram for it (`getFile`, then its file link, the
-  token filled at the platform's egress) and keeps it as one of this
-  chat's blobs (`job.fetch`'s `keep`, the platform hashing and storing
-  it), then publishes the message with it as its `attachments`, its
-  caption as its words (a photo is its largest size, as a JPEG). The
-  agent's runtime gets it as any attachment, and the chat shows it. A
-  file past Telegram's 20 MB (the most its Bot API hands a bot, below
-  what a person may attach in the chat) is answered so in Telegram, with
-  what to do instead, as is a voice or video message, a sticker, and
-  anything else that is neither words nor a file; none of it goes on.
+- **Whole, as they sent it** (FIN-1294): a reply to a message of this
+  chat, theirs or their agent's, quotes that message's record
+  (`reply_to`, as the chat's own Reply does), so their agent's runtime is
+  handed its words, and the chat shows the quote; the part of it they
+  chose to quote, if any (from a rich message, as an agent's replies
+  go, its rich texts' words), comes quoted after a line saying so. The
+  connector remembers which record each Telegram message is (`said`: the
+  message it relayed, with a digest of its words, and each message an
+  agent's reply went in, as each goes; the newest 2,000), so a reply to
+  one it never saw (before this release, a question, a pairing's answer)
+  quotes nothing. A hidden link (`text_link`) keeps its address after
+  its words, while the addresses fit beside every word (24 KiB). An edit
+  (`edited_message`, one of the updates its webhook takes) reaches their
+  agent as a message of its own, worded as every door words one
+  (`applib/edited.mjs`) and quoting the message it edits; its words
+  alone, never its file again. An edit with no words (a live location
+  moving), or one that leaves its words as they were (its formatting
+  changed), says nothing. A sticker (its emoji), a location or a
+  place (with a map's link), a contact (name and number) and a roll of
+  the dice reach the agent as a line of words.
+- **Files in:** a photo, voice message, or document, video or audio file,
+  they send the bot reaches their agent as a file attached in the chat
+  does: the connector asks Telegram for it (`getFile`, then its file
+  link, the token filled at the platform's egress) and keeps it as one of
+  this chat's blobs (`job.fetch`'s `keep`, the platform hashing and
+  storing it), then publishes the message with it as its `attachments`,
+  its caption as its words (a photo is its largest size, as a JPEG; a
+  voice message is named `voice.<ext>` in its audio type, `audio/ogg` by
+  default, which Hermes transcribes through the model route as any voice
+  memo). The agent's runtime gets it as any attachment, and the chat
+  shows it. A file past Telegram's 20 MB (the most its Bot API hands a
+  bot, below what a person may attach in the chat) is answered so in
+  Telegram, with what to do instead, as is a video message (`video_note`)
+  and anything else that is neither words, a file nor one of the kinds
+  above (a poll, a game); none of it goes on.
 - **Replies and files out:** `mirror` sends each reply an agent posts
   here (not its interim words) via Telegram's native Markdown
   (`sendRichMessage`, falling back once to plain `sendMessage` if
@@ -125,7 +148,7 @@ where that frame can't sign in, in a tab.
   8 go, as many as one message carries. A file past what a bot may send
   (50 MB), or one Telegram refuses, is named in a line after them, which
   says it is in the agent's chat in Finite. Their next message answers a
-  question that takes words; one that needs a button says so. While the agent works on a message relayed from Telegram,
+  question that takes words. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
   until `mirror` sends the agent's answer, a newer message takes over, or
@@ -134,12 +157,46 @@ where that frame can't sign in, in a tab.
   relayed or sent (the inbox still keeps what Telegram delivers, as any
   inbox does); unlinked, Telegram is told so, and the agent stays a
   viewer of the chat, its words there going nowhere else.
+- **Commands and its menu:** a line its owner types that starts with `/`
+  and names a command on their agent's menu (`/usage`, `/model opus`,
+  `/stop`, or `/usage@<bot>`; `applib/command.mjs`) goes as that command
+  (a `command` record, relayed), as typed in the chat; anything else
+  starting with `/` (a command off the menu, another bot's) is words, as
+  is a forwarded one. The agent's menu, as it posts it (a `commands`
+  record on `work`, once a life as it first runs in the chat), is the
+  bot's `/` menu in Telegram (`setMyCommands`), less a name Telegram
+  won't take (one with a `-`, which still runs typed); until its agent
+  has run once here there is no menu, and a `/` line is words.
+- **Buttons:** a question's options go as Telegram buttons under its
+  words (an inline keyboard; `ask`), and a tap on one by the paired
+  account answers it as tapping it in the chat does (a `prompt_response`,
+  relayed), Telegram showing "Sent: <its label>"; choices too long for a
+  button are numbered, each in full in the question; a question that also
+  takes words says so, and their next message answers it. Once the
+  question closes, however it was answered, its buttons go; a tap on one
+  still shown says it was answered or expired, and a tap from anyone else
+  answers nothing. A question with an option done on the agent's
+  computer goes in words, as before.
+- **What Telegram sends it:** its webhook takes the updates one list in
+  `app.mjs` names (`UPDATES`), at the inbox the platform says
+  (`job.inbox`), with its secret filled at the platform's egress. A
+  connection whose webhook was set with another list (a release before)
+  is set again at the first update or reply after (`subscribe`), once,
+  while Telegram's webhook is still its own inbox; one Telegram has
+  elsewhere (the same bot's other connector, a service its owner moved
+  it to) is left there, and its questions go in words until its owner
+  connects again.
+- **What its agent takes:** its owner's commands and taps go to their
+  agent only as its bridge says it takes them (its menu's `relays`); a
+  bridge from before them (a computer not restarted since) gets their
+  `/` lines as words, its questions go in words, a tap is told to
+  answer in the chat, and the bot's `/` menu is none.
 - **Marked so:** its setup page and Settings tag it "Experimental" and "Less secure" (Paul,
   2026-10-31), the latter literally: Telegram's servers read its messages,
   where SimpleX's (tagged "Secure" in Settings) are end to end.
 - **What it is not:** end-to-end encrypted (Telegram's servers, and the
   platform, carry its words and files), a group bot, or a carrier of
-  voice or video messages. An album of photos arrives as that many
+  video messages. An album of photos arrives as that many
   messages, each its own turn. Telegram
   topics, several chats per connector, come later: each connector chat is
   its own door.

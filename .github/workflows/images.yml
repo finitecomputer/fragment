@@ -25,6 +25,12 @@
 #   index by digest). On master's pushes the lane ran on, and on a run by
 #   hand that asks (`publish`). Cloudflare's images are xtask's (`cargo
 #   xtask image`).
+# - `door image` and `publish (door)`: the SimpleX door's image
+#   (images/simplex-door), both architectures, pushed to
+#   ghcr.io/<owner>/fragment-door under one multi-arch index, for
+#   self-hosted boxes (their release pins it by digest: `cargo xtask box
+#   pack --door-image`). On master's pushes that change what it builds
+#   (`changes`, below), and on a run by hand that asks (`door`).
 #
 # The workflow runs on every pull request and master push, with no path
 # filter of its own: each job decides (`changes`), one its inputs did not
@@ -45,6 +51,11 @@ on:
         description: "After the Docker lane passes: publish the Hermes image (yes), or prove the secret scan warns on an image with a planted fake (unverified) secret and lets it go on, pushing nothing (planted)"
         type: choice
         options: ["no", "yes", "planted"]
+        default: "no"
+      door:
+        description: "Build the SimpleX door's image for amd64 and arm64 and publish it to ghcr.io (yes), whatever the Docker lane does"
+        type: choice
+        options: ["no", "yes"]
         default: "no"
 
 # as ci.yml's: a pull request's newer run cancels its older one; a master
@@ -97,6 +108,7 @@ jobs:
     outputs:
       check: ${{ steps.paths.outputs.check }}
       docker: ${{ steps.paths.outputs.docker }}
+      door: ${{ steps.paths.outputs.door }}
     steps:
       - uses: actions/checkout@v4
       # Not the push's `before`: a push whose run waited and was replaced
@@ -176,6 +188,16 @@ jobs:
               - crates/identity-door/Cargo.toml
               - crates/box/Cargo.toml
               - xtask/Cargo.toml
+            # the SimpleX door's image: its `inputs` in xtask/src/image.rs
+            # `IMAGES`, which a host test (preview.rs) holds this list to
+            door:
+              - .dockerignore
+              - images/simplex-door/**
+              - images/bridge/**
+              - images/Cargo.toml
+              - images/Cargo.lock
+              - images/hermes/boot/Cargo.toml
+              - .github/workflows/images.yml
 
   # The Docker lane. The images are built first by the runner's own Docker
   # (its BuildKit, straight into its image store, under the tags the tests
@@ -534,6 +556,130 @@ jobs:
         with:
           name: computer-image
           path: ${{ runner.temp }}/computer-image.json
+          retention-days: 90
+          if-no-files-found: error
+      - if: always()
+        name: log out
+        run: docker logout ghcr.io
+
+  # The SimpleX door's image (images/simplex-door: SimpleX's core and its
+  # runner) for self-hosted boxes, each architecture built natively on its
+  # own runner by the runner's own Docker, as the Docker lane builds
+  # Hermes'. Its build runs the core on its Debian (`--version`), so an
+  # architecture whose core can't run there fails here. The runtime's own
+  # test is the e2e's `simplex-door` lane; a box's, the release's lab run.
+  # Cloudflare's (amd64) is xtask's (`cargo xtask image`), from the same
+  # Dockerfile. No secret scan (the Hermes image's is for its third-party
+  # base, and its list is that image's): the door's inputs are this
+  # repository's, Debian's base by its digest, Alpine's Rust and SimpleX's
+  # release by its checksum, and no stage takes a secret.
+  door-image:
+    name: door image (${{ matrix.arch }})
+    needs: changes
+    # master's pushes that change what it builds, or whenever `changes`
+    # could not say; a run by hand that asks
+    if: ${{ !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/master' && (needs.changes.result != 'success' || needs.changes.outputs.door == 'true')) || inputs.door == 'yes') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: build the door's image
+        run: docker build --platform linux/${{ matrix.arch }} -f images/simplex-door/Dockerfile -t fragment-door:test .
+      - name: the image built
+        working-directory: ${{ runner.temp }}
+        run: |
+          docker save fragment-door:test -o door-${{ matrix.arch }}.tar
+          zstd -T0 -3 -q --rm door-${{ matrix.arch }}.tar -o door-${{ matrix.arch }}.tar.zst
+          sha256sum door-${{ matrix.arch }}.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: door-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/door-${{ matrix.arch }}.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  # The push of the door's image, as `publish-hermes` pushes Hermes' (which
+  # says how): each architecture's image to ghcr.io by skopeo, tagged by
+  # its commit and architecture, then the multi-arch index over their
+  # digests, tagged by its commit. `door-image.json`, its artifact and
+  # summary, names the index by digest (what a box's release pins: `cargo
+  # xtask box pack --door-image`) and each architecture's manifest and
+  # config digest. Its token's one grant is packages: write, and it runs
+  # nothing of the repository's.
+  publish-door:
+    name: publish (door)
+    needs: door-image
+    if: ${{ !cancelled() && needs.door-image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write # ghcr.io/<owner>/fragment-door, and nothing else
+    env:
+      REPO: ghcr.io/${{ github.repository_owner }}/fragment-door
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: door-image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - name: the images built
+        working-directory: ${{ runner.temp }}/images
+        run: |
+          sha256sum door-amd64.tar.zst door-arm64.tar.zst
+          for arch in amd64 arm64; do zstd -d -q --rm door-$arch.tar.zst; done
+      - name: push
+        working-directory: ${{ runner.temp }}/images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skopeo --version
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN" > /dev/null
+          auth="$HOME/.docker/config.json"
+          declare -A manifest config
+          for arch in amd64 arm64; do
+            tar=door-$arch.tar
+            cfg=$(tar -xOf "$tar" manifest.json | jq -er 'if length == 1 then .[0].Config else error("not one image") end')
+            platform=$(tar -xOf "$tar" "$cfg" | jq -er '.os + "/" + .architecture')
+            [ "$platform" = "linux/$arch" ] || { echo "::error::$tar is $platform"; exit 1; }
+            config[$arch]="sha256:$(tar -xOf "$tar" "$cfg" | sha256sum | cut -d' ' -f1)"
+            skopeo copy --authfile "$auth" --quiet --digestfile "$arch.digest" "docker-archive:$tar" "docker://$REPO:$GITHUB_SHA-$arch"
+            manifest[$arch]=$(cat "$arch.digest")
+            [[ ${manifest[$arch]} =~ ^sha256:[0-9a-f]{64}$ ]]
+            pushed=$(skopeo inspect --authfile "$auth" --raw "docker://$REPO@${manifest[$arch]}" | jq -er .config.digest)
+            [ "$pushed" = "${config[$arch]}" ] || { echo "::error::$arch pushed config $pushed, not ${config[$arch]}"; exit 1; }
+            echo "$arch: $REPO@${manifest[$arch]}, config ${config[$arch]}"
+          done
+          docker buildx imagetools create --tag "$REPO:$GITHUB_SHA" "$REPO@${manifest[amd64]}" "$REPO@${manifest[arm64]}"
+          skopeo inspect --authfile "$auth" --raw "docker://$REPO:$GITHUB_SHA" > index.json
+          index="sha256:$(sha256sum < index.json | cut -d' ' -f1)"
+          skopeo inspect --authfile "$auth" --raw "docker://$REPO@$index" | cmp - index.json
+          jq -e --arg amd64 "${manifest[amd64]}" --arg arm64 "${manifest[arm64]}" \
+            '[.manifests[] | [.platform.os + "/" + .platform.architecture, .digest]] | sort == [["linux/amd64", $amd64], ["linux/arm64", $arm64]]' index.json > /dev/null \
+            || { echo "::error::the index lists $(jq -c '[.manifests[] | [.platform, .digest]]' index.json)"; exit 1; }
+          jq -n --arg image "$REPO@$index" --arg commit "$GITHUB_SHA" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg amd64_manifest "${manifest[amd64]}" --arg amd64_config "${config[amd64]}" \
+            --arg arm64_manifest "${manifest[arm64]}" --arg arm64_config "${config[arm64]}" \
+            '{image: $image, commit: $commit, run: $run, platforms: {
+              "linux/amd64": {manifest: $amd64_manifest, config: $amd64_config},
+              "linux/arm64": {manifest: $arm64_manifest, config: $arm64_config}}}' > "$RUNNER_TEMP/door-image.json"
+          cat "$RUNNER_TEMP/door-image.json"
+          { echo '### door-image.json'; echo; echo '```json'; cat "$RUNNER_TEMP/door-image.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: door-image
+          path: ${{ runner.temp }}/door-image.json
           retention-days: 90
           if-no-files-found: error
       - if: always()

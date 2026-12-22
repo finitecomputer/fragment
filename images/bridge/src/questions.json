@@ -1,5 +1,5 @@
 {
-  "about": "An agent's question (a turn.prompt card on work) as every door words it for its owner's chat app: the bridge's own SimpleX link (driver.rs `for_simplex`) and every connector (templates/simplex/applib/question.mjs). Each case: a card's body, and what its owner's app is sent (null: nothing).",
+  "about": "An agent's question (a turn.prompt card on work) as every door words it for its owner's chat app: the bridge's own SimpleX link (driver.rs `for_simplex`) and every connector (templates/simplex/applib/question.mjs). Each case: a card's body, and what its owner's app is sent (null: nothing). `buttoned`: what a door that shows buttons (Telegram's inline keyboard) sends instead, its words and the options pressed (null: nothing).",
   "cases": [
     {
       "of": "choices, and an option answered in words",
@@ -26,7 +26,20 @@
           }
         ]
       },
-      "said": "What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)"
+      "said": "What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)",
+      "buttoned": {
+        "text": "What should I plant?\n\n(Tap one, or answer in your own words.)",
+        "buttons": [
+          {
+            "id": "c0",
+            "label": "Basil"
+          },
+          {
+            "id": "c1",
+            "label": "Mint"
+          }
+        ]
+      }
     },
     {
       "of": "buttons alone (an approval)",
@@ -48,7 +61,20 @@
           }
         ]
       },
-      "said": "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)"
+      "said": "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)",
+      "buttoned": {
+        "text": "Run `rm -rf ./scratch`?",
+        "buttons": [
+          {
+            "id": "once",
+            "label": "Allow once"
+          },
+          {
+            "id": "deny",
+            "label": "Deny"
+          }
+        ]
+      }
     },
     {
       "of": "a code answered on the agent's computer (Claude's sign-in): never asked for here, nor its words sent, which say to paste it here",
@@ -68,7 +94,11 @@
           }
         ]
       },
-      "said": "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone."
+      "said": "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.",
+      "buttoned": {
+        "text": "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.",
+        "buttons": []
+      }
     },
     {
       "of": "an option answered on the agent's computer, with no words",
@@ -87,7 +117,11 @@
           }
         ]
       },
-      "said": "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone."
+      "said": "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.",
+      "buttoned": {
+        "text": "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.",
+        "buttons": []
+      }
     },
     {
       "of": "words alone: the question itself",
@@ -106,7 +140,11 @@
           }
         ]
       },
-      "said": "What should I call it?"
+      "said": "What should I call it?",
+      "buttoned": {
+        "text": "What should I call it?",
+        "buttons": []
+      }
     },
     {
       "of": "no options: a press alone",
@@ -119,7 +157,11 @@
         "expiresAt": 1,
         "options": []
       },
-      "said": "Go on?\n\n(This one needs a button: answer it in our chat.)"
+      "said": "Go on?\n\n(This one needs a button: answer it in our chat.)",
+      "buttoned": {
+        "text": "Go on?\n\n(This one needs a button: answer it in our chat.)",
+        "buttons": []
+      }
     },
     {
       "of": "a card without its options list",
@@ -129,7 +171,8 @@
         "prompt": "x-1",
         "text": "Which?"
       },
-      "said": null
+      "said": null,
+      "buttoned": null
     },
     {
       "of": "a turn's other work",
@@ -137,7 +180,8 @@
         "kind": "turn.start",
         "turn": "t1"
       },
-      "said": null
+      "said": null,
+      "buttoned": null
     },
     {
       "of": "a card closed",
@@ -147,7 +191,8 @@
         "prompt": "c-1",
         "outcome": "answered"
       },
-      "said": null
+      "said": null,
+      "buttoned": null
     }
   ]
 }

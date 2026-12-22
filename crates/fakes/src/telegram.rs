@@ -1,17 +1,24 @@
 //! Telegram's Bot API, for the Telegram connector's lane (templates/telegram):
-//! `getMe`, `setWebhook`, `sendMessage`, `sendRichMessage`, `sendChatAction`,
-//! `getFile`, and `sendDocument` and `sendPhoto` (an upload: a
+//! `getMe`, `setWebhook`, `getWebhookInfo`, `sendMessage` (its inline keyboard kept),
+//! `sendRichMessage`, `sendChatAction`, `setMyCommands`,
+//! `answerCallbackQuery`, `editMessageReplyMarkup`, `getFile`, and
+//! `sendDocument` and `sendPhoto` (an upload: a
 //! `multipart/form-data` body, its file one part, as Telegram takes one)
 //! at `/bot<token>/<method>`, and a file's bytes at
 //! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
 //! bot was given (its URL and `secret_token`: a lane delivers updates there
-//! as Telegram would, the secret in its header), and records each message
-//! the bot sent and each chat action, with how many messages it had sent
-//! before it. A lane gives it files (`file`), which `getFile` names by
+//! as Telegram would, the secret in its header; and the updates it asked
+//! for, `allowed_updates`), and records each message the bot sent, with
+//! the id Telegram gave it (from `SENT_IDS`, apart from the ids of the
+//! messages a lane delivers, as one chat's ids are), and each chat action,
+//! with how many messages it had sent before it. A lane gives it files (`file`), which `getFile` names by
 //! their path and the file route serves as Telegram does, every one
 //! `application/octet-stream`; one too big for a bot (`too_big`) `getFile`
 //! refuses as Telegram does past its 20 MB. It counts what was asked of
-//! each, and keeps each file the bot sent (`uploads`).
+//! each, and keeps each file the bot sent (`uploads`), the bot's `/` menu
+//! (`commands`), each tap answered (`answers`) and each keyboard taken off
+//! a message (`unbuttoned`). A lane taps a button as Telegram delivers a
+//! tap (`tap`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -24,11 +31,27 @@ use crate::http::{Handler, Request, Response, Server};
 pub const BOT_ID: i64 = 7_001_000;
 pub const BOT_USERNAME: &str = "e2e_fragment_bot";
 
+/// The first id of a message the bot sends: a chat's messages share one
+/// count in Telegram, so the bot's never take an id a lane's update does.
+pub const SENT_IDS: i64 = 20_000;
+
 #[derive(Default)]
 struct World {
     /// The webhook's URL and `secret_token`, as `setWebhook` set them last.
     webhook: Option<(String, String)>,
-    /// What the bot sent: `{chat_id, text}`.
+    /// The update types its webhook takes, as `setWebhook` set them last.
+    allowed: Option<Value>,
+    /// How many times `setWebhook` was called.
+    hooks: usize,
+    /// The bot's `/` menu, as `setMyCommands` set it last.
+    commands: Option<Value>,
+    /// Taps answered (`answerCallbackQuery`): `{callback_query_id, text}`.
+    answers: Vec<Value>,
+    /// Keyboards taken off (`editMessageReplyMarkup`): `{chat_id,
+    /// message_id, reply_markup}`.
+    unbuttoned: Vec<Value>,
+    /// What the bot sent: `{chat_id, text, message_id}`, and its
+    /// `reply_markup` if it had one.
     sent: Vec<Value>,
     /// Its chat actions: `{chat_id, action, after}`, `after` how many
     /// messages it had sent before it.
@@ -109,21 +132,39 @@ impl Telegram {
                     let (Some(url), Some(secret)) = (param("url"), param("secret_token")) else {
                         return Response::json(400, &json!({ "ok": false, "description": "Bad Request: url and secret_token" }));
                     };
-                    w.lock().expect("telegram").webhook = Some((url, secret));
+                    let mut world = w.lock().expect("telegram");
+                    world.webhook = Some((url, secret));
+                    world.allowed = param("allowed_updates").and_then(|a| serde_json::from_str(&a).ok());
+                    world.hooks += 1;
                     answer(json!(true))
                 }
+                // as Telegram answers it: its URL ("" for none) and the
+                // update types it takes, never its secret
+                "getWebhookInfo" => {
+                    let world = w.lock().expect("telegram");
+                    let url = world.webhook.as_ref().map(|(u, _)| u.clone()).unwrap_or_default();
+                    let mut info = json!({ "url": url, "has_custom_certificate": false, "pending_update_count": 0 });
+                    if let Some(a) = &world.allowed {
+                        info["allowed_updates"] = a.clone();
+                    }
+                    answer(info)
+                }
                 "sendMessage" => {
-                    let sent = json!({ "chat_id": body["chat_id"], "text": body["text"] });
                     let mut world = w.lock().expect("telegram");
+                    let id = SENT_IDS + world.sent.len() as i64;
+                    let mut sent = json!({ "chat_id": body["chat_id"], "text": body["text"], "message_id": id });
+                    if !body["reply_markup"].is_null() {
+                        sent["reply_markup"] = body["reply_markup"].clone();
+                    }
                     world.sent.push(sent);
-                    answer(json!({ "message_id": world.sent.len() }))
+                    answer(json!({ "message_id": id }))
                 }
                 "sendRichMessage" => {
                     let text = body["rich_message"]["markdown"].clone();
-                    let sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"] });
                     let mut world = w.lock().expect("telegram");
-                    world.sent.push(sent);
-                    answer(json!({ "message_id": world.sent.len() }))
+                    let id = SENT_IDS + world.sent.len() as i64;
+                    world.sent.push(json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id }));
+                    answer(json!({ "message_id": id }))
                 }
                 "getFile" => {
                     let id = param("file_id").unwrap_or_default();
@@ -146,6 +187,22 @@ impl Telegram {
                         Err(why) => Response::json(400, &json!({ "ok": false, "error_code": 400, "description": why })),
                     }
                 }
+                "setMyCommands" => {
+                    w.lock().expect("telegram").commands = Some(body["commands"].clone());
+                    answer(json!(true))
+                }
+                "answerCallbackQuery" => {
+                    w.lock().expect("telegram").answers.push(json!({ "callback_query_id": body["callback_query_id"], "text": body["text"] }));
+                    answer(json!(true))
+                }
+                "editMessageReplyMarkup" => {
+                    let mut world = w.lock().expect("telegram");
+                    if !world.sent.iter().any(|m| m["message_id"] == body["message_id"]) {
+                        return Response::json(400, &json!({ "ok": false, "error_code": 400, "description": "Bad Request: message to edit not found" }));
+                    }
+                    world.unbuttoned.push(json!({ "chat_id": body["chat_id"], "message_id": body["message_id"], "reply_markup": body["reply_markup"] }));
+                    answer(json!({ "message_id": body["message_id"] }))
+                }
                 "sendChatAction" => {
                     let mut world = w.lock().expect("telegram");
                     let after = world.sent.len();
@@ -162,6 +219,37 @@ impl Telegram {
     /// The webhook its bot was given last: its URL and secret.
     pub fn webhook(&self) -> Option<(String, String)> {
         self.world.lock().expect("telegram").webhook.clone()
+    }
+
+    /// The update types its webhook was told to take last.
+    pub fn allowed(&self) -> Option<Value> {
+        self.world.lock().expect("telegram").allowed.clone()
+    }
+
+    /// Its webhook taking `allowed` alone, as a release before set it (a
+    /// lane's connection made before, its URL and secret as they are).
+    pub fn as_before(&self, allowed: Value) {
+        self.world.lock().expect("telegram").allowed = Some(allowed);
+    }
+
+    /// How many times its webhook was set (`setWebhook`).
+    pub fn hooks(&self) -> usize {
+        self.world.lock().expect("telegram").hooks
+    }
+
+    /// The bot's `/` menu, as `setMyCommands` set it last.
+    pub fn commands(&self) -> Option<Value> {
+        self.world.lock().expect("telegram").commands.clone()
+    }
+
+    /// The taps answered, in order: `{callback_query_id, text}`.
+    pub fn answers(&self) -> Vec<Value> {
+        self.world.lock().expect("telegram").answers.clone()
+    }
+
+    /// The keyboards taken off its messages, in order.
+    pub fn unbuttoned(&self) -> Vec<Value> {
+        self.world.lock().expect("telegram").unbuttoned.clone()
     }
 
     /// A file its bot may fetch: `file_id`, at `path`, these bytes.
@@ -210,6 +298,30 @@ impl Telegram {
         } })
     }
 
+    /// Its sender's edit of their direct message `message_id`, as an
+    /// update (`edited_message`): its text now `text`.
+    pub fn edited(update_id: i64, from: i64, name: &str, message_id: i64, text: &str) -> Value {
+        json!({ "update_id": update_id, "edited_message": {
+            "message_id": message_id, "date": 1_790_000_000, "edit_date": 1_790_000_060,
+            "from": { "id": from, "is_bot": false, "first_name": name },
+            "chat": { "id": from, "type": "private", "first_name": name },
+            "text": text,
+        } })
+    }
+
+    /// A tap on a button of the bot's message `message`, as an update:
+    /// from user `from`, in its private chat with the bot, its button's
+    /// `callback_data` `data`.
+    pub fn tap(update_id: i64, from: i64, name: &str, message: i64, data: &str) -> Value {
+        json!({ "update_id": update_id, "callback_query": {
+            "id": format!("cq-{update_id}"),
+            "from": { "id": from, "is_bot": false, "first_name": name },
+            "message": { "message_id": message, "date": 1_790_000_000, "chat": { "id": from, "type": "private", "first_name": name } },
+            "chat_instance": "e2e",
+            "data": data,
+        } })
+    }
+
     /// A direct message carrying a file, as an update: `media` is the
     /// message's own fields (`photo`, `document`, …), with `caption` if
     /// one is given.
@@ -248,5 +360,48 @@ mod tests {
         assert_eq!(send("sendPhoto", &body, "multipart/form-data; boundary=fragment-1"), 400, "a photo's field is `photo`");
         assert_eq!(send("sendDocument", b"{\"chat_id\":42}", "application/json"), 400, "an upload is a form");
         assert_eq!(tg.uploads().len(), 1);
+    }
+
+    /// Valid: a message's keyboard, the bot's menu and a tap's answer are
+    /// kept as sent, and a keyboard comes off a message the bot sent;
+    /// invalid: one off a message it never sent is refused as Telegram
+    /// refuses it, and keeps nothing.
+    #[test]
+    fn keyboards_menus_and_taps_are_kept_as_sent() {
+        let tg = Telegram::start("t0k").unwrap();
+        let send = |method: &str, body: Value| crate::http::post(&format!("{}/bott0k/{method}", tg.url), &[("content-type", "application/json")], body.to_string().as_bytes()).unwrap();
+        let keyboard = json!({ "inline_keyboard": [[{ "text": "Allow once", "callback_data": "q:1:0" }]] });
+        assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "Run it?", "reply_markup": keyboard })), 200);
+        assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "plain" })), 200);
+        assert_eq!(tg.sent(), [json!({ "chat_id": 42, "text": "Run it?", "message_id": SENT_IDS, "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "plain", "message_id": SENT_IDS + 1 })]);
+        assert_eq!(send("setMyCommands", json!({ "commands": [{ "command": "usage", "description": "Usage" }] })), 200);
+        assert_eq!(tg.commands(), Some(json!([{ "command": "usage", "description": "Usage" }])));
+        assert_eq!(send("answerCallbackQuery", json!({ "callback_query_id": "cq-1", "text": "Sent" })), 200);
+        assert_eq!(tg.answers(), [json!({ "callback_query_id": "cq-1", "text": "Sent" })]);
+        let off = json!({ "inline_keyboard": [] });
+        assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": SENT_IDS, "reply_markup": off })), 200);
+        assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": 9, "reply_markup": off })), 400);
+        assert_eq!(tg.unbuttoned(), [json!({ "chat_id": 42, "message_id": SENT_IDS, "reply_markup": off })]);
+        assert_eq!(Telegram::tap(5, 42, "Paul", 1, "q:1:0")["callback_query"]["data"], "q:1:0");
+    }
+
+    /// Valid: `getWebhookInfo` says the webhook's URL and update types as
+    /// `setWebhook` set them, never its secret, and counts each set;
+    /// invalid: none set is an empty URL, as Telegram says it.
+    #[test]
+    fn a_webhook_is_said_without_its_secret() {
+        let tg = Telegram::start("t0k").unwrap();
+        let get = |method: &str, query: &str| {
+            let r = reqwest::blocking::get(format!("{}/bott0k/{method}{query}", tg.url)).unwrap();
+            (r.status().as_u16(), serde_json::from_str::<Value>(&r.text().unwrap()).unwrap())
+        };
+        assert_eq!(get("getWebhookInfo", "").1["result"]["url"], "");
+        assert_eq!(get("setWebhook", "?url=https%3A%2F%2Fa.example%2Fin&secret_token=s3cret&allowed_updates=%5B%22message%22%5D").0, 200);
+        let (status, info) = get("getWebhookInfo", "");
+        assert_eq!(status, 200);
+        assert_eq!(info["result"]["url"], "https://a.example/in");
+        assert_eq!(info["result"]["allowed_updates"], json!(["message"]));
+        assert!(!info.to_string().contains("s3cret"), "never its secret");
+        assert_eq!(tg.hooks(), 1);
     }
 }

@@ -653,7 +653,7 @@ named `box-` and its date: its file and its checksum
 the engine or macrofiche changed with it, and name the commits to build.
 To be emailed each new release, choose **Watch → Custom → Releases** on
 github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
-write the release's agents' system image to
+write the release's system images, the agents' and the SimpleX doors', to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup ([by hand](#backups)), and note its snapshot's ID
@@ -692,7 +692,7 @@ write the release's agents' system image to
    files against its own list, and refuses one it didn't ship.
 
    `check` warns that `/etc/sandcastle/release-images.json` does not
-   name this release's image. That is expected before `activate`, which
+   name this release's images. That is expected before `activate`, which
    writes it. It also warns if your box has no placer yet: step 4 adds
    it. Fix any other warning first. `activate` says whether you
    can roll back to the release before. When the new release changes how
@@ -891,10 +891,10 @@ sudo systemctl restart fragment-box
 ```
 
 `check` prints what your box offers and what it leaves off, such as
-`messengers: SimpleX, Slack; off: Telegram`. This release can't run
-SimpleX yet, so while `messengers` names it the line ends `SimpleX: not
-on this release yet, so Settings doesn't offer it`. A later release
-offers it with no change to your config.
+`messengers: SimpleX, Slack; off: Telegram`. A release from before
+SimpleX ran on a box can't run it, so while `messengers` names it the
+line ends `SimpleX: not on this release, so Settings doesn't offer it`.
+Upgrading offers it with no change to your config.
 
 People see only what your box offers in Settings. When you turn one off:
 

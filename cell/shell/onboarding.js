@@ -5,8 +5,8 @@ import { PHASE } from "./computer.js";
 export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged, platformHosted = () => {}, offerChanged = () => {} }) {
   const { $, el, notice, hideNotice, noticeCurrent } = ui;
   const { person, isGuest, setGuest, told } = account;
-  const { allFragments, chats: listedChats, own, labelOf, titleOf, primaryAgent: mainOf, agentsOwnChat: ownChatOf, freeLabel, slug, seg, atHere = () => true } = fragments;
-  const { computerView, computerFor = () => null, computerFailed, agents: allAgents, computerOf, computerIs } = computer;
+  const { allFragments, chats: listedChats, own, labelOf, titleOf, primaryAgent: mainOf, ownAgents, agentsOwnChat: ownChatOf, freeLabel, slug, seg, atHere = () => true } = fragments;
+  const { computerView, computerFor = () => null, computerFailed, agents: allAgents, computerOf, computerIs, readAgain } = computer;
   // At a private home, the first run is the home's own (FIN-1266): a chat,
   // an agent or a main agent of its platform's, listed beside the home's,
   // is none of the home's (`atHere`: the page's own place's names), so a
@@ -18,7 +18,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     return main && atHere(main.fragment) ? main : null;
   };
   const agentsOwnChat = (agent) => ownChatOf(agent, atHere);
-  const { start, openChat, atHome, hasFrame, page, welcomePath: WELCOME } = navigation;
+  const { start, openChat, atHome, hasFrame, page, shownChat, welcomePath: WELCOME } = navigation;
   // A new agent's name, when its maker names none (Paul, 2026-10-03): the
   // beige boxes of an alternate 1990s, never a real one's.
   const NAMES = ["XBT-2000", "Starfire 40K", "Turbo Quasar 486", "Novatron DX", "Hyperion 9000", "Cobalt Prism 66", "Megastation LX", "Orbitron 3D", "Datastar Pro", "Pulsar 360", "Zephyr XL", "Titan MX", "Vortex 7", "Nimbus 4K", "Galaxion SE", "Powerframe 99"];
@@ -343,22 +343,31 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   const nameOfLabel = (label) => NAMES.find((n) => new RegExp(`^${slug(n)}(-[0-9]+)?$`).test(label));
   // a chat an earlier try made before its agent: theirs, `<label>-chat`, no agent in it
   const unjoined = (f) => own(f) && !f.agents?.length && /-chat$/.test(labelOf(f.name));
-  // The first run's one question (FIN-1287), from the platform alone, and
-  // its one decider: the shell's start, each read that answers, each
-  // arrival home, the offer of it (`offered`) and every making ask it.
-  // Three answers:
-  // - owed: a seat's person with no agent of theirs set up. No chats and no
-  //   agent of theirs; only the chat an earlier try made; or their agent
-  //   cut short: made but on no computer yet (its chat made or not), or
-  //   not yet a member of its own chat (asked of the chat: a row may not
-  //   name its agents yet).
-  // - not owed: a guest; an agent of theirs in a chat of their own; an
-  //   agent of theirs with no chat of its own (its New chat is theirs, not
-  //   the first run's); or no agent on their computer and chats besides
-  //   the one an earlier try made (others' shared with them, as before).
-  // - unknown: a read it needs failed or has not answered (their seat, their
-  //   list, their computer, its chat's members). It is neither: the first
-  //   run is put off until a read answers (`resumeFirstRun`).
+  // A chat on screen at home that the making does not go on in (shared
+  // with them, or another of theirs; opened by them or by the page): the
+  // making covers it never, nor leaves it for its own chat, which comes to
+  // the sidebar (Paul, 2026-12-21).
+  const elsewhere = () => {
+    const shown = shownChat();
+    if (!shown || shown === setup?.chat) return false;
+    const f = allFragments().find((x) => x.name === shown);
+    return !f || !unjoined(f);
+  };
+  // The first run's one question (FIN-1287): does this seat's person have
+  // an agent of their own? Their agents are the ones the sidebar lists
+  // (chat-list.js `ownAgents`): each a computer of theirs, or the
+  // platform, runs for them, as its read says; never a fragment's kind,
+  // nor a chat's members. Its one decider: the shell's start, each read
+  // that answers, each arrival home, the offer of it (`offered`) and every
+  // making ask it. Three answers (Paul, 2026-12-21):
+  // - not owed: a guest, or an agent of theirs.
+  // - owed: a seat's person with none, whatever is shared with them.
+  // - unknown: their seat, their list or their agents (their computers'
+  //   read) unread: nothing is made, the first run put off until a read
+  //   answers (`resumeFirstRun`), with nothing to show said so, with Try
+  //   again (`nothingYet`).
+  // An agent made but cut short (on no computer yet, or not yet in its
+  // chat) is the making's to finish (`creatingAgent`'s own names, `resumeAdd`).
   const OWED = "owed";
   const NOT_OWED = "not owed";
   const UNKNOWN = "unknown";
@@ -389,24 +398,23 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       setGuest(!!mine.guest);
     }
     if (isGuest()) return NOT_OWED;
-    if (reads().listFailed || reads().updating) return UNKNOWN;
-    if (!chats().length && !allFragments().some((f) => f.kind === "agent" && own(f))) return OWED;
-    // with chats, or an agent of theirs, which of their agents is set up is their computer's
-    if (computerFailed()) return UNKNOWN;
-    if (chats().some((f) => own(f) && (f.agents ?? []).some((id) => agents().has(id)))) return NOT_OWED;
-    const agent = primaryAgent();
-    if (!agent) return chats().every(unjoined) ? OWED : NOT_OWED;
-    // made but placed on no computer (a first run or a move cut short,
-    // with its chat or before it): not set up
-    if (!agent.identity) return OWED;
-    const itsChat = agentsOwnChat(agent.fragment);
-    if (!itsChat) return NOT_OWED;
-    const members = await api("GET", `/api/f/${seg(itsChat.name)}/members`).catch(() => null);
-    if (!members) return UNKNOWN;
-    return (members.members ?? []).some((m) => m.principal === agent.identity) ? NOT_OWED : OWED;
+    if (reads().listFailed || reads().updating || computerFailed()) return UNKNOWN;
+    return ownAgents().some((a) => atHere(a.fragment)) ? NOT_OWED : OWED;
+  }
+  // Nothing to show at home (shell.js `start`): the first run unknown, it
+  // couldn't check for their agent, said with Try again (the line's read,
+  // which goes on with the first run once it answers: `resumeFirstRun`);
+  // else no chats yet.
+  let uncheckedSaid = null;
+  function nothingYet() {
+    if (owedNow !== UNKNOWN) return void notice("No chats yet", "Make an agent to start.");
+    const again = el("button", "primary", "Try again");
+    again.type = "button";
+    again.onclick = () => readAgain(again);
+    uncheckedSaid = notice("Couldn't check for your agent", null, again);
   }
   // The first run's question, put off while it is unknown (`owesFirstAgent`)
-  // or owed as a page started away from home (shell.js `start`), is asked
+  // or as a page started away from home (shell.js `start`), is asked
   // again by each read that answers (`load`: Try again's, or the list's
   // socket's) and each arrival home (`openChat`, the one way there), while
   // the person is at home, and after it too (they may have gone to Settings
@@ -422,7 +430,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     if (owed === UNKNOWN) return;
     if (!atHome()) firstRunPutOff = true;
     else if (owed === OWED) creatingAgent();
-    else await resumeAdd();
+    else {
+      if (noticeCurrent(uncheckedSaid)) nothingYet();
+      await resumeAdd();
+    }
   }
   // A making a reload cut short once the first agent is made (Settings'
   // Add agent): a chat of theirs, `<label>-chat`, with no message yet (its
@@ -431,7 +442,11 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // Add made its agent, its job and its role before its chat (`makeAgent`).
   // In it, only its hello may be missing: it is posted again (the same
   // record), once a page; a move's, only while it is due (`helloDue`). Put
-  // off, as the first run is, while a read failed.
+  // off, as the first run is, while a read failed, or once the person left
+  // home: nothing is made away from home. Whether it went on with one:
+  // a page that starts at home asks before it opens a chat, so that chat
+  // opens as its making's (shell.js `start`: its card, no Send before its
+  // agent is in it).
   const helloAgain = new Set();
   async function resumeAdd() {
     if (setup || isGuest()) return;
@@ -450,7 +465,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       if (id && !joined) {
         // asked of the chat: a row may not name its agents yet
         const members = await api("GET", `/api/f/${seg(chat.name)}/members`).catch(() => null);
-        if (!members) continue;
+        if (!members) {
+          firstRunPutOff = true;
+          continue;
+        }
         joined = (members.members ?? []).some((m) => m.principal === id);
       }
       if (joined) {
@@ -468,12 +486,18 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
         }
         continue;
       }
+      if (!atHome()) {
+        firstRunPutOff = true;
+        return;
+      }
       if (setup) return;
       // made on, a move's agent says no hello (`agentWritten` reads its
       // agent.json's `from`): its move's is said once its Yes lands
       setup = { label, title: titleOf(agent.name), role: null, job: addedJob, added: true, agent: agent.name, written: false, chat: null, made: false, joined: false, ready: false, error: null };
-      return creatingAgent();
+      creatingAgent();
+      return true;
     }
+    return false;
   }
   // Another agent's job (Settings' Add agent): what it does is its role
   // (its `meta.role`, which its runtime tells it), never copied here.
@@ -538,7 +562,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     // goes, if nothing has been said since
     if (!setup.quiet && hasFrame(chatName) && noticeCurrent(makingSaid)) hideNotice();
     await load();
-    if (!setup.quiet && !hasFrame(chatName)) openChat(chatName);
+    if (!setup.quiet && !hasFrame(chatName) && !elsewhere()) openChat(chatName);
 
     // These can run together once the chat is on screen. The computer is
     // assigned before it wakes, with the agent's configuration deployed. An
@@ -631,7 +655,8 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     return c?.phase === "awake" && follows;
   }
   // `seat` (`{session?}`): a seat comes first (`seatFirst`), then the agent.
-  // At home, the middle column says what is being made until its chat is;
+  // At home, the middle column says what is being made until its chat is,
+  // but over a chat it does not go on in (`elsewhere`), which stays open;
   // a page open (Settings' Add, a reload there going on with one) stays as
   // it is until the chat is made and opens, nothing said over it (Paul,
   // 11-01: "Making your agent…" over Settings). An Add's failure before
@@ -643,10 +668,11 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     if (seat) return seatFirst(seat);
     if (setupRun) return setupRun;
     showLayout();
-    if (!page()) {
+    if (!page() && !elsewhere()) {
       history.replaceState(null, "", "/");
       if (!setup?.chat || !hasFrame(setup.chat)) makingSaid = notice("Making your agent…");
     }
+    let left = false;
     setupRun = (async () => {
       // One making at a time among this person's tabs (the browser's Web
       // Locks); the first run's asks again as it starts whether it is still
@@ -670,8 +696,12 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       });
       if (!made) {
         setup = null;
-        // made meanwhile (another tab), and "Making your agent…" still all
-        // that is shown: its chat opens, as a page at home opens one
+        // made meanwhile (another tab): what that making left (its joining,
+        // its hello) is finished as an arrival home finishes it, once this
+        // one has let go (`resumeFirstRun`)
+        left = owed === NOT_OWED;
+        // and "Making your agent…" still all that is shown: its chat opens,
+        // as a page at home opens one
         if (noticeCurrent(makingSaid)) {
           hideNotice();
           const agent = owed === NOT_OWED && atHome() ? primaryAgent() : null;
@@ -714,6 +744,16 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
         setup = null;
         return err.message || "It did not answer.";
       }
+      // a chat open that it does not go on in: nothing over it; its own
+      // chat, made, says it (its steps, Try again); else it is put off to
+      // the next read that answers, or arrival home
+      if (!page() && elsewhere()) {
+        if (!setup?.chat) {
+          setup = null;
+          firstRunPutOff = true;
+        }
+        return null;
+      }
       const retry = el("button", "primary", "Try again");
       retry.type = "button";
       retry.onclick = () => creatingAgent();
@@ -722,6 +762,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     }).finally(() => {
       setupRun = null;
       offerChanged();
+      if (left) {
+        firstRunPutOff = true;
+        resumeFirstRun().catch(() => {});
+      }
     });
     offerChanged();
     return setupRun;
@@ -774,7 +818,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
       },
     );
   }
-  return { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent, addAgent,
+  return { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, resumeAdd, creatingAgent, addAgent, nothingYet,
     setupChat: () => setup?.chat ?? null,
     setupState: () => setup && [setup.chat, setupFor(setup.chat)],
     setupPending: () => setup && !setup.joined,

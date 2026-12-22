@@ -2450,7 +2450,9 @@ steps:
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);
 `job.door` is a connector's `{relayed, to}` while it is an open door (An
-agent's doors), else null.
+agent's doors), else null; `job.inbox` is the URL outside senders reach
+its inbox at (a webhook's: `FRAGMENT_INBOX_URL`'s origin, else the
+platform's, as a page's hello says `inbox`, never a home's).
 
 The method re-runs from the top at every step with the answers so far, so
 it must reach its steps in the same order and change nothing but through
@@ -2890,7 +2892,7 @@ is what other parties rely on.
 | `GET /about`, `/privacy`, `/terms` | static pages, for anyone |
 | `GET /admin` | the operators' page (Operators: the admin) |
 | `GET /share/<name>` | the share sheet (Sharing) |
-| `GET /__shell/<file>` | the shell's files. Its page's script and stylesheets are named by their hash (`shell.<hash>.js`, with its source map) and `immutable`; its script is one bundle, so its modules have no address of their own. The rest keep their names: asked for by version (`?v=<hash>`) `immutable`, else revalidated |
+| `GET /__shell/<file>` | the shell's files. Its page's script and stylesheets are named by their hash (`shell.<hash>.js`) and `immutable`. Its script is one bundle. The release serves neither its individual modules nor its source map. The rest keep their names: asked for by version (`?v=<hash>`) `immutable`, else revalidated |
 
 **The shell's session.** A request on the platform's host is taken as the
 signed-in person when it carries `x-fragment-shell: 1` and

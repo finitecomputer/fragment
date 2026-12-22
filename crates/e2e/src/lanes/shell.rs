@@ -916,11 +916,7 @@ fn search_follows_reading(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// The shell's bundle's name (`shell.<hash>.js`): its page's one script,
-/// which holds every module of its own (crates/templates/bundle.rs).
-pub(super) fn shell_bundle() -> &'static str {
-    fragment_templates::BUILT.iter().find(|(at, p)| *at == "shell" && p.starts_with("shell.") && p.ends_with(".js")).map(|(_, p)| *p).expect("the shell's page is built")
-}
+pub(super) use fragment_templates::shell_bundle;
 
 /// An agent's colour by its identity, as the agent template's
 /// agent-color.js makes it (the shell's bundle holds it, and the chat links
@@ -947,6 +943,8 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
         "the shell's bundle, named by its hash, is the release's bytes, typed, kept for good, never sniffed",
         r.status == 200
             && r.bytes == built.bytes
+            && r.header("sourcemap").is_empty()
+            && r.header("x-sourcemap").is_empty()
             && r.header("content-type") == "text/javascript; charset=utf-8"
             && r.header("cache-control") == "public, max-age=31536000, immutable"
             && r.header("x-content-type-options") == "nosniff",
@@ -1014,6 +1012,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
         json!({ "release": release, "page": page.header("x-fragment-deploy"), "file": r.header("x-fragment-deploy"), "api": me.header("x-fragment-deploy"), "refused": refused.header("x-fragment-deploy") }),
     );
     let paths = [
+        format!("/__shell/{bundle}.map"),
         "/__shell/CREDITS.md".to_string(),
         "/__shell/index.html".into(),
         "/__shell/vendor/lucide-LICENSE".into(),
@@ -1888,6 +1887,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // their computer unread from the page's start: theirs, then a new person's
     refresh_failed_start_ui(s, api, &mut b, &shots)?;
     first_run_put_off_ui(s, api, &mut b, &shots)?;
+    first_run_beside_shared_ui(s, api, &mut b, &shots)?;
     must_answer_ui(s, api, &mut b, &session, &shots)?;
     older_release_ui(s, api, &mut b, &session)?;
     // a guest, in this browser, who then signs in to this seat
@@ -2392,14 +2392,22 @@ fn release_steps(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     b.set_cookie(&platform, RELEASE_COOKIE, "")?;
     b.set_cookie(&platform, "fragment_session", &other_session)?;
     b.eval(page, "(history.replaceState(null, '', '/'), true)")?;
-    let theirs = reload_shell(b, page)? && b.until(page, &shown(chat), wait) && ready(s, b);
+    // a seat with no agent of their own: their first is made at home, as
+    // its own new chat (Paul, 2026-12-21), the chat shared with them in the
+    // sidebar, which they open from there
+    let reloaded = reload_shell(b, page)?;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        shell(api, &other_session, "GET", "/api/fragments", None, &[])
+            .is_ok_and(|r| r.body["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty()))))
+    });
+    let theirs = reloaded && made && press(b, &row(chat))? && b.until(page, &shown(chat), wait) && ready(s, b);
     std::thread::sleep(quiet);
     let given = composer(b);
     let kept = b.eval_in_frame(page, chat, DRAFT)?;
     s.ok(
-        "another account signed in to the tab opens the same chat (shared with them): its composer is empty, and the first account's draft is gone from the page's storage",
+        "another account signed in to the tab, its first agent made at home, opens the same chat (shared with them) from its row: its composer is empty, and the first account's draft is gone from the page's storage",
         theirs && given["text"] == "" && kept.is_null(),
-        json!({ "composer": given, "kept": kept }),
+        json!({ "composer": given, "kept": kept, "made": made }),
     );
     // signing out, and Use another account, have each chat's page let its
     // draft go before the form is sent (its sending stood in for here)
@@ -4189,6 +4197,9 @@ const AGENTS_OFFER: &str = "(() => { const s = [...document.querySelectorAll('#s
 /// The band's line for a read of the computer that failed, its Try again ready.
 const REFRESH_LINE: &str = "(() => { const r = document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-kind=refresh]'); \
     return !!r && r.innerText.includes(\"Couldn't refresh your computer\") && !!r.querySelector('button[data-action=refresh]:enabled'); })()";
+/// The middle column says it couldn't check for their agent, with Try again.
+const UNCHECKED: &str = "(() => { const n = document.getElementById('notice'); \
+    return !n.hidden && n.innerText.includes(\"Couldn't check for your agent\") && !!n.querySelector('button.primary'); })()";
 /// The band says nothing of a failed read.
 const NO_REFRESH_LINE: &str = "!document.querySelector('#computer-notices .computer-notice[data-kind=refresh]')";
 /// The sidebar's Settings pressed, as its own click: a page just opened
@@ -4605,10 +4616,88 @@ fn refresh_failed_start_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &st
     Ok(())
 }
 
-/// A first run that a failed read of the computer put off, or did not,
-/// for a new person (#437; Alex's review of #459), every first-run make
-/// held (`open_failing`). With no chats, their first run starts all the
-/// same, and Try again during it starts no other. A page that starts at
+/// A seat whose only chat is shared with them (Paul, 2026-12-21: no agent
+/// of their own means one is owed; #1931 owed none beside another's chat).
+/// Opened at home, their first agent is made as its own new chat, the
+/// shared chat in the sidebar beside it, as it was. Their computer unread
+/// as the page starts, which opens the shared chat, nothing is made; once
+/// Try again's read answers, the first run starts without covering it:
+/// nothing said over it, and it stays open.
+fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let settle = std::time::Duration::from_secs(2);
+    let other = api.person()?;
+    // a new person with a chat `other` shares with them (its editor), signed in here
+    let shared_with = |b: &mut Browser, n: &str| -> Result<(String, String)> {
+        let session = api.sign_in(&format!("shell-ui-shared-{n}-{}@e2e.test", crate::api::now_s()))?;
+        let me = shell(api, &session, "GET", "/api/identities/me", None, &[])?;
+        let email = me.body["email"].as_str().unwrap_or("").to_string();
+        let r = api.create_with(&other, json!({ "label": format!("plans-{n}"), "template": "chat", "title": "Plans" }))?;
+        anyhow::ensure!(r.status == 200, "the chat to share: {r}");
+        let chat = r.body["name"].as_str().unwrap_or("").to_string();
+        let r = api.signed(&other, "POST", &format!("/api/f/{chat}/invites"), Some(&json!({ "email": email, "role": "editor" })))?;
+        anyhow::ensure!(r.status == 200, "{email} invited to {chat}: {r}");
+        let r = shell(api, &session, "POST", &format!("/api/invites/{chat}/accept"), Some(&json!({})), &[])?;
+        anyhow::ensure!(r.status == 200, "{email} accepting {chat}: {r}");
+        b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+        Ok((chat, session))
+    };
+    let shown = |chat: &str| format!("document.querySelector('#frames iframe:not([hidden])')?.dataset.fragment === {}", js(chat));
+
+    // every read answering, nothing held: made at home, its own new chat open
+    let (chat, session) = shared_with(b, "a")?;
+    let page = b.open_with_script(&format!("{}/", api.base), &format!("window.__failComputers = false; {FAIL_COMPUTERS}"))?;
+    b.viewport(&page, 1280, 800, false)?;
+    let mut list = Value::Null;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        list = shell(api, &session, "GET", "/api/fragments", None, &[]).map(|r| r.body).unwrap_or(Value::Null);
+        list["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty())))
+    });
+    let rows = list["fragments"].as_array().cloned().unwrap_or_default();
+    let own = rows.iter().find(|f| f["kind"] == "chat" && f["role"] == "owner").and_then(|f| f["name"].as_str()).unwrap_or("").to_string();
+    // still theirs as an editor, beside their own (their agent follows
+    // them in it, as a person's agents follow their role: decision 64)
+    let as_was = rows.iter().any(|f| f["name"] == chat.as_str() && f["role"] == "editor" && f["title"] == "Plans") && own != chat;
+    let open = b.until(&page, &format!("{} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes('Plans'))", shown(&own)), wait);
+    let said = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-shared.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-shared-390.png"));
+    s.ok(
+        "a seat whose only chat is shared with them, opened at home: their first agent is made (\"Making your agent…\") as its own new chat, open, the shared chat still theirs to edit, in the sidebar",
+        made && said["makingSaid"] == true && open && as_was,
+        json!({ "said": said, "list": list }),
+    );
+    b.close(page)?;
+
+    // their computer unread as the page starts, every make held
+    let (chat, _) = shared_with(b, "b")?;
+    let page = open_failing(b, api, "/", "")?;
+    let opened = b.until(&page, &format!("{} && {REFRESH_LINE}", shown(&chat)), wait);
+    std::thread::sleep(settle);
+    let before = b.eval(&page, MADE)?;
+    b.eval(&page, READ_AGAIN)?;
+    let on = b.until(&page, &format!("{NO_REFRESH_LINE} && window.__makes === 1"), wait);
+    std::thread::sleep(settle);
+    let after = b.eval(&page, MADE)?;
+    let still = b.eval(&page, &shown(&chat))? == true;
+    let _ = b.screenshot(&page, &shots.join("first-run-covers-no-shared-chat.png"));
+    s.ok(
+        "their computer unread as the page started, which opened the chat shared with them, nothing is made; once Try again's read answers, the first run starts without covering it: nothing said over it, and it stays open",
+        opened && before["makes"] == 0 && before["makingSaid"] == false && on && after["makingSaid"] == false && after["notice"].is_null() && still,
+        json!({ "before": before, "after": after }),
+    );
+    b.close(page)?;
+    Ok(())
+}
+
+/// A first run that a failed read of the computer put off, for a new
+/// person (#437; Alex's review of #459), every first-run make held
+/// (`open_failing`). With no chats, nothing is made until a read answers
+/// (Paul, 2026-12-21: a failed read never makes an agent): the page says
+/// it couldn't check for their agent, with Try again, which starts it
+/// once. A page that starts at
 /// Apps or Settings starts nothing there, and offers "Set up your agent"
 /// (the sidebar, and Settings' Agents), which starts it at home; one that
 /// started at home and went to Settings before its chat was made, its
@@ -4630,15 +4719,24 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     let session = api.sign_in(&format!("shell-ui-unread-{}@e2e.test", crate::api::now_s()))?;
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = open_failing(b, api, "/", "")?;
-    let first = b.until(&page, &format!("window.__makingSaid === true && window.__makes === 1 && {REFRESH_LINE}"), wait);
-    let made = b.eval(&page, MADE)?;
-    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
-    s.ok("someone with no chats has their first run all the same (\"Making your agent…\"), the line beside it", first, &made);
-    b.eval(&page, READ_AGAIN)?;
-    let read = b.until(&page, NO_REFRESH_LINE, wait);
+    let unchecked = b.until(&page, &format!("{UNCHECKED} && {REFRESH_LINE}"), wait);
     std::thread::sleep(settle);
     let made = b.eval(&page, MADE)?;
-    s.ok("Try again during it reads the computer, and starts no other run", read && made["makes"] == 1, &made);
+    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new-390.png"));
+    b.viewport(&page, 1280, 800, false)?;
+    s.ok(
+        "someone with no chats whose computer is unread has no first run yet: it says it couldn't check for their agent, with Try again, the line beside it",
+        unchecked && made["makingSaid"] == false && made["makes"] == 0,
+        &made,
+    );
+    b.eval(&page, "(window.__failComputers = false, document.querySelector('#notice button.primary')?.click(), true)")?;
+    let on = b.until(&page, &format!("{NO_REFRESH_LINE} && window.__makingSaid === true && window.__makes === 1"), wait);
+    std::thread::sleep(settle);
+    let made = b.eval(&page, MADE)?;
+    s.ok("its Try again reads the computer, and the first run starts, once", on && made["makes"] == 1, &made);
     b.close(page)?;
 
     // still no chats (its makes were held), every read answering, a page
@@ -9650,7 +9748,7 @@ fn icon_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str, shots: &std::
 const APPS_HASH_PROBE: &str = "(() => { const blobs = window.__appsBlobs ??= new Map(); if (!window.__appsObjectURL) { const make = URL.createObjectURL.bind(URL); window.__appsObjectURL = make; URL.createObjectURL = (blob) => { const url = make(blob); blobs.set(url, blob); return url; }; } window.__appsHash = async (value) => { const blob = typeof value === 'string' ? blobs.get(value) ?? await fetch(value, { headers: { 'x-fragment-shell': '1' } }).then((r) => r.blob()) : value; const bytes = await blob.arrayBuffer(); const hash = await crypto.subtle.digest('SHA-256', bytes); return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join(''); }; return true; })()";
 
 const APPS_RACE_PROBE: &str = "(() => {
-  // where apps-page.js sits in the shell's bundle (`bundle_ranges`): a
+  // where apps-page.js sits in the shell's bundle (build.rs): a
   // stack names a frame's line and column there, not its module
   const ranges = APPS_PAGE_RANGES;
   const fromAppsPage = () => [...new Error().stack.matchAll(/\\/__shell\\/shell\\.[0-9a-f]+\\.js:(\\d+):(\\d+)/g)]
@@ -9698,67 +9796,14 @@ const APPS_RACE_PROBE: &str = "(() => {
   return true;
 })()";
 
-/// The probe that holds the Apps page's own reads (`APPS_RACE_PROBE`), told
-/// where apps-page.js sits in the shell's bundle.
-fn apps_race_probe() -> Result<String> {
-    let ranges = bundle_ranges("cell/shell/apps-page.js")?;
-    anyhow::ensure!(!ranges.is_empty(), "the shell's bundle holds apps-page.js");
-    Ok(APPS_RACE_PROBE.replacen("const ranges = APPS_PAGE_RANGES;", &format!("const ranges = {};", serde_json::to_string(&ranges)?), 1))
-}
-
-/// Where `source` (a repo path) sits in the shell's bundle, by its source
-/// map: each run of generated code it maps to that source, as its line,
-/// first column and the column past it (0-based, as a map counts them).
-fn bundle_ranges(source: &str) -> Result<Vec<(u32, u32, u32)>> {
-    let js = std::str::from_utf8(fragment_templates::shell(shell_bundle()).context("the shell's bundle")?.bytes)?;
-    let map_name = js.trim_end().rsplit("//# sourceMappingURL=").next().context("the bundle names its map")?;
-    let map: Value = serde_json::from_slice(fragment_templates::shell(map_name).context("the bundle's map")?.bytes)?;
-    let wanted = map["sources"].as_array().and_then(|s| s.iter().position(|s| s == source)).with_context(|| format!("the map names {source}"))? as i64;
-    let digit = |c: u8| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|&d| d == c).map(|d| d as i64);
-    let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
-    let mut source_at = 0i64;
-    for (line, segments) in map["mappings"].as_str().context("its mappings")?.split(';').enumerate() {
-        let mut column = 0i64;
-        let mut open: Option<u32> = None;
-        for segment in segments.split(',').filter(|g| !g.is_empty()) {
-            // a segment's fields, each a base64 VLQ, relative to the last
-            let (mut fields, mut value, mut shift) = (Vec::new(), 0i64, 0);
-            for c in segment.bytes() {
-                let d = digit(c).context("a mapping's digit")?;
-                value += (d & 31) << shift;
-                shift += 5;
-                if d & 32 == 0 {
-                    fields.push(if value & 1 == 1 { -(value >> 1) } else { value >> 1 });
-                    (value, shift) = (0, 0);
-                }
-            }
-            column += fields[0];
-            if let Some(from) = open.take() {
-                ranges.push((line as u32, from, column as u32));
-            }
-            if fields.len() > 1 {
-                source_at += fields[1];
-                if source_at == wanted {
-                    open = Some(column as u32);
-                }
-            }
-        }
-        if let Some(from) = open {
-            ranges.push((line as u32, from, u32::MAX));
-        }
-    }
-    // runs next to each other, one
-    ranges.dedup_by(|b, a| if a.0 == b.0 && a.2 == b.1 { a.2 = b.2; true } else { false });
-    Ok(ranges)
-}
-
 /// Access and card responses held at the browser, then answered in both
 /// orders around a sharing change and around closing and reopening Apps.
 /// Every answer is the server's own at the time its request was made; the
 /// final text and card's bytes must be the newest visit's and request's.
 fn apps_response_races_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str) -> Result<()> {
     let wait = std::time::Duration::from_secs(60);
-    let race_probe = apps_race_probe()?;
+    let ranges = include_str!(concat!(env!("OUT_DIR"), "/apps-page-ranges.json"));
+    let race_probe = APPS_RACE_PROBE.replacen("APPS_PAGE_RANGES", ranges, 1);
     let row = format!("document.querySelector({})", js(&format!("#apps-page .app-row[data-fragment=\"{app}\"]")));
     let access = format!("{row}?.querySelector('.app-row-access')?.textContent ?? ''");
     let card = format!("{row}?.querySelector('.app-row-card')");

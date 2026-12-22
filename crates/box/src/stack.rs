@@ -9,7 +9,8 @@
 //!   (seam 5);
 //! - `celld dev` on the release's cell, its computers on the box's
 //!   sandcastle engine (seams 1 and 2), behind the front door on the
-//!   platform's port.
+//!   platform's port, and its SimpleX doors (cell/door.mjs) there too, one
+//!   `lite` VM each, when its release names their image (`door_image`).
 //!
 //! Nothing a box serves is faked: sign-in is the provider's, the models are
 //! the config's (a slot left on Workers AI fails, as no box has it), there
@@ -213,8 +214,12 @@ pub fn write_project(release: &Release, node: &Path) -> Result<()> {
     let assets = obj.get("assets").and_then(|a| a["directory"].as_str()).context("the cell's config names its assets")?.to_string();
     obj["assets"]["directory"] = json!(under(&assets)?);
     let containers = obj.get_mut("containers").and_then(|c| c.as_array_mut()).context("the cell's config names its containers")?;
-    let computer = containers.iter_mut().find(|c| c["class_name"] == devstack::COMPUTER_CLASS).context("the cell's config has the computers' class")?;
-    computer["images"] = json!({});
+    anyhow::ensure!(containers.iter().any(|c| c["class_name"] == devstack::COMPUTER_CLASS), "the cell's config has the computers' class");
+    // each class's images are the release's pinned ones (`plan`), never a
+    // build; a release packed before doors has no doors' class
+    for c in containers.iter_mut().filter(|c| c["class_name"] == devstack::COMPUTER_CLASS || c["class_name"] == devstack::DOOR_CLASS) {
+        c["images"] = json!({});
+    }
     let mut admin = devstack::read_admin_config(&cell)?;
     let admin_main = admin["main"].as_str().context("the admin Worker's config names its entry")?.to_string();
     admin["main"] = json!(under(&admin_main)?);
@@ -244,6 +249,14 @@ pub fn computer_image(release: &Release, config: &Config) -> Result<serde_json::
         format!("release {} names no agents' image (it was packed before releases named one): name one in the config's computer_image", release.manifest.version)
     })?;
     Ok(json!({ "image": image }))
+}
+
+/// The SimpleX doors' image as the node's config names it: the release's
+/// pinned reference (`Manifest::door_image`), which the engine pulls once
+/// by its digest and keeps; none in a release packed before releases named
+/// one, which runs no doors. Never a Dockerfile: a box builds nothing.
+pub fn door_image(release: &Release) -> Option<serde_json::Value> {
+    release.manifest.door_image.as_ref().map(|image| json!({ "image": image }))
 }
 
 /// What the box binds and runs, every file it reads read: the deployment
@@ -359,9 +372,12 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         test_secret: None,
         computer_image: Some(COMPUTER_IMAGE.into()),
         images: vec![(COMPUTER_IMAGE.into(), computer_image(release, config)?)],
+        // SimpleX doors, one always-on `lite` VM (256 MiB of the engine's
+        // budget) per person who links SimpleX, on its release's image
+        door_image: door_image(release),
         computer_snapshots: false,
         computers: true,
-        doors: DOORS,
+        doors: release.manifest.door_image.is_some(),
         computer_internet: true,
         door_internet: true,
         // the krun engine answers each intercepted name itself, at an
@@ -730,6 +746,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
     println!("  fragments: <name>.{}", config.fragments);
     println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
+    println!("  doors:     {}", doors_said(release));
     if let Ok(Some(health)) = engine.health() {
         for line in machines(&health) {
             println!("             {line}");
@@ -748,7 +765,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         (Some(p), None) => println!("  inbox:     public at {} did not start (above): outside senders are refused", p.url),
         (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
     }
-    println!("  {}", messengers_said(config));
+    println!("  {}", messengers_said(config, release));
     println!("  node log:  {}", node.log.display());
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
@@ -814,15 +831,11 @@ fn engine_lines(config: &Config, health: Option<serde_json::Value>) -> Vec<Strin
     }
 }
 
-/// Whether the box runs SimpleX doors: not yet (its release leaves the
-/// door's class out: xtask's box_pack `stage_cell`), so its cell offers no
-/// SimpleX, whatever its messengers allow (`messengers_said`).
-const DOORS: bool = false;
-
 /// What `check` and the ready lines say of the messengers its people may
 /// use: those its config allows (`Config::messengers`), those it leaves
-/// off, and one allowed that this release can't run.
-fn messengers_said(config: &Config) -> String {
+/// off, and SimpleX allowed on a release that runs no doors (`plan`'s
+/// `doors`: a release packed before `door_image`), whose cell offers none.
+fn messengers_said(config: &Config, release: &Release) -> String {
     let name = |id: &str| match id {
         "simplex" => "SimpleX",
         "slack" => "Slack",
@@ -838,8 +851,8 @@ fn messengers_said(config: &Config) -> String {
     if !off.is_empty() {
         said.push_str(&format!("; off: {}", list(off)));
     }
-    if !DOORS && config.messengers.iter().any(|m| m == fragment_core::door::SIMPLEX) {
-        said.push_str("; SimpleX: not on this release yet, so Settings doesn't offer it");
+    if release.manifest.door_image.is_none() && config.messengers.iter().any(|m| m == fragment_core::door::SIMPLEX) {
+        said.push_str("; SimpleX: not on this release, so Settings doesn't offer it");
     }
     said
 }
@@ -925,7 +938,7 @@ pub const ENGINE_CONFIG: &str = "/etc/sandcastle/engine.json";
 
 /// What a nested build costs: why the engine must trust the release's
 /// images.
-const SLOW: &str = "each first start of a new agents' image builds it in a nested VM, about half an hour on a Mac";
+const SLOW: &str = "each first start of a new image the release names (the agents', the SimpleX doors') builds it in a nested VM, about half an hour on a Mac for the agents'";
 
 /// The engine's settings a box can't run without (install.md Step 4), read
 /// from its config: a front door, so computers reach the box's own names,
@@ -1007,7 +1020,7 @@ pub fn trust_warnings(release: &Release, list: &Path) -> Vec<String> {
         Some(l) => {
             let missing: Vec<&str> = ids.iter().filter(|id| !l.images.contains(id)).map(|s| s.as_str()).collect();
             if !missing.is_empty() {
-                said.push(format!("{} does not name this release's image ({}): {rewrite}, or {slow}", list.display(), missing.join(", ")));
+                said.push(format!("{} does not name this release's images ({}): {rewrite}, or {slow}", list.display(), missing.join(", ")));
             }
         }
     }
@@ -1018,6 +1031,15 @@ pub fn trust_warnings(release: &Release, list: &Path) -> Vec<String> {
 /// trust.rs `IMAGES_MAX`, `FILE_BYTES_MAX`): past either, it reads none.
 const TRUST_LIST_IMAGES_MAX: usize = 256;
 const TRUST_LIST_BYTES_MAX: u64 = 64 << 10;
+
+/// What `check` and the ready lines say of SimpleX doors: on the engine,
+/// on the release's image, or none, since the release names no image.
+fn doors_said(release: &Release) -> String {
+    match &release.manifest.door_image {
+        Some(image) => format!("SimpleX's, on the engine, a 256 MiB VM for each person who links it, image {image}"),
+        None => format!("none: release {} names no doors' image, so its people can't link SimpleX", release.manifest.version),
+    }
+}
 
 /// What `fragment-box check` says of a config and a release, having read
 /// every file the config names and asked the engine: the plan, or why not.
@@ -1044,12 +1066,13 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
         format!("state {}", state.root.display()),
         format!("computers on {}", image["image"].as_str().unwrap_or_default()),
+        format!("doors: {}", doors_said(release)),
         split.line(),
         match config.connections.is_empty() {
             true => "connections: none".to_string(),
             false => format!("connections: {}", config.connections.iter().map(|c| c.row.as_str()).collect::<Vec<_>>().join(", ")),
         },
-        messengers_said(config),
+        messengers_said(config, release),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
     if let Some(list) = list {
@@ -1112,7 +1135,7 @@ mod tests {
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
         fs::write(cell.join("build/cleaner/index.js"), "").unwrap();
-        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], cli: Some("0.15.26".into()), files: Default::default() };
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), door_image: Some(format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "d".repeat(64))), trusted_images: vec![], cli: Some("0.15.26".into()), files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -1181,10 +1204,12 @@ mod tests {
         let cleaner: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::cleaner_local_config(&state.node())).unwrap()).unwrap();
         assert_eq!(cleaner["main"], json!("cell/build/cleaner/index.js"), "the disks' cleaner Worker runs the release's build too");
         assert_eq!(fs::read_link(state.node().join(RELEASE_LINK)).unwrap(), release.cell(), "the node links the release's cell in");
-        assert_eq!(local["containers"].as_array().unwrap().len(), 1, "the computers' class alone (no SimpleX doors)");
+        let classes: Vec<&str> = local["containers"].as_array().unwrap().iter().map(|c| c["class_name"].as_str().unwrap()).collect();
+        assert_eq!(classes, [devstack::COMPUTER_CLASS, devstack::DOOR_CLASS], "computers and SimpleX doors");
         let images = local["containers"][0]["images"].as_object().unwrap();
         assert_eq!(images.keys().collect::<Vec<_>>(), ["hermes"]);
         assert_eq!(images["hermes"], json!({ "image": release.manifest.computer_image.clone().unwrap() }), "the release's pinned image, never a build");
+        assert_eq!(local["containers"][1]["images"], json!({ "door": { "image": release.manifest.door_image.clone().unwrap() } }), "the doors' too");
         assert!(local.get("build").is_none());
         // its secrets, made once, kept
         let secrets: Vec<String> = ["host-secret", "operator-key", "door-secret", "door-client-secret"].iter().map(|n| fs::read_to_string(state.secrets().join(n)).unwrap()).collect();
@@ -1557,12 +1582,50 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Goal (FIN-1289): a box runs SimpleX doors on its release's pinned
+    /// image, never a build, and says so; a release packed before releases
+    /// named one runs none, its node's config without the doors' class, and
+    /// says its people can't link SimpleX. Replay: planned and written
+    /// again, the same.
+    #[test]
+    fn a_box_runs_doors_on_its_releases_image_alone() {
+        let root = scratch();
+        let release = release(&root);
+        let config = config(&root);
+        let state = State { root: config.state_dir.clone() };
+        state.prepare(&release).unwrap();
+        let door_class = |fleet: devstack::Fleet| -> Option<serde_json::Value> {
+            let mut fleet = fleet;
+            fleet.secrets = devstack::Secrets::Vars;
+            write_project(&release, &state.node()).unwrap();
+            fleet.configure(None, &state.node()).unwrap();
+            let local: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::local_config(&state.node())).unwrap()).unwrap();
+            local["containers"].as_array().unwrap().iter().find(|c| c["class_name"] == devstack::DOOR_CLASS).map(|c| c["images"].clone())
+        };
+        let image = release.manifest.door_image.clone().unwrap();
+        for _ in 0..2 {
+            let fleet = plan(&config, &release, &state).unwrap().fleet;
+            assert!(fleet.doors);
+            assert_eq!(door_class(fleet), Some(json!({ "door": { "image": image } })));
+        }
+        assert_eq!(doors_said(&release), format!("SimpleX's, on the engine, a 256 MiB VM for each person who links it, image {image}"));
+        // a release from before doors: its manifest names no image
+        let mut old = release.clone();
+        old.manifest.door_image = None;
+        let fleet = plan(&config, &old, &state).unwrap().fleet;
+        assert!(!fleet.doors && fleet.door_image.is_none());
+        assert_eq!(door_class(fleet), None, "no doors' class, so no door is started");
+        assert_eq!(doors_said(&old), "none: release r1 names no doors' image, so its people can't link SimpleX");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Goal: a box tells its cell where senders reach its apps' inboxes
     /// only with its public inbox, and allows the messengers its config
     /// names (FIN-1289): unnamed, today's, SimpleX and, with the public
     /// inbox, Slack; never Telegram. `check` and the ready lines say which
-    /// are on and off, and that SimpleX can't run on this release (no
-    /// doors), whose cell is told so. Replay: planned again, the same.
+    /// are on and off, and, on a release that names no doors' image, that
+    /// SimpleX can't run there, whose cell is told so. Replay: planned
+    /// again, the same.
     #[test]
     fn a_box_allows_the_messengers_its_config_names() {
         let root = scratch();
@@ -1582,21 +1645,31 @@ mod tests {
             assert_eq!((with.inbox_url.as_deref(), ids(&with)), (Some("https://inbox.tailnet.ts.net"), vec!["simplex".to_string(), "slack".to_string()]));
             assert_eq!(ids(&plan(&slack_alone, &release, &state).unwrap().fleet), ["slack"]);
             assert!(ids(&plan(&none, &release, &state).unwrap().fleet).is_empty(), "none: `[]`");
-            assert!(!with.doors, "no doors on a box yet");
+            assert!(with.doors, "its release names the doors' image");
         }
-        assert_eq!(messengers_said(&off), "messengers: SimpleX; off: Telegram, Slack; SimpleX: not on this release yet, so Settings doesn't offer it");
-        assert_eq!(messengers_said(&on), "messengers: SimpleX, Slack; off: Telegram; SimpleX: not on this release yet, so Settings doesn't offer it");
-        assert_eq!(messengers_said(&slack_alone), "messengers: Slack; off: SimpleX, Telegram");
-        assert_eq!(messengers_said(&none), "messengers: none; off: SimpleX, Telegram, Slack");
-        // the cell's variables say it
-        let mut fleet = plan(&on, &release, &state).unwrap().fleet;
-        write_project(&release, &state.node()).unwrap();
-        fleet.secrets = devstack::Secrets::Vars;
-        fleet.configure(None, &state.node()).unwrap();
-        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
-        assert!(vars.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{vars}");
-        assert!(vars.contains("\"slack\"") && !vars.contains("telegram"), "{vars}");
-        assert!(vars.contains("FRAGMENT_DOORS=off"), "it runs no doors, so its cell offers no SimpleX: {vars}");
+        // a release from before doors (its manifest names no image)
+        let mut old = release.clone();
+        old.manifest.door_image = None;
+        assert_eq!(messengers_said(&off, &release), "messengers: SimpleX; off: Telegram, Slack");
+        assert_eq!(messengers_said(&on, &release), "messengers: SimpleX, Slack; off: Telegram");
+        assert_eq!(messengers_said(&off, &old), "messengers: SimpleX; off: Telegram, Slack; SimpleX: not on this release, so Settings doesn't offer it");
+        assert_eq!(messengers_said(&on, &old), "messengers: SimpleX, Slack; off: Telegram; SimpleX: not on this release, so Settings doesn't offer it");
+        assert_eq!(messengers_said(&slack_alone, &old), "messengers: Slack; off: SimpleX, Telegram");
+        assert_eq!(messengers_said(&none, &release), "messengers: none; off: SimpleX, Telegram, Slack");
+        // the cell's variables say it: doors run, so nothing is said of them
+        let vars = |release: &Release| -> String {
+            let mut fleet = plan(&on, release, &state).unwrap().fleet;
+            write_project(release, &state.node()).unwrap();
+            fleet.secrets = devstack::Secrets::Vars;
+            fleet.configure(None, &state.node()).unwrap();
+            fs::read_to_string(state.node().join(".dev.vars")).unwrap()
+        };
+        let now = vars(&release);
+        assert!(now.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{now}");
+        assert!(now.contains("\"slack\"") && !now.contains("telegram"), "{now}");
+        assert!(!now.contains("FRAGMENT_DOORS"), "it runs doors, so its cell offers SimpleX: {now}");
+        let before = vars(&old);
+        assert!(before.contains("FRAGMENT_DOORS=off"), "it runs no doors, so its cell offers no SimpleX: {before}");
         fs::remove_dir_all(&root).unwrap();
     }
 

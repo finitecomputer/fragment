@@ -17,18 +17,30 @@
 //   (`job.door`'s `relayed`, `to` that agent), which the platform takes
 //   only while its owner has bound this chat as that agent's `telegram`
 //   door. A message they forward, or send through an inline bot, is not
-//   their words: it goes marked so (`marked`), its text quoted. A photo
-//   or a file they send (`fileOf`) is kept as one of this chat's blobs
-//   first, as a file attached in the chat is, and goes as the message's
-//   attachment, its caption its words; one too big, or of a kind it does
-//   not carry, is answered so there.
+//   their words: it goes marked so (`marked`), its text quoted. Its words
+//   keep their hidden links (`linked`); a sticker, a place, a contact or a
+//   roll of the dice goes as words (`described`). A reply to a message of
+//   this chat quotes that message's record (`reply_to`, as the chat's own
+//   Reply does: `said` remembers which record each Telegram message is),
+//   and an edit (`edited_message`) goes as a correction of the message it
+//   edits (applib/edited.mjs). A photo, voice message or file they send
+//   (`fileOf`) is kept as one of this chat's blobs first, as a file
+//   attached in the chat is, and goes as the message's attachment, its
+//   caption its words; one too big, or of a kind it does not carry, is
+//   answered so there. A line of theirs that starts with `/` and names a
+//   command on their agent's menu (`/usage`, `/model opus`, `/stop`:
+//   applib/command.mjs) is that command, as typed in the chat; any other
+//   line is words. A tap on one of a question's buttons (`tapped`) answers
+//   it, as pressing it in the chat does.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
 //   account, while the door is open: a reply's words, then each of its
 //   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
 //   photo, or a document by its name); one that cannot go is said so, in
-//   a line after them. Their next message answers a question that takes
-//   words.
+//   a line after them. A question's choices go as buttons (`ask`), which
+//   go once it closes, however it was answered; their next message
+//   answers a question that takes words. The agent's menu, as it posts
+//   it, is the bot's `/` menu (`setMenu`).
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
 //   for at most TYPING_ROUNDS_MAX rounds.
@@ -38,10 +50,13 @@
 // platform's rule for a connector (docs/api.md, "An agent's doors").
 //
 // Telegram carries it all in the clear to and from its servers: it is not
-// end-to-end encrypted. Direct messages only; text, photos and files
-// both ways.
+// end-to-end encrypted. Direct messages only; text and its edits, voice
+// messages, photos and files in (stickers, places, contacts and dice as
+// words), text, photos and files out.
 import { DurableObject } from "cloudflare:workers";
-import { asked } from "./applib/question.mjs";
+import { asked, buttoned } from "./applib/question.mjs";
+import { menuOf, relaysOf, typed } from "./applib/command.mjs";
+import { edited } from "./applib/edited.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -75,6 +90,34 @@ const MORE_NOTE = "(The rest is in the chat.)";
 const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
+// What its webhook takes from Telegram (`setWebhook`'s `allowed_updates`):
+// messages, their edits, and taps on a question's buttons. The one list: a
+// webhook set with another (an older release's) is set again with this one,
+// once (`subscribe`), so a name added here reaches every connection.
+const UPDATES = ["message", "edited_message", "callback_query"];
+// How long a run setting its webhook again holds it (`subscribing`), so two
+// runs at once (an update's and its reply's) set it once: past Telegram's
+// two calls, each tried as the platform retries it, a run cut short meanwhile
+// gives it up.
+const SUBSCRIBING_MS = 10 * 60_000;
+// Telegram messages whose chat record is remembered (`said`), the newest
+// kept, so a reply to one of them, or an edit of one, names its record.
+const SAID_MAX = 2000;
+// Questions whose buttons it remembers, the newest kept: a tap on an older
+// one's says it is closed.
+const CARDS_MAX = 64;
+// A button's label, in characters, and a tap's answer (`answerCallbackQuery`
+// shows at most 200).
+const LABEL_MAX = 64;
+const TAP_SAID_MAX = 200;
+// A command Telegram's `/` menu can name (`setMyCommands`): lowercase
+// letters, digits and underscores.
+const BOT_COMMAND = /^[a-z0-9_]{1,32}$/;
+// What a tap is answered with, but its own question's answer.
+const NOT_YOURS = "Only the Telegram account paired with your agent answers its questions.";
+const TAP_STALE = { answered: "This question was already answered.", expired: "This question has expired.", "not sent yet": "One moment: tap it again." };
+const TAP_CLOSED = "This question is closed.";
+const TAP_ELSEWHERE = "Answer this one in your agent's chat in Finite.";
 // Connect attempts whose answer is kept, the latest last, so a page sees its
 // own however many answered between its polls.
 const ANSWERED_MAX = 16;
@@ -147,7 +190,16 @@ const NAME_MAX = 64;
 const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/;
 // Telegram's own bound on a quote (ReplyParameters `quote`).
 const QUOTE_MAX = 1024;
+// A message's words relayed, at most, in UTF-8 bytes: Telegram's 4096
+// characters of text and the hidden links' addresses it names, beside a
+// quote and the connector's marks, within the bridge's 32 KiB of a
+// message's text.
+const WORDS_MAX_BYTES = 24 * 1024;
 const NOT_MINE = "Its words, quoted below, are not mine.";
+// Hermes prepends a recording's transcript above the message text, so a
+// forwarded audio attachment says explicitly that the recording and any
+// transcript above are not its owner's words either.
+const NOT_MINE_AUDIO = "Its attached recording (including any transcript above) and any words quoted below are not mine.";
 
 function oneLine(s) {
   if (typeof s !== "string") return "";
@@ -194,20 +246,47 @@ function quoted(text) {
   return lines.join("\n");
 }
 
+// Bot API RichText's words: a string, an array of them, or a styled
+// part (bold, a link, ...) around one (`text`); a custom emoji by its
+// alternative, a formula by its source. Bounded by the update's own size,
+// and RICH_DEPTH_MAX parts deep.
+const RICH_DEPTH_MAX = 16;
+function plain(rt, depth = 0) {
+  if (typeof rt === "string") return rt;
+  if (depth >= RICH_DEPTH_MAX || rt === null || typeof rt !== "object") return "";
+  if (Array.isArray(rt)) return rt.map((r) => plain(r, depth + 1)).join("");
+  if (typeof rt.alternative_text === "string") return rt.alternative_text;
+  if (typeof rt.expression === "string") return rt.expression;
+  return plain(rt.text, depth + 1);
+}
+
+// The part of a message a reply quotes (Bot API TextQuote): its text, or,
+// chosen from a rich message (as an agent's replies go), its rich texts'
+// words, a line each; QUOTE_MAX characters of it at most.
+function quoteOf(q) {
+  const text = typeof q?.text === "string" && q.text.trim() ? q.text : Array.isArray(q?.rich_texts) ? q.rich_texts.map((r) => plain(r)).join("\n") : "";
+  return [...text.trim()].slice(0, QUOTE_MAX).join("");
+}
+
 /// What its owner's message says, as theirs: `text` (bounded, trimmed)
 /// as it is, or marked as someone else's (above). Null: its owner's own
-/// words, unmarked.
-function marked(m, text) {
+/// words, unmarked. A reply to a message of this chat names that message
+/// apart (`reply_to`); the part of it they quote, if they chose one, is
+/// said here, quoted, as another chat's is.
+function marked(m, text, file = null) {
   const from = forwarded(m);
   const bot = m.via_bot ? (oneLine(m.via_bot.username) ? `@${oneLine(m.via_bot.username)}` : "a bot Telegram doesn't name") : null;
+  const quote = quoteOf(m.quote);
   let said;
   if (from || bot) {
     const what = [from && `forwarded from ${from}`, bot && `sent through the inline bot ${bot}`].filter(Boolean).join(", ");
-    said = `[Telegram: a message ${what}. ${NOT_MINE}]\n${quoted(text)}`;
+    const audio = file?.type?.startsWith("audio/") === true;
+    said = `[Telegram: a message ${what}. ${audio ? NOT_MINE_AUDIO : NOT_MINE}]\n${quoted(text)}`;
   } else if (m.external_reply) {
-    const quote = typeof m.quote?.text === "string" ? [...m.quote.text.trim()].slice(0, QUOTE_MAX).join("") : "";
     const head = `[Telegram: replying to a message from ${origin(m.external_reply.origin)}, ${quote ? "quoted below" : "not shown here"}.]`;
     return `${head}\n${quote ? `${quoted(quote)}\n` : ""}\n${text}`;
+  } else if (m.reply_to_message && quote) {
+    return `[Telegram: replying to the part of an earlier message quoted below.]\n${quoted(quote)}\n\n${text}`;
   } else {
     return null;
   }
@@ -215,6 +294,81 @@ function marked(m, text) {
   const [head, ...rest] = said.split(LINE_BREAK);
   if (!head.startsWith("[Telegram: ") || rest.length === 0 || !rest.every((l) => l.startsWith(">"))) throw new Error("a forwarded message's text is quoted, every line");
   return said;
+}
+
+// Its words with each hidden link's address after the words that carry
+// it, as Hermes inlines them (Bot API MessageEntity `text_link`: a link
+// made in Telegram's format menu, a channel post's "read more"), so its
+// agent can open it. Telegram counts an entity's offset and length in
+// UTF-16 code units, as a JavaScript string does. A link whose words are
+// its address already, one too long, out of bounds or splitting a
+// character, or one overlapping a link before it, is left as it is; so is
+// one whose address no longer fits, in order, within WORDS_MAX_BYTES
+// beside every word of the message (no word of theirs is cut for one).
+const ENTITIES_MAX = 100; // Telegram's own: at most 100 entities a message
+const URL_MAX = 2048;
+const splits = (text, at) => at > 0 && at < text.length && /[\uDC00-\uDFFF]/.test(text[at]);
+function linked(text, entities) {
+  if (!Array.isArray(entities)) return text;
+  const links = entities
+    .slice(0, ENTITIES_MAX)
+    .filter((e) => e?.type === "text_link" && typeof e.url === "string" && Number.isInteger(e.offset) && Number.isInteger(e.length) && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
+    .sort((a, b) => a.offset - b.offset);
+  let room = WORDS_MAX_BYTES - utf8.encode(text).length;
+  let after = 0;
+  const shown = [];
+  for (const e of links) {
+    const end = e.offset + e.length;
+    const url = e.url.replace(/[\p{C}\p{Z}]+/gu, "");
+    if (e.offset < after || splits(text, e.offset) || splits(text, end) || !url || url.length > URL_MAX) continue;
+    after = end;
+    if (text.slice(e.offset, end).trim() === url) continue;
+    const bytes = utf8.encode(` (${url})`).length;
+    if (bytes > room) continue;
+    room -= bytes;
+    shown.push({ end, url });
+  }
+  // from the last, so each one's offset still holds in what is left
+  let out = text;
+  for (const { end, url } of shown.reverse()) out = `${out.slice(0, end)} (${url})${out.slice(end)}`;
+  return out;
+}
+
+// What a message that is neither words nor a file carries, in words, as
+// the connector's one line, or null: a sticker by its emoji, a place by
+// where it is and a map's link, a contact by name and number, a roll of
+// the dice by what came up. Telegram's names and numbers in it are
+// someone else's text, each on one line (`oneLine`); an emoji is one
+// emoji's few characters, or left out.
+const emojiOf = (s) => (typeof s === "string" && s.length <= 16 && /^[^\p{Cc}\p{Z}[\]"\u201c\u201d]+$/u.test(s) ? s : "");
+function where(l) {
+  const [lat, lon] = [l?.latitude, l?.longitude];
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  return `${lat}, ${lon} (https://www.google.com/maps/search/?api=1&query=${lat},${lon})`;
+}
+function described(m) {
+  if (m.sticker && typeof m.sticker === "object") {
+    const emoji = emojiOf(m.sticker.emoji);
+    return `[Telegram: a sticker${emoji ? ` ${emoji}` : ""}]`;
+  }
+  if (m.venue && typeof m.venue === "object") {
+    const at = where(m.venue.location);
+    const named = [oneLine(m.venue.title), oneLine(m.venue.address)].filter(Boolean).join(", ");
+    if (at) return `[Telegram: a place${named ? `, ${named},` : ""} at ${at}]`;
+  }
+  if (m.location && typeof m.location === "object") {
+    const at = where(m.location);
+    if (at) return `[Telegram: ${Number.isInteger(m.location.live_period) ? "my live location" : "a location"}, at ${at}]`;
+  }
+  if (m.contact && typeof m.contact === "object") {
+    const name = oneLine([m.contact.first_name, m.contact.last_name].filter((s) => typeof s === "string" && s).join(" "));
+    const phone = oneLine(m.contact.phone_number);
+    if (name || phone) return `[Telegram: a contact, ${[name, phone].filter(Boolean).join(", ")}]`;
+  }
+  if (m.dice && typeof m.dice === "object" && Number.isInteger(m.dice.value)) {
+    return `[Telegram: I rolled ${emojiOf(m.dice.emoji) || "a die"}, and it came up ${m.dice.value}]`;
+  }
+  return null;
 }
 
 /// A Bot API call, the bot's token filled at the platform's egress point,
@@ -234,15 +388,23 @@ async function telegram(job, api, method, { query = "", body, form } = {}) {
 
 // The file a message carries, as Telegram describes it, or null: a photo
 // (the largest of its sizes, which Telegram lists smallest first, that a
-// bot may fetch; all of them JPEGs), or a document, video or audio file
-// (an animation comes as a document too). A voice or video message, a
-// sticker and the rest are no file here.
+// bot may fetch; all of them JPEGs), a voice message (Ogg Opus by default,
+// typed within the audio types the chat serves and transcribes), or a
+// document, video or audio file (an animation comes as a document too). A
+// video message, a sticker and the rest are no file here.
+const VOICE_EXT = { "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3", "audio/webm": "webm", "audio/wav": "wav" };
 function fileOf(m) {
   const valid = (f) => typeof f?.file_id === "string" && f.file_id.length > 0 && f.file_id.length <= 256;
   if (Array.isArray(m.photo)) {
     const sizes = m.photo.filter(valid);
     const best = sizes.filter((p) => !(p.file_size > FILE_MAX)).at(-1) ?? sizes.at(-1);
     if (best) return { id: best.file_id, size: Number.isInteger(best.file_size) ? best.file_size : null, name: "photo.jpg", type: "image/jpeg" };
+  }
+  if (valid(m.voice)) {
+    const f = m.voice;
+    const said = typeof f.mime_type === "string" ? f.mime_type.split(";")[0].trim().toLowerCase() : "";
+    const type = Object.hasOwn(VOICE_EXT, said) ? said : "audio/ogg";
+    return { id: f.file_id, size: Number.isInteger(f.file_size) ? f.file_size : null, name: `voice.${VOICE_EXT[type]}`, type };
   }
   for (const [kind, name, type] of [["document", "file", "application/octet-stream"], ["video", "video.mp4", "video/mp4"], ["audio", "audio.mp3", "audio/mpeg"]]) {
     const f = m[kind];
@@ -256,6 +418,10 @@ function fileOf(m) {
 }
 
 const utf8 = new TextEncoder();
+// What a relayed message said, as a short digest (`said`'s `words`): an
+// edit that leaves it as it was (its formatting changed, or a field
+// Telegram edits that the connector does not carry) is no correction.
+const digestOf = async (s) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(s)))].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
 // `s` cut to at most `max` UTF-8 bytes, whole characters only
 function within(s, max) {
   let out = "";
@@ -276,8 +442,8 @@ const mb = (bytes) => `${Math.ceil(bytes / (1024 * 1024))} MB`;
 // what to do instead.
 const TOO_BIG = (size) => `That file is ${size === null ? "too big" : `${mb(size)}`}: your agent takes files up to ${mb(FILE_MAX)} from Telegram. Send a smaller one, or attach it in your agent's chat in Finite.`;
 const NOT_TAKEN = "That file didn't reach your agent. Try sending it again, or attach it in your agent's chat in Finite.";
-const NO_VOICE = "Voice and video messages don't reach your agent from Telegram yet. Type it instead, or send the recording as a file.";
-const NOT_CARRIED = "That kind of message doesn't reach your agent from Telegram. Text, photos and files do.";
+const NO_VIDEO_NOTE = "Video messages don't reach your agent from Telegram yet. Send a voice message, type it, or send the video as a file.";
+const NOT_CARRIED = "That kind of message doesn't reach your agent from Telegram. Text, voice messages, photos and files do.";
 
 // Telegram's own path for a file (`getFile`'s `file_path`): a few
 // segments of plain characters, nothing that climbs out.
@@ -307,21 +473,25 @@ async function keep(job, api, f) {
   return { attachment: { sha256: r.blob.sha256, size: r.blob.size, type: f.type, name: f.name } };
 }
 
+// a message sent: its id in the chat, as Telegram answered it, or null
+const idOf = (sent) => (Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null);
+
 async function send(job, api, chat, text) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
   if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  return idOf(sent);
 }
 
+// the messages it went in, each one's id (null: Telegram named none)
 async function sendPlain(job, api, chat, text) {
   const chars = [...text];
   const more = `\n\n${MORE_NOTE}`;
   const step = TEXT_MAX - 64;
-  let parts = 0;
+  const parts = [];
   // bounded: PARTS_MAX messages; what is past them stays in the chat
-  for (let at = 0; at < chars.length && parts < PARTS_MAX; at += step) {
-    const last = parts === PARTS_MAX - 1 && at + step < chars.length;
-    await send(job, api, chat, chars.slice(at, at + step).join("") + (last ? more : ""));
-    parts += 1;
+  for (let at = 0; at < chars.length && parts.length < PARTS_MAX; at += step) {
+    const last = parts.length === PARTS_MAX - 1 && at + step < chars.length;
+    parts.push(await send(job, api, chat, chars.slice(at, at + step).join("") + (last ? more : "")));
   }
   return parts;
 }
@@ -339,7 +509,7 @@ function boundedRich(said) {
 // falling back once to plain `sendMessage` on a 400 formatting/limit refusal.
 async function sendRich(job, api, chat, said) {
   const sent = await telegram(job, api, "sendRichMessage", { body: { chat_id: chat, rich_message: { markdown: boundedRich(said) } } });
-  if (sent.ok) return 1;
+  if (sent.ok) return [idOf(sent)];
   if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
     return sendPlain(job, api, chat, said);
   }
@@ -370,29 +540,30 @@ async function stillPaired(job, paired) {
 /// an image within a photo's bound as a photo, anything else (or a photo
 /// Telegram will not show: too wide, say) as a document, its name and
 /// type kept, each send after a look that its account is still paired.
-/// Null once it went, else why not (`big`: past what a bot sends;
-/// `unpaired`: its account no longer the one paired; `lost`: anything
-/// else, Telegram's refusal or a step that failed).
+/// `{id}` once it went (its message's, or null), else `{why}` not (`big`:
+/// past what a bot sends; `unpaired`: its account no longer the one
+/// paired; `lost`: anything else, Telegram's refusal or a step that
+/// failed).
 async function sendFile(job, api, paired, f) {
-  if (f.size > SEND_MAX) return "big";
+  if (f.size > SEND_MAX) return { why: "big" };
   const file = { blob: f.sha256, name: f.name, type: f.type };
   const photo = PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX;
   // bounded: at most a photo, then a document
   for (const [method, field] of photo ? [["sendPhoto", "photo"], ["sendDocument", "document"]] : [["sendDocument", "document"]]) {
-    if (!(await stillPaired(job, paired))) return "unpaired";
+    if (!(await stillPaired(job, paired))) return { why: "unpaired" };
     let sent;
     try {
       sent = await telegram(job, api, method, { form: { chat_id: String(paired.chat), [field]: file } });
     } catch {
-      return "lost";
+      return { why: "lost" };
     }
-    if (sent.ok) return null;
-    if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return "big";
+    if (sent.ok) return { id: idOf(sent) };
+    if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return { why: "big" };
     // a photo Telegram will not take as one goes as a document; any
     // other refusal (the chat unreachable, the bot refused) ends it
-    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return "lost";
+    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return { why: "lost" };
   }
-  return "lost";
+  return { why: "lost" };
 }
 
 // What its owner is told of a reply's file that did not reach Telegram:
@@ -424,11 +595,197 @@ async function answerPairing(job, api, m, answer) {
   return { proposed, conflict: conflict === true, ...(why ? { why } : {}) };
 }
 
+/// A question its owner answers with a button (`buttoned`): remembered
+/// first (`card`: a button names it by a number, within Telegram's 64
+/// bytes of `callback_data`), then sent, one button an option, then its
+/// message remembered, so it goes once the card closes (`cardClosed`); a
+/// card closed meanwhile loses its buttons at once. Its words are cut
+/// within one message, which its buttons need.
+async function ask(job, api, paired, record, q) {
+  const b = record.body;
+  const card = { agent: record.principal, turn: b.turn, prompt: b.prompt, options: q.buttons, expires: Number.isInteger(b.expiresAt) ? b.expiresAt : null, chat: paired.chat };
+  const { n, closed: already } = await job.call("card", card);
+  // closed before it came (its closure's run went first): nothing to ask
+  if (already) return 0;
+  // a label too long for a button: every option numbered, in full in its
+  // words, so no two buttons read the same
+  const long = q.buttons.some((o) => [...o.label].length > LABEL_MAX);
+  const said = long ? `${q.text}\n\n${q.buttons.map((o, i) => `${i + 1}. ${o.label}`).join("\n")}` : q.text;
+  const label = (o, i) => {
+    const l = [...(long ? `${i + 1}. ${o.label}` : o.label)];
+    return l.length <= LABEL_MAX ? l.join("") : `${l.slice(0, LABEL_MAX - 1).join("")}…`;
+  };
+  const chars = [...said];
+  const more = `\n\n${MORE_NOTE}`;
+  const text = chars.length <= TEXT_MAX ? said : chars.slice(0, TEXT_MAX - more.length).join("") + more;
+  const inline_keyboard = q.buttons.map((o, i) => [{ text: label(o, i), callback_data: `q:${n}:${i}` }]);
+  const sent = await telegram(job, api, "sendMessage", { body: { chat_id: paired.chat, text, reply_markup: { inline_keyboard } } });
+  if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  const message = Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null;
+  const { closed } = await job.call("card", { ...card, message });
+  if (closed && message !== null) await unbutton(job, api, paired.chat, message);
+  return 1;
+}
+
+/// A question's buttons taken off its message, once it closed: nothing
+/// more to press. Telegram refusing it (the message deleted) is no failure.
+async function unbutton(job, api, chat, message) {
+  try {
+    await telegram(job, api, "editMessageReplyMarkup", { body: { chat_id: chat, message_id: message, reply_markup: { inline_keyboard: [] } } });
+  } catch {}
+}
+
+/// A card the agent closed (answered here or in the chat, expired or
+/// stopped): its buttons go, so none is pressed for nothing.
+async function cardClosed(job, record) {
+  const b = record.body;
+  if (typeof b.turn !== "string" || typeof b.prompt !== "string") return { sent: 0, why: "not a card's closure" };
+  const { chat, message } = await job.call("close", { agent: record.principal, turn: b.turn, prompt: b.prompt, outcome: typeof b.outcome === "string" ? b.outcome : "closed" });
+  if (!Number.isInteger(message)) return { sent: 0, why: "no buttons shown" };
+  const { api } = await job.call("route", {});
+  await unbutton(job, api, chat, message);
+  return { sent: 0, unbuttoned: true };
+}
+
+/// Its webhook at its own inbox (`job.inbox`, the platform's word for
+/// where Telegram reaches it), taking UPDATES, with its secret (filled at
+/// the platform's egress, never seen here).
+function setHook(job, api) {
+  const query = new URLSearchParams({ url: job.inbox, allowed_updates: JSON.stringify(UPDATES) }).toString();
+  return telegram(job, api, "setWebhook", { query: `${query}&secret_token={{TELEGRAM_WEBHOOK_SECRET}}` });
+}
+
+/// Its webhook set again with UPDATES, once, when what it last set
+/// differs (`route`'s `resubscribe`): only while Telegram's webhook is its
+/// own inbox, so another connector of the same bot, or a service its owner
+/// moved the bot to, keeps it (said so, and not asked again for this
+/// list). Whether it takes UPDATES now; a refusal is asked again next run.
+async function subscribe(job, api) {
+  // another run setting it now: that one's alone
+  if (!(await job.call("subscribing", {})).claimed) return false;
+  // Telegram not answering (its retries run out: a step that failed) is
+  // no answer either: asked again next run, and this run goes on
+  const asked = async (call) => {
+    try {
+      return await call();
+    } catch {
+      return { ok: false };
+    }
+  };
+  const info = await asked(() => telegram(job, api, "getWebhookInfo"));
+  if (!info.ok) return (await job.call("subscribed", { outcome: "unanswered" }), false);
+  if (typeof job.inbox !== "string" || info.result?.url !== job.inbox) return (await job.call("subscribed", { outcome: "elsewhere" }), false);
+  const hook = await asked(() => setHook(job, api));
+  await job.call("subscribed", { outcome: hook.ok ? "taken" : "unanswered" });
+  return hook.ok;
+}
+
+/// Its route (`route`), its webhook set again first if it takes another
+/// list than UPDATES: what Telegram sends it follows from the one list,
+/// from the first reply after a release (an update's, `intake`, after its
+/// words went, so they never wait on Telegram).
+async function routed(job) {
+  const route = await job.call("route", {});
+  if (!route.resubscribe) return route;
+  await subscribe(job, route.api);
+  // read again: what its webhook takes, and who is paired, as they are
+  // now (its owner may have unpaired it while Telegram answered)
+  return job.call("route", {});
+}
+
+/// Whether its agent's bridge takes `kind` relayed through this door, as
+/// the menu it posted here last says (`relays`): a bridge before it says
+/// nothing, and is sent nothing it would pass over, its owner's commands
+/// going as words and its questions answered in words.
+function takes(menu, door, kind) {
+  return menu?.agent === door?.to && Array.isArray(menu.relays) && menu.relays.includes(kind);
+}
+
+/// The bot's `/` menu (`setMyCommands`), as its agent's menu says: each
+/// command Telegram can name, described as the menu describes it. Whether
+/// Telegram took it; a refusal is no failure of the run.
+async function setMenu(job, api, menu) {
+  const commands = menu.filter((c) => BOT_COMMAND.test(c.name)).map((c) => ({ command: c.name, description: c.description || c.name }));
+  try {
+    return (await telegram(job, api, "setMyCommands", { body: { commands } })).ok;
+  } catch {
+    return false;
+  }
+}
+
+/// The agent's menu, as it posted it here (`commands`): kept, so its
+/// owner's `/name` is that command, and set as the bot's `/` menu, while
+/// its bridge takes commands through a door (else the bot's menu is
+/// none: they would go as words).
+async function menuSynced(job, record) {
+  const menu = menuOf(record.body, record.principal);
+  if (!menu) return { sent: 0, why: "not its menu" };
+  const relays = relaysOf(record.body);
+  const { kept } = await job.call("menu", { agent: record.principal, commands: menu, relays, seq: record.seq });
+  if (!kept) return { sent: 0, why: "an older menu" };
+  const { api, bot } = await job.call("route", {});
+  if (!bot) return { sent: 0, menu: menu.length, why: "no bot connected" };
+  const shown = relays.includes("command") ? menu : [];
+  return { sent: 0, menu: shown.length, set: await setMenu(job, api, shown) };
+}
+
+/// A tap on one of a question's buttons (`callback_query`), from the
+/// account paired alone: the question's answer, as pressing it in the chat
+/// sends it (`prompt_response`, relayed as its owner's), taken once
+/// (`tap`); one already answered, closed or expired says so. Every tap is
+/// answered (`answerCallbackQuery`), so Telegram stops showing it pending.
+async function tapped(job, update) {
+  const q = update.callback_query;
+  if (typeof q?.id !== "string" || !Number.isInteger(q?.from?.id) || q.from.is_bot) return { ignored: "not a tap" };
+  if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+  const { api, paired, menu } = await job.call("route", {});
+  const answer = async (text) => {
+    try {
+      await telegram(job, api, "answerCallbackQuery", { body: { callback_query_id: q.id, ...(text ? { text: [...text].slice(0, TAP_SAID_MAX).join("") } : {}) } });
+    } catch {}
+  };
+  if (!paired || paired.user !== q.from.id || paired.chat !== q.message?.chat?.id) {
+    await answer(NOT_YOURS);
+    return { ignored: "not its owner's" };
+  }
+  if (!job.door) {
+    await answer("This chat isn't linked to your agent.");
+    return { ignored: "not linked" };
+  }
+  // a bridge that takes no answer through a door (an older one, its
+  // computer not restarted since): not sent, so none is said sent
+  if (!takes(menu, job.door, "prompt_response")) {
+    await answer(TAP_ELSEWHERE);
+    return { ignored: "its agent takes no taps yet" };
+  }
+  const data = /^q:(\d{1,15}):(\d{1,2})$/.exec(typeof q.data === "string" ? q.data : "");
+  const took = data ? await job.call("tap", { n: Number(data[1]), i: Number(data[2]), agent: job.door.to, chat: q.message.chat.id, message: q.message?.message_id }) : { why: "closed" };
+  if (!took.card) {
+    await answer(TAP_STALE[took.why] ?? TAP_CLOSED);
+    return { ignored: `a question ${took.why}` };
+  }
+  const c = took.card;
+  await job.publish("chat", { kind: "prompt_response", prompt: c.prompt, option: c.option, agent: c.agent, turn: c.turn, relayed: job.door.relayed }, "prompt_response");
+  await answer(`Sent: ${c.label}`);
+  return { answered: c.option };
+}
+
+/// The cards kept: the newest CARDS_MAX still open and the newest
+/// CARDS_MAX closed, so closures (most of them of questions never shown
+/// with buttons) never push out a card still open.
+function prune(sql) {
+  for (const which of ["closed IS NULL", "closed IS NOT NULL"]) sql.exec(`DELETE FROM cards WHERE n IN (SELECT n FROM cards WHERE ${which} ORDER BY n DESC LIMIT -1 OFFSET ?)`, CARDS_MAX);
+}
+
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, words TEXT, PRIMARY KEY (chat, message))");
+    // the questions sent with buttons: what each button answers, where it
+    // was sent, and whether it was tapped or closed since
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS cards (n INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, turn TEXT NOT NULL, prompt TEXT NOT NULL, options TEXT NOT NULL, expires INTEGER, chat INTEGER, message INTEGER, tapped TEXT, closed TEXT, UNIQUE (agent, turn, prompt))");
   }
 
   get(k) {
@@ -455,27 +812,32 @@ export class App extends DurableObject {
     return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true };
   }
 
-  async connect({ platform, api = TELEGRAM, attempt } = {}, job) {
+  // `platform`, which a page before `job.inbox` named, is not read
+  // (docs/technical-debt-ledger.md, "Telegram's connect takes a `platform`
+  // it does not read")
+  async connect({ api = TELEGRAM, attempt } = {}, job) {
     const base = new URL(api).origin;
     // the attempt its page named, if it named one, with each answer
     const said = typeof attempt === "string" ? { attempt } : {};
-    const inbox = `${new URL(platform).origin}/api/f/${job.fragment}/inbox`;
     const me = await telegram(job, base, "getMe");
     if (!me.ok || typeof me.result?.username !== "string") {
       await job.call("known", { error: `Telegram didn't take that bot token (${me.description}).`, ...said });
       return { connected: false };
     }
-    const query = new URLSearchParams({ url: inbox, allowed_updates: JSON.stringify(["message"]) }).toString();
-    const hook = await telegram(job, base, "setWebhook", { query: `${query}&secret_token={{TELEGRAM_WEBHOOK_SECRET}}` });
+    const hook = await setHook(job, base);
     if (!hook.ok) {
       await job.call("known", { error: `Telegram didn't take its webhook (${hook.description}).`, ...said });
       return { connected: false };
     }
-    await job.call("known", { bot: { id: me.result.id, username: me.result.username }, api: base, ...said });
+    await job.call("known", { bot: { id: me.result.id, username: me.result.username }, api: base, updates: UPDATES, ...said });
+    // the bot's `/` menu, as its agent last posted it here: another bot's
+    // token has none until it is set
+    const { menu } = await job.call("route", {});
+    if (menu && menu.agent === job.door?.to) await setMenu(job, base, takes(menu, job.door, "command") ? menu.commands : []);
     return { connected: true, bot: me.result.username };
   }
 
-  known({ bot, api, error, attempt = null }, call) {
+  known({ bot, api, error, attempt = null, updates = null }, call) {
     if (call.agent) throw new Error("its owner connects it, in person");
     if (typeof attempt === "string") this.put("answered", [...(this.get("answered") ?? []), attempt.slice(0, 64)].slice(-ANSWERED_MAX));
     if (error) {
@@ -484,15 +846,38 @@ export class App extends DurableObject {
     }
     this.put("error", null);
     // another bot: the account paired with the one before is no one here,
-    // and its update ids are another bot's
+    // and its update and message ids are another bot's
     if (this.get("bot")?.id !== bot.id) {
       this.put("paired", null);
       this.put("pairing", null);
       this.ctx.storage.sql.exec("DELETE FROM seen");
+      this.ctx.storage.sql.exec("DELETE FROM said");
     }
     this.put("bot", { id: bot.id, username: String(bot.username).slice(0, 64) });
     this.put("api", api);
     this.put("held", null);
+    // what its webhook takes now, as `connect` set it
+    this.put("updates", Array.isArray(updates) ? updates.filter((u) => typeof u === "string").slice(0, 16) : null);
+    this.put("elsewhere", null);
+    return { ok: true };
+  }
+
+  // a run of `subscribe` holding its webhook to set it again, while no
+  // other run holds it (or one cut short has held it SUBSCRIBING_MS)
+  subscribing() {
+    const at = this.get("subscribing");
+    if (Number.isFinite(at) && Date.now() < at + SUBSCRIBING_MS) return { claimed: false };
+    this.put("subscribing", Date.now());
+    return { claimed: true };
+  }
+
+  // its webhook set again by `subscribe` (`taken`: it takes UPDATES now),
+  // found elsewhere than its inbox (so this list is not asked again until
+  // its owner connects it), or not answered (asked again next run); let go
+  subscribed({ outcome }) {
+    if (outcome === "taken") this.put("updates", [...UPDATES]);
+    if (outcome === "elsewhere") this.put("elsewhere", UPDATES.join(","));
+    this.put("subscribing", null);
     return { ok: true };
   }
 
@@ -570,6 +955,26 @@ export class App extends DurableObject {
     return { fresh };
   }
 
+  // Telegram messages of chat `chat` that are chat record `seq`: its
+  // owner's message relayed (with the digest of what it said, `words`), or
+  // the messages an agent's reply went in. The newest SAID_MAX are kept,
+  // by message id (Telegram counts a chat's messages up); an edit's record
+  // takes its message's place.
+  said({ chat, messages, seq }) {
+    for (const { id, words = null } of messages) {
+      this.ctx.storage.sql.exec("INSERT INTO said (chat, message, seq, words) VALUES (?, ?, ?, ?) ON CONFLICT (chat, message) DO UPDATE SET seq = excluded.seq, words = excluded.words", chat, id, seq, words);
+    }
+    this.ctx.storage.sql.exec("DELETE FROM said WHERE rowid NOT IN (SELECT rowid FROM said ORDER BY message DESC LIMIT ?)", SAID_MAX);
+    return { ok: true };
+  }
+
+  // the chat record Telegram message `message` is, or null, and the digest
+  // of what it said: one this connector relayed or sent, while it is kept
+  quoted({ chat, message }) {
+    const row = this.ctx.storage.sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
+    return { seq: row ? row.seq : null, words: row?.words ?? null };
+  }
+
   // a relayed message the agent owes an answer: `typing` shows it working
   // while this one is the latest owed and unanswered (a newer message
   // takes over; the next answer `mirror` sends ends it)
@@ -590,25 +995,108 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // where its runs talk to Telegram, and with whom
+  // where its runs talk to Telegram, and with whom: its bot, the account
+  // paired, its agent's menu as it posted it here, and whether its webhook
+  // takes taps on buttons (`buttons`: set by this release's `connect`)
   route() {
     const paired = this.get("paired");
-    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null };
+    const bot = this.get("bot");
+    const updates = this.get("updates");
+    const current = Array.isArray(updates) && updates.length === UPDATES.length && UPDATES.every((u) => updates.includes(u));
+    // set with another list than this release's, and not found elsewhere
+    // for this one: `subscribe` sets it again
+    const resubscribe = bot !== null && !current && this.get("elsewhere") !== UPDATES.join(",");
+    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null, bot: bot ? { username: bot.username } : null, menu: this.get("menu"), buttons: (updates ?? []).includes("callback_query"), resubscribe };
+  }
+
+  // its agent's menu, as `menuSynced` read it from its `commands` record
+  // `seq` on `work`: one posted before the menu kept (its run came late)
+  // is not kept, so a runtime's old commands never come back
+  menu({ agent, commands, relays = [], seq }) {
+    if (typeof agent !== "string" || !Array.isArray(commands) || !Number.isInteger(seq)) throw new Error("a menu names its agent, its commands and its seq");
+    const was = this.get("menu");
+    if (Number.isInteger(was?.seq) && was.seq > seq) return { kept: false };
+    this.put("menu", { agent, commands: menuOf({ kind: "commands", agent, commands }, agent), relays: relaysOf({ relays }), seq });
+    return { kept: true };
+  }
+
+  // a question sent with buttons (`ask`): remembered once by its card
+  // (its agent, turn and prompt), the message it went in once sent;
+  // answers its number and whether the card closed meanwhile
+  card({ agent, turn, prompt, options, expires = null, chat = null, message = null }) {
+    if (typeof agent !== "string" || typeof turn !== "string" || typeof prompt !== "string" || !Array.isArray(options)) throw new Error("a card names its agent, turn, prompt and options");
+    const sql = this.ctx.storage.sql;
+    const kept = options.slice(0, 8).map((o) => ({ id: String(o?.id).slice(0, 32), label: String(o?.label).slice(0, 200) }));
+    const int = (v) => (Number.isInteger(v) ? v : null);
+    const find = () => sql.exec("SELECT n, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", agent, turn, prompt).toArray()[0];
+    let row = find();
+    if (!row) {
+      sql.exec("INSERT INTO cards (agent, turn, prompt, options, expires, chat) VALUES (?, ?, ?, ?, ?, ?)", agent, turn, prompt, JSON.stringify(kept), int(expires), int(chat));
+      prune(sql);
+      row = find();
+    }
+    if (int(message) !== null) sql.exec("UPDATE cards SET message = ? WHERE n = ?", message, row.n);
+    return { n: row.n, closed: row.closed !== null };
+  }
+
+  // a tap on button `i` of card `n`, on the message in `chat` it went in,
+  // for the agent bound now: taken once, while its card is open, unexpired
+  // and not tapped already; answers the card's answer, or `why` not
+  // (`answered`, `expired`, or another way it closed; `gone`: no such card
+  // or button here, or its number another connector's, on another message)
+  tap({ n, i, agent, chat, message }) {
+    const sql = this.ctx.storage.sql;
+    const row = Number.isInteger(n) ? sql.exec("SELECT * FROM cards WHERE n = ?", n).toArray()[0] : undefined;
+    if (!row || row.agent !== agent || row.chat !== chat) return { why: "gone" };
+    // shown, its message not kept yet (`ask` keeps it once Telegram
+    // answers): its owner taps again, and not on another message for it
+    if (row.message === null && row.closed === null) return { why: "not sent yet" };
+    if (row.message !== message) return { why: "gone" };
+    if (row.closed !== null) return { why: row.closed };
+    if (row.tapped !== null) return { why: "answered" };
+    if (row.expires !== null && Date.now() >= row.expires) return { why: "expired" };
+    const o = Number.isInteger(i) ? JSON.parse(row.options)[i] : undefined;
+    if (!o) return { why: "gone" };
+    sql.exec("UPDATE cards SET tapped = ? WHERE n = ?", o.id, n);
+    return { card: { agent: row.agent, turn: row.turn, prompt: row.prompt, option: o.id, label: o.label } };
+  }
+
+  // a card closed (`cardClosed`): no tap counts after; answers where its
+  // buttons are, the first time alone. One not shown yet (its question's
+  // run comes after) is kept closed, so it is never asked.
+  close({ agent, turn, prompt, outcome }) {
+    if (typeof agent !== "string" || typeof turn !== "string" || typeof prompt !== "string") throw new Error("a closure names its agent, turn and prompt");
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec("SELECT n, chat, message, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", agent, turn, prompt).toArray()[0];
+    if (!row) {
+      sql.exec("INSERT INTO cards (agent, turn, prompt, options, closed) VALUES (?, ?, ?, '[]', ?)", agent, turn, prompt, String(outcome).slice(0, 32));
+      prune(sql);
+      return { chat: null, message: null };
+    }
+    if (row.closed !== null) return { chat: null, message: null };
+    sql.exec("UPDATE cards SET closed = ? WHERE n = ?", String(outcome).slice(0, 32), row.n);
+    prune(sql);
+    return { chat: row.chat, message: row.message };
   }
 
   async intake({ record } = {}, job) {
     // its inbox's trigger alone: a member who calls it relays nothing
     if (job.via !== "channel") return { ignored: "only its inbox's trigger" };
     const update = record?.body?.payload;
-    const m = update?.message;
+    if (Number.isInteger(update?.update_id) && update.callback_query) return tapped(job, update);
+    // a message, or its sender's edit of one (`edited_message`)
+    const edit = update?.message == null && update?.edited_message != null;
+    const m = edit ? update.edited_message : update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-    const { api, paired } = await job.call("route", {});
-    // its words: its text, or a photo's or a file's caption
-    const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
-    // a pairing's answers are their own words alone: a forwarded `/start`
-    // or code is someone else's
-    const own = forwarded(m) === null && !m.via_bot && typeof m.text === "string" ? text : null;
+    const { api, paired, bot, menu, resubscribe } = await job.call("route", {});
+    // its words: its text, or a photo's or a file's caption, each with its
+    // hidden links
+    const text = (typeof m.text === "string" ? linked(m.text, m.entities) : typeof m.caption === "string" ? linked(m.caption, m.caption_entities) : "").trim();
+    // a pairing's answers, and a command, are their own words alone, as
+    // they sent them: a forwarded `/start` or code is someone else's, an
+    // edited one no answer
+    const own = !edit && forwarded(m) === null && !m.via_bot && typeof m.text === "string" ? m.text.trim() : null;
     const start = own === null ? null : /^\/start(?:@\w+)?\s+([0-9a-f]{32})$/.exec(own);
     if (start) return answerPairing(job, api, m, { nonce: start[1] });
     // anyone but the account its owner confirmed is no one here, but for
@@ -624,14 +1112,18 @@ export class App extends DurableObject {
       }
       return { ignored: "not its owner's" };
     }
-    // a voice or video message is not carried, its caption with it, so
-    // nothing of it is half heard
-    if (m.voice != null || m.video_note != null) {
-      await send(job, api, m.chat.id, NO_VOICE);
-      return { ignored: "a voice message" };
+    // an edit carries its words alone (its file went with the message), and
+    // one with none (a live location moving, a caption taken away) says
+    // nothing new
+    if (edit && !text) return { ignored: "an edit with no words" };
+    // a video message is not carried, so nothing spoken in it is half heard
+    if (m.video_note != null) {
+      await send(job, api, m.chat.id, NO_VIDEO_NOTE);
+      return { ignored: "a video message" };
     }
-    const file = fileOf(m);
-    if (!text && !file) {
+    const file = edit ? null : fileOf(m);
+    const words = text || described(m) || "";
+    if (!words && !file) {
       await send(job, api, m.chat.id, NOT_CARRIED);
       return { ignored: "not text or a file" };
     }
@@ -640,11 +1132,31 @@ export class App extends DurableObject {
       await tell(job, api, m.chat.id, "This chat isn't linked to your agent.");
       return { ignored: "not linked" };
     }
-    // whose words they are, said (`marked`): at most TEXT_MAX characters of
-    // Telegram's text, QUOTE_MAX of a quote, a mark a line and a header:
-    // within a record's text (the bridge's MESSAGE_TEXT_MAX_BYTES, 32 KiB)
-    const said = [...text].slice(0, TEXT_MAX).join("");
-    const relayed = marked(m, said) ?? said;
+    // a command of its agent's menu, typed as its owner's own words: that
+    // command, as in the chat (docs/chat-records.md, "A command"); off the
+    // menu, a menu another agent posted, or one whose bridge takes no
+    // command through a door, words
+    const command = own === null ? null : typed(own, takes(menu, job.door, "command") ? menu.commands : [], bot?.username);
+    if (command) {
+      await job.publish("chat", { kind: "command", command: command.command, ...(command.args ? { args: command.args } : {}), to: [job.door.to], relayed: job.door.relayed }, "command");
+      if (resubscribe) await subscribe(job, api);
+      return { relayed: true, command: command.command };
+    }
+    // whose words they are, said (`marked`): at most WORDS_MAX_BYTES of
+    // its words, links and all, QUOTE_MAX characters of a quote, a mark a
+    // line and a header: within a record's text (the bridge's
+    // MESSAGE_TEXT_MAX_BYTES, 32 KiB)
+    const said = within(words, WORDS_MAX_BYTES);
+    const mine = marked(m, said, file) ?? said;
+    const relayed = edit ? edited("Telegram", mine) : mine;
+    // the message of this chat it quotes, as the chat's record of it: the
+    // one it replies to, or the one an edit corrects (none it never saw);
+    // an edit that left its words as they were relayed says nothing new
+    const quotes = edit ? m.message_id : m.reply_to_message?.message_id;
+    const q = Number.isInteger(quotes) ? await job.call("quoted", { chat: m.chat.id, message: quotes }) : null;
+    const replyTo = q?.seq ?? null;
+    const digest = await digestOf(mine);
+    if (edit && q?.words === digest) return { ignored: "an edit that changed none of its words" };
     // its file, kept here before it is published: one too big for
     // Telegram to hand over is asked for not at all; one that does not
     // come is said so, and nothing of its message goes
@@ -659,8 +1171,11 @@ export class App extends DurableObject {
     }
     // owed before it is published, so an answer however quick ends it
     const { id } = await job.call("owe", {});
-    await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}) }, "message");
+    const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}), ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) }, "message");
+    if (Number.isInteger(m.message_id) && Number.isInteger(seq)) await job.call("said", { chat: m.chat.id, messages: [{ id: m.message_id, words: digest }], seq });
     const typing = await job.call("typing", { chat: m.chat.id, id });
+    // its webhook set again, once its words went (`routed`)
+    if (resubscribe) await subscribe(job, api);
     return { relayed: true, file: attachment !== null, typing: typing.run };
   }
 
@@ -698,10 +1213,14 @@ export class App extends DurableObject {
     const isWork = record.channel === "work";
     let text = "";
     let files = [];
+    let q = null;
     if (isWork) {
+      // its menu, and its cards' closures, as its agent posts them
+      if (b?.kind === "commands") return menuSynced(job, record);
+      if (b?.kind === "turn.prompt.closed") return cardClosed(job, record);
       // a question, only one that asks its owner (whom the door is theirs)
-      text = asked(b);
-      if (!text) return { sent: 0, why: "not a question" };
+      q = buttoned(b);
+      if (!q) return { sent: 0, why: "not a question" };
       if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
     } else {
       if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
@@ -709,14 +1228,26 @@ export class App extends DurableObject {
       files = Array.isArray(b.attachments) ? b.attachments : [];
       if (!text && !files.length) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired } = await job.call("route", {});
+    const { api, paired, buttons, menu } = await routed(job);
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
-    if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
+    // with buttons while its webhook takes their taps and its agent's
+    // bridge their answers, else as words
+    if (isWork && buttons && takes(menu, job.door, "prompt_response") && q.buttons.length && typeof b.turn === "string" && typeof b.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
+    if (isWork) return { sent: (await sendPlain(job, api, paired.chat, asked(b))).length };
+    // the messages its reply went in are its record as soon as each went,
+    // so a reply to one of them in Telegram quotes it, even while the rest
+    // of it is still going
+    const said = async (ids) => {
+      const messages = ids.filter(Number.isInteger).map((id) => ({ id }));
+      if (messages.length && Number.isInteger(record.seq)) await job.call("said", { chat: paired.chat, messages, seq: record.seq });
+    };
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
-    let sent = text ? await sendRich(job, api, paired.chat, text) : 0;
+    const words = text ? await sendRich(job, api, paired.chat, text) : [];
+    await said(words);
+    let sent = words.length;
     let carried = 0;
     const missed = [];
     // its account unpaired, or another paired, meanwhile: nothing more goes
@@ -724,10 +1255,13 @@ export class App extends DurableObject {
     // bounded: FILES_OUT_MAX files, each at most two sends
     for (const a of files.slice(0, FILES_OUT_MAX)) {
       const f = outgoing(a);
-      const why = f ? await sendFile(job, api, paired, f) : "lost";
-      if (why === "unpaired") return gone();
-      if (why) missed.push(NOT_SENT(f, why));
-      else carried += 1;
+      const out = f ? await sendFile(job, api, paired, f) : { why: "lost" };
+      if (out.why === "unpaired") return gone();
+      if (out.why) missed.push(NOT_SENT(f, out.why));
+      else {
+        carried += 1;
+        await said([out.id]);
+      }
     }
     if (files.length > FILES_OUT_MAX) missed.push(MORE_FILES(files.length - FILES_OUT_MAX));
     if (missed.length) {
