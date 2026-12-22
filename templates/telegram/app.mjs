@@ -21,14 +21,20 @@
 //   voice message or file they send (`fileOf`) is kept as one of this
 //   chat's blobs first, as a file attached in the chat is, and goes as the
 //   message's attachment, its caption its words; one too big, or of a kind
-//   it does not carry, is answered so there.
+//   it does not carry, is answered so there. A line of theirs that starts
+//   with `/` and names a command on their agent's menu (`/usage`, `/model
+//   opus`, `/stop`: applib/command.mjs) is that command, as typed in the
+//   chat; any other line is words. A tap on one of a question's buttons
+//   (`tapped`) answers it, as pressing it in the chat does.
 // - `mirror` (each reply an agent posts here, and each question it asks
 //   its owner on `work`, as applib/question.mjs words it) sends it to that
 //   account, while the door is open: a reply's words, then each of its
 //   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
 //   photo, a voice message, an audio file, or a document by its name);
-//   one that cannot go is said so, in a line after them. Their next message answers a question that takes
-//   words.
+//   one that cannot go is said so, in a line after them. A question's
+//   choices go as buttons (`ask`), which go once it closes, however it was
+//   answered; their next message answers a question that takes words. The
+//   agent's menu, as it posts it, is the bot's `/` menu (`setMenu`).
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
 //   for at most TYPING_ROUNDS_MAX rounds.
@@ -41,7 +47,8 @@
 // end-to-end encrypted. Direct messages only; text, voice messages, photos
 // and files in, and out.
 import { DurableObject } from "cloudflare:workers";
-import { asked } from "./applib/question.mjs";
+import { asked, buttoned } from "./applib/question.mjs";
+import { menuOf, typed } from "./applib/command.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -75,6 +82,25 @@ const MORE_NOTE = "(The rest is in the chat.)";
 const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
+// What its webhook takes from Telegram (`setWebhook`'s `allowed_updates`):
+// messages, and taps on a question's buttons. A webhook set before taps
+// were taken gets questions worded as before, with no buttons, until its
+// owner connects it again (`buttons`, below).
+const UPDATES = ["message", "callback_query"];
+// Questions whose buttons it remembers, the newest kept: a tap on an older
+// one's says it is closed.
+const CARDS_MAX = 64;
+// A button's label, in characters, and a tap's answer (`answerCallbackQuery`
+// shows at most 200).
+const LABEL_MAX = 64;
+const TAP_SAID_MAX = 200;
+// A command Telegram's `/` menu can name (`setMyCommands`): lowercase
+// letters, digits and underscores.
+const BOT_COMMAND = /^[a-z0-9_]{1,32}$/;
+// What a tap is answered with, but its own question's answer.
+const NOT_YOURS = "Only the Telegram account paired with your agent answers its questions.";
+const TAP_STALE = { answered: "This question was already answered.", expired: "This question has expired.", "not sent yet": "One moment: tap it again." };
+const TAP_CLOSED = "This question is closed.";
 // Connect attempts whose answer is kept, the latest last, so a page sees its
 // own however many answered between its polls.
 const ANSWERED_MAX = 16;
@@ -454,11 +480,132 @@ async function answerPairing(job, api, m, answer) {
   return { proposed, conflict: conflict === true, ...(why ? { why } : {}) };
 }
 
+/// A question its owner answers with a button (`buttoned`): remembered
+/// first (`card`: a button names it by a number, within Telegram's 64
+/// bytes of `callback_data`), then sent, one button an option, then its
+/// message remembered, so it goes once the card closes (`cardClosed`); a
+/// card closed meanwhile loses its buttons at once. Its words are cut
+/// within one message, which its buttons need.
+async function ask(job, api, paired, record, q) {
+  const b = record.body;
+  const card = { agent: record.principal, turn: b.turn, prompt: b.prompt, options: q.buttons, expires: Number.isInteger(b.expiresAt) ? b.expiresAt : null, chat: paired.chat };
+  const { n, closed: already } = await job.call("card", card);
+  // closed before it came (its closure's run went first): nothing to ask
+  if (already) return 0;
+  // a label too long for a button: every option numbered, in full in its
+  // words, so no two buttons read the same
+  const long = q.buttons.some((o) => [...o.label].length > LABEL_MAX);
+  const said = long ? `${q.text}\n\n${q.buttons.map((o, i) => `${i + 1}. ${o.label}`).join("\n")}` : q.text;
+  const label = (o, i) => {
+    const l = [...(long ? `${i + 1}. ${o.label}` : o.label)];
+    return l.length <= LABEL_MAX ? l.join("") : `${l.slice(0, LABEL_MAX - 1).join("")}…`;
+  };
+  const chars = [...said];
+  const more = `\n\n${MORE_NOTE}`;
+  const text = chars.length <= TEXT_MAX ? said : chars.slice(0, TEXT_MAX - more.length).join("") + more;
+  const inline_keyboard = q.buttons.map((o, i) => [{ text: label(o, i), callback_data: `q:${n}:${i}` }]);
+  const sent = await telegram(job, api, "sendMessage", { body: { chat_id: paired.chat, text, reply_markup: { inline_keyboard } } });
+  if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  const message = Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null;
+  const { closed } = await job.call("card", { ...card, message });
+  if (closed && message !== null) await unbutton(job, api, paired.chat, message);
+  return 1;
+}
+
+/// A question's buttons taken off its message, once it closed: nothing
+/// more to press. Telegram refusing it (the message deleted) is no failure.
+async function unbutton(job, api, chat, message) {
+  try {
+    await telegram(job, api, "editMessageReplyMarkup", { body: { chat_id: chat, message_id: message, reply_markup: { inline_keyboard: [] } } });
+  } catch {}
+}
+
+/// A card the agent closed (answered here or in the chat, expired or
+/// stopped): its buttons go, so none is pressed for nothing.
+async function cardClosed(job, record) {
+  const b = record.body;
+  if (typeof b.turn !== "string" || typeof b.prompt !== "string") return { sent: 0, why: "not a card's closure" };
+  const { chat, message } = await job.call("close", { agent: record.principal, turn: b.turn, prompt: b.prompt, outcome: typeof b.outcome === "string" ? b.outcome : "closed" });
+  if (!Number.isInteger(message)) return { sent: 0, why: "no buttons shown" };
+  const { api } = await job.call("route", {});
+  await unbutton(job, api, chat, message);
+  return { sent: 0, unbuttoned: true };
+}
+
+/// The bot's `/` menu (`setMyCommands`), as its agent's menu says: each
+/// command Telegram can name, described as the menu describes it. Whether
+/// Telegram took it; a refusal is no failure of the run.
+async function setMenu(job, api, menu) {
+  const commands = menu.filter((c) => BOT_COMMAND.test(c.name)).map((c) => ({ command: c.name, description: c.description || c.name }));
+  try {
+    return (await telegram(job, api, "setMyCommands", { body: { commands } })).ok;
+  } catch {
+    return false;
+  }
+}
+
+/// The agent's menu, as it posted it here (`commands`): kept, so its
+/// owner's `/name` is that command, and set as the bot's `/` menu.
+async function menuSynced(job, record) {
+  const menu = menuOf(record.body, record.principal);
+  if (!menu) return { sent: 0, why: "not its menu" };
+  const { kept } = await job.call("menu", { agent: record.principal, commands: menu, seq: record.seq });
+  if (!kept) return { sent: 0, why: "an older menu" };
+  const { api, bot } = await job.call("route", {});
+  if (!bot) return { sent: 0, menu: menu.length, why: "no bot connected" };
+  return { sent: 0, menu: menu.length, set: await setMenu(job, api, menu) };
+}
+
+/// A tap on one of a question's buttons (`callback_query`), from the
+/// account paired alone: the question's answer, as pressing it in the chat
+/// sends it (`prompt_response`, relayed as its owner's), taken once
+/// (`tap`); one already answered, closed or expired says so. Every tap is
+/// answered (`answerCallbackQuery`), so Telegram stops showing it pending.
+async function tapped(job, update) {
+  const q = update.callback_query;
+  if (typeof q?.id !== "string" || !Number.isInteger(q?.from?.id) || q.from.is_bot) return { ignored: "not a tap" };
+  if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+  const { api, paired } = await job.call("route", {});
+  const answer = async (text) => {
+    try {
+      await telegram(job, api, "answerCallbackQuery", { body: { callback_query_id: q.id, ...(text ? { text: [...text].slice(0, TAP_SAID_MAX).join("") } : {}) } });
+    } catch {}
+  };
+  if (!paired || paired.user !== q.from.id || paired.chat !== q.message?.chat?.id) {
+    await answer(NOT_YOURS);
+    return { ignored: "not its owner's" };
+  }
+  if (!job.door) {
+    await answer("This chat isn't linked to your agent.");
+    return { ignored: "not linked" };
+  }
+  const data = /^q:(\d{1,15}):(\d{1,2})$/.exec(typeof q.data === "string" ? q.data : "");
+  const took = data ? await job.call("tap", { n: Number(data[1]), i: Number(data[2]), agent: job.door.to, chat: q.message.chat.id, message: q.message?.message_id }) : { why: "closed" };
+  if (!took.card) {
+    await answer(TAP_STALE[took.why] ?? TAP_CLOSED);
+    return { ignored: `a question ${took.why}` };
+  }
+  const c = took.card;
+  await job.publish("chat", { kind: "prompt_response", prompt: c.prompt, option: c.option, agent: c.agent, turn: c.turn, relayed: job.door.relayed }, "prompt_response");
+  await answer(`Sent: ${c.label}`);
+  return { answered: c.option };
+}
+
+/// The cards kept: the newest CARDS_MAX still open and the newest
+/// CARDS_MAX closed, so closures (most of them of questions never shown
+/// with buttons) never push out a card still open.
+function prune(sql) {
+  for (const which of ["closed IS NULL", "closed IS NOT NULL"]) sql.exec(`DELETE FROM cards WHERE n IN (SELECT n FROM cards WHERE ${which} ORDER BY n DESC LIMIT -1 OFFSET ?)`, CARDS_MAX);
+}
+
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)");
+    // the questions sent with buttons: what each button answers, where it
+    // was sent, and whether it was tapped or closed since
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS cards (n INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, turn TEXT NOT NULL, prompt TEXT NOT NULL, options TEXT NOT NULL, expires INTEGER, chat INTEGER, message INTEGER, tapped TEXT, closed TEXT, UNIQUE (agent, turn, prompt))");
   }
 
   get(k) {
@@ -495,17 +642,21 @@ export class App extends DurableObject {
       await job.call("known", { error: `Telegram didn't take that bot token (${me.description}).`, ...said });
       return { connected: false };
     }
-    const query = new URLSearchParams({ url: inbox, allowed_updates: JSON.stringify(["message"]) }).toString();
+    const query = new URLSearchParams({ url: inbox, allowed_updates: JSON.stringify(UPDATES) }).toString();
     const hook = await telegram(job, base, "setWebhook", { query: `${query}&secret_token={{TELEGRAM_WEBHOOK_SECRET}}` });
     if (!hook.ok) {
       await job.call("known", { error: `Telegram didn't take its webhook (${hook.description}).`, ...said });
       return { connected: false };
     }
-    await job.call("known", { bot: { id: me.result.id, username: me.result.username }, api: base, ...said });
+    await job.call("known", { bot: { id: me.result.id, username: me.result.username }, api: base, updates: UPDATES, ...said });
+    // the bot's `/` menu, as its agent last posted it here: another bot's
+    // token has none until it is set
+    const { menu } = await job.call("route", {});
+    if (menu && menu.agent === job.door?.to) await setMenu(job, base, menu.commands);
     return { connected: true, bot: me.result.username };
   }
 
-  known({ bot, api, error, attempt = null }, call) {
+  known({ bot, api, error, attempt = null, updates = null }, call) {
     if (call.agent) throw new Error("its owner connects it, in person");
     if (typeof attempt === "string") this.put("answered", [...(this.get("answered") ?? []), attempt.slice(0, 64)].slice(-ANSWERED_MAX));
     if (error) {
@@ -523,6 +674,8 @@ export class App extends DurableObject {
     this.put("bot", { id: bot.id, username: String(bot.username).slice(0, 64) });
     this.put("api", api);
     this.put("held", null);
+    // what its webhook takes now, as `connect` set it
+    this.put("updates", Array.isArray(updates) ? updates.filter((u) => typeof u === "string").slice(0, 16) : null);
     return { ok: true };
   }
 
@@ -620,20 +773,94 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // where its runs talk to Telegram, and with whom
+  // where its runs talk to Telegram, and with whom: its bot, the account
+  // paired, its agent's menu as it posted it here, and whether its webhook
+  // takes taps on buttons (`buttons`: set by this release's `connect`)
   route() {
     const paired = this.get("paired");
-    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null };
+    const bot = this.get("bot");
+    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null, bot: bot ? { username: bot.username } : null, menu: this.get("menu"), buttons: (this.get("updates") ?? []).includes("callback_query") };
+  }
+
+  // its agent's menu, as `menuSynced` read it from its `commands` record
+  // `seq` on `work`: one posted before the menu kept (its run came late)
+  // is not kept, so a runtime's old commands never come back
+  menu({ agent, commands, seq }) {
+    if (typeof agent !== "string" || !Array.isArray(commands) || !Number.isInteger(seq)) throw new Error("a menu names its agent, its commands and its seq");
+    const was = this.get("menu");
+    if (Number.isInteger(was?.seq) && was.seq > seq) return { kept: false };
+    this.put("menu", { agent, commands: menuOf({ kind: "commands", agent, commands }, agent), seq });
+    return { kept: true };
+  }
+
+  // a question sent with buttons (`ask`): remembered once by its card
+  // (its agent, turn and prompt), the message it went in once sent;
+  // answers its number and whether the card closed meanwhile
+  card({ agent, turn, prompt, options, expires = null, chat = null, message = null }) {
+    if (typeof agent !== "string" || typeof turn !== "string" || typeof prompt !== "string" || !Array.isArray(options)) throw new Error("a card names its agent, turn, prompt and options");
+    const sql = this.ctx.storage.sql;
+    const kept = options.slice(0, 8).map((o) => ({ id: String(o?.id).slice(0, 32), label: String(o?.label).slice(0, 200) }));
+    const int = (v) => (Number.isInteger(v) ? v : null);
+    const find = () => sql.exec("SELECT n, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", agent, turn, prompt).toArray()[0];
+    let row = find();
+    if (!row) {
+      sql.exec("INSERT INTO cards (agent, turn, prompt, options, expires, chat) VALUES (?, ?, ?, ?, ?, ?)", agent, turn, prompt, JSON.stringify(kept), int(expires), int(chat));
+      prune(sql);
+      row = find();
+    }
+    if (int(message) !== null) sql.exec("UPDATE cards SET message = ? WHERE n = ?", message, row.n);
+    return { n: row.n, closed: row.closed !== null };
+  }
+
+  // a tap on button `i` of card `n`, on the message in `chat` it went in,
+  // for the agent bound now: taken once, while its card is open, unexpired
+  // and not tapped already; answers the card's answer, or `why` not
+  // (`answered`, `expired`, or another way it closed; `gone`: no such card
+  // or button here, or its number another connector's, on another message)
+  tap({ n, i, agent, chat, message }) {
+    const sql = this.ctx.storage.sql;
+    const row = Number.isInteger(n) ? sql.exec("SELECT * FROM cards WHERE n = ?", n).toArray()[0] : undefined;
+    if (!row || row.agent !== agent || row.chat !== chat) return { why: "gone" };
+    // shown, its message not kept yet (`ask` keeps it once Telegram
+    // answers): its owner taps again, and not on another message for it
+    if (row.message === null && row.closed === null) return { why: "not sent yet" };
+    if (row.message !== message) return { why: "gone" };
+    if (row.closed !== null) return { why: row.closed };
+    if (row.tapped !== null) return { why: "answered" };
+    if (row.expires !== null && Date.now() >= row.expires) return { why: "expired" };
+    const o = Number.isInteger(i) ? JSON.parse(row.options)[i] : undefined;
+    if (!o) return { why: "gone" };
+    sql.exec("UPDATE cards SET tapped = ? WHERE n = ?", o.id, n);
+    return { card: { agent: row.agent, turn: row.turn, prompt: row.prompt, option: o.id, label: o.label } };
+  }
+
+  // a card closed (`cardClosed`): no tap counts after; answers where its
+  // buttons are, the first time alone. One not shown yet (its question's
+  // run comes after) is kept closed, so it is never asked.
+  close({ agent, turn, prompt, outcome }) {
+    if (typeof agent !== "string" || typeof turn !== "string" || typeof prompt !== "string") throw new Error("a closure names its agent, turn and prompt");
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec("SELECT n, chat, message, closed FROM cards WHERE agent = ? AND turn = ? AND prompt = ?", agent, turn, prompt).toArray()[0];
+    if (!row) {
+      sql.exec("INSERT INTO cards (agent, turn, prompt, options, closed) VALUES (?, ?, ?, '[]', ?)", agent, turn, prompt, String(outcome).slice(0, 32));
+      prune(sql);
+      return { chat: null, message: null };
+    }
+    if (row.closed !== null) return { chat: null, message: null };
+    sql.exec("UPDATE cards SET closed = ? WHERE n = ?", String(outcome).slice(0, 32), row.n);
+    prune(sql);
+    return { chat: row.chat, message: row.message };
   }
 
   async intake({ record } = {}, job) {
     // its inbox's trigger alone: a member who calls it relays nothing
     if (job.via !== "channel") return { ignored: "only its inbox's trigger" };
     const update = record?.body?.payload;
+    if (Number.isInteger(update?.update_id) && update.callback_query) return tapped(job, update);
     const m = update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-    const { api, paired } = await job.call("route", {});
+    const { api, paired, bot, menu } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption
     const text = typeof m.text === "string" ? m.text.trim() : typeof m.caption === "string" ? m.caption.trim() : "";
     // a pairing's answers are their own words alone: a forwarded `/start`
@@ -668,6 +895,14 @@ export class App extends DurableObject {
     if (!job.door) {
       await tell(job, api, m.chat.id, "This chat isn't linked to your agent.");
       return { ignored: "not linked" };
+    }
+    // a command of its agent's menu, typed as its owner's own words: that
+    // command, as in the chat (docs/chat-records.md, "A command"); off the
+    // menu (or a menu another agent posted), words
+    const command = own === null ? null : typed(own, menu?.agent === job.door.to ? menu.commands : [], bot?.username);
+    if (command) {
+      await job.publish("chat", { kind: "command", command: command.command, ...(command.args ? { args: command.args } : {}), to: [job.door.to], relayed: job.door.relayed }, "command");
+      return { relayed: true, command: command.command };
     }
     // whose words they are, said (`marked`): at most TEXT_MAX characters of
     // Telegram's text, QUOTE_MAX of a quote, a mark a line and a header:
@@ -727,10 +962,14 @@ export class App extends DurableObject {
     const isWork = record.channel === "work";
     let text = "";
     let files = [];
+    let q = null;
     if (isWork) {
+      // its menu, and its cards' closures, as its agent posts them
+      if (b?.kind === "commands") return menuSynced(job, record);
+      if (b?.kind === "turn.prompt.closed") return cardClosed(job, record);
       // a question, only one that asks its owner (whom the door is theirs)
-      text = asked(b);
-      if (!text) return { sent: 0, why: "not a question" };
+      q = buttoned(b);
+      if (!q) return { sent: 0, why: "not a question" };
       if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
     } else {
       if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
@@ -738,11 +977,13 @@ export class App extends DurableObject {
       files = Array.isArray(b.attachments) ? b.attachments : [];
       if (!text && !files.length) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired } = await job.call("route", {});
+    const { api, paired, buttons } = await job.call("route", {});
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
-    if (isWork) return { sent: await sendPlain(job, api, paired.chat, text) };
+    // with buttons while its webhook takes their taps, else as words
+    if (isWork && buttons && q.buttons.length && typeof b.turn === "string" && typeof b.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
+    if (isWork) return { sent: await sendPlain(job, api, paired.chat, asked(b)) };
     // its words, then its files, each as Telegram shows it; those that
     // did not go are said so after them, where they are instead
     let sent = text ? await sendRich(job, api, paired.chat, text) : 0;

@@ -916,11 +916,7 @@ fn search_follows_reading(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// The shell's bundle's name (`shell.<hash>.js`): its page's one script,
-/// which holds every module of its own (crates/templates/bundle.rs).
-pub(super) fn shell_bundle() -> &'static str {
-    fragment_templates::BUILT.iter().find(|(at, p)| *at == "shell" && p.starts_with("shell.") && p.ends_with(".js")).map(|(_, p)| *p).expect("the shell's page is built")
-}
+pub(super) use fragment_templates::shell_bundle;
 
 /// An agent's colour by its identity, as the agent template's
 /// agent-color.js makes it (the shell's bundle holds it, and the chat links
@@ -947,6 +943,8 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
         "the shell's bundle, named by its hash, is the release's bytes, typed, kept for good, never sniffed",
         r.status == 200
             && r.bytes == built.bytes
+            && r.header("sourcemap").is_empty()
+            && r.header("x-sourcemap").is_empty()
             && r.header("content-type") == "text/javascript; charset=utf-8"
             && r.header("cache-control") == "public, max-age=31536000, immutable"
             && r.header("x-content-type-options") == "nosniff",
@@ -1014,6 +1012,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
         json!({ "release": release, "page": page.header("x-fragment-deploy"), "file": r.header("x-fragment-deploy"), "api": me.header("x-fragment-deploy"), "refused": refused.header("x-fragment-deploy") }),
     );
     let paths = [
+        format!("/__shell/{bundle}.map"),
         "/__shell/CREDITS.md".to_string(),
         "/__shell/index.html".into(),
         "/__shell/vendor/lucide-LICENSE".into(),
@@ -9496,7 +9495,7 @@ fn icon_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str, shots: &std::
 const APPS_HASH_PROBE: &str = "(() => { const blobs = window.__appsBlobs ??= new Map(); if (!window.__appsObjectURL) { const make = URL.createObjectURL.bind(URL); window.__appsObjectURL = make; URL.createObjectURL = (blob) => { const url = make(blob); blobs.set(url, blob); return url; }; } window.__appsHash = async (value) => { const blob = typeof value === 'string' ? blobs.get(value) ?? await fetch(value, { headers: { 'x-fragment-shell': '1' } }).then((r) => r.blob()) : value; const bytes = await blob.arrayBuffer(); const hash = await crypto.subtle.digest('SHA-256', bytes); return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join(''); }; return true; })()";
 
 const APPS_RACE_PROBE: &str = "(() => {
-  // where apps-page.js sits in the shell's bundle (`bundle_ranges`): a
+  // where apps-page.js sits in the shell's bundle (build.rs): a
   // stack names a frame's line and column there, not its module
   const ranges = APPS_PAGE_RANGES;
   const fromAppsPage = () => [...new Error().stack.matchAll(/\\/__shell\\/shell\\.[0-9a-f]+\\.js:(\\d+):(\\d+)/g)]
@@ -9544,67 +9543,14 @@ const APPS_RACE_PROBE: &str = "(() => {
   return true;
 })()";
 
-/// The probe that holds the Apps page's own reads (`APPS_RACE_PROBE`), told
-/// where apps-page.js sits in the shell's bundle.
-fn apps_race_probe() -> Result<String> {
-    let ranges = bundle_ranges("cell/shell/apps-page.js")?;
-    anyhow::ensure!(!ranges.is_empty(), "the shell's bundle holds apps-page.js");
-    Ok(APPS_RACE_PROBE.replacen("const ranges = APPS_PAGE_RANGES;", &format!("const ranges = {};", serde_json::to_string(&ranges)?), 1))
-}
-
-/// Where `source` (a repo path) sits in the shell's bundle, by its source
-/// map: each run of generated code it maps to that source, as its line,
-/// first column and the column past it (0-based, as a map counts them).
-fn bundle_ranges(source: &str) -> Result<Vec<(u32, u32, u32)>> {
-    let js = std::str::from_utf8(fragment_templates::shell(shell_bundle()).context("the shell's bundle")?.bytes)?;
-    let map_name = js.trim_end().rsplit("//# sourceMappingURL=").next().context("the bundle names its map")?;
-    let map: Value = serde_json::from_slice(fragment_templates::shell(map_name).context("the bundle's map")?.bytes)?;
-    let wanted = map["sources"].as_array().and_then(|s| s.iter().position(|s| s == source)).with_context(|| format!("the map names {source}"))? as i64;
-    let digit = |c: u8| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|&d| d == c).map(|d| d as i64);
-    let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
-    let mut source_at = 0i64;
-    for (line, segments) in map["mappings"].as_str().context("its mappings")?.split(';').enumerate() {
-        let mut column = 0i64;
-        let mut open: Option<u32> = None;
-        for segment in segments.split(',').filter(|g| !g.is_empty()) {
-            // a segment's fields, each a base64 VLQ, relative to the last
-            let (mut fields, mut value, mut shift) = (Vec::new(), 0i64, 0);
-            for c in segment.bytes() {
-                let d = digit(c).context("a mapping's digit")?;
-                value += (d & 31) << shift;
-                shift += 5;
-                if d & 32 == 0 {
-                    fields.push(if value & 1 == 1 { -(value >> 1) } else { value >> 1 });
-                    (value, shift) = (0, 0);
-                }
-            }
-            column += fields[0];
-            if let Some(from) = open.take() {
-                ranges.push((line as u32, from, column as u32));
-            }
-            if fields.len() > 1 {
-                source_at += fields[1];
-                if source_at == wanted {
-                    open = Some(column as u32);
-                }
-            }
-        }
-        if let Some(from) = open {
-            ranges.push((line as u32, from, u32::MAX));
-        }
-    }
-    // runs next to each other, one
-    ranges.dedup_by(|b, a| if a.0 == b.0 && a.2 == b.1 { a.2 = b.2; true } else { false });
-    Ok(ranges)
-}
-
 /// Access and card responses held at the browser, then answered in both
 /// orders around a sharing change and around closing and reopening Apps.
 /// Every answer is the server's own at the time its request was made; the
 /// final text and card's bytes must be the newest visit's and request's.
 fn apps_response_races_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str) -> Result<()> {
     let wait = std::time::Duration::from_secs(60);
-    let race_probe = apps_race_probe()?;
+    let ranges = include_str!(concat!(env!("OUT_DIR"), "/apps-page-ranges.json"));
+    let race_probe = APPS_RACE_PROBE.replacen("APPS_PAGE_RANGES", ranges, 1);
     let row = format!("document.querySelector({})", js(&format!("#apps-page .app-row[data-fragment=\"{app}\"]")));
     let access = format!("{row}?.querySelector('.app-row-access')?.textContent ?? ''");
     let card = format!("{row}?.querySelector('.app-row-card')");
