@@ -4,73 +4,65 @@ description: Design apps, sites, charts and games. Review UI contrast.
 metadata:
   hermes:
     tags: [Design, UI, Typography, Data Visualization]
-    related_skills: [image-generation-finite]
+    related_skills: [apps-finite, image-generation-finite]
 ---
 
-# Finite Design
+# Design for Fragment
 
-Make the work feel specific to its subject and useful to its audience. Scale
-the effort to the request. For Fragment apps, `apps-finite` owns the build,
-publish and first-reveal workflow; this skill supplies visual judgment.
+Follow the person's brief and existing brand. For a focused edit, keep what
+works. For critique only, start with the element the person named, or else
+the biggest obstacle to the task. Report the problem it creates for the user
+and a concrete improvement. Use supplied colors or measurements directly.
+Build or edit only when asked. Follow `apps-finite` for state, the first
+reveal and sharing.
 
-## Choose a direction
+## Compose the working screen
 
-Start with the audience, the view's main job and the existing brand. Preserve
-what already works unless the human wants a new direction.
+What will someone come back to do? Open on the content that lets them do it.
+The shell already names the app. Put the action beside the facts needed to
+take it and show its effect there. Open secondary forms and details in context.
 
-For new work, choose a visual idea from the subject's world: its materials,
-artifacts, setting or language. A literary archive, a garden planner and a
-trading screen should have different reasons for their type, color and density.
-Use real content early; it should shape the layout. Consult references when
-they resolve an uncertain choice, then make the direction tangible in a small
-draft. A minor edit needs no new design process.
+Let the subject shape the typography, proportions and one useful detail.
+Use these as starting points.
 
-## Design with intent
+- **Ledger** — ruled rows, aligned figures and a total that explains what changed.
+- **Workspace** — a compact list beside a selected item. Open a real item on desktop.
+- **Instrument** — a precise readout and tactile controls grouped by what they change.
+- **Folio** — a quiet index, expressive type and a comfortable reading measure.
+- **Graphic print** — bold numbers, flat color and strong divisions by time or place.
+- **Console** — live signals on shared scales. See [Data visualization](references/dataviz.md).
+- **Catalogue** — distinct silhouettes, materials and captions that invite comparison.
+- **Play** — legible pieces and clear pressed, progress and outcome states. See [Games](references/games.md).
 
-- **Specificity.** Give the work a memorable choice rooted in the brief: type,
-  composition, imagery or an interaction. Keep the supporting choices coherent.
-  If swapping the name and accent color makes it fit any product, revisit the
-  content and composition.
-- **Hierarchy.** Make the primary task or idea easy to find. Use scale, weight
-  and spacing to distinguish it from supporting detail. Content weight should
-  determine section size and rhythm.
-- **Structure.** Group related content through proximity and alignment. Use
-  cards, borders and labels where they express a real boundary or relationship.
-  Let prose breathe and keep dense information easy to compare.
-- **Consistency.** Reuse the project's components and tokens. Where none exist,
-  establish a small set of type, spacing and color roles as the design develops.
-  Choose fonts and colors for the subject; carry that choice across states.
-- **Restraint.** Spend detail where it helps the work. Motion can explain a
-  change, a shadow can signal elevation, and ornament can carry character.
-  Simplify effects that compete with the content or slow the task.
-- **Copy.** Use the person's vocabulary and concrete content. Say each idea
-  once. An action names what it does; an error explains how to recover.
-- **Imagery.** Use relevant photographs, illustrations, diagrams or product
-  screenshots. Keep a space clean when an asset adds nothing. For generated
-  imagery, follow `image-generation-finite` and its supported capabilities.
+On a phone, keep names, deciding values and status together. Let long names
+wrap and secondary details expand in place. Keep controls near the readout.
+Use desktop space to show related views together. For generated imagery,
+follow `image-generation-finite`.
 
-## Refine existing work
+## Set the palette and controls
 
-Name the biggest visible weakness before editing: unclear hierarchy, cramped
-spacing, weak type contrast, distracting decoration, or an unfinished state.
-Make a focused pass on that weakness and inspect the result before widening
-the change. Preserve the existing visual language unless it causes the problem.
+Reuse existing tokens for edits. For a new custom palette, pick a hue from the subject and
+a contrasting accent by name or OKLCH angle. Choose `daylight` for white with
+strong ink, `tinted` for colored paper, `bold` for saturated print, or `deep`
+or `night` for a dark canvas. For example, from the app directory run
 
-For critique only, start with the element the person named. Report the
-problem it creates for the user and a concrete improvement. Use supplied
-colors or measurements directly. Build or edit only when asked.
+```sh
+node "${HERMES_SKILL_DIR}/scripts/palette.cjs" indigo tinted amber > site/palette.css
+```
 
-## Review the result
+For plain Fragment styling, link `./__fragment.css` and replace all three
+arguments with `fragment` to get just the layout and control rules.
+Link `./palette.css` before your styles. With a custom palette, use `--ink` or `--ink-2` on
+`--ground` and `--surface`. Use `data-fill="accent"` for the key action and
+`data-fill="block"` for a field of color. Let children inherit the paired
+text color. Wrap control groups with `data-actions`.
 
-Inspect the rendered work at its actual size, at wide and narrow widths, in
-the modes it ships. Exercise the states affected by the change. Look for:
+Use a main landmark, sequential headings, 15–17px body text and labels at
+least 12px. Give each control its own 44 × 44px tap area, including toggles
+and small icons. Keep bars in normal flow. Preserve keyboard focus, unsaved
+input and reduced motion.
 
-- A clear focal point, readable type and grouping that matches the content.
-- Clipping, overlapping labels, crowded controls or a layout that loses its
-  hierarchy on a phone.
-- Keyboard access, visible focus, meaningful labels and usable touch targets.
-- Loading, empty and error states that explain what happens next, where relevant.
-- Motion that respects reduced-motion preferences and leaves the task responsive.
+## Measure text contrast
 
 Measure text contrast against every background the text role can appear on,
 including interactive states and each shipped color mode. Normal text needs
@@ -84,10 +76,21 @@ and whether it passes. Compare the unrounded ratio against the minimum.
 Verify any suggested replacement on the same background.
 See [WCAG text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html).
 
-Use screenshots to judge composition and show meaningful changes. State what
-you checked and what remains untested.
+## Check the result once
 
-## When needed
+Use the browser pass in `apps-finite`. Keep the first reveal quick. When
+checking the finished app, cover these together.
 
-- For charts and dashboards, read [Data visualization](references/dataviz.md).
-- For browser-game art direction and readability, read [Games](references/games.md).
+- **Layout.** Inspect desktop (1280px) and phone (390px) in both themes. Check
+  real text contrast as above, wrapping without clipped or overflowing text,
+  and reachable controls while scrolling. Look for errors rendered on the page
+  as well as in the console.
+- **Behavior.** Perform the main action and verify its visible result. For
+  saved data, reload and find the same values in the list or history. Use
+  disposable entries and clean up. On failure, keep the input and explain how to recover.
+- **Access.** Test as the intended user. Keep edits restricted to editors by
+  default. Offer read-only viewers a clear view without unusable edit controls.
+  Never widen an operation's role or the app's visibility to make a test pass.
+
+Fix concrete defects together, recheck what changed and share promptly.
+Say what remains untested. Skip extra polish rounds.
