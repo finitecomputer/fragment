@@ -500,9 +500,10 @@ export async function billingSections(helpers, ledger, mine, back) {
   }
   // a trial is for a seat of one (docs/billing.md, "Trials"): no seat is added while it runs
   const trial = !!seat?.trialEnds;
+  // an org's keys are for its people: drawn in its section, once someone
+  // else is in it (an admin alone, as every seat bought makes one, keeps
+  // their own under Secrets)
   if (!alone) return org ? [billing, withKeys(orgSection(org, offer, mine.pays, trial), org)] : [billing];
-  // an admin alone keeps its keys here, for themselves until others join
-  if (org) withKeys(billing, org);
   // an admin alone adds seats for others: where something is sold, or by invoice
   const invoiced = !!org?.invoiced || mine.invoiced;
   if (!offer && !invoiced) return [billing];
