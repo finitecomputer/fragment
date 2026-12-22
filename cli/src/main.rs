@@ -1469,7 +1469,7 @@ enum VaultCmd {
         #[arg(long, value_name = "PROVIDER", requires = "apps", conflicts_with_all = ["agents", "hosts", "header", "format", "query", "basic", "sign", "keep_value"])]
         connection: Option<String>,
         /// Connected account id for a multi-account `--connection` provider
-        /// (from `fragment connection list`)
+        /// (its `id` in `GET /api/connections`)
         #[arg(long, value_name = "ACCOUNT_ID", requires = "connection")]
         account: Option<String>,
         /// A host it may be sent to (repeat for more): `api.example.com`,
@@ -3508,7 +3508,7 @@ fn run(cli: Cli) -> Result<()> {
                 let v: fragment_proto::vault::SecretList = c.call_as(c.get("/api/vault")?)?;
                 json_exit(j, &v);
                 for s in &v.secrets {
-                    // a connected account's state is its connection's (`fragment connection list`)
+                    // a connected account's state is its connection's (Settings → Connections)
                     let to = if let Some(ref conn) = s.connection {
                         match &conn.account {
                             Some(id) => format!("connection:{}/{id}", conn.provider),
