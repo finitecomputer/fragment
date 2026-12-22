@@ -13,23 +13,26 @@
   },
   "inbox": { "header": "x-telegram-bot-api-secret-token", "secret": "TELEGRAM_WEBHOOK_SECRET" },
   "operations": {
-    "state": { "kind": "query", "role": "owner", "description": "The bot, the Telegram account paired, a pairing waiting, the connect attempts answered lately, and whether its owner took their Vault's bot: {bot, error, paired, pairing, answered, held}." },
+    "state": { "kind": "query", "role": "owner", "description": "The bot, the Telegram account paired, a pairing waiting, the connect attempts answered lately, and whether its owner took their Vault's bot: {bot, error, paired, pairing, answered, held, refused}, `refused` its door's trouble: the refusal its platform gave it last that no retry mends, in its owner's words, or null." },
     "connect": { "kind": "job", "role": "owner", "input": { "type": "object", "properties": { "platform": { "type": "string", "maxLength": 200 }, "api": { "type": "string", "maxLength": 200 }, "attempt": { "type": "string", "maxLength": 64 } }, "additionalProperties": false }, "description": "Checks the bot token (TELEGRAM_BOT_TOKEN) and points the bot's webhook at this chat's inbox." },
     "hold": { "kind": "mutation", "role": "owner", "description": "Its owner takes the bot their Vault holds for this chat: until it connects, its setup page offers that bot again." },
     "pair": { "kind": "mutation", "role": "owner", "description": "Starts pairing, good for ten minutes: a link that opens the bot in Telegram, and a six-digit code to send the bot instead." },
     "confirm": { "kind": "mutation", "role": "owner", "input": { "type": "object", "required": ["user"], "properties": { "user": { "type": "integer" } }, "additionalProperties": false }, "description": "Its owner, in person, says the Telegram account that answered the pairing (its link or its code) is theirs." },
     "unpair": { "kind": "mutation", "role": "owner", "description": "Forgets the Telegram account paired." },
+    "refused": { "kind": "mutation", "input": { "type": "object", "required": ["error"], "properties": { "error": { "type": "string", "maxLength": 300 }, "at": { "type": "string", "maxLength": 64 } }, "additionalProperties": false }, "description": "Its door's trouble, kept from its own runs (applib/refusals.mjs): a refusal of its platform's no retry mends, in its owner's words, and the chat or room that refused it (none for its token)." },
     "known": { "kind": "mutation", "role": "owner", "input": { "type": "object", "properties": { "bot": { "type": "object" }, "api": { "type": "string" }, "error": { "type": "string" }, "attempt": { "type": "string", "maxLength": 64 } } } },
     "subscribing": { "kind": "mutation" },
     "subscribed": { "kind": "mutation", "input": { "type": "object", "required": ["outcome"], "properties": { "outcome": { "type": "string", "enum": ["taken", "elsewhere", "unanswered"] } }, "additionalProperties": false } },
     "propose": { "kind": "mutation", "input": { "type": "object", "required": ["user", "chat", "name"], "properties": { "nonce": { "type": "string" }, "code": { "type": "string" }, "user": { "type": "integer" }, "chat": { "type": "integer" }, "name": { "type": "string" } } } },
-    "seen": { "kind": "mutation", "input": { "type": "object", "required": ["update"], "properties": { "update": { "type": "integer" } } } },
+    "seen": { "kind": "mutation", "input": { "type": "object", "required": ["update"], "properties": { "update": { "type": "integer" }, "chat": { "type": "integer" } } } },
     "said": { "kind": "mutation", "input": { "type": "object", "required": ["chat", "messages", "seq"], "properties": { "chat": { "type": "integer" }, "messages": { "type": "array", "maxItems": 16, "items": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" }, "words": { "type": "string", "maxLength": 64 } }, "additionalProperties": false } }, "seq": { "type": "integer", "minimum": 1 } }, "additionalProperties": false } },
     "quoted": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["chat", "message"], "properties": { "chat": { "type": "integer" }, "message": { "type": "integer" } }, "additionalProperties": false } },
     "route": { "kind": "query", "role": "editor" },
-    "owe": { "kind": "mutation" },
-    "owed": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" } } } },
-    "answered": { "kind": "mutation" },
+    "owe": { "kind": "mutation", "input": { "type": "object", "properties": { "chat": { "type": "integer" } } } },
+    "owed": { "kind": "query", "role": "editor", "input": { "type": "object", "required": ["id"], "properties": { "id": { "type": "integer" }, "chat": { "type": "integer" } } } },
+    "answered": { "kind": "mutation", "input": { "type": "object", "properties": { "turn": { "type": "string", "maxLength": 64 } } } },
+    "started": { "kind": "mutation", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string", "maxLength": 64 }, "seq": { "type": "integer" } } } },
+    "ended": { "kind": "mutation", "input": { "type": "object", "required": ["turn"], "properties": { "turn": { "type": "string", "maxLength": 64 }, "seq": { "type": "integer" } } } },
     "menu": { "kind": "mutation", "input": { "type": "object", "required": ["agent", "commands"], "properties": { "agent": { "type": "string", "maxLength": 128 }, "commands": { "type": "array", "maxItems": 100 }, "relays": { "type": "array", "maxItems": 16 } } } },
     "card": { "kind": "mutation", "input": { "type": "object", "required": ["agent", "turn", "prompt", "options"], "properties": { "agent": { "type": "string", "maxLength": 128 }, "turn": { "type": "string", "maxLength": 128 }, "prompt": { "type": "string", "maxLength": 64 }, "options": { "type": "array", "maxItems": 8 } } } },
     "tap": { "kind": "mutation", "input": { "type": "object", "required": ["n", "i", "agent"], "properties": { "n": { "type": "integer" }, "i": { "type": "integer" }, "agent": { "type": "string", "maxLength": 128 } } } },
@@ -41,7 +44,7 @@
   "triggers": [
     { "channel": "inbox", "run": "intake" },
     { "channel": "chat", "from": "agent", "run": "mirror" },
-    { "channel": "work", "from": "agent", "kinds": ["turn.prompt", "turn.prompt.closed", "commands"], "run": "mirror" }
+    { "channel": "work", "kinds": ["turn.start", "turn.prompt", "turn.prompt.closed", "turn.end", "ask", "commands"], "run": "mirror" }
   ],
   "meta": { "title": "Telegram", "description": "A chat with your agent that you also reach from Telegram: your direct messages to your own bot come here as yours, and its replies go back. Telegram carries them as plain text, not end-to-end encrypted." }
 }

@@ -1,6 +1,6 @@
 ---
 name: design-finite
-description: Design direction and polish for sites, apps, charts and games. Use when creating a visual interface, critiquing a design, or improving its hierarchy, layout, typography or imagery.
+description: Design apps, sites, charts and games. Review UI contrast.
 metadata:
   hermes:
     tags: [Design, UI, Typography, Data Visualization]
@@ -56,8 +56,9 @@ spacing, weak type contrast, distracting decoration, or an unfinished state.
 Make a focused pass on that weakness and inspect the result before widening
 the change. Preserve the existing visual language unless it causes the problem.
 
-For critique only, report prioritized findings with the affected element,
-the problem it creates for the user and a concrete improvement.
+For critique only, start with the element the person named. Report the
+problem it creates for the user and a concrete improvement. Use supplied
+colors or measurements directly. Build or edit only when asked.
 
 ## Review the result
 
@@ -74,11 +75,14 @@ the modes it ships. Exercise the states affected by the change. Look for:
 Measure text contrast against every background the text role can appear on,
 including interactive states and each shipped color mode. Normal text needs
 at least 4.5:1, including muted labels, captions and placeholders. Use 3:1 only
-for text meeting WCAG's large-text definition. A muted role still has to be
+for large text (at least 18 pt regular or 14 pt bold). A muted role still has to be
 readable; reserve lower-contrast treatment for genuinely disabled controls or
 pure decoration. Verify the actual foreground/background pairs, accounting for
 opacity, rather than assuming a token name or lightness difference guarantees
-contrast. See [WCAG text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html).
+contrast. For a contrast review, report each style’s ratio, its AA minimum
+and whether it passes. Compare the unrounded ratio against the minimum.
+Verify any suggested replacement on the same background.
+See [WCAG text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html).
 
 Use screenshots to judge composition and show meaningful changes. State what
 you checked and what remains untested.

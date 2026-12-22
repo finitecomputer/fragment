@@ -512,6 +512,7 @@ impl RegistryCell {
             platform_agents: None,
             private_home: None,
             places: vec![],
+            messengers: None,
         })
     }
 

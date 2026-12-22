@@ -31,13 +31,13 @@ import { createChatList, newestChat } from "./chat-list.js";
 import { createSessionArchive } from "./session-archive.js";
 import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
-import { createOnboarding } from "./onboarding.js";
+import { createOnboarding, signInHref } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes, moveAlone } from "./agent-runtimes.js";
-import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
+import { createConnections, createAgentHomes, createSimplex, createConnectors, DOOR_CHAT } from "./connections.js";
 import { createSecrets } from "./secrets.js";
 import { createConnectorSetup } from "./connector-setup.js";
 import { el, section, line, actionLine, createSettings } from "./settings.js";
@@ -1700,8 +1700,9 @@ async function setPinned(name, pinned) {
 // which the list never shows). An agent's home is one of those (connections.js
 // `homeChatOf`), so this is known from the list alone, before any door is
 // read. Asked once more in the shell's dialog, which names it, and asked
-// again as it is confirmed. ----
-const DOOR_CHAT = new RegExp(`-(?:${[TELEGRAM.door, SLACK.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
+// again as it is confirmed (`may`: Settings' Remove of a connector whose
+// way in is off, which asks whether it is theirs still: connections.js
+// `offRow`). ----
 function deleteItems(name) {
   const f = byName(name);
   if (!f || f.kind !== "chat" || !own(f) || f.sharing?.reach === true || DOOR_CHAT.test(labelOf(name)) || threads.isPair(f)) return [];
@@ -1713,10 +1714,13 @@ const deleteDialog = $("delete-chat-dialog");
 let deleting = null;
 // its place when Delete was asked (`places.held`): the delete goes there, or nowhere
 let deleteAt = null;
-function askDelete(name) {
+// whether it may be deleted still, asked as it is confirmed
+let deleteMay = () => false;
+function askDelete(name, may = () => deleteItems(name).length > 0) {
   if (deleting) return;
   deleteDialog.dataset.fragment = name;
   deleteAt = places.held(name);
+  deleteMay = may;
   named($("delete-chat-title"), name, (t) => `Delete ${t}?`);
   $("delete-chat-error").hidden = true;
   $("delete-chat-go").textContent = "Delete";
@@ -1731,7 +1735,7 @@ $("delete-chat-form").onsubmit = async (e) => {
   const at = deleteAt;
   if (!name || !at || deleting) return;
   // gone from there meanwhile (its name another place's now): nothing to delete
-  if (!at.holds() || !deleteItems(name).length) return deleteDialog.close();
+  if (!at.holds() || !deleteMay()) return deleteDialog.close();
   deleting = name;
   for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = true;
   $("delete-chat-go").textContent = "Deleting…";
@@ -2070,8 +2074,10 @@ const { computerRow, computerKey, nameSimplex } = createSimplex({
 });
 const { telegramSection, slackSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
   api, el, section, actionLine, named, seg, computerAgents, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
-  connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  labelOf, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  removeChat: (name) => askDelete(name, () => own(byName(name) ?? {})),
   doorsRead: () => (forgetDoors(), renderChats()),
+  messengers: () => state.me?.messengers,
 });
 // Their seat as an action answered it (Billing's sleep choice, #609's
 // review): Settings' SimpleX follows it at once.
@@ -2509,7 +2515,7 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, p
   notices: () => state.notices, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); viewTaken(c); }, computerIs, reopenSettings, openScreen, markOffer,
-  reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
+  reads: () => reads, load, signInHref, openPage: (url) => openPage(url), openNoticeLink,
   onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
   // the open chat, its agents and where it keeps room, for a notice about
@@ -3101,7 +3107,7 @@ function firstAgentOffer(cls) {
 // Retry only a confirmed release mismatch, at 3, 6, 12, 24, then 30s,
 // bounded by eight minutes; other failures keep their usual Try again.
 const READ_DEPLOY_WAIT_MS = 8 * 60_000;
-const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
+const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false, signedOut: false };
 async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
@@ -3174,6 +3180,7 @@ async function load(changed = false) {
   if (listRead.error && !listRead.deploying) {
     reads.updating = false;
     reads.listFailed = true;
+    signedOutIs(listRead.error.status === 401);
     renderComputer();
     throw listRead.error;
   }
@@ -3183,6 +3190,7 @@ async function load(changed = false) {
   const left = deploying ? READ_DEPLOY_WAIT_MS - (Date.now() - reads.since) : 0;
   reads.updating = left > 0 && ![listRead, computerRead, noticesRead].some((r) => r.error && !r.deploying);
   reads.listFailed = !!listRead.error;
+  signedOutIs(false);
   if (reads.updating) {
     reads.timer = setTimeout(() => load().catch(() => {}), Math.min(reads.wait, left));
     reads.wait = Math.min(reads.wait * 2, 30_000);
@@ -3294,14 +3302,39 @@ function watchOn(watching, placeOf) {
     socketOn(watching, ws, placeOf);
   }, () => {
     watching.socket = null;
+    if (reads.signedOut) return;
     watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   });
 }
+// Whether no one is signed in here any more (their session ran out, or
+// ended in another tab): each read of the list says (`load`), and nothing
+// else. Then no wait brings a live list back, so none is waited for, and
+// the band says so with Sign in (computer.js `pageRow`). The page stays as
+// it is, for an app's window may hold words this page can't see. Looked at
+// again, it reads the list again, and once that answers its live lists
+// open again.
+function signedOutIs(on) {
+  const before = reads.signedOut;
+  reads.signedOut = on;
+  if (on) for (const w of [watching, watchingThere]) clearTimeout(w.timer);
+  else if (before) watchAgain();
+}
+// each live list that is shut opens again now
+function watchAgain() {
+  if (watching.on && !watching.socket) watchList();
+  if (watchingThere.on && !watchingThere.socket) watchThere();
+}
+// A browser hides why an upgrade was refused, so a socket that shut before
+// it opened asks who is signed in, as the fragment library's does
+// (cell/client.mjs, `checkedFrameCookie`): no one, and the list is read again.
+const askWho = () => api("GET", "/api/identities/me").catch((e) => { if (e.status === 401) listChanged(); });
 function socketOn(watching, ws, placeOf) {
   watching.socket = ws;
+  let opened = false;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
+    opened = true;
     clearTimeout(opening);
     watching.wait = 1000;
     listChanged();
@@ -3324,14 +3357,18 @@ function socketOn(watching, ws, placeOf) {
       watching.on = false;
       return;
     }
+    if (reads.signedOut) return;
+    // (the platform's own, at a private home, is refused by its key's: home-place.ts)
+    if (!opened && placeOf() === places.here) askWho();
     watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   };
 }
 // back on the page, a socket waiting to open again opens now
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && watching.on && !watching.socket) watchList();
-  if (!document.hidden && watchingThere.on && !watchingThere.socket) watchThere();
+  if (document.hidden) return;
+  if (reads.signedOut) listChanged();
+  else watchAgain();
 });
 
 const refresh = createSessionRefresh({

@@ -19,11 +19,20 @@
 //   before (`context`). docs/chat-records.md, "A message heard in a room".
 //   The platform stamps what it publishes the door's only while its owner
 //   has bound this chat as that agent's `slack` door.
-// - `mirror` (each reply the agent posts here, and each question it asks
-//   its owner on `work`, as applib/question.mjs words it) sends it to
-//   Slack: in the thread of the message its turn answers, or, with none
-//   known, in its room or its owner's DM. A question goes where its
-//   owner's answer counts: the room its turn was asked in, or their DM.
+// - `mirror` (each reply the agent posts here, and what of its turns on
+//   `work` Slack hears, as applib/turn-status.mjs takes and words each)
+//   sends it to Slack: in the thread of the message its turn answers, or,
+//   with none known, in its room or its owner's DM. A question for its
+//   owner goes only to their paired DM, even for a turn asked in a room,
+//   and with no account paired stays in Finite. A turn's end takes its
+//   message's 👀 off, and one that failed says so in its thread; the
+//   platform's own card asking its owner goes to their DM, saying to
+//   answer it in Finite. A refusal Slack would give again however often
+//   it is asked (its token, or a room that will not take it) ends its
+//   run, which returns saying so and keeps it as this door's trouble
+//   (`refused`, applib/refusals.mjs), never thrown, so its trigger is
+//   never paused for it; a connect mends a token, and what Slack delivers
+//   next from that room a room's.
 //
 // Anyone in a room the bot was added to, and anyone who DMs it, may ask
 // (decision 5), on its owner's computer and credits: a room takes at most
@@ -37,7 +46,10 @@
 // Slack carries it all as plain text to and from its servers, and every
 // member of a room reads what the agent says there. Text only, for now.
 import { DurableObject } from "cloudflare:workers";
-import { asked } from "./applib/question.mjs";
+import { Refused, refusing } from "./applib/refusals.mjs";
+import { onWork, turnOf, continuations } from "./applib/turn-status.mjs";
+
+export { turnOf, continuations };
 
 const SLACK = "https://slack.com";
 const PAIRING_MS = 10 * 60_000;
@@ -145,21 +157,6 @@ const atOf = (ts) => {
   return Number.isFinite(s) ? Math.round(s * 1000) : undefined;
 };
 
-const sha24 = async (s) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)))).slice(0, 24);
-
-/// A turn's id, as docs/chat-records.md defines it: the agent's, of the
-/// record that started it.
-export const turnOf = (agent, fragment, seq) => sha24(`${agent}|${fragment}/chat/${seq}`);
-
-/// The turn a restart's cut makes of `turn` (docs/chat-records.md,
-/// "Turns"; the bridge continues a turn once): its replies go where its do.
-const CONTINUATIONS = 1;
-export async function continuations(turn) {
-  const out = [];
-  for (let t = turn; out.length < CONTINUATIONS; ) out.push((t = await sha24(`continue\0${t}`)));
-  return out;
-}
-
 /// A Web API call, the bot's token filled at the platform's egress point,
 /// toward Slack's host alone (its secret's): a read as GET with its query,
 /// a write as POST with its JSON body.
@@ -186,13 +183,28 @@ async function maybe(fn, otherwise) {
   }
 }
 
+// The refusals no retry mends, in its owner's words: its token (revoked,
+// or its workspace gone), or a room that will not take its reply (its app
+// taken out of it, or the room archived or gone).
+const TOKEN_REFUSED = "Slack refused your app's token: set it up again.";
+const ROOM_REFUSED = "Slack wouldn't take your agent's reply in a channel: add its app to that channel again.";
+const REFUSALS = {
+  ...Object.fromEntries(["invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"].map((e) => [e, TOKEN_REFUSED])),
+  ...Object.fromEntries(["not_in_channel", "channel_not_found", "is_archived"].map((e) => [e, ROOM_REFUSED])),
+};
+
 async function post(job, api, channel, thread, text) {
   const sent = await slack(job, api, "chat.postMessage", { body: { channel, markdown_text: text, ...(thread ? { thread_ts: thread } : {}) } });
-  if (!sent.ok) throw new Error(`chat.postMessage: ${sent.error}`);
+  if (sent.ok) return;
+  if (!Object.hasOwn(REFUSALS, sent.error)) throw new Error(`chat.postMessage: ${sent.error}`);
+  // a token's refusal is no one room's
+  throw new Refused(REFUSALS[sent.error], REFUSALS[sent.error] === TOKEN_REFUSED ? null : channel);
 }
 
 /// What a run says to Slack when it may: a connector whose door is shut
-/// sends nothing, and that is no failure of the run.
+/// sends nothing, and that is no failure of the run; nor is a note
+/// `intake` sends that Slack refuses or never answers: a run held for it
+/// would count toward pausing every message after.
 async function tell(job, api, channel, thread, text) {
   try {
     await post(job, api, channel, thread, text);
@@ -233,6 +245,33 @@ async function contextOf(job, api, m, bot) {
   return before.slice(-CONTEXT_LINES_MAX);
 }
 
+/// A turn's end and the platform's card (applib/turn-status.mjs `onWork`),
+/// in Slack: an end takes its message's 👀 off (the agent works on it no
+/// more) and says a failure in its thread, or its owner's DM when no
+/// message here started it; the card asks its owner alone, in their DM.
+async function mirrorWork(w, { api, paired }, job) {
+  if (w.kind === "ask") {
+    if (!paired) return { sent: 0, why: "no account paired" };
+    await post(job, api, paired.dm, null, w.text);
+    return { sent: 1 };
+  }
+  let to = (await job.call("thread", { turn: w.turn })).to;
+  // an end that came before its message's intake kept where it was asked
+  // (a turn that failed at once) waits a moment for it, as a reply does
+  if (!to) {
+    await job.sleep(THREAD_WAIT_MS);
+    to = (await job.call("thread", { turn: w.turn })).to;
+  }
+  const where = to ?? (paired ? { channel: paired.dm, thread: null } : null);
+  let sent = 0;
+  if (w.text && where) {
+    await post(job, api, where.channel, where.thread, w.text);
+    sent = 1;
+  }
+  if (to?.ts) await maybe(() => slack(job, api, "reactions.remove", { body: { channel: to.channel, timestamp: to.ts, name: "eyes" } }));
+  return { sent, ended: true };
+}
+
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -261,7 +300,17 @@ export class App extends DurableObject {
     const pairing = p && Date.now() <= p.expires ? { code: p.code, expires: p.expires, candidate: p.candidate ? { user: p.candidate.user, name: p.candidate.name } : null } : null;
     // `verified`: a delivery signed by its secret came (Slack's URL check,
     // or any event since), so Slack sends here
-    return { bot: bot ? { name: bot.name, team: bot.teamName } : null, error: this.get("error"), verified: this.get("verified") === true, paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [] };
+    // `refused`: its door's trouble, a refusal of Slack's no retry mends
+    return { bot: bot ? { name: bot.name, team: bot.teamName } : null, error: this.get("error"), verified: this.get("verified") === true, paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], refused: this.get("refused") };
+  }
+
+  // its door's trouble (applib/refusals.mjs), in its owner's words, and
+  // the room that refused it (`at`; none for its token), until what mends
+  // it: a connect, for its token; that room reaching it again, for a room
+  refused({ error, at = null }) {
+    this.put("refused", String(error).slice(0, 300));
+    this.put("refused_at", at === null ? null : String(at).slice(0, 64));
+    return { ok: true };
   }
 
   async connect({ api = SLACK, attempt } = {}, job) {
@@ -296,6 +345,8 @@ export class App extends DurableObject {
     }
     this.put("bot", { team: bot.team, teamName: oneLine(bot.teamName), user: bot.user, name: oneLine(bot.name) });
     this.put("api", api);
+    this.put("refused", null);
+    this.put("refused_at", null);
     return { ok: true };
   }
 
@@ -342,10 +393,17 @@ export class App extends DurableObject {
   }
 
   // a message taken once (`<channel>:<ts>`): Slack sends one again until it
-  // hears a 2xx, and a DM's mention as two events
-  seen({ key }) {
+  // hears a 2xx, and a DM's mention as two events. One new, from
+  // `channel`, mends its door's trouble met there; a token refused, met in
+  // no room, only a connect mends (the next refusal says any other again)
+  seen({ key, channel }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (key, at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING key", String(key).slice(0, 200), Date.now()).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE key NOT IN (SELECT key FROM seen ORDER BY at DESC, key LIMIT ?)", SEEN_MAX);
+    const where = this.get("refused_at");
+    if (fresh && where !== null && where === channel) {
+      this.put("refused", null);
+      this.put("refused_at", null);
+    }
     return { fresh };
   }
 
@@ -423,7 +481,7 @@ export class App extends DurableObject {
     if (p.team_id !== bot.team) return { ignored: "another workspace's" };
     const m = taken(p.event, bot);
     if (!m) return { ignored: "not a message to the agent" };
-    if (!(await job.call("seen", { key: `${m.channel}:${m.ts}` })).fresh) return { ignored: "taken already" };
+    if (!(await job.call("seen", { key: `${m.channel}:${m.ts}`, channel: m.channel })).fresh) return { ignored: "taken already" };
     // a reply in the thread of a channel's message; in a DM, in its thread
     // if it has one
     const thread = m.dm ? m.thread : (m.thread ?? m.ts);
@@ -433,8 +491,8 @@ export class App extends DurableObject {
     if (pairing) {
       const who = await names(job, api, [m.user]);
       const { proposed, conflict } = await job.call("propose", { code: pairing[1], user: m.user, dm: m.channel, name: who.get(m.user) ?? "someone" });
-      if (proposed) await post(job, api, m.channel, null, "Almost there: confirm it's you on the page where you started.");
-      if (conflict) await post(job, api, m.channel, null, "Two accounts sent that code, so it was cancelled. Start again from the page.");
+      if (proposed) await tell(job, api, m.channel, null, "Almost there: confirm it's you on the page where you started.");
+      if (conflict) await tell(job, api, m.channel, null, "Two accounts sent that code, so it was cancelled. Start again from the page.");
       return { proposed, conflict: conflict === true };
     }
     // its binding, as the platform tells it: no guess at which agent
@@ -450,11 +508,12 @@ export class App extends DurableObject {
         return { ignored: "resting" };
       }
     }
-    // 👀 on it while the agent works (its reply takes it off); a room that
-    // refuses it is no failure
+    // 👀 on it while the agent works (its turn's end takes it off,
+    // `mirrorWork`); a room that refuses it is no failure
     await maybe(() => slack(job, api, "reactions.add", { body: { channel: m.channel, timestamp: m.ts, name: "eyes" } }));
     // its owner's DM is the chat's own conversation; any other place, a room
-    const inRoom = !(owner && m.dm);
+    const ownerDm = owner && m.dm && m.channel === paired.dm;
+    const inRoom = !ownerDm;
     const lines = inRoom && !m.dm ? await maybe(() => contextOf(job, api, m, bot), []) : [];
     const ids = [m.user, ...(m.dm ? [] : [m.channel]), ...mentioned(m.text), ...lines.flatMap((x) => [x.user, ...mentioned(x.text)])];
     const known = await names(job, api, [...new Set(ids)].filter((id) => id !== bot.user));
@@ -468,7 +527,8 @@ export class App extends DurableObject {
     const body = { text, to: [job.door.to] };
     if (owner) body.relayed = job.door.relayed;
     else body.heard = { via: "slack", from: m.user, name: known.get(m.user) ?? "someone" };
-    if (inRoom) {
+    if (ownerDm) body.ownerDm = true;
+    else {
       body.room = { id: m.channel, name: m.dm ? "DM" : `#${known.get(m.channel) ?? m.channel}`, ...(thread ? { thread } : {}) };
       const context = lines.map((x) => ({ name: known.get(x.user) ?? "someone", text: cut(readable(x.text, known).trim(), CONTEXT_TEXT_MAX), at: atOf(x.ts) }));
       while (context.length && new TextEncoder().encode(JSON.stringify(context)).length > CONTEXT_MAX_BYTES) context.shift();
@@ -481,23 +541,29 @@ export class App extends DurableObject {
     return { relayed: owner, heard: !owner, room: inRoom ? m.channel : null, turn };
   }
 
-  async mirror({ record } = {}, job) {
-    // its triggers' runs alone: each reply an agent posts here, each
-    // question it asks
+  async mirror(input, job) {
+    return refusing(job, () => this.relay(input, job));
+  }
+
+  // `mirror`'s run, a refusal of Slack's no retry mends ending it
+  async relay({ record } = {}, job) {
+    // its triggers' runs alone: each reply an agent posts here, and what
+    // of its turns Slack hears
     if (job.via !== "channel") return { sent: 0, why: "only its triggers send" };
     // unlinked, or its door shut: the agent's words stay in the chat; and
     // only the bound agent's replies reach Slack, never another's here
     if (!job.door) return { sent: 0, why: "not linked" };
-    if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
     const b = record?.body;
     let text;
-    if (record.channel === "work") {
-      // a question, only one that asks its owner (whom the door is theirs)
-      text = asked(b);
-      if (!text) return { sent: 0, why: "not a question" };
-      if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
-      if (typeof b.turn !== "string") return { sent: 0, why: "not a turn's" };
+    let route = null;
+    if (record?.channel === "work") {
+      route = await job.call("route", {});
+      const w = onWork(record, job.door, job.principal, route.bot?.name);
+      if (w.why) return { sent: 0, why: w.why };
+      if (w.kind !== "question") return mirrorWork(w, route, job);
+      text = w.text;
     } else {
+      if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
       if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
       const said = typeof b.text === "string" ? b.text.trim() : "";
       // its files stay in the chat (Slack gets words alone, for now): said so
@@ -505,21 +571,29 @@ export class App extends DurableObject {
       text = [said, files ? "(It sent a file, which stays in its owner's chat.)" : ""].filter(Boolean).join("\n\n");
       if (!text) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired, bot } = await job.call("route", {});
-    // the thread its turn answers; a reply in a room whose thread is not
-    // known yet waits a moment for it (its intake keeps it as it
-    // publishes), then goes to its room; any other, its owner's DM
-    const room = token(b.room, 64) ? b.room : null;
+    const { api, paired } = route ?? (await job.call("route", {}));
     let to = (await job.call("thread", { turn: b.turn })).to;
-    if (!to && room) {
-      await job.sleep(THREAD_WAIT_MS);
-      to = (await job.call("thread", { turn: b.turn })).to ?? { channel: room, thread: null, ts: null };
+    if (record.channel === "work") {
+      // A card names who can answer it. Never send it to a room, even
+      // while intake is recording the thread or after it has expired.
+      if (!paired) return { sent: 0, why: "no paired owner" };
+      if (to?.channel !== paired.dm) {
+        to = { channel: paired.dm, thread: null };
+        // Words in this DM cannot answer a card from a different room.
+        if (b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true)) {
+          text = `${text}\n\n(Answer on the card in Finite. The final reply may go to a shared room.)`;
+        }
+      }
+    } else if (!to) {
+      // Intake records the thread just after publishing the message.
+      if (token(b.room, 64)) {
+        await job.sleep(THREAD_WAIT_MS);
+        to = (await job.call("thread", { turn: b.turn })).to ?? { channel: b.room, thread: null };
+      } else if (paired) {
+        to = { channel: paired.dm, thread: null };
+      }
     }
-    if (!to && paired) to = { channel: paired.dm, thread: null, ts: null };
     if (!to) return { sent: 0, why: "nowhere to send it" };
-    // a channel sends the bot only what mentions it: an answer there must
-    const words = Array.isArray(b.options) && b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true);
-    if (record.channel === "work" && words && !to.channel.startsWith("D")) text = `${text}\n\n(Answer here by mentioning @${bot?.name ?? "me"}.)`;
     const chars = [...text];
     const size = TEXT_OUT_MAX - 64;
     let parts = 0;
@@ -529,8 +603,6 @@ export class App extends DurableObject {
       await post(job, api, to.channel, to.thread, chars.slice(at, at + size).join("") + (last ? "\n\n(The rest is in its owner's chat.)" : ""));
       parts += 1;
     }
-    // its answer (a question is none): 👀 off
-    if (to.ts && record.channel !== "work") await maybe(() => slack(job, api, "reactions.remove", { body: { channel: to.channel, timestamp: to.ts, name: "eyes" } }));
     return { sent: parts };
   }
 }

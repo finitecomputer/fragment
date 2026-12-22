@@ -1,12 +1,12 @@
 ---
 name: monday-finite
-description: monday.com boards, items, column values and updates through the person's connected monday.com account, with `fragment connection call monday-com` and monday's GraphQL API. No OAuth setup, no API token on the computer.
+description: List monday.com boards, columns and items, page through results by cursor, manage owners and post updates. Use the connected monday.com account through `fragment connection call monday-com` and GraphQL.
 version: 1.0.0
 author: Finite
 license: MIT
 metadata:
   hermes:
-    tags: [monday.com, Boards, Items, Tasks, Project Management, Work Management]
+    tags: [monday.com, Boards, Items, Columns, Owners, Pagination, Tasks, Project Management, Work Management]
   fragment:
     connection: monday-com
 ---
@@ -22,6 +22,20 @@ account. Never ask the person for a monday.com password or API token.
 
 What you do in monday.com is done as your owner: an item you create or an
 update you post shows their name. You see the boards they see, no more.
+
+For a dry run, show the full `fragment connection call monday-com`
+command, including the API version, query and variables. Leave the account
+untouched. When asked for just the command, reply with one shell code
+block and nothing else, including on follow-ups.
+
+If the board changes, discard the old cursor and start on the new board
+with `items_page`. For the next page, pass the returned cursor to
+`next_items_page` and keep the requested page size and fields.
+
+When revising a draft to add owners, start from the original column
+values. Keep existing people and teams with their kinds and include only
+the requested additions. If the snapshot is missing during a dry run,
+ask for it before drafting the change.
 
 ## The one call
 
@@ -47,20 +61,6 @@ The connection reaches `api.monday.com` only, and this skill covers
 boards, items, updates and people. It asks no scope for monday docs.
 Files are not this skill's: never write to a file column (a change there
 can remove its files for good), and upload none.
-
-On an older computer: `fragment connection call` came with an image newer
-than a computer awake since before it. If the command is `unrecognized`,
-your computer takes that image when it next restarts. Until then, send the
-same documents with curl, the query and its variables as one JSON body:
-
-```bash
-curl -sS https://api.monday.com/v2 -H "Authorization: Bearer $MONDAY_OAUTH_ACCESS_TOKEN" \
-  -H "API-Version: 2026-10" -H "Content-Type: application/json" \
-  -d '{"query": "query($i: [ID!]) { items(ids: $i) { id name } }", "variables": {"i": [9876543210]}}'
-```
-
-The computer swaps that token the same way. monday's answer, errors and
-all, comes on stdout: read its `errors` list yourself.
 
 ## Read only
 
@@ -91,16 +91,32 @@ $M --query 'query($c: String!) { next_items_page(cursor: $c, limit: 50) { cursor
 # items whose column has a value: a status's label, a name's text
 $M --query 'query($b: ID!) { items_page_by_column_values(board_id: $b, limit: 50, columns: [{column_id: "status", column_values: ["Stuck"]}]) { cursor items { id name } } }' --variables '{"b": 1234567890}'
 
-# one item: its columns (text, and value: the JSON a change writes) and its latest updates
-$M --query 'query($i: [ID!]) { items(ids: $i) { id name url board { id name } group { id title } column_values { id type text value } updates(limit: 10) { id text_body created_at creator { name } } } }' --variables '{"i": [9876543210]}'
+# one item: match board column titles to item values by column ID
+$M --query 'query($i: [ID!]) {
+  items(ids: $i) {
+    id name url group { id title }
+    board { id name columns { id title } }
+    column_values { id type text value ... on PeopleValue { persons_and_teams { id kind } } }
+  }
+}' --variables '{"i": [9876543210]}'
 
-# people: by email, for a people column or to know who someone is
+# latest updates on that item
+$M --query 'query($i: [ID!]) { items(ids: $i) { updates(limit: 10) { id text_body created_at creator { name } } } }' --variables '{"i": [9876543210]}'
+
+# look up one or more people by email in a single users field
 $M --query 'query($e: [String!]) { users(emails: $e) { id name email } }' --variables '{"e": ["ada@example.com"]}'
+
+# different filters in one query need distinct aliases
+$M --query 'query($ids: [ID!], $emails: [String!]) {
+  byId: users(ids: $ids) { id name }
+  byEmail: users(emails: $emails) { id name email }
+}' --variables '{"ids": [4012], "emails": ["ada@example.com"]}'
 ```
 
-- Ids are numbers; pass them as numbers or strings. A column's id
-  (`status`, `date4`, `text_mkx1`) is not its title: read the board's
-  columns first.
+- Match the people in `data.byId` and `data.byEmail` by ID or email,
+  regardless of their order. Pass numeric IDs as numbers or strings.
+- For assignments, only person IDs go to `users`. Keep team IDs with
+  their team kind.
 - `text` is a column's value as people read it. Never write back a
   `value` you read: some types read `null` while they hold something (a
   connected boards column), and writing that clears it.
@@ -164,6 +180,7 @@ introspection.
 
 | monday's `extensions.code`, or its status | Fix |
 |---------|-----|
+| CLI reports `fragment connection call` as unrecognized | Restarting the computer picks up the newer image. If the owner needs to work before restarting, read [Older computers](references/older-computers.md). |
 | 401, `NOT_AUTHENTICATED` | monday refused the token (the person removed the app, say): your owner reconnects monday.com in Settings → Connections |
 | `missingRequiredPermissions` | Read only (they allow changes in Settings → Connections) |
 | `ResourceNotFoundException`, `InvalidArgumentException` | The id is wrong, or not on a board your owner sees |
