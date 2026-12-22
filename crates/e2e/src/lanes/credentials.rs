@@ -1492,7 +1492,7 @@ pub(super) fn org_ask_checks(
     let unnamed = "e2e-org-unnamed";
     key(unnamed, json!({ "value": value, "hosts": [host], "people": [] }))?;
     let (not_named, not_named_card) = ask(s, 722, unnamed)?;
-    let own = api.signed(owner, "PUT", &format!("/api/vault/{name}"), Some(&json!({ "value": "their-own-e2e", "hosts": [host], "agents": [] })))?;
+    let own = api.signed(owner, "PUT", &format!("/api/vault/{name}"), Some(&json!({ "value": "their-own-e2e", "hosts": [host], "agents": [agent] })))?;
     let (theirs, theirs_card) = ask(s, 723, name)?;
     let gone = api.signed(owner, "DELETE", &format!("/api/vault/{name}"), None)?;
     s.ok(
