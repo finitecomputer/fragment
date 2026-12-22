@@ -53,8 +53,8 @@ from Settings, its secrets theirs, a fork no door again.
   channel and `ts`: Slack sends again until it hears a 2xx, and a DM's
   mention twice). While the door is open (`job.door`), it is published
   here to the agent (docs/chat-records.md, "A message heard in a room"):
-  - its owner's DM, as a relayed message: their words, in the chat's own
-    conversation;
+  - its paired owner's DM, relayed with `ownerDm: true` in the chat's own
+    conversation. The sender and DM must both match the pairing.
   - its owner's words in a channel, a relayed message with its `room`;
   - anyone else's, as someone heard (`heard: {via: "slack", from: <user
     id>, name}`), in its `room` (a channel, `#name`, or their DM, `DM`).
@@ -91,14 +91,17 @@ from Settings, its secrets theirs, a fork no door again.
   of 12,000 characters; the rest, and any file, stays in this chat.
   What of its turns on `work` Slack hears is taken and worded by
   `applib/turn-status.mjs`, every connector's. A question the agent asks
-  its owner (worded by `applib/question.mjs`) goes where their answer
-  counts: its turn's thread (their words in a room answer only a question
-  asked there), or else their DM. One asking anyone else stays here. A
-  turn's end takes its message's 👀 off, and one that failed says so in
-  its thread, by the bot's name ("juniper could not finish: …"), or else
-  in its owner's DM. The platform's own card asking its owner (their
-  credit, their accounts, a delete or a cap) goes to their DM, saying to
-  answer it in Finite.
+  its owner (worded by `applib/question.mjs`) goes only to their paired
+  DM, never to a room or anyone else's DM, even when its turn was asked
+  in a room; with no account paired it stays in Finite. Their words in
+  that DM answer only a question asked there, so one from a room's turn
+  says to answer it on the card in Finite; the turn's reply still goes
+  where it was asked. One asking anyone else stays here. A turn's end
+  takes its message's 👀 off, and one that failed says so in its thread,
+  by the bot's name ("juniper could not finish: …"), or else in its
+  owner's DM. The platform's own card asking its owner (their credit,
+  their accounts, a delete or a cap) goes to their DM, saying to answer
+  it in Finite.
 - **Remembered, each bounded:** messages taken (2000), names (2000, a
   day each), turns' threads (1000), and each room's count this hour.
 
