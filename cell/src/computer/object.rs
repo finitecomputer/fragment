@@ -5384,11 +5384,20 @@ impl ComputerCell {
         // and, for a Vault's secret, the org its owner is in now (FIN-1299),
         // asked of the registry beside them: whose Vault its egress asks too
         let vaulted = b.placeholders.iter().any(|p| self.cfg.providers.named(&p.provider, p.connection).is_none());
+        // A registry that does not answer takes no one's own Vault with it:
+        // logged, and the org's secrets go unasked (refused), while their
+        // person's still fill
         let org = async {
             if !vaulted {
                 return Ok(None);
             }
-            Ok(crate::vault::org_of(&self.env, &owner).await?.map(|o| o.id))
+            Ok(match crate::vault::org_of(&self.env, &owner).await {
+                Ok(org) => org.map(|o| o.id),
+                Err(e) => {
+                    self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "org", "error": e.code }), json!({ "message": e.message }));
+                    None
+                }
+            })
         };
         let ((grants, grants_ms), (keys, own_ms), org) = futures_util::future::try_join3(grants, keys, org).await?;
         let mut secrets = vec![];

@@ -726,7 +726,7 @@ test("Settings left open draw Secrets again when an agent is made again under it
 const ADA = "npub1ada";
 const BEA = "npub1bea";
 const GONE = "npub1gone";
-const acme = { members: [{ id: "mem-1", person: ADA, email: "ada@example.com" }, { id: "mem-2", person: BEA, email: "bea@example.com" }, { id: "mem-3", person: null, email: "offered@example.com" }] };
+const acme = { id: "org-0123456789abcdef", members: [{ id: "mem-1", person: ADA, email: "ada@example.com" }, { id: "mem-2", person: BEA, email: "bea@example.com" }, { id: "mem-3", person: null, email: "offered@example.com" }] };
 const mailchimp = () => ({ name: "mailchimp", hosts: ["us1.api.mailchimp.com"], place: {}, agents: [], people: [ADA], setAt: 1700000000000, revision: "rev1" });
 const orgVault = (secrets, admin = true) => ({ org: "Acme", admin, secrets });
 
@@ -740,18 +740,18 @@ test("an org's admin chooses who of its people may use each key, at /api/vault/o
   const switches = walk(card).filter((n) => n.className === "provider-switch");
   assert.deepEqual(switches.map((n) => [n.dataset.person, n.getAttribute("aria-pressed")]), [[ADA, "true"], [BEA, "false"]], "those who said yes, not an offer");
   await switches[1].onclick();
-  assert.deepEqual(calls[0], { method: "PUT", path: "/api/vault/org/mailchimp", body: { hosts: ["us1.api.mailchimp.com"], place: {}, people: [ADA, BEA], held: "rev1" } });
+  assert.deepEqual(calls[0], { method: "PUT", path: "/api/vault/org/mailchimp?org=org-0123456789abcdef", body: { hosts: ["us1.api.mailchimp.com"], place: {}, people: [ADA, BEA], held: "rev1" } });
   await switches[0].onclick();
   assert.deepEqual(calls[1].body.people, [], "the last person let go: the key stays, for no one");
   // a new value, under the same name: the next use takes it
   const replace = walk(card).find((n) => n.className === "provider-key secret-replace-form");
   walk(replace).find((n) => n.tag === "input").value = "mc-key-2";
   await replace.onsubmit({ preventDefault() {} });
-  assert.deepEqual(calls[2], { method: "PUT", path: "/api/vault/org/mailchimp", body: { value: "mc-key-2", hosts: ["us1.api.mailchimp.com"], place: {}, people: [ADA], held: "rev1" } });
+  assert.deepEqual(calls[2], { method: "PUT", path: "/api/vault/org/mailchimp?org=org-0123456789abcdef", body: { value: "mc-key-2", hosts: ["us1.api.mailchimp.com"], place: {}, people: [ADA], held: "rev1" } });
   // removed, onto what its sheet showed
   walk(card).find((n) => n.dataset?.action === "remove-secret").onclick();
   await walk(card).find((n) => n.dataset?.action === "confirm-remove-secret").onclick();
-  assert.deepEqual([calls[3].method, calls[3].path], ["DELETE", "/api/vault/org/mailchimp?held=rev1"]);
+  assert.deepEqual([calls[3].method, calls[3].path], ["DELETE", "/api/vault/org/mailchimp?org=org-0123456789abcdef&held=rev1"]);
   assert.equal(reopened(), 4);
 });
 
@@ -770,7 +770,7 @@ test("an org's key is added for the people chosen, or for no one yet, never over
   field("hosts").value = "api.sendgrid.com";
   walk(form).find((n) => n.dataset?.person === BEA).onclick();
   await form.onsubmit({ preventDefault() {} });
-  assert.deepEqual(calls[0], { method: "PUT", path: "/api/vault/org/sendgrid", body: { value: "v", hosts: ["api.sendgrid.com"], people: [BEA], held: "none" } });
+  assert.deepEqual(calls[0], { method: "PUT", path: "/api/vault/org/sendgrid?org=org-0123456789abcdef", body: { value: "v", hosts: ["api.sendgrid.com"], people: [BEA], held: "none" } });
   assert.equal(field("value").value, "", "cleared once saved");
 });
 
@@ -783,6 +783,25 @@ test("one who left the org is shown without access, and let go as the key is nex
   walk(hosts).find((n) => n.tag === "input").value = "us2.api.mailchimp.com";
   await hosts.onsubmit({ preventDefault() {} });
   assert.deepEqual(calls[0].body.people, [ADA], "the org's people alone: none it would refuse");
+});
+
+test("an org's admin named on its key is told why an edit is refused in the sheet they have open, not in the read-only row beside it", async () => {
+  const vaultApi = async (method) => {
+    if (method === "GET") return { secrets: [] };
+    throw Object.assign(new Error("at most 8 hosts"), { status: 400 });
+  };
+  const { orgKeys, secretsSection } = setup(null, undefined, vaultApi, null, undefined, false, { id: ADA });
+  const keys = orgKeys(orgVault([mailchimp()]), acme);
+  // Settings draws its Secrets too, where the same key is theirs to read
+  secretsSection({ secrets: [] }, orgVault([mailchimp()]));
+  const card = walk(keys).find((n) => n.dataset?.secret === "mailchimp");
+  walk(card).find((n) => n.dataset?.action === "open").onclick();
+  const sheet = walk(card).find((n) => n.tag === "dialog");
+  assert.equal(sheet.open, true);
+  const hosts = walk(card).find((n) => n.className === "provider-key secret-hosts-form");
+  walk(hosts).find((n) => n.tag === "input").value = "us2.api.mailchimp.com";
+  await hosts.onsubmit({ preventDefault() {} });
+  assert.match(sheetSays(sheet), /at most 8 hosts/);
 });
 
 test("a person an org's key names sees it under Secrets as their org's, with nothing to press; one naming others not at all", () => {

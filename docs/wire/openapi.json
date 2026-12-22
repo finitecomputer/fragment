@@ -11031,6 +11031,15 @@
             }
           },
           {
+            "description": "The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
+            "in": "query",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
             "in": "query",
             "name": "held",
@@ -11138,6 +11147,15 @@
             "description": "The secret's name: 1 to 32 of a-z, 0-9 and -.",
             "in": "path",
             "name": "secret",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
+            "in": "query",
+            "name": "org",
             "required": true,
             "schema": {
               "type": "string"

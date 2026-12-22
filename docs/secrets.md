@@ -359,7 +359,9 @@ person's identity, and no later org takes it.
   the org's people, each by their npub (`people`, at most 200). Its
   admin chooses them in Settings → Org → Keys. A put that names anyone
   without a row in the org (one who said yes) is refused (400). No one
-  named yet is allowed.
+  named yet is allowed. Each write names the org it is meant for
+  (`?org=<id>`): a page left open while its admin moved to another org
+  is refused (409), and nothing lands in the other org's Vault.
 - **A person it names, their agents use it**, as they use their own
   person's secrets: through their computer's swap, with the same
   stand-ins (`fck_<name>_<tag>`). The decider is the same one, `permit::may_use`
@@ -368,6 +370,8 @@ person's identity, and no later org takes it.
   computer asks for its agents' grants, it asks the registry which org
   its owner is in now. The egress then asks the person's Vault and that
   org's Vault side by side. Membership is asked at each use, never kept.
+  A registry that does not answer is logged, and the org's secrets go
+  unasked (refused) while the person's own still fill.
 - **A name both Vaults keep is the person's own.** Their own secret wins
   where it grants the agent, whatever host the request goes to; the
   org's fills only one their own does not grant (`vault::pick`). The

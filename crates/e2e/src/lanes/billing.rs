@@ -2483,7 +2483,7 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     let placed = comp(json!({ "email": Api::email_of(&mate), "kind": "seat_always_on", "org": org }))?;
     let left_later = comp(json!({ "email": Api::email_of(&gone), "kind": "seat_always_on", "org": org }))?;
     let (admin_id, mate_id, gone_id) = (api.identity(&admin)?, api.identity(&mate)?, api.identity(&gone)?);
-    let key = |name: &str, body: Value| api.signed(&admin, "PUT", &format!("/api/vault/org/{name}"), Some(&body));
+    let key = |name: &str, body: Value| api.signed(&admin, "PUT", &format!("/api/vault/org/{name}?org={org}"), Some(&body));
     let value = || format!("org-keys-page-{}", &Keys::generate().pubkey_hex()[..24]);
     let linear = key("team-linear", json!({ "value": value(), "hosts": ["api.linear.app"], "people": [admin_id, mate_id, gone_id] }))?;
     let notion = key("team-notion", json!({ "value": value(), "hosts": ["api.notion.com"], "place": { "header": "x-api-key" }, "people": [admin_id] }))?;

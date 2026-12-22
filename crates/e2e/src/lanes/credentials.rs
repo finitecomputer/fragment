@@ -1270,6 +1270,7 @@ pub(super) const ORG_VAULT_CHECKS: &[&str] = &[
     "let go: once the org's key no longer names the person, their agent's next request is refused, and reaches no provider",
     "removed, the org's key fills nothing: the next request is refused, and reaches no provider",
     "no value of an org's key is in any answer the agent was given, or in a node log",
+    "the registry not answering which org the person is in takes nothing of theirs: their own Vault's key still fills, and the org's goes unasked, refused, reaching no provider",
 ];
 
 /// An org's Vault through the swap (FIN-1299; docs/secrets.md, "An org's
@@ -1279,7 +1280,8 @@ pub(super) const ORG_VAULT_CHECKS: &[&str] = &[
 /// rotated, shadowed by their own of the same name, let go, and removed.
 /// Someone it never named is refused as one let go is: the person's Vault
 /// and the org's both refuse (`fragment_core::vault::pick`).
-pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, owner_id: &str, id: &str, agent: &str, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, owner_id: &str, org: &str, id: &str, agent: &str, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>) -> Result<()> {
     let mut said: Vec<String> = vec![];
     let say = |s: &Suite, n: u32, text: &str, said: &mut Vec<String>| -> Result<String> {
         let r = fetched(s, n, text)?;
@@ -1291,7 +1293,7 @@ pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, ow
     let host = "api.vault.test";
     let name = "e2e-org-key";
     let put = |body: Value| -> Result<crate::api::Reply> {
-        let r = api.signed(owner, "PUT", &format!("/api/vault/org/{name}"), Some(&body))?;
+        let r = api.signed(owner, "PUT", &format!("/api/vault/org/{name}?org={org}"), Some(&body))?;
         anyhow::ensure!(r.status == 200, "the org's {name} put: {r}");
         Ok(r)
     };
@@ -1344,6 +1346,32 @@ pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, ow
         json!({ "own": own.body, "theirs": theirs, "seen": [seen_theirs, seen_orgs], "removed": gone.body, "orgs": orgs }),
     );
 
+    // the registry down for the org its person is in, while one of their own fills
+    let own_name = "e2e-org-own";
+    let own = api.signed(owner, "PUT", &format!("/api/vault/{own_name}"), Some(&json!({ "value": mine, "hosts": [host], "agents": [agent] })))?;
+    let own_ph = placeholder(s, id, agent, own_name);
+    let down = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/vault", "times": 100 } })))?;
+    let before = s.upstream.seen().len();
+    let theirs = say(s, 710, &format!("fetch https://{host}/v1/me with {own_ph}"), &mut said)?;
+    let seen_theirs = last_seen(s, before);
+    let before = s.upstream.seen().len();
+    let orgs = say(s, 711, &fetch, &mut said)?;
+    let unseen = s.upstream.seen().len() == before;
+    let up = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/vault", "times": 0 } })))?;
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/{own_name}"), None)?;
+    s.ok(
+        ORG_VAULT_CHECKS[6],
+        own.status == 200
+            && down.status == 200
+            && theirs.starts_with("fetched 200")
+            && seen_theirs["auth"]["authorization"] == format!("Bearer {mine}")
+            && orgs.starts_with("fetched 403")
+            && unseen
+            && up.status == 200
+            && gone.body["removed"] == true,
+        json!({ "down": down.body, "theirs": theirs, "seen": seen_theirs, "orgs": orgs, "up": up.body }),
+    );
+
     // its value kept: no value put, only who it names
     let let_go = put(json!({ "hosts": [host], "people": [] }))?;
     let before = s.upstream.seen().len();
@@ -1356,7 +1384,7 @@ pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, ow
 
     put(json!({ "hosts": [host], "people": me }))?;
     let back = say(s, 708, &fetch, &mut said)?;
-    let gone = api.signed(owner, "DELETE", &format!("/api/vault/org/{name}"), None)?;
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/org/{name}?org={org}"), None)?;
     let before = s.upstream.seen().len();
     let r = say(s, 709, &fetch, &mut said)?;
     s.ok(

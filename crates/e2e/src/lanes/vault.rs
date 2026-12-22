@@ -47,7 +47,7 @@ const ORG_KEYS: &[&str] = &[
     "a person it names sees it as their org's, naming them alone, with no value; a key that does not name them they do not see",
     "set again with a new value, an org's key is replaced whole, still one, its people kept",
     "no member who is not its admin writes the org's keys (403), nor an agent, even its admin's; someone in no org lists none and writes none (403); none writes anything",
-    "a key that names someone outside the org, or something that is no npub, or an agent, is refused (400), in words that say who, and nothing is written",
+    "a key that names someone outside the org, or something that is no npub, or an agent, is refused (400), in words that say who; a write meant for another org is refused (409), and one that names no org (400); nothing is written",
     "its admin lets a person go: the key is no longer theirs to see",
     "someone who leaves the org sees none of its keys at once; its admin still sees their npub on it, may not name them again (400), and the next edit lets it go",
     "removed, an org's key is gone from its list; removed again, nothing was there",
@@ -84,7 +84,7 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
     let org_name = made.body["org"]["name"].clone();
     let joined = api.signed(&operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&eve), "kind": "seat", "org": org })))?;
     anyhow::ensure!(made.status == 200 && org_name.is_string() && joined.status == 200 && joined.body["seat"]["person"] == eve_id.as_str(), "an org of dee's, eve in it: {made} {joined}");
-    let key = |by: &Keys, name: &str, body: Value| api.signed(by, "PUT", &format!("/api/vault/org/{name}"), Some(&body));
+    let key = |by: &Keys, name: &str, body: Value| api.signed(by, "PUT", &format!("/api/vault/org/{name}?org={org}"), Some(&body));
     let list = |by: &Keys| api.signed(by, "GET", "/api/vault/org", None);
     let secrets = |l: &Reply| l.body["secrets"].as_array().cloned().unwrap_or_default();
     let mut both = vec![dee_id.clone(), eve_id.clone()];
@@ -134,7 +134,7 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
     let before = list(&dee)?.body;
     let (dee_agent, _) = super::delegation::agent_of(api, &dee)?;
     let by_member = key(&eve, "team-linear", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [eve_id] }))?;
-    let rm_by_member = api.signed(&eve, "DELETE", "/api/vault/org/team-linear", None)?;
+    let rm_by_member = api.signed(&eve, "DELETE", &format!("/api/vault/org/team-linear?org={org}"), None)?;
     let by_agent = key(&dee_agent, "team-linear", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [dee_id] }))?;
     let listed_by_agent = list(&dee_agent)?;
     let outside = list(&fay)?;
@@ -156,14 +156,23 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
     let stranger = key(&dee, "team-new", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [fay_id] }))?;
     let no_npub = key(&dee, "team-new", json!({ "value": "v", "hosts": ["api.linear.app"], "people": ["dee"] }))?;
     let agents = key(&dee, "team-new", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": ["dee--k3x9"] }))?;
+    // a page drawn for another org (its admin since moved): a valid id, not theirs
+    let elsewhere = api.signed(&dee, "PUT", "/api/vault/org/team-new?org=org-0000000000000000", Some(&json!({ "value": "v", "hosts": ["api.linear.app"], "people": [dee_id] })))?;
+    let rm_elsewhere = api.signed(&dee, "DELETE", "/api/vault/org/team-linear?org=org-0000000000000000", None)?;
+    let unmeant = api.signed(&dee, "PUT", "/api/vault/org/team-new", Some(&json!({ "value": "v", "hosts": ["api.linear.app"], "people": [dee_id] })))?;
+    let rm_unmeant = api.signed(&dee, "DELETE", "/api/vault/org/team-linear", None)?;
     s.ok(
         ORG_KEYS[4],
         stranger.status == 400
             && stranger.body["message"].as_str().is_some_and(|m| m.contains(&fay_id) && m.contains("in no seat"))
             && no_npub.status == 400
             && agents.status == 400
+            && elsewhere.status == 409
+            && rm_elsewhere.status == 409
+            && unmeant.status == 400
+            && rm_unmeant.status == 400
             && list(&dee)?.body == before,
-        format!("{stranger} {no_npub} {agents}"),
+        format!("{stranger} {no_npub} {agents} {elsewhere} {rm_elsewhere} {unmeant} {rm_unmeant}"),
     );
 
     // reverse: let go, left, removed
@@ -191,8 +200,8 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
             && edited.body["people"] == json!([dee_id]),
         format!("{left} {after} {named} {renamed} {edited}"),
     );
-    let r = api.signed(&dee, "DELETE", "/api/vault/org/team-own", None)?;
-    let again = api.signed(&dee, "DELETE", "/api/vault/org/team-own", None)?;
+    let r = api.signed(&dee, "DELETE", &format!("/api/vault/org/team-own?org={org}"), None)?;
+    let again = api.signed(&dee, "DELETE", &format!("/api/vault/org/team-own?org={org}"), None)?;
     let l = list(&dee)?;
     s.ok(
         ORG_KEYS[7],

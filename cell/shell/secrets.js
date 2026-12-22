@@ -162,7 +162,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     const box = el("div", "org-keys");
     box.id = "settings-org-keys";
     box.append(el("h3", null, "Keys"), el("p", "muted", "Keys and tokens your org's people's agents send to specific hosts, without ever seeing the values. Choose who may use each."));
-    const whose = { name: orgVault.org, members: (org?.members ?? []).filter((m) => m.person) };
+    const whose = { name: orgVault.org, id: org?.id, members: (org?.members ?? []).filter((m) => m.person) };
     const list = orgVault.secrets ?? [];
     if (embedded) box.append(ownTab());
     if (list.length) {
@@ -260,11 +260,19 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     let shown = sec;
     const said = el("p", "form-error secret-said");
     said.hidden = true;
-    const entry = sheetFor(key, sheet, said);
+    // a card with nothing to press opens no sheet: it never takes the place
+    // of the one that does (an org's key its admin is named on, beside it)
+    const entry = readOnly ? { name: key, sheet, said, showing: [] } : sheetFor(key, sheet, said);
     const dismiss = () => read(entry);
     // drawn again after a stale write, or after an edit made in it: open
     const reopen = openSheet?.secret === key && asks.current(openSheet.visit) && isOpen();
-    const path = `/api/vault/${org ? "org/" : ""}${encodeURIComponent(sec.name)}`;
+    // an org's key names the org its page was drawn for (`org.id`), so a
+    // write from a page left open never lands in another org's Vault
+    const at = (...query) => {
+      const q = [...(org?.id ? [`org=${encodeURIComponent(org.id)}`] : []), ...query];
+      return `/api/vault/${org ? "org/" : ""}${encodeURIComponent(sec.name)}${q.length ? `?${q.join("&")}` : ""}`;
+    };
+    const path = at();
     function written(write) {
       const run = writing.then(async () => {
         const saved = await write(shown);
@@ -316,7 +324,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
         cancel.disabled = true;
         dismiss();
         try {
-          await written((now) => api("DELETE", now.revision ? `${path}?held=${encodeURIComponent(now.revision)}` : path));
+          await written((now) => api("DELETE", now.revision ? at(`held=${encodeURIComponent(now.revision)}`) : path));
           openSheet = null;
           sheet.close();
           await reopenSettings();
@@ -677,7 +685,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
       const visit = asks.now("settings");
       save.disabled = true;
       try {
-        await api("PUT", `/api/vault/${org ? "org/" : ""}${encodeURIComponent(name)}`, {
+        await api("PUT", `/api/vault/${org ? `org/${encodeURIComponent(name)}?org=${encodeURIComponent(org.id ?? "")}` : encodeURIComponent(name)}`, {
           value,
           hosts: parseHosts(hostsInput.value),
           ...(org ? { people: chosen } : { agents: chosen }),

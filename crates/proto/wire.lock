@@ -749,8 +749,10 @@ field vault.decline.path.ask required string
 field vault.lend.path.app required string
 field vault.lend.path.secret required string
 field vault.org_put.path.secret required string
+field vault.org_put.query.org required string
 field vault.org_remove.path.secret required string
 field vault.org_remove.query.held optional string
+field vault.org_remove.query.org required string
 field vault.put.path.secret required string
 field vault.remove.path.secret required string
 field vault.remove.query.held optional string

@@ -144,8 +144,8 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
         r.body["org"]["id"].as_str().map(str::to_string)
     };
     // a key in their org's Vault (FIN-1299), which they admin, naming them
-    if org.is_some() {
-        let r = api.signed(&paul, "PUT", "/api/vault/org/team-key", Some(&json!({ "value": format!("org-wipe-{}", &Keys::generate().pubkey_hex()[..24]), "hosts": ["api.example.com"], "people": [paul_id] })))?;
+    if let Some(org) = &org {
+        let r = api.signed(&paul, "PUT", &format!("/api/vault/org/team-key?org={org}"), Some(&json!({ "value": format!("org-wipe-{}", &Keys::generate().pubkey_hex()[..24]), "hosts": ["api.example.com"], "people": [paul_id] })))?;
         s.ok("a key in their org's Vault, naming them", r.status == 200 && r.body["people"] == json!([paul_id]), &r);
     }
     // their memberships elsewhere, and someone else's agent in theirs

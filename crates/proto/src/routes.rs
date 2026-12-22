@@ -208,6 +208,14 @@ const SECRET: Param = Param { name: "secret", at: ParamAt::Path, required: true,
 const ASK: Param = Param { name: "ask", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The ask's id: 32 lower-case hex." };
 const CHANNEL: Param = Param { name: "channel", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The channel's name." };
 const APP: Param = Param { name: "app", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The app's fragment name, in full." };
+/// The org an admin's write to its Vault means (FIN-1299).
+const ORG_MEANT: Param = Param {
+    name: "org",
+    at: ParamAt::Query,
+    required: true,
+    schema: shape::<String>,
+    doc: "The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
+};
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -881,7 +889,7 @@ pub const ROUTES: &[Route] = &[
         path: "/api/vault/org/{secret}",
         summary: "One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps).",
         auth: SIGNED,
-        params: &[SECRET],
+        params: &[SECRET, ORG_MEANT],
         request: Some(Body::Json(ty::<PutSecret>())),
         answer: Answer::Json(ty::<Secret>()),
         errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict, RegistryUnavailable],
@@ -894,6 +902,7 @@ pub const ROUTES: &[Route] = &[
         auth: SIGNED,
         params: &[
             SECRET,
+            ORG_MEANT,
             Param {
                 name: "held",
                 at: ParamAt::Query,

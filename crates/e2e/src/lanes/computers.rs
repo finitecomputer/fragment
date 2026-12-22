@@ -5190,6 +5190,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let me = api.signed(&owner, "GET", "/api/identities/me", None)?;
     let email = me.body["subjects"][0]["email"].as_str().unwrap_or("").to_string();
     let r = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
+    // the org of their own it made, which they admin
+    let owners_org = r.body["org"]["id"].as_str().unwrap_or("").to_string();
     let view = |api: &Api| api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
     let on = r.status == 200 && s.eventually(Duration::from_secs(20), || view(&api)["alwaysOn"] == true);
     s.ok("comped a $200 seat, its owner's computer stays awake", on && view(&api)["phase"] == "awake", json!([r.body, view(&api)]));
@@ -5211,7 +5213,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
             s.eventually(wake, || reply().is_some());
             Ok(reply().and_then(|x| x["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
         };
-        org_vault_checks(s, &api, &owner, &owner_id, &id, &agent_name, &fetched)?;
+        org_vault_checks(s, &api, &owner, &owner_id, &owners_org, &id, &agent_name, &fetched)?;
     }
     let r = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})))?;
     s.ok("it sleeps at the end", r.body["phase"] == "asleep", &r);

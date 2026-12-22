@@ -487,6 +487,15 @@ async fn org(env: &Env, url: &Url, person: &str, method: Method, rest: &[&str], 
         }
         return Err(CellError::new(ErrorCode::Forbidden, "you are in no org: an org's admins set its secrets"));
     };
+    // a write names the org its page was drawn for: someone in another org
+    // since writes into neither (a key meant for one never lands in the next)
+    if method != Method::Get {
+        match url.query_pairs().find(|(k, _)| k == "org").map(|(_, v)| v.into_owned()) {
+            None => return Err(CellError::invalid("an org's secret is set or removed for the org it is meant for (`?org=<id>`)")),
+            Some(meant) if meant != org.id => return Err(CellError::new(ErrorCode::Conflict, format!("you are in {} now, not the org this was meant for: nothing was changed", org.name))),
+            Some(_) => {}
+        }
+    }
     let vault = rules::org_vault(&org.id);
     let SecretList { secrets: held } = serde_json::from_slice(&ask(env, &vault, "vault/list", None).await?).map_err(|e| CellError::host(format!("an org's secrets: {e}")))?;
     if method == Method::Get {
