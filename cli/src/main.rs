@@ -4594,9 +4594,6 @@ mod tests {
         entries
     }
 
-    /// Goal: a secret's value and an inbox token never come from argv,
-    /// and a secret is never set without the hosts it may go to (the
-    /// audit's M3). Method: the command lines clap takes and refuses.
     /// An ask on its person's card is told as one (its link, how to wait);
     /// one answered as it was made (their org's key, FIN-1299) sends them
     /// no link and waits on nothing.
@@ -4613,6 +4610,9 @@ mod tests {
         }
     }
 
+    /// Goal: a secret's value and an inbox token never come from argv,
+    /// and a secret is never set without the hosts it may go to (the
+    /// audit's M3). Method: the command lines clap takes and refuses.
     #[test]
     fn secrets_and_tokens_never_come_from_argv() {
         let parses = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).is_ok();
