@@ -110,11 +110,13 @@ fn retained_ui(s: &mut Suite, api: &Api, reader: &Keys) -> Result<()> {
              opens: !!r.closest('button, a') || !!r.querySelector('button, a') || typeof r.onclick === 'function', named: r.closest('[data-fragment]')?.dataset.fragment ?? null }})(document.querySelector({selector:?}))"
         )
     };
-    let shoot = |b: &mut crate::browser::Browser, name: &str, refill: &str| -> Result<()> {
+    let shoot = |b: &mut crate::browser::Browser, name: &str, refill: &str, ready: &str| -> Result<()> {
         for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
             b.viewport(&page, width, height, mobile)?;
-            // the launcher fits its input on input alone: type again
+            // the launcher fits its input on input alone: type again, and
+            // shoot only once that search has answered
             b.eval(&page, refill)?;
+            b.until(&page, &format!("!!document.querySelector({ready:?})"), wait);
             for scheme in ["light", "dark"] {
                 b.color_scheme(&page, scheme)?;
                 std::thread::sleep(std::time::Duration::from_millis(400));
@@ -134,7 +136,7 @@ fn retained_ui(s: &mut Suite, api: &Api, reader: &Keys) -> Result<()> {
     let found = open && b.until(&page, "!!document.querySelector('#search-results .search-retained .search-snippet')", wait);
     let launcher = b.eval(&page, &row_of("#search-results .search-retained"))?;
     s.ok("the launcher shows a left chat's received words as a past chat's snippet, with nothing to open", found && shown(&launcher), &launcher);
-    shoot(&mut b, "launcher-retained", &typed)?;
+    shoot(&mut b, "launcher-retained", &typed, "#search-results .search-retained .search-snippet")?;
     b.eval(&page, "(document.getElementById('search-dialog')?.dispatchEvent(new Event('cancel')), true)")?;
     b.until(&page, "!document.getElementById('search-dialog')?.open", wait);
 
@@ -146,6 +148,6 @@ fn retained_ui(s: &mut Suite, api: &Api, reader: &Keys) -> Result<()> {
     let listed = b.until(&page, "!!document.querySelector('.history-row[data-kind=\"retained\"] .search-snippet')", wait);
     let history = b.eval(&page, &row_of(".history-row[data-kind=\"retained\"]"))?;
     s.ok("History lists the same words as a past chat, with nothing to open", listed && shown(&history), &history);
-    shoot(&mut b, "history-retained", &typed)?;
+    shoot(&mut b, "history-retained", &typed, ".history-row[data-kind=\"retained\"] .search-snippet")?;
     Ok(())
 }
