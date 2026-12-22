@@ -497,6 +497,24 @@ test("off with no chat set up before, the section is hidden, nav link and all; t
   assert.equal(s.hidden, false);
 });
 
+test("off, then turned back on with Settings open: the chat set up before is drawn as before, Open and Set up, its Off line gone, nothing made, bound or deleted; off again, its Off row again", async () => {
+  const w = world({ messengers: [] });
+  await w.telegram.readConnectors();
+  const s = w.draw();
+  assert.deepEqual(w.shown(), [["Open", "Remove"]], "off: maple's chat kept, Off on this platform");
+  w.at.messengers = ["simplex", "telegram", "slack"];
+  await w.telegram.refreshConnectors();
+  assert.deepEqual(w.shown(), [["Open", "Set up"], ["Set up"]], "on again: drawn as before, its chat set up by no one again");
+  assert.equal(buttons(w.rows()[0])[0].dataset.telegramOpen, "maple-telegram--e5f6", "the same chat");
+  assert.ok(!all(s).some((n) => n.className === "settings-off"), "no Off line");
+  assert.equal(w.said(), "Message your agents from Telegram.");
+  assert.deepEqual(w.doors["maple-telegram--e5f6"], { door: "telegram", agent: "maple--a1b2" }, "its binding as it was");
+  assert.ok(!w.asked.some((a) => !a.startsWith("GET")) && !w.removed.length, "nothing made, bound or deleted");
+  w.at.messengers = [];
+  await w.telegram.refreshConnectors();
+  assert.deepEqual(w.shown(), [["Open", "Remove"]], "off again: its Off row again");
+});
+
 test("SimpleX not offered (no doors) keeps an agent's link on its computer as it was: its computer's row, never Off", async () => {
   const kept = { tag: "div", className: "settings-line its-computer", textContent: "", children: [], dataset: {}, hidden: false };
   const w = world({ messengers: ["telegram", "slack"], computerRow: (a) => (a.fragment === "maple--a1b2" ? kept : null) });

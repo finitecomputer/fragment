@@ -3195,6 +3195,17 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     let off_doors = doors();
     s.ok("with Telegram off, no row of its members says a door", off_doors == Some(vec![]), json!(off_doors));
     anyhow::ensure!(policy(Value::Null)?.status == 200, "the connectors lever");
+    // on again, it works as it did, set up by no one again: its binding was
+    // kept while off (cell/src/doors.rs `open_binding`; FIN-1289)
+    let back = ran(&deliver(Telegram::message(23, PAUL, "Paul", "back on, as before"), Some(HOOK2))?);
+    let relayed = records(api, c.owner, &name, "chat").into_iter().find(|r| r["body"]["text"] == "back on, as before").unwrap_or_default();
+    let back_doors = doors();
+    let answered = s.eventually(wake, || sent("back on, as before").is_some());
+    s.ok(
+        "Telegram on again, the chat set up before works as it did, with nothing set up again: its owner's message is published to their agent through its door, its members list says the door again, and the reply goes back to Telegram",
+        back["output"]["relayed"] == true && relayed["body"]["relayed"]["via"] == "telegram" && back_doors == telegram_door && answered,
+        json!({ "run": back, "record": relayed, "doors": back_doors, "sent": tg.sent() }),
+    );
 
     // unlinked from its page (its owner's session there): the door is shut
     // at once, and Telegram is told; its agent stays a viewer of its chat,
