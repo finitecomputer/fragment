@@ -361,9 +361,12 @@ export async function billingSections(helpers, ledger, mine, back) {
     billing.append(said);
   }
   // an admin's org, and whether they are alone in it
-  const org = mine.admin
-    ? await h.api("GET", "/api/org").catch((e) => ({ error: plainly(e, { not_admin: "Only your org's admins see its seats." }, "Your org's seats couldn't be read. Open Settings again to try again.") }))
-    : null;
+  const [org, apps] = mine.admin
+    ? await Promise.all([
+        h.api("GET", "/api/org").catch((e) => ({ error: plainly(e, { not_admin: "Only your org's admins see its seats." }, "Your org's seats couldn't be read. Open Settings again to try again.") })),
+        orgAppsSection(),
+      ])
+    : [null, []];
   const alone = org?.members?.length === 1;
   const seat = mine.seat;
   if (seat) {
@@ -502,8 +505,6 @@ export async function billingSections(helpers, ledger, mine, back) {
   }
   // a trial is for a seat of one (docs/billing.md, "Trials"): no seat is added while it runs
   const trial = !!seat?.trialEnds;
-  // the apps their org owns (FIN-222), to its admins, alone in it or not
-  const apps = mine.admin && org && !org.error ? [orgAppsSection()] : [];
   if (!alone) return org ? [billing, orgSection(org, offer, mine.pays, trial), ...apps] : [billing];
   // an admin alone adds seats for others: where something is sold, or by invoice
   const invoiced = !!org?.invoiced || mine.invoiced;
@@ -523,25 +524,22 @@ export async function billingSections(helpers, ledger, mine, back) {
   return [billing, ...apps];
 }
 
-function orgAppsSection() {
+async function orgAppsSection() {
   const { el, section, actionLine, api, reopen } = h;
+  const result = await api("GET", "/api/org/apps").catch(() => null);
+  if (result && !result.apps.length) return [];
   const box = section("Org apps");
   box.id = "settings-org-apps";
-  api("GET", "/api/org/apps").then(
-    ({ apps }) => {
-      if (!apps.length) box.append(el("p", "muted", "No apps yet."));
-      for (const app of apps) {
-        const share = el("a", "quiet", "Sharing");
-        Object.assign(share, { href: `/share/${encodeURIComponent(app.name)}`, target: "_blank", rel: "noopener" });
-        const actions = el("div", "settings-actions");
-        actions.append(share);
-        if (!EMBEDDED) actions.append(ownership({ el, api }, app, reopen));
-        box.append(actionLine(app.title || app.name, actions));
-      }
-    },
-    () => box.append(el("p", "muted", "Couldn’t load your org’s apps.")),
-  );
-  return box;
+  if (!result) box.append(el("p", "muted", "Couldn’t load your org’s apps."));
+  for (const app of result?.apps ?? []) {
+    const share = el("a", "quiet", "Sharing");
+    Object.assign(share, { href: `/share/${encodeURIComponent(app.name)}`, target: "_blank", rel: "noopener" });
+    const actions = el("div", "settings-actions");
+    actions.append(share);
+    if (!EMBEDDED) actions.append(ownership({ el, api }, app, reopen));
+    box.append(actionLine(app.title || app.name, actions));
+  }
+  return [box];
 }
 
 /** Stripe's portal: the org's card, invoices, and cancelling. */
