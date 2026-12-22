@@ -3413,26 +3413,33 @@ async function start(open) {
   // after it is given: its first run waits for it (`seatFirst`)
   // settings or the Apps page, as the address asks
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
-  // owed, the first run is made at home, before any chat opens; not owed,
-  // a making a reload cut short goes on there first too, so its chat opens
-  // as its making's (`resumeAdd`); a page that starts away from home (a
+  // The first run never takes the place of what the page was asked to
+  // show: the chat at its address (an alert's `?chat=`) or the one it was
+  // on (`state.current`). With nothing asked, or the making's own chat,
+  // owed, it is made at home, before any chat opens; not owed, a making a
+  // reload cut short goes on there first too, so its chat opens as its
+  // making's (`resumeAdd`). A chat asked that it does not go on in opens,
+  // and it goes on beside it, its chat coming to the sidebar
+  // (`resumeFirstRun`, below). A page that starts away from home (a
   // reload at Apps while it went on) makes nothing there, and their way
   // home asks again and goes on with what is owed (`resumeFirstRun`), as
   // after a failed read; unknown, it is put off until a read answers
   // their seat: as first read, else as the decider read it again
   const seat = () => mine ?? onboarding.seat();
+  const asked = byName(state.current) ? state.current : null;
+  const beside = !open && !settings && onboarding.beside(asked);
   let owed = null;
   if (!open) {
     owed = await owesFirstAgent();
     if (settings) onboarding.putOffFirstRun();
-    else if (owed === "owed") return creatingAgent(seat()?.seat ? {} : null);
-    else if (owed === "not owed" && (await onboarding.resumeAdd())) return;
+    else if (!beside && owed === "owed") return creatingAgent(seat()?.seat ? {} : null);
+    else if (!beside && owed === "not owed" && (await onboarding.resumeAdd())) return;
   }
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();
   const askMatch = !open ? location.pathname.match(ASK_PATH) : null;
   state.focusAsk = askMatch ? `vault_ask:${askMatch[1]}` : null;
-  const pick = open ?? (byName(state.current) ? state.current : (shown(chats())[0] ?? chats()[0])?.name);
+  const pick = open ?? asked ?? (shown(chats())[0] ?? chats()[0])?.name;
   if (settings && location.pathname === APPS) openApps(false);
   else if (settings && location.pathname === BRAINS) openBrains(false);
   else if (settings && location.pathname === HISTORY) openHistory(false);
@@ -3449,8 +3456,9 @@ async function start(open) {
   else if (state.guest) guestHome(seat()?.offer);
   else if (!state.focusAsk) onboarding.nothingYet();
   if (state.focusAsk) renderComputer();
-  // unknown, asked again (`resumeFirstRun`: their seat, if it was unread)
-  if (!settings && owed !== "not owed") resumeFirstRun().catch(() => {});
+  // beside what was asked, or unknown, asked again (`resumeFirstRun`:
+  // their seat, if it was unread)
+  if (!settings && (beside || owed !== "not owed")) resumeFirstRun().catch(() => {});
   // an invite waits, and nothing it shares is open yet: a phone's sidebar,
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were

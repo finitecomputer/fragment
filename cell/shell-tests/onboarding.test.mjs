@@ -169,8 +169,9 @@ function platform({ first: seeded = true, guest = false } = {}) {
 // "settings"), or none (home), and the notices it drew. `atHere`: at a
 // private home, which names are the home's own (shell.js's `places`); the
 // rest are its platform's, shown beside them.
-function page(world, { at = null, atHere, guest = false } = {}) {
-  const state = { fragments: [], computer: null, agents: new Map(), frames: new Set(), current: null };
+function page(world, { at = null, atHere, guest = false, asked = null } = {}) {
+  // `asked`: the chat the page was asked to show (an alert's `?chat=`, or the one it was on)
+  const state = { fragments: [], computer: null, agents: new Map(), frames: new Set(), current: asked };
   const notices = [];
   // where the page is (null: home), and their seat as the page read it (null: unread)
   let here = at;
@@ -243,24 +244,27 @@ function page(world, { at = null, atHere, guest = false } = {}) {
     rosterChanged() {},
   });
   // A page as the shell opens it: read, then a making owed or cut short
-  // goes on at home; away from home, it is put off to the way home
-  // (shell.js `start`).
+  // goes on at home, unless a chat it was asked to show is one it does not
+  // go on in: that opens, and it goes on beside it; away from home, it is
+  // put off to the way home (shell.js `start`).
   const opened = async () => {
     await load();
+    const asking = state.fragments.some((f) => f.name === state.current) ? state.current : null;
+    const beside = !here && !!onboarding.beside?.(asking);
     const owed = await onboarding.owesFirstAgent();
     if (here) onboarding.putOffFirstRun();
-    else if (owed === "owed") await onboarding.creatingAgent();
-    else if (owed === "not owed" && (await onboarding.resumeAdd?.())) await world.quiet();
+    else if (!beside && owed === "owed") await onboarding.creatingAgent();
+    else if (!beside && owed === "not owed" && (await onboarding.resumeAdd?.())) await world.quiet();
     else {
       // the chat it opens, or with none, what it says there
-      const pick = chats()[0]?.name;
+      const pick = asking ?? chats()[0]?.name;
       if (pick) {
         told++;
         openings.push([pick, !!onboarding.setupFor(pick)]);
         state.frames.add(pick);
         state.current = pick;
       } else onboarding.nothingYet?.();
-      if (owed !== "not owed") await onboarding.resumeFirstRun();
+      if (beside || owed !== "not owed") await onboarding.resumeFirstRun();
     }
     await load();
   };
@@ -797,15 +801,19 @@ test("a first run cut short before its agent joined its chat, the page started a
 // opens a chat, so its chat opens as its making's, its card there (Send off
 // until its agent is in it), never first as a plain chat that takes a
 // message its agent would never hear.
-test("reloaded at home before its agent joined its chat: its chat opens as its making's, never first without its card", async () => {
-  const world = platform({ first: false });
-  const { chat } = leftUnjoined(world);
-  const p = page(world);
-  await p.opened();
-  await world.quiet();
-  firstRunMade(world);
-  assert.deepEqual(p.openings(), [[chat, true]]);
-});
+// The page on that chat as it reloaded asked for the making's own chat:
+// it goes on in it, the same.
+for (const on of [false, true]) {
+  test(`reloaded at home before its agent joined its chat${on ? ", the page on that chat" : ""}: its chat opens as its making's, never first without its card`, async () => {
+    const world = platform({ first: false });
+    const { chat } = leftUnjoined(world);
+    const p = page(world, { asked: on ? chat : null });
+    await p.opened();
+    await world.quiet();
+    firstRunMade(world);
+    assert.deepEqual(p.openings(), [[chat, true]]);
+  });
+}
 
 test("their seat unread: the first run is unknown, nothing offered; read, a guest owes none", async () => {
   for (const guest of [false, true]) {
@@ -979,6 +987,50 @@ test("the first run covers no chat shared with them that is open: made all the s
 // Codex round 2 on 614a328f9 (FIN-1287).
 // A new person on Settings whose seat read failed: unknown, nothing offered;
 // a read that answers later, still on Settings, offers it there.
+// FIN-1287's second re-land: a page asked to show a chat (an alert's
+// `?chat=`, or the chat it was on as it reloaded) opens it, whatever is
+// owed. #1943 made the first run at home before any chat opened, so a
+// person with no agent of their own who opened an alert, or reloaded on a
+// chat, saw "Making your agent…" in its place (master's frames lane). The
+// first run never takes the place of what was asked: it goes on beside
+// it, its chat coming to the sidebar, nothing said over it.
+for (const whose of ["their own", "shared with them"]) {
+  test(`a page asked to show a chat ${whose}, no agent of theirs: it opens as asked, and their first agent is made beside it, its chat to the sidebar`, async () => {
+    const world = platform({ first: false });
+    const asked = whose === "their own" ? world.make("notes", "chat", "Notes") : world.shared("plans", "Plans");
+    const p = page(world, { asked });
+    await p.opened();
+    await world.quiet();
+    assert.deepEqual(p.openings(), [[asked, false]], "the chat asked, and nothing else, opened");
+    assert.equal(p.current(), asked, "it stays open");
+    assert.deepEqual(p.notices, [], "nothing said over it");
+    const rows = world.rows();
+    const made = rows.filter((f) => f.kind === "agent");
+    assert.equal(made.length, 1, `one agent: ${made.map((f) => f.name)}`);
+    const own = rows.filter((f) => f.kind === "chat" && f.role === "owner" && f.name !== asked);
+    assert.equal(own.length, 1, `its own new chat: ${own.map((f) => f.name)}`);
+    const id = world.computer().agents.find((a) => a.fragment === made[0].name)?.identity;
+    assert.ok(id && world.members(own[0].name).has(id), "it is in its own chat");
+  });
+}
+
+// ...and an Add a reload cut short, none owed, goes on beside the chat
+// asked, never in its place.
+test("a page asked to show another chat, an Add a reload cut short: it opens as asked, and the Add goes on beside it", async () => {
+  const world = platform();
+  const first = page(world);
+  await first.load();
+  world.cut(at(/\/agents\/wren--/, "PUT"), false);
+  await adding(first);
+  const asked = world.rows().find((f) => f.kind === "chat" && labelOf(f.name) === "xbt-2000-chat").name;
+  const again = page(world, { asked });
+  await again.opened();
+  await world.quiet();
+  madeWhole(world);
+  assert.deepEqual(again.openings(), [[asked, false]], "the chat asked, and nothing else, opened");
+  assert.equal(again.current(), asked, "it stays open");
+});
+
 test("their seat unread on Settings, then a read that answers: the first agent offered there, nothing made", async () => {
   const world = platform({ first: false });
   const p = page(world, { at: "settings", guest: null });

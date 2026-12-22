@@ -344,11 +344,10 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // a chat an earlier try made before its agent: theirs, `<label>-chat`, no agent in it
   const unjoined = (f) => own(f) && !f.agents?.length && /-chat$/.test(labelOf(f.name));
   // A chat on screen at home that the making does not go on in (shared
-  // with them, or another of theirs; opened by them or by the page): the
-  // making covers it never, nor leaves it for its own chat, which comes to
-  // the sidebar (Paul, 2026-12-21).
-  const elsewhere = () => {
-    const shown = shownChat();
+  // with them, or another of theirs; opened by them, or by the page as it
+  // was asked: shell.js `start`): the making covers it never, nor leaves
+  // it for its own chat, which comes to the sidebar (Paul, 2026-12-21).
+  const elsewhere = (shown = shownChat()) => {
     if (!shown || shown === setup?.chat) return false;
     const f = allFragments().find((x) => x.name === shown);
     return !f || !unjoined(f);
@@ -836,5 +835,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     offered: () => owedNow === OWED && !setupRun,
     // owed as a page starts away from home (shell.js `start`)
     putOffFirstRun: () => { firstRunPutOff = true; },
+    // a chat a page was asked to show that the making goes on beside, never in (shell.js `start`)
+    beside: (name) => elsewhere(name),
   };
 }
