@@ -1,5 +1,5 @@
 //! Telegram's Bot API, for the Telegram connector's lane (templates/telegram):
-//! `getMe`, `setWebhook`, `sendMessage` (its inline keyboard kept),
+//! `getMe`, `setWebhook`, `getWebhookInfo`, `sendMessage` (its inline keyboard kept),
 //! `sendRichMessage`, `sendChatAction`, `setMyCommands`,
 //! `answerCallbackQuery`, `editMessageReplyMarkup`, `getFile`, and
 //! `sendDocument`, `sendPhoto`, `sendVoice` and `sendAudio` (an upload: a
@@ -35,6 +35,8 @@ struct World {
     webhook: Option<(String, String)>,
     /// The update types its webhook takes, as `setWebhook` set them last.
     allowed: Option<Value>,
+    /// How many times `setWebhook` was called.
+    hooks: usize,
     /// The bot's `/` menu, as `setMyCommands` set it last.
     commands: Option<Value>,
     /// Taps answered (`answerCallbackQuery`): `{callback_query_id, text}`.
@@ -132,7 +134,19 @@ impl Telegram {
                     let mut world = w.lock().expect("telegram");
                     world.webhook = Some((url, secret));
                     world.allowed = param("allowed_updates").and_then(|a| serde_json::from_str(&a).ok());
+                    world.hooks += 1;
                     answer(json!(true))
+                }
+                // as Telegram answers it: its URL ("" for none) and the
+                // update types it takes, never its secret
+                "getWebhookInfo" => {
+                    let world = w.lock().expect("telegram");
+                    let url = world.webhook.as_ref().map(|(u, _)| u.clone()).unwrap_or_default();
+                    let mut info = json!({ "url": url, "has_custom_certificate": false, "pending_update_count": 0 });
+                    if let Some(a) = &world.allowed {
+                        info["allowed_updates"] = a.clone();
+                    }
+                    answer(info)
                 }
                 "sendMessage" => {
                     let mut sent = json!({ "chat_id": body["chat_id"], "text": body["text"] });
@@ -213,6 +227,17 @@ impl Telegram {
     /// The update types its webhook was told to take last.
     pub fn allowed(&self) -> Option<Value> {
         self.world.lock().expect("telegram").allowed.clone()
+    }
+
+    /// Its webhook taking `allowed` alone, as a release before set it (a
+    /// lane's connection made before, its URL and secret as they are).
+    pub fn as_before(&self, allowed: Value) {
+        self.world.lock().expect("telegram").allowed = Some(allowed);
+    }
+
+    /// How many times its webhook was set (`setWebhook`).
+    pub fn hooks(&self) -> usize {
+        self.world.lock().expect("telegram").hooks
     }
 
     /// The bot's `/` menu, as `setMyCommands` set it last.
@@ -358,5 +383,25 @@ mod tests {
         assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": 9, "reply_markup": off })), 400);
         assert_eq!(tg.unbuttoned(), [json!({ "chat_id": 42, "message_id": 1, "reply_markup": off })]);
         assert_eq!(Telegram::tap(5, 42, "Paul", 1, "q:1:0")["callback_query"]["data"], "q:1:0");
+    }
+
+    /// Valid: `getWebhookInfo` says the webhook's URL and update types as
+    /// `setWebhook` set them, never its secret, and counts each set;
+    /// invalid: none set is an empty URL, as Telegram says it.
+    #[test]
+    fn a_webhook_is_said_without_its_secret() {
+        let tg = Telegram::start("t0k").unwrap();
+        let get = |method: &str, query: &str| {
+            let r = reqwest::blocking::get(format!("{}/bott0k/{method}{query}", tg.url)).unwrap();
+            (r.status().as_u16(), serde_json::from_str::<Value>(&r.text().unwrap()).unwrap())
+        };
+        assert_eq!(get("getWebhookInfo", "").1["result"]["url"], "");
+        assert_eq!(get("setWebhook", "?url=https%3A%2F%2Fa.example%2Fin&secret_token=s3cret&allowed_updates=%5B%22message%22%5D").0, 200);
+        let (status, info) = get("getWebhookInfo", "");
+        assert_eq!(status, 200);
+        assert_eq!(info["result"]["url"], "https://a.example/in");
+        assert_eq!(info["result"]["allowed_updates"], json!(["message"]));
+        assert!(!info.to_string().contains("s3cret"), "never its secret");
+        assert_eq!(tg.hooks(), 1);
     }
 }

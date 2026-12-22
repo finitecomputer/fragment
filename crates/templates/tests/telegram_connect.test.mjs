@@ -27,6 +27,7 @@ function world(bots) {
   let token = null;
   const job = {
     fragment: "telegram--k3x9",
+    inbox: "https://finite.example/api/f/telegram--k3x9/inbox",
     call: async (op, input) => app[op](input, owner),
     fetch: async (url) => {
       const method = new URL(url.replace("{{TELEGRAM_BOT_TOKEN}}", token)).pathname.split("/").pop();
@@ -37,7 +38,7 @@ function world(bots) {
   };
   const connect = (t, attempt) => {
     token = t;
-    return app.connect({ platform: "https://finite.example", ...(attempt ? { attempt } : {}) }, job);
+    return app.connect(attempt ? { attempt } : {}, job);
   };
   return { app, connect };
 }

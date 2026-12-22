@@ -1,10 +1,10 @@
 // The Telegram connector's setup page (templates/telegram/site/setup.js),
 // its token step, against a stand-in for the page's DOM and for its
 // platform module (`__fragment.js`: its owner, its calls), the clock
-// mocked: Connect sets its secrets, then asks its job to connect with the
-// origin outside senders reach this chat (its webhook's), the hello's
-// `inbox` where it names one, never the page that frames it (a private
-// home's `platform`), else its `platform`.
+// mocked: Connect sets its secrets, then asks its job to connect, naming
+// no webhook of its own: the job takes the inbox the platform says
+// (`job.inbox`), so no page that frames it (a private home's) decides
+// where Telegram sends.
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
@@ -58,7 +58,7 @@ async function connected(hello) {
   globalThis.__fragment = {
     me: async () => ({ role: "owner", ...hello }),
     call: async (op, input) => {
-      if (op === "connect") asked.push(input.platform);
+      if (op === "connect") asked.push(input);
       return op === "state" ? { bot: null, paired: null, pairing: null, answered: [] } : { run: 1, status: "queued" };
     },
   };
@@ -75,12 +75,14 @@ async function connected(hello) {
   return asked;
 }
 
-test("Connect's webhook goes where outside senders reach this chat: the hello's inbox where it names one, never a private home that frames the page, else the platform", async () => {
+test("Connect names no webhook of its page's: its job points it at the inbox the platform says (`job.inbox`), so no frame, a private home's included, decides where Telegram sends", async () => {
   mock.timers.enable({ apis: ["setTimeout"] });
   try {
-    assert.deepEqual(await connected({ platform: "https://platform.example" }), ["https://platform.example"], "hosted: the platform's, as before");
-    assert.deepEqual(await connected({ platform: "https://home.example", inbox: "https://platform.example" }), ["https://platform.example"], "in a home's frame: the platform's, never the home's");
-    assert.deepEqual(await connected({ platform: "https://platform.example", inbox: "https://inbox.tailnet.ts.net" }), ["https://inbox.tailnet.ts.net"], "a self-hosted box's public inbox");
+    for (const hello of [{ platform: "https://platform.example" }, { platform: "https://home.example", inbox: "https://platform.example" }, { platform: "https://platform.example", inbox: "https://inbox.tailnet.ts.net" }]) {
+      const [asked, ...more] = await connected(hello);
+      assert.equal(more.length, 0, "one connect");
+      assert.deepEqual(Object.keys(asked), ["attempt"], "its attempt alone");
+    }
   } finally {
     mock.timers.reset();
   }

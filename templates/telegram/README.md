@@ -161,11 +161,21 @@ where that frame can't sign in, in a tab.
   question closes, however it was answered, its buttons go; a tap on one
   still shown says it was answered or expired, and a tap from anyone else
   answers nothing. A question with an option done on the agent's
-  computer goes in words, as before. A connector connected before
-  buttons came takes no taps (its webhook was not told to bring them):
-  its questions go in words, and one that needs a button says to answer
-  it in the chat, until its owner connects again (Settings, Set up, New
-  token, the same token).
+  computer goes in words, as before.
+- **What Telegram sends it:** its webhook takes the updates one list in
+  `app.mjs` names (`UPDATES`), at the inbox the platform says
+  (`job.inbox`), with its secret filled at the platform's egress. A
+  connection whose webhook was set with another list (a release before)
+  is set again at the first update or reply after (`subscribe`), once,
+  while Telegram's webhook is still its own inbox; one Telegram has
+  elsewhere (the same bot's other connector, a service its owner moved
+  it to) is left there, and its questions go in words until its owner
+  connects again.
+- **What its agent takes:** its owner's commands and taps go to their
+  agent only as its bridge says it takes them (its menu's `relays`); a
+  bridge from before them (a computer not restarted since) gets their
+  `/` lines as words, its questions go in words, a tap is told to
+  answer in the chat, and the bot's `/` menu is none.
 - **Marked so:** its setup page and Settings tag it "Experimental" and "Less secure" (Paul,
   2026-10-31), the latter literally: Telegram's servers read its messages,
   where SimpleX's (tagged "Secure" in Settings) are end to end.
