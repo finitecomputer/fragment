@@ -181,15 +181,17 @@ const FILE_TYPE_MAX_BYTES = 100;
 // What a bot may send (Bot API): a file of at most 50 MB, a photo of at
 // most 10 MB; a photo is a JPEG, PNG or WebP, which Telegram shows in the
 // chat (compressed, as it shows every photo). A voice message is Ogg Opus,
-// played in the chat as one; MP3, M4A and other audio go to Telegram's
-// player (`sendAudio`), as Hermes' own Telegram adapter sends them, since
-// an MP3 "renders broken" as a voice message (its tools/tts_tool.py,
-// `OPUS_VOICE_PLATFORMS`). Anything else goes as a document, its name and
-// type kept.
+// played in the chat as one. MP3 and M4A, all Telegram's player takes
+// (`sendAudio`), go to it, as Hermes' own Telegram adapter sends them
+// (its `send_voice`), since an MP3 "renders broken" as a voice message
+// (its tools/tts_tool.py, `OPUS_VOICE_PLATFORMS`). Other audio (a WAV, a
+// FLAC: Telegram plays neither), and anything else, goes as a document,
+// its name and type kept.
 const SEND_MAX = 50 * 1024 * 1024;
 const PHOTO_MAX = 10 * 1024 * 1024;
 const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const VOICE_TYPES = new Set(["audio/ogg", "audio/opus"]);
+const AUDIO_TYPES = new Set(["audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a"]);
 // A reply's files sent at most: as many as one message carries
 // (limits::FILES_PER_MESSAGE); past them, said so.
 const FILES_OUT_MAX = 8;
@@ -587,13 +589,13 @@ const DOCUMENT = ["sendDocument", "document"];
 function sendsAs(f) {
   if (PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX) return ["sendPhoto", "photo"];
   if (VOICE_TYPES.has(f.type)) return ["sendVoice", "voice"];
-  if (f.type.startsWith("audio/")) return ["sendAudio", "audio"];
+  if (AUDIO_TYPES.has(f.type)) return ["sendAudio", "audio"];
   return DOCUMENT;
 }
 
 /// One of a reply's files, sent to the paired chat from this chat's blobs:
 /// an image within a photo's bound as a photo, Ogg Opus as a voice
-/// message, other audio as an audio file, anything else as a document;
+/// message, MP3 and M4A as an audio file, anything else as a document;
 /// one Telegram will not take as its kind (a photo too wide, a voice
 /// message its account takes from no bot) goes as a document, its name
 /// and type kept. Each send comes after a look that its account is still
