@@ -125,10 +125,11 @@ where that frame can't sign in, in a tab.
   Each message is a part of the chat's open batch, kept in its database
   (`gather`), its file kept as it comes (`kept`). A batch is of one kind:
   words join words, a burst its photos, an album its items, and a file
-  claims the words sent just before it. The batch goes once nothing more
-  has come for Hermes' quiet period and every file has come, as one
-  message with every part's words (paragraphs, in Telegram's order) and
-  files. Each part starts the quiet period again: words to 320
+  claims the words sent just before it; a message Telegram sent before
+  the batch's, its run slower, joins it in its place. Once quiet, a batch
+  takes nothing more. The batch goes once nothing more has come for
+  Hermes' quiet period and every file has come, as one message with
+  every part's words (paragraphs, in Telegram's order) and files. Each part starts the quiet period again: words to 320
   characters wait 0.18 s, to 1,024 0.24 s, longer 1.5 s, and 2 s after a
   part of 4,000 or more (where Telegram splits a paste); an album 1.5 s;
   a burst of photos 0.8 s; a voice message or other file none of its

@@ -521,6 +521,52 @@ test("a photo still coming a minute after its batch went quiet goes as a message
   assert.deepEqual(w.published[1].body, { text: "", to: [AGENT], relayed: RELAYED, attachments: [attached("f131")] });
 });
 
+test("a message Telegram sent first keeps its place, its run slower to gather than the next's: a text just before a photo is one message, the text first", async () => {
+  const w = world();
+  const hold = w.holdGather(160);
+  const text = w.deliver(message(160, { text: "here's the receipt" }));
+  await w.settle();
+  // the photo sent after it gathers first, and leads
+  const lead = w.deliver(message(161, { photo: photo("f161") }));
+  await w.asleep();
+  clock += 50;
+  hold();
+  const [joined] = await w.until(Promise.all([text, lead]));
+  assert.deepEqual(w.published.map((p) => [p.body.text, p.body.attachments?.length ?? 0]), [["here's the receipt", 1]]);
+  assert.deepEqual(joined, { gathered: 1 });
+});
+
+test("a batch quiet, or left by a lost run, takes nothing more: a message after it goes as its own, in order", async () => {
+  const w = world();
+  // words waiting their turn behind an album whose photo is slow: a text
+  // 30 s later is the next message, not a part of theirs
+  const slow = w.gate("f181");
+  const album = w.deliver(item(180, "g18", { caption: "these" }));
+  await w.asleep();
+  const second = w.deliver(item(181, "g18"));
+  await w.settle();
+  const first = w.deliver(message(182, { text: "first thing" }));
+  await w.asleep(2);
+  const started = clock;
+  while (clock - started < 30_000) await w.pass();
+  const next = w.deliver(message(183, { text: "second thing" }));
+  await w.settle();
+  while (clock - started < 40_000) await w.pass();
+  slow();
+  await w.until(Promise.all([album, second, first, next]));
+  assert.deepEqual(w.published.map((p) => p.body.text), ["these", "first thing", "second thing"]);
+  // a batch whose leader's run was lost (its sleep never ends): a message
+  // six minutes later goes, and is not swallowed by it
+  const lost = w.deliver(message(190, { text: "anyone?" }));
+  await w.asleep();
+  w.sleeps.splice(0);
+  void lost;
+  clock += 6 * 60_000;
+  const out = await w.until(w.deliver(message(191, { text: "hello?" })));
+  assert.equal(out.relayed, true);
+  assert.equal(w.published.at(-1).body.text, "hello?");
+});
+
 test("only its owner's messages gather: another account's photo in the same album joins nothing, and each forward in a batch stays marked", async () => {
   const w = world();
   const lead = w.deliver(item(140, "g14", { caption: "mine" }));
