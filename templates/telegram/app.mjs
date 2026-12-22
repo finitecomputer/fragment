@@ -40,7 +40,13 @@
 //   a line after them. A question's choices go as buttons (`ask`), which
 //   go once it closes, however it was answered; their next message
 //   answers a question that takes words. The agent's menu, as it posts
-//   it, is the bot's `/` menu (`setMenu`).
+//   it, is the bot's `/` menu (`setMenu`). A refusal Telegram would give
+//   again however often it is asked (its bot's token revoked, the bot
+//   blocked, the account gone) ends its run, which returns saying so and
+//   keeps it as this door's trouble (`refused`, applib/refusals.mjs),
+//   never thrown, so its trigger is never paused for it; what Telegram
+//   delivers next from the chat that refused it, or a pairing, ends a
+//   chat's, and a connect any.
 // - `typing`, started by `intake` as it relays a message, shows that
 //   account the bot typing until `mirror` sends the agent's answer, or
 //   for at most TYPING_ROUNDS_MAX rounds.
@@ -57,6 +63,7 @@ import { DurableObject } from "cloudflare:workers";
 import { asked, buttoned } from "./applib/question.mjs";
 import { menuOf, relaysOf, typed } from "./applib/command.mjs";
 import { edited } from "./applib/edited.mjs";
+import { Refused, refusing } from "./applib/refusals.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -88,6 +95,26 @@ const MORE_NOTE = "(The rest is in the chat.)";
 // 400s that mean the recipient cannot be reached, so falling back to plain
 // `sendMessage` would only repeat the same refusal.
 const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
+// The refusals no retry mends, in its owner's words (Telegram's own status
+// and code, never a 500 wrapping one): its bot's token (401), the account
+// (403: it blocked the bot, or is gone), or its chat (400: not found).
+const TOKEN_REFUSED = "Telegram refused your bot's token: set it up again.";
+const BLOCKED = "Your Telegram account blocked the bot: unblock it in Telegram.";
+const UNREACHABLE = "Telegram can't reach your paired account: pair it again.";
+function refusal(sent) {
+  if (sent.status !== sent.code) return null;
+  if (sent.code === 401) return TOKEN_REFUSED;
+  if (sent.code === 403) return /blocked/i.test(sent.description) ? BLOCKED : UNREACHABLE;
+  if (sent.code === 400 && /chat not found|user is deactivated/i.test(sent.description)) return UNREACHABLE;
+  return null;
+}
+// What a send Telegram refused throws: a refusal no retry mends, said
+// (applib/refusals.mjs ends its run with it), or any other, which fails
+// its step, to be tried again.
+function failure(method, sent, chat) {
+  const said = refusal(sent);
+  return said ? new Refused(said, said === TOKEN_REFUSED ? null : chat) : new Error(`${method}: ${sent.description}`);
+}
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
 // What its webhook takes from Telegram (`setWebhook`'s `allowed_updates`):
@@ -478,7 +505,7 @@ const idOf = (sent) => (Number.isInteger(sent.result?.message_id) ? sent.result.
 
 async function send(job, api, chat, text) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
-  if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  if (!sent.ok) throw failure("sendMessage", sent, chat);
   return idOf(sent);
 }
 
@@ -513,7 +540,7 @@ async function sendRich(job, api, chat, said) {
   if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
     return sendPlain(job, api, chat, said);
   }
-  throw new Error(`sendRichMessage: ${sent.description}`);
+  throw failure("sendRichMessage", sent, chat);
 }
 
 // A reply's file as `sendFile` sends it, or null: one of this chat's blobs
@@ -578,7 +605,10 @@ const MORE_FILES = (n) => `${n} more ${n === 1 ? "file is" : "files are"} in you
 
 /// What a run says to Telegram when it may: a bound connector whose door
 /// is shut (its deployment turned it off) sends nothing, and that is no
-/// failure of the run.
+/// failure of the run; nor is a note `intake` sends that Telegram refuses
+/// or never answers (an account that blocked the bot, an outage past the
+/// platform's tries): the message it is about went, or never could, and
+/// a run held for it would count toward pausing every message after.
 async function tell(job, api, chat, text) {
   try {
     await send(job, api, chat, text);
@@ -591,7 +621,7 @@ async function tell(job, api, chat, text) {
 async function answerPairing(job, api, m, answer) {
   const { proposed, conflict, why } = await job.call("propose", { ...answer, user: m.from.id, chat: m.chat.id, name: nameOf(m.from) });
   const said = proposed ? PROPOSED : conflict ? TWO_ACCOUNTS : why === "wrong" ? CODE_WRONG : why === "ended" ? CODE_ENDED : answer.nonce !== undefined ? LINK_EXPIRED : CODE_EXPIRED;
-  await send(job, api, m.chat.id, said);
+  await tell(job, api, m.chat.id, said);
   return { proposed, conflict: conflict === true, ...(why ? { why } : {}) };
 }
 
@@ -620,7 +650,7 @@ async function ask(job, api, paired, record, q) {
   const text = chars.length <= TEXT_MAX ? said : chars.slice(0, TEXT_MAX - more.length).join("") + more;
   const inline_keyboard = q.buttons.map((o, i) => [{ text: label(o, i), callback_data: `q:${n}:${i}` }]);
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: paired.chat, text, reply_markup: { inline_keyboard } } });
-  if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  if (!sent.ok) throw failure("sendMessage", sent, paired.chat);
   const message = Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null;
   const { closed } = await job.call("card", { ...card, message });
   if (closed && message !== null) await unbutton(job, api, paired.chat, message);
@@ -737,7 +767,7 @@ async function menuSynced(job, record) {
 async function tapped(job, update) {
   const q = update.callback_query;
   if (typeof q?.id !== "string" || !Number.isInteger(q?.from?.id) || q.from.is_bot) return { ignored: "not a tap" };
-  if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+  if (!(await job.call("seen", { update: update.update_id, chat: q.message?.chat?.id })).fresh) return { ignored: "taken already" };
   const { api, paired, menu } = await job.call("route", {});
   const answer = async (text) => {
     try {
@@ -809,7 +839,27 @@ export class App extends DurableObject {
     // token again included, whatever other connects answered meanwhile
     // `held`: its owner took the bot their Vault held for this chat
     // (`hold`), and it has not connected since
-    return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true };
+    // `refused`: its door's trouble, a refusal of Telegram's no retry mends
+    return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true, refused: this.get("refused") };
+  }
+
+  // its door's trouble (applib/refusals.mjs), in its owner's words, and
+  // the chat that refused it (`at`; none for its token), until that chat
+  // reaches it again or its owner connects or pairs again
+  refused({ error, at = null }) {
+    this.put("refused", String(error).slice(0, 300));
+    this.put("refused_at", at === null ? null : String(at).slice(0, 64));
+    return { ok: true };
+  }
+
+  // what mends its trouble met in a chat: that chat reaching it again
+  // (`at`), or a pairing (any); a token refused, met in none, only a
+  // connect mends (the next refusal says any other again)
+  mend(at) {
+    const where = this.get("refused_at");
+    if (where === null || (at !== undefined && where !== String(at))) return;
+    this.put("refused", null);
+    this.put("refused_at", null);
   }
 
   // `platform`, which a page before `job.inbox` named, is not read
@@ -856,6 +906,8 @@ export class App extends DurableObject {
     this.put("bot", { id: bot.id, username: String(bot.username).slice(0, 64) });
     this.put("api", api);
     this.put("held", null);
+    this.put("refused", null);
+    this.put("refused_at", null);
     // what its webhook takes now, as `connect` set it
     this.put("updates", Array.isArray(updates) ? updates.filter((u) => typeof u === "string").slice(0, 16) : null);
     this.put("elsewhere", null);
@@ -938,6 +990,7 @@ export class App extends DurableObject {
     if (!p?.candidate || p.candidate.user !== user || Date.now() > p.expires) throw new Error("no account is waiting to be confirmed: pair again");
     this.put("paired", { ...p.candidate, bot: this.get("bot")?.id });
     this.put("pairing", null);
+    this.mend();
     return { paired: { name: p.candidate.name } };
   }
 
@@ -948,10 +1001,12 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // an update taken once: Telegram sends one again until it hears a 2xx
-  seen({ update }) {
+  // an update taken once: Telegram sends one again until it hears a 2xx;
+  // one new, from `chat`, is that chat reaching this door again (`mend`)
+  seen({ update, chat }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (update_id) VALUES (?) ON CONFLICT DO NOTHING RETURNING update_id", update).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE update_id NOT IN (SELECT update_id FROM seen ORDER BY update_id DESC LIMIT ?)", SEEN_MAX);
+    if (fresh && Number.isInteger(chat)) this.mend(chat);
     return { fresh };
   }
 
@@ -1088,7 +1143,7 @@ export class App extends DurableObject {
     const edit = update?.message == null && update?.edited_message != null;
     const m = edit ? update.edited_message : update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
-    if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+    if (!(await job.call("seen", { update: update.update_id, chat: m.chat.id })).fresh) return { ignored: "taken already" };
     const { api, paired, bot, menu, resubscribe } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption, each with its
     // hidden links
@@ -1107,7 +1162,7 @@ export class App extends DurableObject {
       const code = own === null ? null : codeOf(own);
       if (code !== null) return answerPairing(job, api, m, { code });
       if (own !== null && /^\/start(?:@\w+)?(?:\s|$)/.test(own)) {
-        await send(job, api, m.chat.id, HOW_TO_PAIR);
+        await tell(job, api, m.chat.id, HOW_TO_PAIR);
         return { ignored: "not its owner's", told: "how to pair" };
       }
       return { ignored: "not its owner's" };
@@ -1118,13 +1173,13 @@ export class App extends DurableObject {
     if (edit && !text) return { ignored: "an edit with no words" };
     // a video message is not carried, so nothing spoken in it is half heard
     if (m.video_note != null) {
-      await send(job, api, m.chat.id, NO_VIDEO_NOTE);
+      await tell(job, api, m.chat.id, NO_VIDEO_NOTE);
       return { ignored: "a video message" };
     }
     const file = edit ? null : fileOf(m);
     const words = text || described(m) || "";
     if (!words && !file) {
-      await send(job, api, m.chat.id, NOT_CARRIED);
+      await tell(job, api, m.chat.id, NOT_CARRIED);
       return { ignored: "not text or a file" };
     }
     // its binding, as the platform tells it: no guess at which agent
@@ -1201,7 +1256,12 @@ export class App extends DurableObject {
     return { rounds: TYPING_ROUNDS_MAX, why: "cap" };
   }
 
-  async mirror({ record } = {}, job) {
+  async mirror(input, job) {
+    return refusing(job, () => this.relay(input, job));
+  }
+
+  // `mirror`'s run, a refusal of Telegram's no retry mends ending it
+  async relay({ record } = {}, job) {
     // its triggers' runs alone: each reply an agent posts here, each
     // question it asks
     if (job.via !== "channel") return { sent: 0, why: "only its triggers send" };
