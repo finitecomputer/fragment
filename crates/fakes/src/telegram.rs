@@ -415,7 +415,7 @@ mod tests {
         let answer = json!({ "message_id": 7, "allow_sending_without_reply": true });
         assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "Yes.", "reply_parameters": answer, "reply_markup": keyboard })), 200);
         assert_eq!(send("sendRichMessage", json!({ "chat_id": 42, "rich_message": { "markdown": "**Yes.**" }, "reply_parameters": answer })), 200);
-        assert_eq!(tg.sent()[2..], [json!({ "chat_id": 42, "text": "Yes.", "reply_to": 7, "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "**Yes.**", "rich_message": { "markdown": "**Yes.**" }, "reply_to": 7 })]);
+        assert_eq!(tg.sent()[2..], [json!({ "chat_id": 42, "text": "Yes.", "message_id": SENT_IDS + 2, "reply_to": 7, "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "**Yes.**", "rich_message": { "markdown": "**Yes.**" }, "message_id": SENT_IDS + 3, "reply_to": 7 })]);
     }
 
     /// Valid: `getWebhookInfo` says the webhook's URL and update types as
