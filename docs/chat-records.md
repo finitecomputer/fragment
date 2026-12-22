@@ -567,11 +567,16 @@ turn was `lost when the computer restarted`, or it was refused.
 { "kind": "commands", "agent": "npub1…",
   "commands": [ { "name": "usage", "description": "Show token usage for this session" },
                 { "name": "steer", "description": "Inject a message after the next tool call (no interrupt)",
-                  "args": "What to tell the agent" } ] }
+                  "args": "What to tell the agent" } ],
+  "relays": ["stop", "command", "prompt_response"] }
 ```
 
 Each entry is a command's name, what it does, and what its words are
-(`args`, absent for a command that takes none). The agent posts it with
+(`args`, absent for a command that takes none). `relays` names what of
+its owner's the agent takes through a door besides their words ("A
+relayed message"); a door relays only those, so a menu without it (an
+older bridge's) gets their commands as words and its questions answered
+in words. The agent posts it with
 the id `cm:<life>`, as it first runs a turn in the chat in a life, so a
 page's window of `work` holds it while the chat is in use. A reader takes
 an agent's latest menu, and only one whose `agent` is its poster. A

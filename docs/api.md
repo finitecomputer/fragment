@@ -2450,7 +2450,9 @@ steps:
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);
 `job.door` is a connector's `{relayed, to}` while it is an open door (An
-agent's doors), else null.
+agent's doors), else null; `job.inbox` is the URL outside senders reach
+its inbox at (a webhook's: `FRAGMENT_INBOX_URL`'s origin, else the
+platform's, as a page's hello says `inbox`, never a home's).
 
 The method re-runs from the top at every step with the answers so far, so
 it must reach its steps in the same order and change nothing but through

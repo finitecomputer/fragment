@@ -79,6 +79,9 @@ function telegram({ storage = store(), answer = () => null } = {}) {
 function connected(t) {
   t.app.put("bot", { id: 7, username: "maple_bot" });
   t.app.put("paired", { user: PAUL.id, chat: PAUL_CHAT.id, name: "Paul", bot: 7 });
+  // its webhook takes what a connect now sets it to take (#1940): no
+  // subscribing again on its first run
+  t.app.put("updates", ["message", "edited_message", "callback_query"]);
   return t;
 }
 
@@ -110,7 +113,8 @@ test("Telegram: a question or a turn's failure its owner is told meets the same 
   assert.equal(t.app.state().refused, TOKEN);
   // its choices as buttons, where its webhook takes their taps: the same
   const b = connected(telegram({ answer: (method) => (method === "sendMessage" ? refusal(403, "Forbidden: bot was blocked by the user") : null) }));
-  b.app.put("updates", ["message", "callback_query"]);
+  // its agent's menu takes a tap's answer (#1940)
+  b.app.menu({ agent: DOOR.to, commands: [], relays: ["stop", "command", "prompt_response"], seq: 1 });
   const card = { ...prompt, options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] };
   assert.deepEqual(await b.app.mirror({ record: { channel: "work", seq: 5, principal: DOOR.to, body: card } }, b.job()), { sent: 0, why: "refused", refused: BLOCKED });
   assert.ok(b.sent.some((x) => x.method === "sendMessage" && x.reply_markup?.inline_keyboard?.length === 2), "it went as buttons");
@@ -176,14 +180,14 @@ test("Telegram: intake's own words to Telegram, refused, end its run quietly, it
   // a stranger who blocked the bot is told nothing, and no door's trouble
   const t = connected(telegram({ answer: (method) => (method === "sendMessage" ? refusal(403, "Forbidden: bot was blocked by the user") : null) }));
   assert.deepEqual(await t.deliver(SAM, SAM_CHAT, "/start"), { ignored: "not its owner's", told: "how to pair" });
-  // its owner's note that a sticker isn't carried, refused
-  const sticker = await t.app.intake({ record: { body: { payload: { update_id: 9001, message: { message_id: 1, from: PAUL, chat: PAUL_CHAT, date: 1790000000, sticker: { file_id: "s" } } } } } }, t.job());
-  assert.deepEqual(sticker, { ignored: "not text or a file" });
+  // its owner's note that a poll isn't carried, refused
+  const poll = await t.app.intake({ record: { body: { payload: { update_id: 9001, message: { message_id: 1, from: PAUL, chat: PAUL_CHAT, date: 1790000000, poll: { id: "p", question: "Lunch?" } } } } } }, t.job());
+  assert.deepEqual(poll, { ignored: "not text or a file" });
   assert.equal(t.app.state().refused, null);
   // and an outage past the platform's tries: a note that can't go is no
   // reason to hold its run (five held would pause every message after it)
   const down = connected(telegram({ answer: () => refusal(502, "Bad Gateway") }));
-  const late = await down.app.intake({ record: { body: { payload: { update_id: 9002, message: { message_id: 2, from: PAUL, chat: PAUL_CHAT, date: 1790000000, sticker: { file_id: "s" } } } } } }, down.job());
+  const late = await down.app.intake({ record: { body: { payload: { update_id: 9002, message: { message_id: 2, from: PAUL, chat: PAUL_CHAT, date: 1790000000, poll: { id: "p", question: "Lunch?" } } } } } }, down.job());
   assert.deepEqual(late, { ignored: "not text or a file" });
   assert.equal((await down.deliver(PAUL, PAUL_CHAT, "hello")).relayed, true);
   assert.equal(down.published.length, 1);
