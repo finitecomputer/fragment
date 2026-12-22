@@ -257,7 +257,7 @@ mod tests {
     use fragment_proto::ledger::{Plan, SetPlan};
 
     use super::*;
-    use crate::computer::testing::T;
+    use crate::computer::testing::{owners, T};
     use crate::ledger::{Ledger, Memory};
     use crate::price::PriceBook;
 
@@ -319,7 +319,7 @@ mod tests {
         let batch = w.owed_batch(C).expect("owed");
         assert_eq!(units(&batch), (2 * GB, 256));
         assert_eq!(batch.rows.iter().map(|r| r.reference.as_str()).collect::<Vec<_>>(), [format!("written:{C}:0"), format!("puts:{C}:0")]);
-        let charged = l.meter(&mut s, &batch, T + DAY, &book).expect("charged");
+        let charged = l.meter(&mut s, &owners(), &batch, T + DAY, &book).expect("charged");
         assert_eq!(charged.charged, 2 * 38_364, "$0.038364 a GB in 128 objects");
         w.took();
         // nothing new: nothing owed, and life 3, a day after life 4 was first seen, settles
@@ -432,12 +432,12 @@ mod tests {
         // cut before its write, counted again: the same row
         assert_eq!(Written::count(Some(&start), &now, T + DAY).owed_batch(C), w.owed_batch(C));
         let batch = w.owed_batch(C).unwrap();
-        let first = l.meter(&mut s, &batch, T + DAY, &book).unwrap();
+        let first = l.meter(&mut s, &owners(), &batch, T + DAY, &book).unwrap();
         // its answer lost: read back, sent again, charged once
         let again = Written::read(&w.text()).expect("its row reads back");
         assert_eq!(again, w);
         assert_eq!(again.owed_batch(C), Some(batch.clone()));
-        let replayed = l.meter(&mut s, &again.owed_batch(C).unwrap(), T + DAY + 60_000, &book).unwrap();
+        let replayed = l.meter(&mut s, &owners(), &again.owed_batch(C).unwrap(), T + DAY + 60_000, &book).unwrap();
         assert_eq!((first.charged, replayed.rows_new), (38_364, first.rows_new), "the same answer: charged once");
         // still owed, a later count adds nothing over it
         assert_eq!(Written::count(Some(&w), &lives(&[(1, GB, 128), (2, 2 * GB, 256)]), T + 2 * DAY), w);

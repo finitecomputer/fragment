@@ -44,7 +44,7 @@ What stays as it was:
 - Apps can't open public pages or routes of their own. The inbox route is
   the only one, and every app already has it.
 - Fragment still sends no email and takes no payments. Telegram stays
-  off.
+  off ([operate.md](operate.md#messengers)).
 
 ## Turn it on
 
@@ -180,7 +180,9 @@ each delivery Fragment forwarded, and a count of those it refused.
 ## Slack
 
 With the public inbox on, Slack works: each agent can have its own Slack
-app, in your team's Slack. Without it, setting up Slack is refused.
+app, in your team's Slack. Without it, Settings doesn't offer Slack. To
+turn Slack off with the inbox on, leave it out of `messengers`
+([operate.md](operate.md#messengers)).
 
 - **A person sets it up** from Settings, Slack, Set up, for one of their
   agents. The page makes the app in Slack from a manifest that already
@@ -202,8 +204,10 @@ sudo tailscale funnel reset                 # the name stops answering
 sudo systemctl disable --now tailscale-inbox
 ```
 
-Then remove `public_inbox` from `box.jsonc` and restart Fragment. Slack
-apps stop receiving events, and setting up Slack is refused again.
+Then remove `public_inbox` from `box.jsonc`, and `slack` from
+`messengers` if it names it, and restart Fragment. Slack apps stop
+receiving events, and Settings no longer offers Slack: a chat set up
+before is kept, Off on this platform ([operate.md](operate.md#messengers)).
 Remove the `inbox` device in the admin console if you won't turn it on
 again.
 

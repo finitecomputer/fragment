@@ -31,11 +31,12 @@
 //!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
 //!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
 //!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
+//!       --door-image <ref@sha256:…|celld-image:…>
 //!       [--cli <version>] [--out <dir>] [--version <id>]
 //!                    a self-hosted box's release from this checkout: its
 //!                    directory and tarball under target/box (the release
 //!                    cell, fragment-box, the celld named, esbuild and
-//!                    OpenBao, the agents' image by its pinned name, and
+//!                    OpenBao, the agents' and the doors' images by their pinned names, and
 //!                    the CLI release its people install, finite.chat's
 //!                    unless named),
 //!                    which a box runs with no cargo or checkout
@@ -71,9 +72,10 @@
 //!                    crates/proto makes and its lock breaks nothing
 //!                    master's holds (xtask/src/wire/), then host tests and
 //!                    clippy, warnings denied
-//!   audit            every Cargo.lock and package-lock.json against the
-//!                    advisory databases: cargo-deny (RustSec) with each
-//!                    workspace's deny.toml, npm audit on the pinned Node,
+//!   audit            every Cargo.lock, package-lock.json and pnpm-lock.yaml
+//!                    against the advisory databases: cargo-deny (RustSec)
+//!                    with each workspace's deny.toml, npm audit on the
+//!                    pinned Node and pnpm audit on the pinned pnpm,
 //!                    each ignore with its reason (xtask/src/audit.rs,
 //!                    docs/security/dependency-scanning.md); CI's audit.yml
 //!                    runs it, never `check`
@@ -472,12 +474,14 @@ fn dev(args: &[String]) -> Result<()> {
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
         inbox_url: None,
         embedded_by: None,
+        home_of: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         // the CLI release finite.chat names, for its `/cli/` install; none
         // offline, and that install answers 404
         cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
+        allowed_emails: None,
         // dev runs no move (docs/migrations.md)
         migrations: None,
         signins_pending_max: None,
@@ -491,6 +495,7 @@ fn dev(args: &[String]) -> Result<()> {
             Some(_) => vec![(dev_agent::RealAgent::IMAGE.into(), devstack::hermes_image())],
             None => vec![],
         },
+        door_image: None,
         computer_snapshots: false,
         computers: true,
         // a door's image is built only for a stack that runs them (the e2e's door lane)
@@ -509,8 +514,12 @@ fn dev(args: &[String]) -> Result<()> {
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
         connection_tokens: None,
         swap_upstream: None,
-        // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-        connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
+        // celld's: a self-hosted deployment's messengers as a box names
+        // none, so no Telegram (no inbound webhooks)
+        connectors: match &celld {
+            Some(_) => Some(devstack::celld::connectors(&devstack::celld::messengers(None, false)?)),
+            None => None,
+        },
         // wrangler's local store under cell/.wrangler/state; on celld, its
         // node's backend: a file of their values, or OpenBao (seam 12)
         secrets: match (&celld, &openbao) {
@@ -1015,6 +1024,22 @@ fn javascript_tests(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
+/// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
+/// and the node_modules the pinned pnpm installs. esbuild only strips
+/// types as it bundles (crates/templates/bundle.rs): this is where they
+/// are held.
+fn typescript_checks(root: &Path) -> Result<()> {
+    let tools = root.join(devstack::TOOLS_DIR);
+    let cache = root.join(devstack::CACHE_DIR);
+    let node = devstack::node::locate(&tools)?;
+    devstack::pnpm::ensure_modules(&node, root, &tools, &cache)?;
+    let started = std::time::Instant::now();
+    run(node.script(&root.join("node_modules/typescript/bin/tsc"), &cache)?.args(["--project", "cell/shell"]).current_dir(root))?;
+    println!("TypeScript: cell/shell type-checks (tsc, {:.1?})", started.elapsed());
+    Ok(())
+}
+
 /// No first-party JavaScript turns a string into markup
 /// (xtask/src/html_sinks.rs): text becomes DOM only by the DOM's own
 /// constructors, so no file or message can script a fragment's origin.
@@ -1071,6 +1096,7 @@ fn check() -> Result<()> {
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
+    typescript_checks(&root)?;
     run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
@@ -1199,7 +1225,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> --door-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 

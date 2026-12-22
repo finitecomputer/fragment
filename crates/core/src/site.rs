@@ -430,6 +430,28 @@ pub fn inject_og(html: &str, name: &str, meta: &Meta, image_url: &str) -> String
     }
 }
 
+/// Where a page finds the comment picker: its own origin's, whichever
+/// address it came by (a claimed one too), so a page is the same bytes at
+/// each.
+pub const COMMENTS_SRC: &str = "/__comments.js";
+
+/// The comment picker's tag (docs/api.md, Comments; cell/comments.mjs):
+/// a script from the fragment's own origin (`src`), asleep until the
+/// platform's shell, at `platform`, wakes it over the frame messages. Each
+/// page of an app gets it once, after all of its own: nothing in the page is
+/// searched for a place (a `</body>` may be words in its script), and a
+/// browser puts what follows a document's end in its body.
+pub fn inject_comments(html: &str, src: &str, platform: &str) -> String {
+    if html.contains("data-fragment-comments") {
+        return html.to_string();
+    }
+    format!(r#"{html}<script type="module" src="{}" data-fragment-comments data-platform="{}"></script>"#, html_escape(src), html_escape(platform))
+}
+
+/// A word naming what `inject_comments` adds to a page, for its entity tag:
+/// a page the picker joined is another answer than the one before it.
+pub const COMMENTS_TAG: &str = "c1";
+
 /// The generated preview image a page without `meta.image` points at.
 pub fn preview_svg(name: &str) -> String {
     let h = name.bytes().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
@@ -445,6 +467,19 @@ pub fn preview_svg(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: the comment picker's tag joins a page once, after all of the
+    /// page's own, its values escaped. Method: a page whose script holds
+    /// `</body>` as words, and which ends without one, keeps them whole.
+    #[test]
+    fn the_comment_picker_joins_a_page_once_after_its_own() {
+        let page = inject_comments("<html><body><p>hi</p></body></html>", "/__comments.js", "https://p.example");
+        assert_eq!(page, r#"<html><body><p>hi</p></body></html><script type="module" src="/__comments.js" data-fragment-comments data-platform="https://p.example"></script>"#);
+        assert_eq!(inject_comments(&page, "x", "y"), page, "once");
+        let words = r#"<body><script>const end = "</body>";</script>"#;
+        assert!(inject_comments(words, "s", "p").starts_with(words), "a script's words are never cut");
+        assert!(inject_comments("<body></body>", "a\"b", "p").contains("src=\"a&quot;b\""), "escaped");
+    }
+
     /// Goal: a query keeps every pair but the share link's, as it came.
     /// Method: `view` alone, among others, encoded, repeated, and names
     /// that only look like it.

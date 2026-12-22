@@ -3,7 +3,8 @@
 //! asks each owner for its own notices, in its own words, at once, and
 //! puts them together, the most pressing first: their ledger's (their
 //! agents stopped for want of credit, or running low), their Vault's (an
-//! agent waiting on them for a secret: `vault::notices`), their computer's,
+//! agent waiting on them for a secret: `vault::notices`), their computers'
+//! (their own, then each agent's own),
 //! then the registry's (invites waiting on their emails, access requests,
 //! and operator-published broadcasts), then the move's (an offer to bring
 //! an old agent over: `migrations::notices`), plus their own read/dismiss
@@ -52,12 +53,12 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
         crate::principal::ask(env, &person, &NoticeAcks {}),
     )
     .await;
-    let mut computer = computer?;
-    // its refusal (a deploy under way), forwarded as it answered
-    if computer.status_code() != 200 {
-        return Ok(computer);
-    }
-    let computer = computer.bytes().await?;
+    // each of their computers' (their own, and each agent's own), or a
+    // refusal (a deploy under way), forwarded as it answered
+    let computers = match computer? {
+        Ok(lists) => lists,
+        Err(refused) => return Ok(refused),
+    };
     let ledger_raw = ledger.map_err(CellError::from)?;
     let ledger: LedgerNotices = serde_json::from_slice(&ledger_raw)
         .map_err(|e| CellError::host(format!("ledger notices did not decode: {e}")))?;
@@ -75,7 +76,10 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     let fresh = fragment_core::notice::FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at };
     let ledger_bytes = serde_json::to_vec(&ledger.notices).map_err(|e| CellError::host(format!("ledger notices encode: {e}")))?;
     let registry_bytes = serde_json::to_vec(&registry.notices).map_err(|e| CellError::host(format!("registry notices encode: {e}")))?;
-    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry_bytes, &moves?], &acks?, &platform, changelog, fresh)
+    let (vault, moves) = (vault?, moves?);
+    // bounded: their computers are (computer.rs `theirs`)
+    let owners: Vec<&[u8]> = [ledger_bytes.as_slice(), vault.as_slice()].into_iter().chain(computers.iter().map(Vec::as_slice)).chain([registry_bytes.as_slice(), moves.as_slice()]).collect();
+    let finalized = fragment_core::notice::finalize(&owners, &acks?, &platform, changelog, fresh)
         .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
     // stale read-only acks, guarded by `dismissed_at IS NULL AND read_at = ?`
     if !finalized.stale_acks.is_empty() {

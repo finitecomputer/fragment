@@ -25,7 +25,11 @@ These hold in the platform's code, not in the model's judgment.
   and Hermes share (`images/hermes/boot/src/main.rs`); and, on the
   Claude Code runtime, the person's own Anthropic sign-in under
   `/data/hermes/.claude` (docs/computers.md, "Claude Code in our Hermes
-  image"). An injected agent can use or send these.
+  image"), on the Codex runtime their own ChatGPT sign-in under
+  `/data/hermes/.codex` ("Codex in our Hermes image"), or on the
+  Antigravity runtime their own Google sign-in in `/data/hermes`
+  ("Antigravity in our Hermes image"). An injected agent can use or send
+  these.
 - The real token is added only at the computer's egress. The swap runs
   only on traffic to the hosts the egress intercepts (the catalog's
   provider hosts and the person's Vault secrets' hosts). There, a

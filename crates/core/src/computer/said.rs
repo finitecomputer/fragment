@@ -23,11 +23,26 @@ pub struct Facts<'a> {
     /// from update notices as "What's new".
     pub changelog: Option<&'a str>,
     pub now_ms: i64,
+    /// An agent's own computer (docs/computers.md, "What a computer is"):
+    /// its notices' ids name it, as its person's other computers tell the
+    /// same notices beside it (an update each, at a release), each read or
+    /// dismissed by its id.
+    pub agents_own: bool,
 }
 
-/// `told` (`notices`, in its order), in words.
+/// `told` (`notices`, in its order), in words. Their ids are their
+/// person's own computer's as they were (what they read and dismissed
+/// stays so), and an agent's own's with its id after them.
 pub fn said(told: &[ComputerNotice], f: &Facts) -> Vec<Notice> {
-    told.iter().map(|n| one(n, f)).collect()
+    told.iter()
+        .map(|n| one(n, f))
+        .map(|mut n| {
+            if f.agents_own {
+                n.id = format!("{}@{}", n.id, f.computer);
+            }
+            n
+        })
+        .collect()
 }
 
 /// An action's body: `{key: value}`.
@@ -253,7 +268,22 @@ mod tests {
     const MIN: i64 = 60_000;
 
     fn facts() -> Facts<'static> {
-        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), changelog: None, now_ms: 100 * MIN }
+        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), changelog: None, now_ms: 100 * MIN, agents_own: false }
+    }
+
+    /// Goal: a person's computers never tell two notices by one id, so a
+    /// read or a dismiss of one is never another's: their own computer's ids
+    /// as they were, an agent's own's naming it. Invalid: an update ready on
+    /// both told as one `update:<version>`.
+    #[test]
+    fn an_agents_own_computers_notices_name_it() {
+        let told = [ComputerNotice::Update { version: "0123456789ab".into(), room_first: false }, ComputerNotice::WontWake { why: "x".into() }];
+        let theirs: Vec<String> = said(&told, &facts()).into_iter().map(|n| n.id).collect();
+        let agents = Facts { computer: "computer:fedcba9876543210fedcba98", agents_own: true, ..facts() };
+        let its: Vec<String> = said(&told, &agents).into_iter().map(|n| n.id).collect();
+        assert_eq!(theirs, ["update:0123456789ab", "wont_wake"], "their own computer's ids are as they were");
+        assert_eq!(its, ["update:0123456789ab@computer:fedcba9876543210fedcba98", "wont_wake@computer:fedcba9876543210fedcba98"]);
+        assert!(its.iter().all(|id| crate::notice::valid_notice_id(id)), "a notice id still: {its:?}");
     }
 
     fn post(n: &Notice) -> Vec<(String, String, serde_json::Value)> {

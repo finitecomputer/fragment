@@ -54,6 +54,9 @@
 //!   (`a cat\n<url>`) when the connector does not take it;
 //! - `media` uploads a file to `/relay/media` and sends it; inbound media
 //!   is downloaded with the token and its bytes counted in the reply;
+//! - a clarify's answer whose media is a file named `silence.*` is heard as
+//!   nothing: the clarify keeps waiting, as Hermes keeps it when its
+//!   transcription has no words;
 //! - the reply echoes what it heard: `echo: [<user_name>] <text>`;
 //! - `/steer <words>` and `/btw <question>` are commands taken beside a
 //!   turn, as v0.21.6 takes them mid-run: answered at once with a send
@@ -399,6 +402,10 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
                         continue;
                     }
                     if gw.clarifying.lock().unwrap().contains(&chat) {
+                        // a memo heard as nothing: the clarify keeps waiting
+                        if event.get("media").is_some_and(|m| m.as_array().is_some_and(|m| !m.is_empty())) && event["text"].as_str().is_some_and(|t| t.contains("'silence.")) {
+                            continue;
+                        }
                         // its clarify intercept: the words are the clarify's answer
                         if let Some(tx) = gw.turns.lock().unwrap().get(&chat) {
                             let _ = tx.send(Heard::Words(event["text"].as_str().unwrap_or("").to_string()));

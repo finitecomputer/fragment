@@ -153,7 +153,7 @@ mod tests {
                 *found.entry(file).or_default() += n;
             }
         }
-        // Step 23 adds triggers to the baseline members table. Only
+        // Step 24 adds triggers to the baseline members table. Only
         // schema-unversion removes those to reproduce an older database.
         assert_eq!(uses(&files, "DROP TRIGGER IF EXISTS {}"), only("schema.rs", 1));
         let levers = BTreeMap::from([("principal.rs".to_string(), 2), ("schema.rs".to_string(), 10)]);
@@ -375,7 +375,7 @@ mod tests {
                     if !["target", "build", "node_modules", "fixtures"].contains(&name) && !name.starts_with('.') {
                         dirs.push(path);
                     }
-                } else if ["rs", "js", "mjs", "swift"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) {
+                } else if ["rs", "js", "mjs", "ts", "swift"].iter().any(|e| path.extension().is_some_and(|x| x == *e)) {
                     let rel = path.strip_prefix(&root).expect("under the root").to_string_lossy().into_owned();
                     if rel == "xtask/src/guards.rs" {
                         continue;

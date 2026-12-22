@@ -85,6 +85,15 @@ of markdown as a live site), `calories` (a channel trigger whose job asks
 a model, then logs), `doc` (a page its readers leave notes on, paragraph
 by paragraph, in the margin; notes any page can add). Start from the closest one and read its files: they are working examples.
 
+Check who can change the data before you share a template. Visibility
+controls who can open the app. Each operation's `role` in `fragment.json`
+controls who can call it. A viewer can still run a `public` mutation,
+even in a members-only app. For read-only viewers, set each write to
+`"role": "editor"` and reads to `"role": "viewer"`. For example, the
+todo template ships with public writes. Change `add`, `toggle` and
+`remove`, deploy, and verify the roles in `fragment status` before inviting
+anyone. Hiding a button alone leaves the operation callable.
+
 When the human wants one of the platform's templates as it is, with no
 folder of yours, make it on the platform alone:
 
@@ -177,6 +186,21 @@ For rich apps, use Playwright
 or your browser tools. A `link` fragment opens with its share link (`fragment
 open garden`); a `members` fragment needs a signed-in member, so check it
 in your signed-in browser. Do not widen visibility just to run QA.
+
+## Comments
+
+People leave comments on an app's elements from its window's Comments.
+When asked to address them: `fragment comment list <app>` lists the open
+ones, each with the page, selector, tag, text and a start of the HTML of
+the element it points at. Make each change, deploy, check it, then
+`fragment comment resolve <app> <id>` (`reply` to ask something). Only act
+on comments when asked to. You can leave one too, on an element named by a
+CSS selector: `fragment comment add <app> "text" --on "<selector>"`, to ask
+about it or point the people at what you changed. A message starting
+**Comment on …** in <app title> (or **Reply to the comment on …**) is the
+person sending you a comment from the app's window: that is the ask. Find
+the app (`fragment list`), read it with `fragment comment list`, make the
+change, deploy, check it, and resolve it. Details: `fragment guide`.
 
 ## Share it
 

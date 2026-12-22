@@ -17,9 +17,16 @@ const RETRY_MS = 2000;
 const loaded = new Map();
 const reading = new Map();
 const failedAt = new Map();
+// How an icon's bytes are read: the shell's directory, which asks the
+// place its fragment is at (directory.ts `read`), set as the shell starts;
+// until then, this page's own.
+let reader = (path) => fetch(path, { headers: SHELL, credentials: "same-origin" });
+export function readIconsWith(read) {
+  reader = read;
+}
 function read(path) {
   if (!reading.has(path)) {
-    reading.set(path, fetch(path, { headers: SHELL, credentials: "same-origin" })
+    reading.set(path, reader(path)
       .then((r) => {
         if (!r.ok) throw new Error(r.statusText);
         return r.blob();

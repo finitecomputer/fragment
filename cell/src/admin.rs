@@ -14,7 +14,7 @@
 //! checks that itself, as every route of its own did in the cell.
 
 use fragment_core::mail::PRODUCT;
-use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind, SetTrialEnd};
+use fragment_proto::org::{AllowlistAdd, CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind, SetTrialEnd};
 use fragment_proto::{limits, ErrorCode};
 use worker::{console_error, Env, Method, Request, Response};
 
@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
 use crate::registry::admin;
+use crate::registry::allowlist::{AllowlistAddCall, AllowlistListCall, AllowlistRemoveCall};
 use crate::registry::announcements::{AnnouncementListCall, AnnouncementNew, AnnouncementRetract};
 use crate::registry::billing::TrialEnd;
 use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmin};
@@ -110,6 +111,15 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         (Method::Get, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementListCall {}).await?),
         (Method::Post, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementNew { by, announcement: body(&bytes)? }).await?),
         (Method::Delete, ["notifications", id]) => json_answer(&ask_registry(env, &AnnouncementRetract { by, id: id.to_string() }).await?),
+        (Method::Get, ["allowlist"]) => json_answer(&ask_registry(env, &AllowlistListCall {}).await?),
+        (Method::Post, ["allowlist"]) => {
+            let add: AllowlistAdd = body(&bytes)?;
+            json_answer(&ask_registry(env, &AllowlistAddCall { by, email: add.email, note: add.note }).await?)
+        }
+        (Method::Delete, ["allowlist"]) => {
+            let email = param(url, "email").ok_or_else(|| CellError::invalid("`email` query parameter is required"))?;
+            json_answer(&ask_registry(env, &AllowlistRemoveCall { by, email }).await?)
+        }
         (Method::Get, ["trials", id]) => json_answer(&ask_registry(env, &TrialGet { id: id.to_string() }).await?),
         (Method::Patch, ["trials", id]) => json_answer(&ask_registry(env, &TrialChange { by, id: id.to_string(), change: body(&bytes)? }).await?),
         (Method::Post, ["trials", id, "send"]) => {
@@ -195,7 +205,8 @@ async fn private_agent(env: &Env, cfg: &Config, req: &Request, url: &url::Url, b
 
 /// A person's page for operators: as the list shows them, their ledger,
 /// their computer, and the whole references of the image it runs and of
-/// the one its next start runs (both `null` without a computer).
+/// the one its next start runs (both `null` without a computer), and each
+/// of their agents' own computers (`agentComputers`).
 async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
     if !fragment_core::npub::is_identity(person) {
         return Err(CellError::new(ErrorCode::NotFound, format!("no person {person}")));
@@ -208,7 +219,21 @@ async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
         Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, None),
         Err(e) => return Err(e),
     };
-    Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references }))
+    // each of their agents' own computers, named by its agent, whose npub
+    // the computer routes below take in place of theirs (its id is derived
+    // from it as theirs is from them): none for an agent on their own
+    let on_theirs = |a: &str| computer["agents"].as_array().is_some_and(|l| l.iter().any(|x| x["identity"] == a));
+    let agents = ask_registry(env, &crate::registry::calls::AgentsOf { person: person.to_string() }).await?.agents;
+    let mut own = vec![];
+    // bounded: their agents are
+    for agent in agents.into_iter().filter(|a| !on_theirs(a)) {
+        match crate::computer::call_as::<_, serde_json::Value>(env, &fragment_core::computer::default_computer_of(&agent), &computer_calls::View {}).await {
+            Ok(v) => own.push(serde_json::json!({ "agent": agent, "computer": for_operators(v) })),
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references, "agentComputers": own }))
 }
 
 /// An operator pins a person's computer to another of the deployment's

@@ -1211,7 +1211,7 @@ impl PrincipalCell {
 
     /// Whose it is and what it holds: the person and their agents (the
     /// registry, which refuses a person a wipe of whom runs), the fragments
-    /// on their list and their agents' lists, and their computer.
+    /// on their list and their agents' lists, and their computers.
     async fn plan(&self, run: &mut Run) -> Step {
         let person = run.job.person.clone();
         let me = match ask_registry(&self.env, &calls::View { identity: None, by: By::Identity(person.clone()) }).await {
@@ -1245,13 +1245,18 @@ impl PrincipalCell {
         if shared.len() > limits::SHARED_MAX {
             return Err(fail(ExportFailure::TooMany, format!("{} fragments are shared with them; an export names at most {}", shared.len(), limits::SHARED_MAX)));
         }
-        let computer = fragment_core::computer::default_computer_of(&person);
-        let computers = match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
-            Ok(v) if v.owner == person => vec![computer],
-            Ok(_) => vec![],
-            Err(e) if e.code == ErrorCode::NotFound => vec![],
-            Err(e) => return Err(e.into()),
-        };
+        // their own and each of their agents' own (`computer::theirs`):
+        // those made and theirs
+        let mut computers = vec![];
+        // bounded: their agents are
+        for computer in crate::computer::theirs(&self.env, &person).await? {
+            match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
+                Ok(v) if fragment_core::permit::owner_is(&person, &v.owner) => computers.push(computer),
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         run.job.total = 1 + fragments.len() as u32 + computers.len() as u32;
         run.job.at = if shared.is_empty() { At::Readme } else { At::Owners { next: 0 } };
         run.job.plan = Some(Plan { email: me.email, agents: me.agents, fragments, shared, computers });
@@ -1663,7 +1668,7 @@ impl PrincipalCell {
         // agents (decision 64: in with them, unnamed); an agent member by its
         // name (its label) and its title, and its owner's email. A fragment
         // its person reads only through an agent of theirs names no one.
-        let owned = meta.owner.as_deref() == Some(person);
+        let owned = meta.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(person, o));
         let ids: Vec<String> = members.iter().flat_map(|m| [m["principal"].as_str(), m["owner"].as_str()]).flatten().map(str::to_string).collect();
         let named = if owned { crate::share::profiles(&self.env, ids).await } else { BTreeMap::new() };
         let email = |id: Option<&str>| id.and_then(|id| named.get(id)).and_then(|p| p.email.clone());

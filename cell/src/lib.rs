@@ -51,6 +51,7 @@ mod config;
 mod connections;
 mod custody;
 mod channels;
+mod comments;
 mod computer;
 mod deliveries;
 mod diagnose;
@@ -74,14 +75,17 @@ mod levers;
 mod listed;
 mod live;
 mod mail;
+mod mcp;
 mod members;
 mod meter;
 mod migrations;
 mod models;
 mod pipe;
 mod notices;
+mod oauth;
 mod ops;
 mod orgs;
+mod places;
 mod plane;
 mod principal;
 mod publish;
@@ -310,7 +314,7 @@ pub(crate) fn caller(env: &Env, req: &Request, url: &Url, payload: Payload<'_>) 
 /// the platform where they share a zone, and its fetch carries the Lax
 /// cookie; only the fetch metadata tells them apart), the shell's header,
 /// and for a write the platform's exact Origin.
-fn shell_session(cfg: &Config, req: &Request, url: &Url) -> CellResult<Option<String>> {
+pub(crate) fn shell_session(cfg: &Config, req: &Request, url: &Url) -> CellResult<Option<String>> {
     let host = url.host_str().unwrap_or_default();
     if !cfg.is_platform_host(host) || req.headers().get(SHELL_HEADER)?.as_deref() != Some("1") {
         return Ok(None);
@@ -477,13 +481,13 @@ async fn signer_of(env: &Env, req: &Request, url: &Url, payload: Payload<'_>, ma
         if let Some(named) = &acting_for {
             permit::may_act_for(identity.kind, identity.owner.as_deref(), named).map_err(|r| refused(r.message()))?;
         }
-        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None, life: None });
+        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None, life: None, embedder: None });
     };
     let m = fragment_core::mandate::open(&keys::mandate_keys(env).await?, &text, js::now_ms()).map_err(|r| refused(r.message()))?;
     if identity.kind != IdentityKind::Agent || m.agent != identity.id {
         return Err(refused("a mandate is carried only by the agent it names"));
     }
-    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text), life: None })
+    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text), life: None, embedder: None })
 }
 
 /// Who is asking a site request, unresolved: a signature names its key
@@ -582,7 +586,10 @@ fn bound(resp: Response, ancestors: Option<&str>) -> CellResult<Response> {
     h.append("vary", "sec-fetch-dest")?;
     if let Some(ancestors) = ancestors {
         h.append("content-security-policy", &format!("frame-ancestors {ancestors}"))?;
-        h.set("cache-control", "private, no-cache")?;
+        // A private page may already forbid storage (the chat's first page).
+        if h.get("cache-control")?.as_deref() != Some("no-store") {
+            h.set("cache-control", "private, no-cache")?;
+        }
     }
     Ok(resp.with_headers(h))
 }
@@ -679,14 +686,25 @@ pub(crate) async fn create_fragment(env: &Env, cfg: &Config, url: &Url, mut crea
 /// counts only on the platform's host from the platform's own page: a
 /// socket has no CORS, and a browser names its page on every upgrade
 /// (`Origin`). One from any other page, a fragment's (one site with the
-/// platform, so its cookie rides along) or none, is no one's.
+/// platform, so its cookie rides along) or none, is no one's. A person's
+/// place (places.rs) opens theirs from its own page with a one-use
+/// `ticket` its key asked for, bound to that page's origin.
 async fn watch_list(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<Response> {
     if !is_socket(req)? {
         return Err(CellError::invalid("/api/fragments/watch is a WebSocket; send Upgrade: websocket"));
     }
-    let identity = match req.headers().get("authorization")? {
-        Some(_) => signer(env, req, url, &[]).await?.identity.id,
-        None => {
+    let ticket = auth::query(url, "ticket");
+    let identity = match (req.headers().get("authorization")?, ticket) {
+        (Some(_), Some(_)) => return Err(CellError::invalid("a live list is opened signed, or by a ticket: not both")),
+        (Some(_), None) => signer(env, req, url, &[]).await?.identity.id,
+        // a place's page, by the ticket its key asked for (places.rs), from that page alone
+        (None, Some(ticket)) => {
+            let origin = req.headers().get("origin")?.map(|o| o.trim_end_matches('/').to_string());
+            let origin = origin.filter(|o| fragment_core::places::listed(&cfg.private_homes, o).is_some());
+            let origin = origin.ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "a live list's ticket opens it from its place's page alone"))?;
+            ask_registry(env, &registry::places::WatchRedeem { ticket, origin }).await?.identity
+        }
+        (None, None) => {
             let platform = cfg.platform();
             let own_page = cfg.is_platform_host(url.host_str().unwrap_or_default())
                 && req.headers().get("origin")?.is_some_and(|o| o.trim_end_matches('/') == platform);
@@ -996,6 +1014,9 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
             // and their private home, where the deployment lists one (docs/api.md, "A private agent")
             if *id == "me" {
                 view.private_home = orgs::private_home(cfg, &view).map(|h| fragment_proto::PrivateHome { origin: h.origin() });
+                view.places = places::places_of(cfg, &view);
+                // the messengers Settings offers them: the policy's, SimpleX's with doors
+                view.messengers = Some(cfg.connectors.offered(fragment_templates::blessed::CONNECTORS, cfg.doors));
             }
             json_answer(&view)
         }
@@ -1211,8 +1232,66 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     if let Some(font) = shell::fragment_font(rest).filter(|_| matches!(req.method(), Method::Get | Method::Head)) {
         return shell::fragment_font_asset(&req, env, font).await;
     }
+    // content-hashed built assets of blessed templates (chat.<hash>.js/css,
+    // agent.<hash>.png) served directly from Static Assets without waking DOs
+    if matches!(req.method(), Method::Get | Method::Head) {
+        if let Some(resp) = shell::blessed_hashed_asset(&req, env, rest).await? {
+            return Ok(resp);
+        }
+    }
     if auth::is_fragment_route(rest) {
-        return auth::fragment(&req, env, cfg, url, name, rest, fetched).await;
+        match auth::fragment(&req, env, cfg, url, name, rest, fetched).await? {
+            auth::FragmentAuth::Response(resp) => return Ok(resp),
+            auth::FragmentAuth::DirectServe { signed, return_to, cookie, laps } => {
+                let target_url = Url::parse(&format!("{}{}", cfg.origin(url, name), return_to))
+                    .map_err(|e| CellError::host(format!("direct-serve return url: {e}")))?;
+                let target_rest = target_url.path().trim_start_matches('/').to_string();
+                let extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
+                let mut resp = forward(
+                    env,
+                    &req,
+                    None,
+                    Forward { routed: Routed { name: name.to_string(), url: target_url.clone(), signed: Some(signed), credential: None }, inner: format!("/serve/{target_rest}"), extra },
+                )
+                .await?;
+                if resp.headers().has(serve::REFUSAL)? {
+                    resp = match page {
+                        true => {
+                            let e: ErrorBody = resp.read_json().await?;
+                            auth::refused_by_fragment(&req, env, cfg, &target_url, name, &target_rest, fetched.framed, &CellError::new(e.error, e.message)).await?
+                        }
+                        false => unmarked(resp)?,
+                    };
+                    let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
+                    return bound(laps.stamp(resp)?, Some(&frames::ancestors(Framed::Session, &cfg.shown())));
+                }
+                if resp.status_code() == 200 && resp.headers().get("content-type")?.is_some_and(|ct| ct.starts_with("text/html")) {
+                    let h = resp.headers().clone();
+                    let mut html = resp.text().await?;
+                    let escaped = serde_json::to_string(&return_to)
+                        .unwrap_or_else(|_| "\"/\"".to_string())
+                        .replace('<', "\\u003c");
+                    let fix_url = format!("<script>try{{history.replaceState(null,\"\",{escaped})}}catch{{}}</script>");
+                    if let Some(at) = html.find("<head>") {
+                        html.insert_str(at + "<head>".len(), &fix_url);
+                    } else {
+                        html.insert_str(0, &fix_url);
+                    }
+                    h.set("cache-control", "no-store")?;
+                    h.set("referrer-policy", "no-referrer")?;
+                    h.append("set-cookie", &cookie)?;
+                    resp = Response::from_html(html)?.with_headers(h);
+                } else if resp.status_code() < 400 {
+                    let h = resp.headers().clone();
+                    h.set("cache-control", "no-store")?;
+                    h.set("referrer-policy", "no-referrer")?;
+                    h.append("set-cookie", &cookie)?;
+                    resp = resp.with_headers(h);
+                }
+                let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
+                return bound(laps.stamp(resp)?, Some(&frames::ancestors(Framed::Session, &cfg.shown())));
+            }
+        }
     }
     own_page_socket(&req, cfg, url, name)?;
     // a page's blob upload streams through, as the API's does: the router
@@ -1242,21 +1321,21 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     let mut credential = site_credential(&req, url, payload, fetched)?;
     // a frame's page shows only in the page its session was made for (and
     // in its own frames there): that session is asked for here, for the
-    // page's origin (`bound`). Only the platform's page has one (its mint
-    // names it): a session for any other is no one's, so no answer names
-    // another page.
+    // page's origin (`bound`). Only the platform's page has one, or a
+    // place the deployment lists (`Config::frame_page`): a session for any
+    // other is no one's, so no answer names another page.
     // Its identity goes with the life it was signed in to, which the
     // fragment holds it to (`Signed::life`). One from before lives were
     // kept names none, and is passed on unresolved for the fragment to ask
     // for within its own life (docs/technical-debt-ledger.md, "Sign-in
     // rows from before lives were kept").
-    let platform = cfg.platform();
-    let (mut signed, mut framed) = (None, Framed::Stranger);
+    let (mut signed, mut framed, mut embedder) = (None, Framed::Stranger, None);
     if let (true, Some(Credential::Frame(token))) = (fetched.framed, &credential) {
         let mut unbound = false;
         if let Some(live) = routed::site_session(env, token.clone(), name, true).await? {
-            if live.embedder.as_deref() == Some(platform.as_str()) {
+            if let Some(shown_in) = cfg.frame_page(live.embedder.as_deref()) {
                 framed = Framed::Session;
+                embedder = Some(shown_in);
                 match live.life {
                     Some(_) => signed = Some(Signed::of_site(live)),
                     None => unbound = true,
@@ -1298,7 +1377,13 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // passes as it is (`error::PLATFORM_REFUSAL`)
     let resp = error::public_answer(resp, &error::reference_of(&req)?).await?;
     match fetched.navigation {
-        true => bound(resp, fetched.framed.then(|| frames::ancestors(framed, &cfg.shown())).as_deref()),
+        true => {
+            let ancestors = match (framed, &embedder) {
+                (Framed::Session, Some(embedder)) => frames::session_ancestors(embedder, &cfg.shown()),
+                _ => frames::ancestors(framed, &cfg.shown()),
+            };
+            bound(resp, fetched.framed.then_some(ancestors).as_deref())
+        }
         false => Ok(resp),
     }
 }
@@ -1441,15 +1526,27 @@ async fn route_inner(req: Request, env: &Env, ctx: &Context) -> CellResult<Respo
         return serve(req, env, cfg, &url, &address.fragment, &rest, Some(&address.npub)).await;
     }
     // everything else is the platform's own answer, an error's included,
-    // with the platform's headers (`platform_origin`)
+    // with the platform's headers (`platform_origin`); a person's place
+    // reads the API's across origins, signed (places.rs)
     let release = levers::answered_release(cfg, &req);
     let reference = error::reference_of(&req)?;
+    let cors = match host {
+        None => places::cors_of(&req, cfg, &path)?,
+        Some(_) => fragment_core::places::Cors::None,
+    };
+    if let fragment_core::places::Cors::Preflight(origin) = &cors {
+        return platform_origin(places::preflight(origin)?, &release, cfg.cli_version.as_deref());
+    }
     let answered = match platform_answer(req, env, ctx, cfg, url).await {
         Ok(resp) => resp,
         Err(e) => e.public_response(&reference)?,
     };
     // an object's refusal the platform's routes passed on as it came
     let answered = error::public_answer(answered, &reference).await?;
+    let answered = match &cors {
+        fragment_core::places::Cors::Answer(origin) => places::readable_at(answered, origin)?,
+        _ => answered,
+    };
     platform_origin(answered, &release, cfg.cli_version.as_deref())
 }
 
@@ -1483,7 +1580,7 @@ fn platform_origin(resp: Response, release: &str, cli_version: Option<&str>) -> 
 
 /// The platform's own routes, on its host (and a name under the suffix
 /// that is no fragment's).
-async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
+pub(crate) async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
     let path = url.path().to_string();
     let host = url.host_str().filter(|h| !cfg.is_platform_host(h));
     // the suffix's own (its name, its www), with the platform elsewhere, is the platform's
@@ -1516,6 +1613,9 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // their brains, `/history` every chat they have had, `/schedules` every scheduled job of theirs,
         // `/skills` what their agents know and the optional skills to turn on, `/welcome` a new person's welcome
         (Method::Get, [""] | ["settings"] | ["apps"] | ["brains"] | ["history"] | ["schedules"] | ["skills"] | ["welcome"] | ["move"]) => shell::page(&req, env, cfg, &url).await,
+        // at a private home, where its platform sends its pairing's ticket
+        // (`places::PAIRED_PATH`): the shell, which redeems it
+        (Method::Get, ["auth", "paired"]) if cfg.home_of.is_some() => shell::page(&req, env, cfg, &url).await,
         (Method::Get, ["vault", "ask", id]) if fragment_core::vault::ask_id_ok(id) => shell::page(&req, env, cfg, &url).await,
         // the operators' admin, its page and API, and its probe of every
         // object class: the admin Worker's (admin.rs), handed to it as they
@@ -1529,6 +1629,12 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let segs = segments.clone();
             auth::platform(req, env, ctx, cfg, &url, &segs).await
         }
+        // MCP clients' OAuth (oauth.rs), and the MCP server their tokens reach (mcp.rs)
+        (_, [".well-known", "oauth-protected-resource", ..] | [".well-known", "oauth-authorization-server"] | ["oauth", ..]) => {
+            let segs = segments.clone();
+            oauth::route(req, env, ctx, cfg, &url, &segs).await
+        }
+        (_, ["mcp"]) => mcp::route(req, env, ctx, cfg).await,
         (_, ["share", _]) => {
             let segs = segments.clone();
             share::route(req, env, cfg, &url, &segs).await
@@ -1552,6 +1658,12 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             create_fragment(env, cfg, &url, create, principal).await
         }
         (Method::Get, ["api", "fragments", "watch"]) => watch_list(&req, env, cfg, &url).await,
+        // a person's places: their key's pairing, and their live list's ticket (places.rs)
+        (Method::Post, ["api", "fragments", "watch", "ticket"]) => places::watch_ticket(req, env, &url).await,
+        (Method::Get, ["places", "pair"]) => places::pair_page(&req, env, cfg, &url).await,
+        (Method::Post, ["api", "places", "pair"]) => places::pair(req, env, ctx, &url).await,
+        (Method::Get | Method::Post | Method::Delete, ["api", "places", "key"]) => places::key(req, env, cfg, &url).await,
+        (Method::Post, ["api", "places", "sign"]) => places::sign(req, env, cfg, &url).await,
         // who has access to each fragment the signer owns (share.rs)
         (Method::Get, ["api", "access"]) => {
             let who = signer(env, &req, &url, &[]).await?;

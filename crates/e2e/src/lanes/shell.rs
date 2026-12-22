@@ -92,11 +92,12 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
         "paper-edge.svg",
         "sheet.css",
         "platform-pages.js",
+        "share-people.js",
     ]
         .iter()
         .map(|f| api.unsigned("GET", &format!("/__shell/{f}"), None).map(|r| (r.status, r.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string())))
         .collect::<Result<Vec<_>>>()?;
-    let types = ["text/css", "text/css", "text/css", "font/ttf", "font/ttf", "font/ttf", "font/ttf", "font/woff2", "font/woff2", "font/woff2", "image/svg+xml", "text/css", "text/javascript"];
+    let types = ["text/css", "text/css", "text/css", "font/ttf", "font/ttf", "font/ttf", "font/ttf", "font/woff2", "font/woff2", "font/woff2", "image/svg+xml", "text/css", "text/javascript", "text/javascript"];
     let typed = published.iter().zip(types).all(|((status, got), want)| *status == 200 && got.starts_with(want));
     s.ok(
         "Finite's about page (/about), privacy policy (/privacy) and terms (/terms) answer anyone, signed out: static pages with their titles, in the release's own type (their CSP allows its fonts), their stylesheets and paper published, never framed",
@@ -931,11 +932,7 @@ fn search_follows_reading(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// The shell's bundle's name (`shell.<hash>.js`): its page's one script,
-/// which holds every module of its own (crates/templates/bundle.rs).
-pub(super) fn shell_bundle() -> &'static str {
-    fragment_templates::BUILT.iter().find(|(at, p)| *at == "shell" && p.starts_with("shell.") && p.ends_with(".js")).map(|(_, p)| *p).expect("the shell's page is built")
-}
+pub(super) use fragment_templates::shell_bundle;
 
 /// An agent's colour by its identity, as the agent template's
 /// agent-color.js makes it (the shell's bundle holds it, and the chat links
@@ -962,6 +959,8 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
         "the shell's bundle, named by its hash, is the release's bytes, typed, kept for good, never sniffed",
         r.status == 200
             && r.bytes == built.bytes
+            && r.header("sourcemap").is_empty()
+            && r.header("x-sourcemap").is_empty()
             && r.header("content-type") == "text/javascript; charset=utf-8"
             && r.header("cache-control") == "public, max-age=31536000, immutable"
             && r.header("x-content-type-options") == "nosniff",
@@ -1006,7 +1005,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
     let at = deployed.as_deref().and_then(fragment_core::release::deployed);
     // and its fragments' origin, `{name}` where a name goes: each one's own
     let origin = page.text.split_once(r#"<meta name="fragment-origin" content=""#).and_then(|(_, rest)| rest.split_once('"')).map(|(v, _)| v.to_string()).unwrap_or_default();
-    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin);
+    let filled = fragment_templates::shell_page(std::str::from_utf8(index.bytes)?, &release, at, &origin, None);
     s.ok(
         "the shell's page is the release's, its metas naming the release that answered and when it was deployed, under the platform's policy",
         page.status == 200
@@ -1029,6 +1028,7 @@ fn release_assets(s: &mut Suite, api: &Api, session: &str, agent: &str) -> Resul
         json!({ "release": release, "page": page.header("x-fragment-deploy"), "file": r.header("x-fragment-deploy"), "api": me.header("x-fragment-deploy"), "refused": refused.header("x-fragment-deploy") }),
     );
     let paths = [
+        format!("/__shell/{bundle}.map"),
         "/__shell/CREDITS.md".to_string(),
         "/__shell/index.html".into(),
         "/__shell/vendor/lucide-LICENSE".into(),
@@ -1585,19 +1585,38 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && has("#settings-page form[method=post][action='/auth/logout'] button"),
         &text[..text.len().min(600)],
     );
-    // SimpleX: its connector's on any seat (D3), and its computer's where an
+    // SimpleX: its connector's on any seat (D3) where the stack runs doors
+    // (a SimpleX connector's door is the platform's: on one that runs none,
+    // Settings offers no SimpleX, FIN-1289), and its computer's where an
     // always-on computer whose image does it keeps a link made there before
     // (until it moves to a door: D4; a new link is a door, FIN-947); the
     // stub's bridge never says its image does
     const CONNECTOR_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for]:not([data-simplex-computer])";
     const COMPUTER_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for][data-simplex-computer]";
+    let doors = s.runs_doors();
     let computers = shell(api, &session, "GET", "/api/computers", None, &[])?;
     let said = computers.body["computers"][0].get("simplex").cloned();
     let simplex_id = computers.body["computers"][0]["computer"].as_str().unwrap_or("").to_string();
+    // what their own view says the deployment offers: the e2e's policy is
+    // the default (all three), a self-hosted stack's SimpleX alone
+    // (devstack's `celld::messengers`, with no public inbox here), and
+    // SimpleX's only with doors
+    let messengers = shell(api, &session, "GET", "/api/identities/me", None, &[])?.body["messengers"].clone();
+    let offered = match (s.on_celld(), doors) {
+        (true, true) => json!(["simplex"]),
+        (true, false) => json!([]),
+        (false, true) => json!(["simplex", "telegram", "slack"]),
+        (false, false) => json!(["telegram", "slack"]),
+    };
+    let nav_shown = has(".settings-nav-link[data-section=settings-simplex]:not([hidden])");
     s.ok(
-        "settings offer SimpleX's connector on a computer whose image does not do it (the stub's, as every agent's own computer's): its section and nav link shown, each agent's Set up its connector's, and the computer's view says nothing of SimpleX",
-        computers.status == 200 && said.is_none() && has(CONNECTOR_ROW) && !has(COMPUTER_ROW) && has(".settings-nav-link[data-section=settings-simplex]:not([hidden])"),
-        json!({ "simplex": said, "settings": &text[..text.len().min(600)] }),
+        if doors {
+            "settings offer SimpleX's connector on a computer whose image does not do it (the stub's, as every agent's own computer's), on a stack that runs doors: its section and nav link shown, each agent's Set up its connector's, and the computer's view says nothing of SimpleX"
+        } else {
+            "settings offer no SimpleX on a stack that runs no doors, where a connector's door could never start: their view's messengers leave it out, and its section and nav link are hidden, no agent's Set up shown (FIN-1289)"
+        },
+        computers.status == 200 && said.is_none() && messengers == offered && !has(COMPUTER_ROW) && if doors { has(CONNECTOR_ROW) && nav_shown } else { !has(CONNECTOR_ROW) && !has("#settings-simplex:not([hidden])") && !nav_shown },
+        json!({ "simplex": said, "messengers": messengers, "doors": doors, "settings": &text[..text.len().min(600)] }),
     );
     // marked what it is, a word each (Paul, 2026-10-31), its nav link still
     // its name alone
@@ -1630,19 +1649,25 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // the first agent's row, the connector's or its computer's
     let its = |row: &str| format!("document.querySelector({})", js(&format!("{row}[data-simplex-for={}]", js(&first_agent))));
     let row_is = |which: &str| format!("(!!{} && !{})", its(which), its(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }));
+    // its connector's Set up where the stack runs doors; else no row at all
+    let door_row = || if doors { row_is(CONNECTOR_ROW) } else { format!("(!{} && !{})", its(CONNECTOR_ROW), its(COMPUTER_ROW)) };
     let opens = format!("{}?.closest('.settings-line')?.querySelector('[data-simplex-open]')?.dataset.simplexOpen === {}", its(COMPUTER_ROW), js(&sx));
     let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {} && {opens}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
-    let sleeps = b.until(&page, &row_is(CONNECTOR_ROW), std::time::Duration::from_secs(30));
+    let sleeps = b.until(&page, &door_row(), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
     let back = b.until(&page, &row_is(COMPUTER_ROW), std::time::Duration::from_secs(30));
     b.eval(&page, "(document.getElementById('build-prompt').value += 'kept as typed', true)")?;
     let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;
-    let followed = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    let followed = b.until(&page, &door_row(), wait);
     let kept = b.eval(&page, "location.pathname === '/settings' && document.getElementById('build-prompt').value.endsWith('kept as typed')")?;
     b.eval(&page, "(document.getElementById('build-prompt').value = document.getElementById('build-prompt').value.replace('kept as typed', ''), true)")?;
     s.ok(
-        "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
+        if doors {
+            "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn"
+        } else {
+            "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up, though the stack runs no doors; let sleep from Billing with Settings left open, no row (no connector's Set up without doors); kept on again, its computer's; its image no longer doing it, none, with nothing else on the page redrawn"
+        },
         on.status == 200 && comped.status == 200 && kept_on && sleeps && back && off.status == 200 && off.body["simplex"] == false && followed && kept == json!(true),
         json!({ "on": on.body, "comped": comped.status, "keptOn": kept_on, "sleeps": sleeps, "back": back, "off": off.body, "followed": followed, "kept": kept, "simplex": b.eval(&page, "document.getElementById('settings-simplex')?.innerText ?? ''")? }),
     );
@@ -1654,12 +1679,17 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let again = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
     let seen_on = b.until(&page, &format!("!({box_}).checked && {}", row_is(COMPUTER_ROW)), wait);
     let gone = shell(api, &session, "DELETE", &format!("/api/f/{sx}"), None, &[])?;
-    let door = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    let door = b.until(&page, &door_row(), wait);
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), row_is(CONNECTOR_ROW)))?;
+    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), door_row()))?;
+    let buttons = if doors { json!(["Set up"]) } else { json!([]) };
     s.ok(
-        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's",
-        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": ["Set up"] }),
+        if doors {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's"
+        } else {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is never offered its computer's, and with no doors to run one, no connector's Set up either"
+        },
+        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": buttons }),
         json!({ "again": again.body, "seenOn": seen_on, "gone": gone.status, "door": door, "row": row }),
     );
     let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;
@@ -1873,6 +1903,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // their computer unread from the page's start: theirs, then a new person's
     refresh_failed_start_ui(s, api, &mut b, &shots)?;
     first_run_put_off_ui(s, api, &mut b, &shots)?;
+    first_run_beside_shared_ui(s, api, &mut b, &shots)?;
     must_answer_ui(s, api, &mut b, &session, &shots)?;
     older_release_ui(s, api, &mut b, &session)?;
     // a guest, in this browser, who then signs in to this seat
@@ -2047,6 +2078,34 @@ const COMPOSER_READY: &str = "(() => { const t = document.getElementById('text')
 /// many its composer holds then.
 const PICK_FILE: &str = "(() => { const p = document.getElementById('attachment-picker'); const d = new DataTransfer(); d.items.add(new File(['kept through the deploy'], 'note.txt', { type: 'text/plain' })); \
     p.files = d.files; p.dispatchEvent(new Event('change')); return document.querySelectorAll('#attachments .attachment-chip').length; })()";
+
+/// What the shell hears chats' pages say of what they hold, in order, in
+/// `window.__told` (`[fragment, what, busy]`): each one's hello
+/// (`agents?`, its `busy` too) and each `busy`. Heard by a listener of the
+/// shell's page, so a later look at it sees what the shell made of it.
+const TOLD: &str = "(window.__told || (window.__told = [], addEventListener('message', (e) => { if (e.data?.fragment !== 'agents?' && e.data?.fragment !== 'busy') return; \
+    const f = [...document.querySelectorAll('#frames iframe')].find((x) => x.contentWindow === e.source); if (f) window.__told.push([f.dataset.fragment, e.data.fragment, e.data.busy === true]); })), true)";
+
+/// Whether the last the shell heard from `chat`'s page (`TOLD`) is that
+/// it holds what no storage keeps.
+fn told_busy(chat: &str) -> String {
+    format!("(window.__told ?? []).filter((t) => t[0] === {}).at(-1)?.[2] === true", js(chat))
+}
+
+/// Whether the shell has heard `chat`'s page's hello (`TOLD`).
+fn told_hello(chat: &str) -> String {
+    format!("(window.__told ?? []).some((t) => t[0] === {} && t[1] === 'agents?')", js(chat))
+}
+
+/// Every chat's frame the shell adds from now held off screen, as a page
+/// not yet drawn is: its page runs, and is not yet shown (so has said no
+/// hello: templates/chat/site/chat.js) until `FRAMES_ON_SCREEN`. A sheet
+/// built in the page, as the shell's CSP (`style-src 'self'`) refuses a
+/// `<style>` added to it.
+const FRAMES_OFF_SCREEN: &str = "(() => { for (const f of document.querySelectorAll('#frames iframe')) f.dataset.e2eEarlier = ''; \
+    const s = new CSSStyleSheet(); s.replaceSync('#frames iframe:not([data-e2e-earlier]) { translate: 0 -300vh !important; }'); window.__offScreen = s; \
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, s]; return true; })()";
+const FRAMES_ON_SCREEN: &str = "(document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== window.__offScreen), document.querySelectorAll('#frames iframe').forEach((f) => delete f.dataset.e2eEarlier), true)";
 
 /// The chat's composer's files taken out again.
 const REMOVE_FILE: &str = "(() => { for (const b of [...document.querySelectorAll('#attachments .attachment-remove')]) b.click(); return document.querySelectorAll('#attachments .attachment-chip').length === 0; })()";
@@ -2349,14 +2408,22 @@ fn release_steps(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
     b.set_cookie(&platform, RELEASE_COOKIE, "")?;
     b.set_cookie(&platform, "fragment_session", &other_session)?;
     b.eval(page, "(history.replaceState(null, '', '/'), true)")?;
-    let theirs = reload_shell(b, page)? && b.until(page, &shown(chat), wait) && ready(s, b);
+    // a seat with no agent of their own: their first is made at home, as
+    // its own new chat (Paul, 2026-12-21), the chat shared with them in the
+    // sidebar, which they open from there
+    let reloaded = reload_shell(b, page)?;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        shell(api, &other_session, "GET", "/api/fragments", None, &[])
+            .is_ok_and(|r| r.body["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty()))))
+    });
+    let theirs = reloaded && made && press(b, &row(chat))? && b.until(page, &shown(chat), wait) && ready(s, b);
     std::thread::sleep(quiet);
     let given = composer(b);
     let kept = b.eval_in_frame(page, chat, DRAFT)?;
     s.ok(
-        "another account signed in to the tab opens the same chat (shared with them): its composer is empty, and the first account's draft is gone from the page's storage",
+        "another account signed in to the tab, its first agent made at home, opens the same chat (shared with them) from its row: its composer is empty, and the first account's draft is gone from the page's storage",
         theirs && given["text"] == "" && kept.is_null(),
-        json!({ "composer": given, "kept": kept }),
+        json!({ "composer": given, "kept": kept, "made": made }),
     );
     // signing out, and Use another account, have each chat's page let its
     // draft go before the form is sent (its sending stood in for here)
@@ -2561,7 +2628,9 @@ const NO_SEAT_FITS: &str = "(() => { const d = document.documentElement; const p
 /// browser, it ends that session and this one, as the signin section's
 /// switch does; Sign in then asks who is signing in, and `seat_email`
 /// signs in to their seat, whose home and settings say nothing a guest is
-/// told.
+/// told. With an invite waiting, their home is a guest's, drawn so too when
+/// its first read of their seat fails (the first run's decider reads it
+/// again).
 fn guest_ui(s: &mut Suite, api: &Api, b: &mut Browser, seat_email: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     // a guest: the e2e's people are seats, so the operator makes one a guest
@@ -2629,6 +2698,23 @@ fn guest_ui(s: &mut Suite, api: &Api, b: &mut Browser, seat_email: &str, shots: 
     answer_must(b, &page, "Decline")?;
     let gone = b.until(&page, &format!("!document.getElementById('must-answer').open && {welcome}"), wait);
     s.ok("a guest is asked too: the notice that must be answered over their welcome, which is there once it is answered", shown && seen["covers"] == json!(true) && gone, &seen);
+    // an invite waiting, their home is a guest's; its page's first read of
+    // their seat fails and the first run's decider reads it again: the home
+    // is drawn from that answer (FIN-1287, Codex round 2: it threw, and the
+    // page said "This page did not load")
+    let asked = format!("invite:{}", invite_must(s, api, &api.person()?, &guest, "h")?);
+    let home = b.open_with_script(&format!("{}/", api.base), SEAT_FAILS_ONCE)?;
+    b.viewport(&home, 1280, 800, false)?;
+    let drawn = b.until(
+        &home,
+        &format!("window.__seatFailed === true && document.getElementById('must-answer').dataset.id === {} && /You're a guest/.test(document.getElementById('notice').innerText)", js(&asked)),
+        wait,
+    );
+    let seen = b.eval(&home, "({ path: location.pathname, seatFailed: window.__seatFailed === true, notice: document.getElementById('notice').innerText.slice(0, 200) })")?;
+    let _ = b.screenshot(&home, &shots.join("guest-home-seat-read-again.png"));
+    answer_must(b, &home, "Decline")?;
+    s.ok("a guest whose home's first read of their seat fails, an invite waiting: their home is a guest's, drawn from the seat read again", drawn, &seen);
+    b.close(home)?;
     // settings: Billing's guest state, then Account
     let still = "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)";
     let settled = go(b, "/settings", &format!("{settings} && {still}"))?;
@@ -2844,8 +2930,8 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     // open, renamed elsewhere; then nothing the shell draws, nor any page it
     // frames, says a name it had, in its text, its labels or its titles. A
     // surface that copies a name once fails here, wherever it is.
-    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=Files]", js(&format!("app:{agent}"))))))?;
-    let files_open = b.until(page, &format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&format!("tree:{agent}"))))), wait);
+    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=More]", js(&format!("app:{agent}"))))))?;
+    let files_open = menu_item(b, page, "Files")? && b.until(page, &format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&format!("tree:{agent}"))))), wait);
     b.click(page, "#chat-options")?;
     let screen_open = menu_item(b, page, "Its screen")? && screen_named(s, b, "Frankie");
     b.click(page, "#settings")?;
@@ -3408,7 +3494,10 @@ fn phone_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &st
         places.push(("its chat's page, a long word, code and a wide table", framed));
         // a chat's stand-in (frame-standin.js) holds its composer's box, so
         // nothing jumps when its page comes: one put over this chat, measured
-        let real = b.eval_in_frame(page, &chat, "(() => { const r = document.querySelector('.composer').getBoundingClientRect(); return { left: r.left, right: innerWidth - r.right, bottom: innerHeight - r.bottom, height: r.height }; })()")?;
+        let real = b.eval_in_frame(page, &chat, "(() => { const r = document.querySelector('.composer').getBoundingClientRect(); const d = document.getElementById('dock'); return { left: r.left, right: innerWidth - r.right, bottom: innerHeight - r.bottom, height: r.height, dock: d ? [d.getBoundingClientRect().height, d.innerText.slice(0, 300), d.className, d.style.cssText] : null, prompts: [...document.querySelectorAll('.prompt:not(.closed)')].map((p) => p.innerText.slice(0, 160)), placeholder: document.getElementById('text')?.placeholder, inner: [innerWidth, innerHeight] }; })()")?;
+        // what else held room over the chat when its composer was measured
+        // (a docked card, another frame or a sheet), said when it fails
+        let ask_dock = b.eval(page, "(() => { const a = document.getElementById('ask-dock'); return { ask: a ? { hidden: a.hidden, text: a.innerText.slice(0, 300) } : null, frames: [...document.querySelectorAll('#frames iframe:not([hidden])')].map((f) => [f.dataset.fragment ?? f.className, Math.round(f.getBoundingClientRect().top), Math.round(f.getBoundingClientRect().height)]), viewport: [innerWidth, innerHeight] }; })()")?;
         let stand = b.eval(
             page,
             "(() => { const f = [...document.querySelectorAll('#frames iframe')].find((x) => !x.hidden).getBoundingClientRect(); const s = document.createElement('div'); s.className = 'frame-standin'; \
@@ -3416,7 +3505,7 @@ fn phone_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &st
              return { left: r.left - f.left, right: f.right - r.right, bottom: f.bottom - r.bottom, height: r.height }; })()",
         )?;
         let same = ["left", "right", "bottom", "height"].iter().all(|k| real[*k].as_f64().zip(stand[*k].as_f64()).is_some_and(|(a, b)| (a - b).abs() <= 1.0));
-        places.push(("a chat's stand-in, its composer's box", json!({ "ok": same, "composer": real, "standin": stand })));
+        places.push(("a chat's stand-in, its composer's box", json!({ "ok": same, "composer": real, "standin": stand, "held": ask_dock })));
         if let Ok(Value::Array(l)) = b.eval_in_frame(page, &chat, SMALL_FIELDS) { small.extend(l.into_iter().map(|f| json!({ "width": w, "in": "chat", "field": f }))); }
         if w == 320 || w == 430 {
             let _ = b.screenshot(page, &shots.join(format!("phone-{w}-chat.png")));
@@ -4086,7 +4175,8 @@ const RESTART_STEPS: &str = "(() => { window.__restartSaid = []; window.__stateS
 /// every one while `window.__failComputers` is `true` (its default), or
 /// as many as it counts. With `__holdMakes` set before it, a first run's
 /// makes (`POST /api/fragments`, `POST /api/computers`) are held for good
-/// (counted: `__makes`), so nothing is made, and so is a wake; with
+/// (counted: `__makes`), so nothing is made, and so is a wake, unless
+/// `REFUSE_MAKES` answers the ones held with the platform's refusal; with
 /// `__holdMembers`, its read of a chat's members waits for
 /// `__membersHeld()`, then answers none. Whether it ever said "Making your
 /// agent…" (`__makingSaid`), and at which read (`__makingAt`). Its top
@@ -4099,14 +4189,33 @@ const FAIL_COMPUTERS: &str = "(() => { if (window !== window.top || window.__com
         if (fail) throw new TypeError('Failed to fetch'); } \
       if (window.__holdMembers && o?.method === 'GET' && /^\\/api\\/f\\/[^/]+\\/members$/.test(url)) { await new Promise((r) => { window.__membersHeld = r; }); window.__membersHeld = null; \
         return new Response('{\"members\":[]}', { status: 200, headers: { 'content-type': 'application/json' } }); } \
-      if (window.__holdMakes && o?.method === 'POST' && (url === '/api/fragments' || url.startsWith('/api/computers'))) { if (!url.endsWith('/wake')) window.__makes++; await new Promise(() => {}); } \
+      if (window.__holdMakes && o?.method === 'POST' && (url === '/api/fragments' || url.startsWith('/api/computers'))) { if (!url.endsWith('/wake')) window.__makes++; \
+        const refused = await new Promise((r) => { (window.__heldMakes = window.__heldMakes || []).push(r); }); \
+        return new Response(JSON.stringify({ error: 'e2e', message: refused }), { status: 500, headers: { 'content-type': 'application/json' } }); } \
       return real(url, o); }; \
     new MutationObserver(() => { if (!window.__makingSaid && document.getElementById('notice')?.textContent.includes('Making your agent')) Object.assign(window, { __makingSaid: true, __makingAt: window.__computerReads }); }) \
       .observe(document, { subtree: true, childList: true, characterData: true }); \
     return true; })()";
+/// The page's first read of their seat fails, as a lost connection does
+/// (`__seatFailed`); every other read answers.
+const SEAT_FAILS_ONCE: &str = "(() => { if (window !== window.top || window.__seatFailed !== undefined) return true; \
+    const real = window.fetch.bind(window); window.__seatFailed = false; \
+    window.fetch = async (url, o) => { if (url === '/api/seat' && (o?.method ?? 'GET') === 'GET' && !window.__seatFailed) { window.__seatFailed = true; throw new TypeError('Failed to fetch'); } \
+      return real(url, o); }; \
+    return true; })()";
+/// Every make `FAIL_COMPUTERS` holds answered with the platform's refusal.
+const REFUSE_MAKES: &str = "((window.__heldMakes || []).splice(0).forEach((r) => r('refused for the e2e')), true)";
+/// The sidebar's empty row offers "Set up your agent", a page at home.
+const SIDEBAR_OFFER: &str = "[...document.querySelectorAll('#chats .empty-row a.first-agent-offer')].some((a) => a.textContent === 'Set up your agent' && new URL(a.href).pathname === '/')";
+/// Settings' Agents says "None yet." and offers "Set up your agent", a page at home.
+const AGENTS_OFFER: &str = "(() => { const s = [...document.querySelectorAll('#settings-page h2')].find((h) => h.textContent === 'Agents')?.parentElement; \
+    return !!s && s.innerText.includes('None yet.') && [...s.querySelectorAll('a.agent-add-open')].some((a) => a.textContent === 'Set up your agent' && new URL(a.href).pathname === '/'); })()";
 /// The band's line for a read of the computer that failed, its Try again ready.
 const REFRESH_LINE: &str = "(() => { const r = document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-kind=refresh]'); \
     return !!r && r.innerText.includes(\"Couldn't refresh your computer\") && !!r.querySelector('button[data-action=refresh]:enabled'); })()";
+/// The middle column says it couldn't check for their agent, with Try again.
+const UNCHECKED: &str = "(() => { const n = document.getElementById('notice'); \
+    return !n.hidden && n.innerText.includes(\"Couldn't check for your agent\") && !!n.querySelector('button.primary'); })()";
 /// The band says nothing of a failed read.
 const NO_REFRESH_LINE: &str = "!document.querySelector('#computer-notices .computer-notice[data-kind=refresh]')";
 /// The sidebar's Settings pressed, as its own click: a page just opened
@@ -4523,15 +4632,128 @@ fn refresh_failed_start_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &st
     Ok(())
 }
 
-/// A first run that a failed read of the computer put off, or did not,
-/// for a new person (#437; Alex's review of #459), every first-run make
-/// held (`open_failing`). With no chats, their first run starts all the
-/// same, and Try again during it starts no other. With only the chat an
+/// A seat whose only chat is shared with them (Paul, 2026-12-21: no agent
+/// of their own means one is owed; #1931 owed none beside another's chat).
+/// Opened at home, their first agent is made as its own new chat, the
+/// shared chat in the sidebar beside it, as it was. Their computer unread
+/// as the page starts, which opens the shared chat, nothing is made; once
+/// Try again's read answers, the first run starts without covering it:
+/// nothing said over it, and it stays open. Opened at the shared chat's
+/// own address (an alert's `?chat=`), that chat opens as asked, and their
+/// first agent is made beside it, its own chat in the sidebar (#1943 made
+/// the first run in its place).
+fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let settle = std::time::Duration::from_secs(2);
+    let other = api.person()?;
+    // a new person with a chat `other` shares with them (its editor), signed in here
+    let shared_with = |b: &mut Browser, n: &str| -> Result<(String, String)> {
+        let session = api.sign_in(&format!("shell-ui-shared-{n}-{}@e2e.test", crate::api::now_s()))?;
+        let me = shell(api, &session, "GET", "/api/identities/me", None, &[])?;
+        let email = me.body["email"].as_str().unwrap_or("").to_string();
+        let r = api.create_with(&other, json!({ "label": format!("plans-{n}"), "template": "chat", "title": "Plans" }))?;
+        anyhow::ensure!(r.status == 200, "the chat to share: {r}");
+        let chat = r.body["name"].as_str().unwrap_or("").to_string();
+        let r = api.signed(&other, "POST", &format!("/api/f/{chat}/invites"), Some(&json!({ "email": email, "role": "editor" })))?;
+        anyhow::ensure!(r.status == 200, "{email} invited to {chat}: {r}");
+        let r = shell(api, &session, "POST", &format!("/api/invites/{chat}/accept"), Some(&json!({})), &[])?;
+        anyhow::ensure!(r.status == 200, "{email} accepting {chat}: {r}");
+        b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+        Ok((chat, session))
+    };
+    let shown = |chat: &str| format!("document.querySelector('#frames iframe:not([hidden])')?.dataset.fragment === {}", js(chat));
+
+    // every read answering, nothing held: made at home, its own new chat open
+    let (chat, session) = shared_with(b, "a")?;
+    let page = b.open_with_script(&format!("{}/", api.base), &format!("window.__failComputers = false; {FAIL_COMPUTERS}"))?;
+    b.viewport(&page, 1280, 800, false)?;
+    let mut list = Value::Null;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        list = shell(api, &session, "GET", "/api/fragments", None, &[]).map(|r| r.body).unwrap_or(Value::Null);
+        list["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty())))
+    });
+    let rows = list["fragments"].as_array().cloned().unwrap_or_default();
+    let own = rows.iter().find(|f| f["kind"] == "chat" && f["role"] == "owner").and_then(|f| f["name"].as_str()).unwrap_or("").to_string();
+    // still theirs as an editor, beside their own (their agent follows
+    // them in it, as a person's agents follow their role: decision 64)
+    let as_was = rows.iter().any(|f| f["name"] == chat.as_str() && f["role"] == "editor" && f["title"] == "Plans") && own != chat;
+    let open = b.until(&page, &format!("{} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes('Plans'))", shown(&own)), wait);
+    let said = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-shared.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-shared-390.png"));
+    s.ok(
+        "a seat whose only chat is shared with them, opened at home: their first agent is made (\"Making your agent…\") as its own new chat, open, the shared chat still theirs to edit, in the sidebar",
+        made && said["makingSaid"] == true && open && as_was,
+        json!({ "said": said, "list": list }),
+    );
+    b.close(page)?;
+
+    // their computer unread as the page starts, every make held
+    let (chat, _) = shared_with(b, "b")?;
+    let page = open_failing(b, api, "/", "")?;
+    let opened = b.until(&page, &format!("{} && {REFRESH_LINE}", shown(&chat)), wait);
+    std::thread::sleep(settle);
+    let before = b.eval(&page, MADE)?;
+    b.eval(&page, READ_AGAIN)?;
+    let on = b.until(&page, &format!("{NO_REFRESH_LINE} && window.__makes === 1"), wait);
+    std::thread::sleep(settle);
+    let after = b.eval(&page, MADE)?;
+    let still = b.eval(&page, &shown(&chat))? == true;
+    let _ = b.screenshot(&page, &shots.join("first-run-covers-no-shared-chat.png"));
+    s.ok(
+        "their computer unread as the page started, which opened the chat shared with them, nothing is made; once Try again's read answers, the first run starts without covering it: nothing said over it, and it stays open",
+        opened && before["makes"] == 0 && before["makingSaid"] == false && on && after["makingSaid"] == false && after["notice"].is_null() && still,
+        json!({ "before": before, "after": after }),
+    );
+    b.close(page)?;
+
+    // every read answering, the page opened at the shared chat's address
+    let (chat, session) = shared_with(b, "c")?;
+    let page = b.open_with_script(&format!("{}/?chat={chat}", api.base), &format!("window.__failComputers = false; {FAIL_COMPUTERS}"))?;
+    b.viewport(&page, 1280, 800, false)?;
+    let opened = b.until(&page, &shown(&chat), wait);
+    let mut list = Value::Null;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        list = shell(api, &session, "GET", "/api/fragments", None, &[]).map(|r| r.body).unwrap_or(Value::Null);
+        list["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty())))
+    });
+    let own = list["fragments"].as_array().into_iter().flatten().find(|f| f["kind"] == "chat" && f["role"] == "owner").and_then(|f| f["name"].as_str()).unwrap_or("").to_string();
+    let beside = b.until(&page, &format!("{} && !!document.querySelector({})", shown(&chat), js(&format!("#chats .chat-row[data-key=\"chat:{own}\"]"))), wait);
+    std::thread::sleep(settle);
+    let said = b.eval(&page, MADE)?;
+    let still = b.eval(&page, &shown(&chat))? == true;
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-asked.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-asked-390.png"));
+    s.ok(
+        "a seat with no agent, the page opened at a chat shared with them (an alert's `?chat=`): it opens as asked, and their first agent is made beside it, its own chat in the sidebar, nothing said over it",
+        opened && made && own != chat && beside && said["makingSaid"] == false && said["notice"].is_null() && still,
+        json!({ "said": said, "list": list }),
+    );
+    b.close(page)?;
+    Ok(())
+}
+
+/// A first run that a failed read of the computer put off, for a new
+/// person (#437; Alex's review of #459), every first-run make held
+/// (`open_failing`). With no chats, nothing is made until a read answers
+/// (Paul, 2026-12-21: a failed read never makes an agent): the page says
+/// it couldn't check for their agent, with Try again, which starts it
+/// once. A page that starts at
+/// Apps or Settings starts nothing there, and offers "Set up your agent"
+/// (the sidebar, and Settings' Agents), which starts it at home; one that
+/// started at home and went to Settings before its chat was made, its
+/// make refused, says so there, with Try again. With only the chat an
 /// earlier try made (no agent yet), that chat and the line and no first
 /// run, until a read answers: the list socket's own, with nothing pressed,
 /// or Try again's; then it goes on there. Answered at Settings, nothing
 /// starts there, and coming home goes on with it, with no other read or
-/// change to set it off. With their agent on their computer but not in
+/// change to set it off. A page that starts at Apps, every read
+/// answering, starts nothing there either, and coming home from the chat's
+/// row goes on with it. With their agent on their computer but not in
 /// its chat, a move to Settings while Try again asks that chat's members
 /// starts nothing there (the address and Settings stay); coming home goes
 /// on with it, the same way.
@@ -4542,15 +4764,78 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     let session = api.sign_in(&format!("shell-ui-unread-{}@e2e.test", crate::api::now_s()))?;
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = open_failing(b, api, "/", "")?;
-    let first = b.until(&page, &format!("window.__makingSaid === true && window.__makes === 1 && {REFRESH_LINE}"), wait);
-    let made = b.eval(&page, MADE)?;
-    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
-    s.ok("someone with no chats has their first run all the same (\"Making your agent…\"), the line beside it", first, &made);
-    b.eval(&page, READ_AGAIN)?;
-    let read = b.until(&page, NO_REFRESH_LINE, wait);
+    let unchecked = b.until(&page, &format!("{UNCHECKED} && {REFRESH_LINE}"), wait);
     std::thread::sleep(settle);
     let made = b.eval(&page, MADE)?;
-    s.ok("Try again during it reads the computer, and starts no other run", read && made["makes"] == 1, &made);
+    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("start-refresh-failed-new-390.png"));
+    b.viewport(&page, 1280, 800, false)?;
+    s.ok(
+        "someone with no chats whose computer is unread has no first run yet: it says it couldn't check for their agent, with Try again, the line beside it",
+        unchecked && made["makingSaid"] == false && made["makes"] == 0,
+        &made,
+    );
+    b.eval(&page, "(window.__failComputers = false, document.querySelector('#notice button.primary')?.click(), true)")?;
+    let on = b.until(&page, &format!("{NO_REFRESH_LINE} && window.__makingSaid === true && window.__makes === 1"), wait);
+    std::thread::sleep(settle);
+    let made = b.eval(&page, MADE)?;
+    s.ok("its Try again reads the computer, and the first run starts, once", on && made["makes"] == 1, &made);
+    b.close(page)?;
+
+    // still no chats (its makes were held), every read answering, a page
+    // that starts at Apps or at Settings (a sign-in that comes back there,
+    // a reload there): nothing starts there, and it offers the way home
+    // that makes their agent (FIN-1287: nothing did, Agents said only
+    // "None yet.", and no row went home)
+    let page = open_failing(b, api, "/apps", "window.__failComputers = false;")?;
+    let offered = b.until(&page, &format!("location.pathname === '/apps' && !document.getElementById('apps-page').hidden && {SIDEBAR_OFFER}"), wait);
+    std::thread::sleep(settle);
+    let there = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-offered-at-apps.png"));
+    s.ok(
+        "with no chats and every read answering, a page started at Apps starts nothing there, and the sidebar offers \"Set up your agent\", a page at home",
+        offered && there["makingSaid"] == false && there["makes"] == 0,
+        &there,
+    );
+    b.close(page)?;
+    let page = open_failing(b, api, "/settings", "window.__failComputers = false;")?;
+    let offered = b.until(&page, &format!("location.pathname === '/settings' && {SIDEBAR_OFFER} && {AGENTS_OFFER}"), wait);
+    std::thread::sleep(settle);
+    let there = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-offered-at-settings.png"));
+    b.eval(&page, "(document.querySelector('#settings-page a.agent-add-open')?.click(), true)")?;
+    let on = b.until(&page, "location.pathname === '/' && window.__makingSaid === true && window.__makes > 0", wait);
+    s.ok(
+        "with no chats, a page started at Settings starts nothing there, and the sidebar and Settings' Agents offer \"Set up your agent\"; followed, the first run starts at home",
+        offered && there["makingSaid"] == false && there["makes"] == 0 && on,
+        json!({ "there": there, "home": b.eval(&page, MADE)? }),
+    );
+    b.close(page)?;
+
+    // the first run started at home, and the person went to Settings before
+    // its chat was made; that make refused: it is said there, with Try
+    // again, which makes it again (FIN-1287: said nowhere, made never)
+    let page = open_failing(b, api, "/", "window.__failComputers = false;")?;
+    let started = b.until(&page, "window.__makingSaid === true && window.__makes === 1", wait);
+    b.eval(&page, TO_SETTINGS)?;
+    let settings = b.until(&page, &format!("location.pathname === '/settings' && ({COMPUTER_SECTION}) !== null"), wait);
+    b.eval(&page, REFUSE_MAKES)?;
+    let said = b.until(
+        &page,
+        "location.pathname === '/settings' && (() => { const n = document.getElementById('notice'); return !n.hidden && n.innerText.includes('Your agent could not start') && n.innerText.includes('refused for the e2e') && !!n.querySelector('button.primary'); })()",
+        wait,
+    );
+    let _ = b.screenshot(&page, &shots.join("first-run-refused-at-settings.png"));
+    let told = b.eval(&page, MADE)?;
+    b.eval(&page, "(document.querySelector('#notice button.primary')?.click(), true)")?;
+    let again = b.until(&page, "window.__makes === 2", wait);
+    s.ok(
+        "with no chats, a first run whose chat's make is refused once the person went to Settings says so there, with Try again, which makes it again",
+        started && settings && said && again,
+        json!({ "said": told, "after": b.eval(&page, MADE)? }),
+    );
     b.close(page)?;
 
     // the chat an earlier try made, and no agent yet; the page's first read
@@ -4608,6 +4893,34 @@ fn first_run_put_off_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::
     s.ok(
         "with only that chat, Try again answering at Settings starts nothing there; back home, the first run goes on, with no other read",
         shown && settings && read && there["makingSaid"] == false && there["makes"] == 0 && on,
+        json!({ "there": there, "home": b.eval(&page, MADE)? }),
+    );
+    b.close(page)?;
+
+    // every read answering, the page starts at Apps (a reload there while
+    // the first run went on, or a sign-in that comes back there): nothing
+    // starts there, the chat is in the sidebar, and opening it from there
+    // goes on with the first run in it (FIN-1287: it opened with no agent
+    // in it, and nothing made one until a page started at home)
+    let page = open_failing(b, api, "/apps", "window.__failComputers = false;")?;
+    let listed = b.until(
+        &page,
+        &format!("location.pathname === '/apps' && !document.getElementById('apps-page').hidden && {NO_REFRESH_LINE} && [...document.querySelectorAll('#chats .chat-row')].some((r) => r.innerText.includes({FIRST_CHAT:?}))"),
+        wait,
+    );
+    std::thread::sleep(settle);
+    let there = b.eval(&page, MADE)?;
+    let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps.png"));
+    b.click(&page, "#chats .chat-row")?;
+    let on = b.until(&page, "location.pathname === '/' && window.__makingSaid === true && window.__makes > 0", wait);
+    let carded = card(s, b, &page);
+    // its card says what is made: "Making your agent…" said as it went on
+    // is taken back, not left over the chat
+    let unsaid = b.until(&page, "document.getElementById('notice').hidden", wait);
+    let _ = b.screenshot(&page, &shots.join("first-run-owed-at-apps-home.png"));
+    s.ok(
+        "with only that chat and every read answering, a page started at Apps starts nothing there and lists the chat; opened from the sidebar, the first run goes on in it (its card, and no \"Making your agent…\" left over it)",
+        listed && there["makingSaid"] == false && there["makes"] == 0 && on && carded && unsaid,
         json!({ "there": there, "home": b.eval(&page, MADE)? }),
     );
     b.close(page)?;
@@ -7851,6 +8164,43 @@ fn making_states(
     archive(b, &mine)?;
     archive(b, &other)?;
 
+    // The reverse order: hold every list read (the live one too). The new
+    // frame can sign in but stays hidden until the shell gets its row.
+    b.eval(page, r#"(() => {
+        const real = window.fetch;
+        const gate = Promise.withResolvers();
+        window.__releaseList = () => {
+            window.fetch = real;
+            gate.resolve();
+        };
+        window.fetch = async (url, o) => {
+            if (new URL(url, location.href).pathname === "/api/fragments") {
+                if (o?.method === "POST") window.__makingName = JSON.parse(o.body).name;
+                else if (window.__makingName) await gate.promise;
+            }
+            return real(url, o);
+        };
+        return true;
+    })()"#)?;
+    let picked = new_chat(b, reader_hero)?;
+    anyhow::ensure!(b.until(page, "!!window.__makingName", wait), "New chat posted");
+    let made = b.eval(page, "window.__makingName")?.as_str().unwrap_or_default().to_owned();
+    let ready = s.eventually(wait, || {
+        b.eval_in_frame(page, &made, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
+    });
+    let hidden = b.eval(page, &format!("{making_shown} && {shown} === null"))?;
+    b.eval(page, "(window.__releaseList(), true)")?;
+    let opened = b.until(page, &format!("{shown} === {}", js(&made)), wait);
+    let want = json!([{ "agent": reader_id, "outside": false }, { "agent": first_id, "outside": true }]);
+    let roster = mentions_until(s, b, page, &made, "@", &want, wait);
+    mention_list(b, page, &made, "");
+    s.ok(
+        "made before its list arrives: the frame signs in out of sight, then opens with the owner's other agent in @",
+        picked && ready && hidden == json!(true) && opened && roster == want,
+        json!({ "ready": ready, "hidden": hidden, "opened": opened, "roster": roster }),
+    );
+    archive(b, &made)?;
+
     // ---- made, but the list's reads refused (a deploy going out): its room
     // waits, never a blank page; the list answering, the chat opens there.
     // The reads are refused from the create's ask on, counted once it has
@@ -8539,12 +8889,13 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let titled = |b: &mut Browser, chat: &str| b.until(page, &format!("(document.querySelector({})?.querySelector('.label')?.textContent ?? 'New chat') !== 'New chat'", js(&format!("#chats [data-key={}]", js(&format!("chat:{chat}"))))), wait);
 
     // a blank chat found again, a file chosen in it and not sent
+    b.eval(page, TOLD)?;
     let blank = own_named(api, me.session, &format!("{own_chat}-3"))?;
     open_row(b, page, &blank, wait)?;
     let ready = s.eventually(wait, || b.eval_in_frame(page, &blank, COMPOSER_READY).ok() == Some(Value::Bool(true)));
     let picked = b.eval_in_frame(page, &blank, PICK_FILE)? == json!(1);
-    // its page tells the shell it holds it (a message, heard in a moment)
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // its page tells the shell it holds it
+    let told = picked && b.until(page, &told_busy(&blank), wait);
     let said = "Which projection suits a classroom wall map best";
     b.click(page, "#sidebar-new-chat")?;
     let open = b.until(page, opened, wait);
@@ -8556,16 +8907,20 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let kept = chips(b, &blank);
     s.ok(
         "the launcher's message to a blank chat found again whose page holds a file chosen and not sent: posted there and the chat opened, its page as it was (the file still in its composer)",
-        ready && picked && open && posted && shown && arrived && kept == json!(1),
+        ready && picked && told && open && posted && shown && arrived && kept == json!(1),
         json!({ "chips": kept, "shows": open_chat(b, page) }),
     );
     anyhow::ensure!(b.eval_in_frame(page, &blank, REMOVE_FILE)? == true, "the blank chat's file taken out");
     anyhow::ensure!(titled(b, &blank), "the blank chat titled from its message");
 
     // the launcher's own file, its upload held; a file chosen in the chat it
-    // opened meanwhile; then the upload refused, a deploy going out (#769)
+    // opened meanwhile, before its page is first on screen (its frame held
+    // off screen, as a page not yet drawn is: so before its hello, which
+    // says what it holds then); then the upload refused, a deploy going
+    // out (#769)
     let said = "Sort the attached atlases by the year each was printed";
     let before = new_chats();
+    b.eval(page, FRAMES_OFF_SCREEN)?;
     b.click(page, "#sidebar-new-chat")?;
     let open = b.until(page, opened, wait);
     let pasted = b.eval(page, PASTE_FILE)? == json!(1);
@@ -8573,11 +8928,18 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     b.eval(page, &hold("PUT", "/blobs/[0-9a-f]{64}$", Hold::Request))?;
     b.eval(page, submit)?;
     let held = b.until(page, "!!window.__held.release", wait);
+    // the chat made, once shown (the upload may be held before the shell
+    // has read its list again and opened it)
+    let made_shown = b.until(page, &format!("![...{}, ''].includes([...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? '')", json!(before)), wait);
     let made = open_chat(b, page);
-    let fresh = !made.is_empty() && !before.contains(&made);
+    let fresh = made_shown && !made.is_empty() && !before.contains(&made);
     let ready = fresh && s.eventually(wait, || b.eval_in_frame(page, &made, COMPOSER_READY).ok() == Some(Value::Bool(true)));
     let picked = ready && b.eval_in_frame(page, &made, PICK_FILE)? == json!(1);
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // its page tells the shell it holds it; then, on screen, its hello
+    let told = picked && b.until(page, &told_busy(&made), wait);
+    let unseen = b.eval(page, &told_hello(&made))? == false;
+    b.eval(page, FRAMES_ON_SCREEN)?;
+    let hello = b.until(page, &told_hello(&made), wait);
     b.eval(page, "(window.__held.release?.('deploying'), true)")?;
     let reopened = b.until(page, &format!("{opened} && document.getElementById('search-status').textContent === {}", js(&format!("Your message wasn't sent. {UPDATING}"))), wait);
     let seen = b.eval(page, "({ words: document.getElementById('workspace-search').value, files: document.querySelectorAll('#search-files .search-file').length, said: document.getElementById('search-status').textContent })")?;
@@ -8586,9 +8948,9 @@ fn launch_late_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &P
     let still = b.eval(page, &shows(&made))?;
     b.eval(page, "(window.__held.restore(), true)")?;
     s.ok(
-        "a file chosen in the chat the launcher opened, while the launcher's own file uploads, stays in its composer when a deploy refuses that upload; the launcher opens again over it on its words and file, saying it wasn't sent: Updating, no release named",
-        open && pasted && held && fresh && picked && reopened && seen["words"] == said && seen["files"] == 1 && kept == json!(1) && still == true,
-        json!({ "made": made, "seen": seen, "chips": kept }),
+        "a file chosen in the chat the launcher opened, before its page is first on screen, while the launcher's own file uploads, stays in its composer when a deploy refuses that upload; the launcher opens again over it on its words and file, saying it wasn't sent: Updating, no release named",
+        open && pasted && held && fresh && picked && told && unseen && hello && reopened && seen["words"] == said && seen["files"] == 1 && kept == json!(1) && still == true,
+        json!({ "made": made, "seen": seen, "chips": kept, "unseen": unseen, "told": b.eval(page, &format!("(window.__told ?? []).filter((t) => t[0] === {})", js(&made)))? }),
     );
     b.eval(page, submit)?;
     let posted = s.eventually(wait, || says(&made, said).first().is_some_and(|r| r["body"]["attachments"][0]["name"] == "launch.txt"));
@@ -9431,7 +9793,7 @@ fn icon_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str, shots: &std::
 const APPS_HASH_PROBE: &str = "(() => { const blobs = window.__appsBlobs ??= new Map(); if (!window.__appsObjectURL) { const make = URL.createObjectURL.bind(URL); window.__appsObjectURL = make; URL.createObjectURL = (blob) => { const url = make(blob); blobs.set(url, blob); return url; }; } window.__appsHash = async (value) => { const blob = typeof value === 'string' ? blobs.get(value) ?? await fetch(value, { headers: { 'x-fragment-shell': '1' } }).then((r) => r.blob()) : value; const bytes = await blob.arrayBuffer(); const hash = await crypto.subtle.digest('SHA-256', bytes); return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join(''); }; return true; })()";
 
 const APPS_RACE_PROBE: &str = "(() => {
-  // where apps-page.js sits in the shell's bundle (`bundle_ranges`): a
+  // where apps-page.js sits in the shell's bundle (build.rs): a
   // stack names a frame's line and column there, not its module
   const ranges = APPS_PAGE_RANGES;
   const fromAppsPage = () => [...new Error().stack.matchAll(/\\/__shell\\/shell\\.[0-9a-f]+\\.js:(\\d+):(\\d+)/g)]
@@ -9479,67 +9841,14 @@ const APPS_RACE_PROBE: &str = "(() => {
   return true;
 })()";
 
-/// The probe that holds the Apps page's own reads (`APPS_RACE_PROBE`), told
-/// where apps-page.js sits in the shell's bundle.
-fn apps_race_probe() -> Result<String> {
-    let ranges = bundle_ranges("cell/shell/apps-page.js")?;
-    anyhow::ensure!(!ranges.is_empty(), "the shell's bundle holds apps-page.js");
-    Ok(APPS_RACE_PROBE.replacen("const ranges = APPS_PAGE_RANGES;", &format!("const ranges = {};", serde_json::to_string(&ranges)?), 1))
-}
-
-/// Where `source` (a repo path) sits in the shell's bundle, by its source
-/// map: each run of generated code it maps to that source, as its line,
-/// first column and the column past it (0-based, as a map counts them).
-fn bundle_ranges(source: &str) -> Result<Vec<(u32, u32, u32)>> {
-    let js = std::str::from_utf8(fragment_templates::shell(shell_bundle()).context("the shell's bundle")?.bytes)?;
-    let map_name = js.trim_end().rsplit("//# sourceMappingURL=").next().context("the bundle names its map")?;
-    let map: Value = serde_json::from_slice(fragment_templates::shell(map_name).context("the bundle's map")?.bytes)?;
-    let wanted = map["sources"].as_array().and_then(|s| s.iter().position(|s| s == source)).with_context(|| format!("the map names {source}"))? as i64;
-    let digit = |c: u8| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|&d| d == c).map(|d| d as i64);
-    let mut ranges: Vec<(u32, u32, u32)> = Vec::new();
-    let mut source_at = 0i64;
-    for (line, segments) in map["mappings"].as_str().context("its mappings")?.split(';').enumerate() {
-        let mut column = 0i64;
-        let mut open: Option<u32> = None;
-        for segment in segments.split(',').filter(|g| !g.is_empty()) {
-            // a segment's fields, each a base64 VLQ, relative to the last
-            let (mut fields, mut value, mut shift) = (Vec::new(), 0i64, 0);
-            for c in segment.bytes() {
-                let d = digit(c).context("a mapping's digit")?;
-                value += (d & 31) << shift;
-                shift += 5;
-                if d & 32 == 0 {
-                    fields.push(if value & 1 == 1 { -(value >> 1) } else { value >> 1 });
-                    (value, shift) = (0, 0);
-                }
-            }
-            column += fields[0];
-            if let Some(from) = open.take() {
-                ranges.push((line as u32, from, column as u32));
-            }
-            if fields.len() > 1 {
-                source_at += fields[1];
-                if source_at == wanted {
-                    open = Some(column as u32);
-                }
-            }
-        }
-        if let Some(from) = open {
-            ranges.push((line as u32, from, u32::MAX));
-        }
-    }
-    // runs next to each other, one
-    ranges.dedup_by(|b, a| if a.0 == b.0 && a.2 == b.1 { a.2 = b.2; true } else { false });
-    Ok(ranges)
-}
-
 /// Access and card responses held at the browser, then answered in both
 /// orders around a sharing change and around closing and reopening Apps.
 /// Every answer is the server's own at the time its request was made; the
 /// final text and card's bytes must be the newest visit's and request's.
 fn apps_response_races_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str) -> Result<()> {
     let wait = std::time::Duration::from_secs(60);
-    let race_probe = apps_race_probe()?;
+    let ranges = include_str!(concat!(env!("OUT_DIR"), "/apps-page-ranges.json"));
+    let race_probe = APPS_RACE_PROBE.replacen("APPS_PAGE_RANGES", ranges, 1);
     let row = format!("document.querySelector({})", js(&format!("#apps-page .app-row[data-fragment=\"{app}\"]")));
     let access = format!("{row}?.querySelector('.app-row-access')?.textContent ?? ''");
     let card = format!("{row}?.querySelector('.app-row-card')");

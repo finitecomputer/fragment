@@ -9,7 +9,7 @@ import { closeOnOutsidePress } from "./dialog.js";
 export const providerLabel = (p) => p.name || p.provider;
 
 // Provider/account UI keeps failed removals for the current settings visit.
-export function createConnections({ api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings }) {
+export function createConnections({ api, el, section, named, seg, computerAgents, computerFor, getAgents, computerIs, asks, isOpen, reopenSettings }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
   // offers, one row each: what it is, its state, which of the person's agents
   // may use it (all by default; a list narrows one agent), and this month's
@@ -439,7 +439,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       const payload = clearAll ? { account: null, accounts: null } : { account, accounts: ids };
       let refused = null;
       try {
-        computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
+        computerIs(await api("PUT", `/api/computers/${seg(computerFor(a.fragment).computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
       } catch (e) {
         refused = e;
       } finally {
@@ -490,7 +490,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         const payload = allOn ? { account: null, accounts: null } : { account: nextDefault, accounts: nextIds };
         let refused = null;
         try {
-          computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
+          computerIs(await api("PUT", `/api/computers/${seg(computerFor(a.fragment).computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
         } catch (e) {
           refused = e;
         } finally {
@@ -540,7 +540,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       return s;
     }
     s.append(el("p", "muted", "Your agents use these to act, but can't see the credentials."));
-    const agents = computer()?.agents ?? [];
+    // every agent of theirs, on whichever computer of theirs runs it
+    const agents = computerAgents();
     const month = monthName(uses?.month);
     const groups = [
       ["Your accounts", null, offered.filter((p) => p.kind !== "operator")],
@@ -811,7 +812,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           const list = all.every((x) => next.includes(x)) ? null : next;
           let refused = null;
           try {
-            computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/connections`, { connections: list }));
+            computerIs(await api("PUT", `/api/computers/${seg(computerFor(a.fragment).computer)}/agents/${seg(a.fragment)}/connections`, { connections: list }));
           } catch (e) {
             refused = e;
           }
@@ -1257,6 +1258,16 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
 // it is set up; bound to another meanwhile (its owner, elsewhere), kept as
 // theirs; not bound, deleted; unreadable, kept (its row finds it once its
 // door reads). So a press never deletes one it could not account for.
+// Each is offered only where the deployment offers it (`messengers`: the
+// person's own `GET /api/identities/me`, the connectors its policy allows,
+// SimpleX's where it runs doors); a release before it names none, and all
+// three are. One it does not offer has no Set up, and reads no door: each
+// connector of an agent's set up before, as their list says (`DOOR_CHAT`),
+// keeps its row, Off on this platform, whatever any door read answers.
+// Open, its chat, is kept and silent, and works again once it is offered
+// (cell/src/doors.rs `open_binding`). Remove deletes it after the shell's
+// own ask, its pairing, secrets and any SimpleX door with it (ended.rs): a
+// delete needs no egress, where its setup page would.
 
 // Each connector: its door (its template's), its name, its section's line,
 // what it is (a tag each, beside "Experimental": Paul, 2026-10-31,
@@ -1290,18 +1301,26 @@ export const SIMPLEX = {
   setup: (name) => `/setup.html?name=${encodeURIComponent(name)}`,
   tall: true,
 };
+// A connector's chat, by its label (`connectorLabel`'s: its agent's, then
+// its door, numbered as it was free): its door.
+export const DOOR_CHAT = new RegExp(`-(${[TELEGRAM.door, SLACK.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
 
-export function createConnectors({ api, el, section, actionLine, named, seg, computer, fragments, listed, own, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {} }) {
+export function createConnectors({ api, el, section, actionLine, named, seg, computerAgents, fragments, listed, own, labelOf, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, removeChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {}, messengers = () => undefined }) {
   // each read connector's door by its name ({door, agent}, or null), as the
   // latest read says; null while it has not answered whole
   let doors = null;
+  // each bound connector's health by its name, as the latest read says
+  // (`healthOf`); one not read has none
+  let health = new Map();
+  // each Resume under way: its connector
+  const resuming = new Set();
   let reads = 0;
   const bound = new Set();
   // the chats with reach the last read asked about
   let asked = "";
   // each Set up under way: its door and its agent
   const making = new Set();
-  const agentsNow = () => computer()?.agents ?? [];
+  const agentsNow = () => computerAgents();
   const reaching = () => [...new Set([...fragments().filter((f) => own(f) && f.kind === "chat" && f.sharing?.reach === true).map((f) => f.name), ...bound])].sort();
   // Its doors read now; whether that read answered whole (and is the latest).
   async function readDoors() {
@@ -1313,14 +1332,53 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     }
     const names = reaching();
     asked = JSON.stringify(names);
-    // a connector deleted since binds nothing
-    const answers = await Promise.all(names.map((name) => api("GET", `/api/f/${seg(name)}/door`).then((r) => [name, r.bound ?? null], (e) => [name, e.status === 404 ? null : undefined])));
+    // a connector deleted since binds nothing; one bound, its health read beside
+    const answers = await Promise.all(names.map((name) => api("GET", `/api/f/${seg(name)}/door`).then(async (r) => [name, r.bound ?? null, r.bound ? await healthOf(name) : null], (e) => [name, e.status === 404 ? null : undefined, null])));
     if (mine !== reads) return false;
     const whole = answers.every(([, b]) => b !== undefined);
-    doors = whole ? new Map(answers) : null;
+    doors = whole ? new Map(answers.map(([name, b]) => [name, b])) : null;
+    health = new Map(answers.filter(([, , h]) => h).map(([name, , h]) => [name, h]));
     // what reads a binding (an agent's SimpleX home) reads it again
     doorsRead();
     return whole;
+  }
+  // A bound connector's health (FIN-1294, B2): the operations of its whose
+  // triggers the platform paused (five held runs in ten minutes, or its
+  // owner, `POST …/pause`), which start no runs until resumed; and its
+  // door's trouble, the refusal its platform gave it last that no retry
+  // mends, in its owner's words, as it keeps it (`state().refused`,
+  // templates/telegram/applib/refusals.mjs; none for a connector that
+  // meets none). A read that fails says neither.
+  async function healthOf(name) {
+    const at = `/api/f/${seg(name)}`;
+    const id = `health-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const [t, s] = await Promise.allSettled([api("GET", `${at}/triggers`), api("POST", `${at}/ops/state`, { id, input: {} })]);
+    const paused = t.status === "fulfilled" && Array.isArray(t.value?.paused) ? t.value.paused.filter((op) => typeof op === "string") : [];
+    const refused = s.status === "fulfilled" && typeof s.value?.result?.refused === "string" ? s.value.result.refused : null;
+    return { paused, refused };
+  }
+  // Its paused operations resumed, their triggers starting runs again (its
+  // owner's, an editor's `POST …/pause`): its Resume, and a Set up of a
+  // connector paused, as connecting it again is their word to start it
+  // again. The way out of every pause, its owner's or the platform's.
+  // Whether it had any to resume.
+  async function resume(name) {
+    const paused = health.get(name)?.paused ?? [];
+    for (const op of paused) await api("POST", `/api/f/${seg(name)}/pause`, { op, paused: false });
+    return paused.length > 0;
+  }
+  async function resumeNow(kind, name) {
+    if (resuming.has(name)) return;
+    resuming.add(name);
+    refreshConnectors();
+    try {
+      await resume(name);
+    } catch (e) {
+      notice(`${kind.title} was not resumed`, e.message);
+    } finally {
+      resuming.delete(name);
+      await refreshConnectors(true);
+    }
   }
   // the connector bound as `agent`'s `door`, if any
   const boundOf = (door, agent) => [...(doors ?? [])].find(([, b]) => b?.door === door && b.agent === agent)?.[0] ?? null;
@@ -1390,6 +1448,8 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     const pressed = pressSetup();
     refreshConnectors();
     let made = null;
+    // its health read again after, a pause it lifted (or tried to) gone
+    let resumed = false;
     try {
       // the list read anew, then its doors: a connector another tab made is
       // found, whatever this page's list said (a list that fails, none made)
@@ -1397,6 +1457,8 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       if (!(await readDoors())) throw new Error(`Couldn't read your ${kind.title} chats. Try again.`);
       const connector = boundOf(kind.door, agent);
       if (connector) {
+        // its setup opens whatever the resume said (Resume says it again)
+        resumed = await resume(connector).catch(() => true);
         await openConnector(kind, pressed, connector, agent);
         return;
       }
@@ -1417,7 +1479,7 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       notice(`${kind.title} was not set up`, e.message);
     } finally {
       making.delete(key);
-      await refreshConnectors();
+      await refreshConnectors(resumed);
     }
   }
   // Try again: the list first when it was not read, then the doors
@@ -1434,25 +1496,58 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     fill(kind, s);
     return s;
   }
-  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making], kind === SIMPLEX ? computerKey() : ""]);
+  // whether the deployment offers it (`messengers`), as their view says
+  const offered = (kind) => {
+    const m = messengers();
+    return !Array.isArray(m) || m.includes(kind.door);
+  };
+  // an agent's connectors of `kind`, as their list says: their own chats
+  // labelled for it, with that agent in them (its binding joins it:
+  // doors.rs), and not on the release's chat template (`chatRelease`), as
+  // the SimpleX chat its computer keeps is, labelled so too (FIN-947)
+  const connectorsOf = (kind, a) => fragments().filter((f) => own(f) && f.kind === "chat" && !f.chatRelease && DOOR_CHAT.exec(labelOf(f.name))?.[1] === kind.door && f.agents?.includes(a.identity)).map((f) => f.name);
+  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...health], [...making], [...resuming], kind === SIMPLEX ? computerKey() : "", offered(kind) || agentsNow().map((a) => connectorsOf(kind, a))]);
+  // an agent's connector set up before it was turned off here: its chat,
+  // and Remove, the shell's delete of it
+  function offRow(kind, a, connector) {
+    const said = el("span", "settings-off", "Off on this platform");
+    said.dataset[`${kind.door}Off`] = a.fragment;
+    const open = el("button", "row", "Open");
+    open.type = "button";
+    open.dataset[`${kind.door}Open`] = connector;
+    open.onclick = () => openChat(connector);
+    const remove = el("button", "row", "Remove");
+    remove.type = "button";
+    remove.dataset[`${kind.door}Remove`] = connector;
+    remove.onclick = () => removeChat(connector);
+    return markOffer(actionLine(named(el("span"), a.fragment), said, open, remove), a.fragment, "doors");
+  }
   function fill(kind, s) {
     s.replaceChildren(...s.querySelectorAll(":scope > h2"));
     s.dataset.key = keyOf(kind);
+    const on = offered(kind);
     const tags = el("div", "connector-tags");
     const what = el("span", "role-tag connector-tag", kind.tag[0]);
     what.title = kind.tag[1];
     tags.append(el("span", "role-tag connector-tag", "Experimental"), what);
-    s.append(tags, el("p", "muted", doors ? kind.said : `Couldn't read your ${kind.title} chats.`));
     // every chat with reach the list holds now read whole: a connector is
     // labelled as its computer's SimpleX chat is, and is no link there, so
     // until its binding is read (its read failed, or under way: another
     // tab made it) no agent's row is its computer's
     const read = !!doors && reaching().every((name) => doors.has(name));
+    // off here, said so beside a chat set up before (a link its computer
+    // keeps is its computer's, and says nothing of it)
+    let off = false;
     const rows = agentsNow().map((a) => {
       // an agent whose SimpleX is a connector's (its computer's moved into
       // one: docs/bridge.md, "SimpleX") has that connector's row
       const its = kind === SIMPLEX && read && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
       if (its) return its;
+      if (!on) {
+        const kept = connectorsOf(kind, a);
+        off ||= kept.length > 0;
+        return kept.map((c) => offRow(kind, a, c));
+      }
       const connector = boundOf(kind.door, a.fragment);
       const busy = making.has(`${kind.door} ${a.fragment}`);
       const go = el("button", "row", busy ? "Setting up…" : doors ? "Set up" : "Try again");
@@ -1461,16 +1556,36 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       go.dataset[`${kind.door}For`] = a.fragment;
       go.onclick = () => (doors ? setUp(kind, a.fragment) : again());
       const actions = [go];
+      // its door's health, said under its agent's name: its trouble, and a
+      // pause with its Resume
+      const said = [];
       if (connector) {
         const open = el("button", "row", "Open");
         open.type = "button";
         open.dataset[`${kind.door}Open`] = connector;
         open.onclick = () => openChat(connector);
         actions.unshift(open);
+        const h = health.get(connector);
+        if (h?.refused) said.push(el("span", "connector-health", h.refused));
+        if (h?.paused.length) {
+          said.push(el("span", "connector-health", "Paused: nothing is relayed until you resume it."));
+          const again = resuming.has(connector);
+          const resumeIt = el("button", "row", again ? "Resuming…" : "Resume");
+          resumeIt.type = "button";
+          resumeIt.disabled = again;
+          resumeIt.dataset[`${kind.door}Resume`] = connector;
+          resumeIt.onclick = () => resumeNow(kind, connector);
+          actions.unshift(resumeIt);
+        }
       }
-      return markOffer(actionLine(named(el("span"), a.fragment), ...actions), a.fragment, "doors");
-    });
-    s.append(...rows);
+      const who = named(el("span"), a.fragment);
+      const label = said.length ? el("span", "connector-who") : who;
+      if (said.length) label.append(who, ...said);
+      return markOffer(actionLine(label, ...actions), a.fragment, "doors");
+    }).flat().filter(Boolean);
+    // the section's line: off, a read that failed, or what it is
+    const line = off ? `${kind.title} is off on this platform. Your chats are kept, and work again if it's turned back on.` : !doors ? `Couldn't read your ${kind.title} chats.` : kind.said;
+    s.append(tags, el("p", "muted", line), ...rows);
     s.hidden = !rows.some((r) => !r.hidden);
     const jump = document.querySelector(`.settings-nav-link[data-section="${sectionId(kind)}"]`);
     if (jump) jump.hidden = s.hidden;

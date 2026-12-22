@@ -1,0 +1,11 @@
+{"args":["acp","--dangerously-skip-permissions"]}
+{"in":{"id":1,"jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"protocolVersion":1}}}
+{"out":{"id":1,"jsonrpc":"2.0","result":{"agentCapabilities":{"auth":{"logout":{}},"loadSession":true,"load_session":true,"mcpCapabilities":{"http":true},"mcp_capabilities":{"http":true},"promptCapabilities":{"audio":true,"embeddedContext":true,"image":true},"sessionCapabilities":{"additionalDirectories":{},"close":{},"fork":{},"list":{},"load":{},"resume":{}},"session_capabilities":{"additionalDirectories":{},"close":{},"fork":{},"list":{},"load":{},"resume":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.32"},"authMethods":[{"description":"Log in with your Google account","id":"oauth-personal","name":"Continue with Google"},{"description":"Use an API key with Gemini Developer API","id":"gemini-api-key","name":"Gemini API key"},{"description":"Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials","id":"agent-platform","name":"Gemini Enterprise Agent Platform"}],"protocolVersion":1}}}
+{"in":{"id":2,"jsonrpc":"2.0","method":"session/resume","params":{"cwd":"/data/work/juniper--k3x9","mcpServers":[],"sessionId":"c3d18379-920d-48a1-9f80-cde687391f4f"}}}
+{"out":{"id":2,"jsonrpc":"2.0","result":{"sessionId":"c3d18379-920d-48a1-9f80-cde687391f4f"}}}
+{"in":{"id":3,"jsonrpc":"2.0","method":"session/set_model","params":{"modelId":"gemini-4-hydrogen-low","sessionId":"c3d18379-920d-48a1-9f80-cde687391f4f"}}}
+{"out":{"id":3,"jsonrpc":"2.0","result":{}}}
+{"in":{"id":4,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"[paul] What word did I ask you to remember? Reply with just that word.","type":"text"}],"sessionId":"c3d18379-920d-48a1-9f80-cde687391f4f"}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"c3d18379-920d-48a1-9f80-cde687391f4f","update":{"content":{"text":"maple","type":"text"},"messageId":"step-4","sessionUpdate":"agent_message_chunk"}}}}
+{"out":{"id":4,"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":13545,"cachedWriteTokens":0,"inputTokens":2478,"outputTokens":29,"thoughtTokens":27,"totalTokens":16052}}}}
+{"exit":0}

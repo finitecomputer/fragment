@@ -1313,6 +1313,90 @@ async fn a_claude_agents_self_outlasts_its_computer() {
     assert_eq!(kept, ["CLAUDE.md", "SOUL.md", "agent.json", "memories/claude/MEMORY.md", "memories/claude/tomatoes.md"], "main whole: nothing deleted by the empty disk");
 }
 
+/// Goal (FIN-1224): a Codex agent on our Hermes image, as a Claude agent
+/// is (`a_working_folder_agents_self_outlasts_its_computer`).
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_codex_agents_self_outlasts_its_computer() {
+    a_working_folder_agents_self_outlasts_its_computer("codex", fragment_bridge::runtime::codex::INSTALL_ASK).await;
+}
+
+/// Goal (FIN-1225): an Antigravity agent on our Hermes image, as a Codex
+/// agent is (`a_working_folder_agents_self_outlasts_its_computer`).
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn an_antigravity_agents_self_outlasts_its_computer() {
+    a_working_folder_agents_self_outlasts_its_computer("antigravity", fragment_bridge::runtime::antigravity::INSTALL_ASK).await;
+}
+
+/// An agent on `runtime`, a CLI that reads `AGENTS.md` in its working
+/// folder (Codex, Antigravity), on our Hermes image, as a Claude agent is:
+/// its `SOUL.md` reaches its working folder before its first turn, and the
+/// notes it writes there (`NOTES.md`) are committed to its agent fragment.
+/// Its first turn runs the person's CLI, which isn't installed here: it
+/// asks on a card to install it, in its words (`install_ask`). Restart on a
+/// new computer, `/data` empty: its soul and notes are back before the
+/// bridge runs it, the agents' own. No model call, and no CLI.
+async fn a_working_folder_agents_self_outlasts_its_computer(runtime: &str, install_ask: &str) {
+    build(&repo_dir(), "images/hermes/Dockerfile", &hermes_tag());
+    let fake = Fake::start("0.0.0.0:0", &[]).await;
+    let chat = fake.chat("garden", &["ash"]);
+    fake.add_agent_with("ash", &format!(r#"{{"runtime":"{runtime}"}}"#));
+    fake.with(|w| w.fragments.get_mut("ash--k3x9").unwrap().files.insert("SOUL.md".into(), bytes::Bytes::from_static(b"You are Ash, a gardener.\n")));
+    let model = Model::start("0.0.0.0:0").await;
+    let work = "/data/work/ash--k3x9";
+    let run = || Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("HERMES_BOOT_SYNC_MS", "2000")]);
+    let named = format!(r#""ash--k3x9":"{runtime}""#);
+    let ready = |c: &Container| c.exec_out(&["cat", "/var/lib/fragment-run/agents.json"]).contains(&named);
+
+    let c = run();
+    let t = Instant::now();
+    while !ready(&c) {
+        assert!(t.elapsed() < Duration::from_secs(120), "the ready file never named ash");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(c.exec_out(&["cat", &format!("{work}/SOUL.md")]), "You are Ash, a gardener.\n", "its soul in its folder before its first turn");
+    assert!(!c.exec(&["test", "-d", "/data/hermes/profiles/ash--k3x9"]), "no Hermes profile");
+    // its first turn: the person's CLI, not installed, asked for on a card
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": "plan my beds" }));
+    let turn = fragment_bridge::records::turn_id("ash--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+    let t = Instant::now();
+    let card = loop {
+        if let Some(p) = fake.with(|w| w.bodies(&chat, "work", "turn.prompt").into_iter().find(|p| p["turn"] == turn.as_str() && p["prompt"] == "install")) {
+            break p;
+        }
+        assert!(t.elapsed() < Duration::from_secs(120), "ash's {runtime} turn never came: {}", c.logs().lines().filter(|l| l.contains(runtime) || l.contains("runtime")).collect::<Vec<_>>().join("\n"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(card["text"], install_ask);
+    // the agent writes its own notes, as the agents' user
+    assert!(c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", &format!("printf 'Beds face south.\\n' > {work}/NOTES.md")]));
+    let main = |path: &str| fake.with(|w| w.fragments["ash--k3x9"].files.get(path).map(|b| String::from_utf8_lossy(b).into_owned()));
+    let t = Instant::now();
+    while main("NOTES.md").is_none() {
+        assert!(t.elapsed() < Duration::from_secs(60), "never committed: {}", c.logs().lines().filter(|l| l.contains("\"sync.")).collect::<Vec<_>>().join("\n"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(main("NOTES.md").as_deref(), Some("Beds face south.\n"));
+    assert!(main("AGENTS.md").is_none(), "what the computer writes stays the computer's");
+    drop(c);
+
+    // a new computer, its /data empty
+    let c = run();
+    let t = Instant::now();
+    while !ready(&c) {
+        assert!(t.elapsed() < Duration::from_secs(120), "the ready file never named ash again");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(c.exec_out(&["cat", &format!("{work}/NOTES.md")]), "Beds face south.\n", "its notes back before its first turn");
+    assert_eq!(c.exec_out(&["cat", &format!("{work}/SOUL.md")]), "You are Ash, a gardener.\n");
+    for p in [format!("{work}/NOTES.md"), work.into()] {
+        assert_eq!(c.exec_out(&["stat", "-c", "%U", &p]).trim(), "hermes", "the agents' own, as its CLI runs: {p}");
+    }
+    let kept: Vec<String> = fake.with(|w| w.fragments["ash--k3x9"].files.keys().cloned().collect());
+    assert_eq!(kept, ["NOTES.md", "SOUL.md", "agent.json"], "main whole: nothing deleted by the empty disk");
+}
+
 /// `turn`'s first Claude turn (Claude Code's install card, none being
 /// installed here): by then `label`'s soul is in its folder.
 async fn claude_turn_after_its_soul(fake: &Fake, c: &Container, chat: &str, turn: &str, label: &str) {
@@ -3963,6 +4047,42 @@ async fn other_answered_in_words_on_its_card() {
         let end = w.bodies(&chat, "work", "turn.end").into_iter().find(|e| e["turn"] == turn).unwrap();
         assert_eq!(end["outcome"], "idle", "{end}");
     });
+}
+
+/// Goal (the review of #1936, 2026-12-21: a voice message sent as the
+/// reply to an open card of choices closed it with `voice.ogg`, and Hermes
+/// never got the recording): real Hermes' clarify card answered by a voice
+/// memo alone is answered with what the memo says, transcribed once
+/// through the route, its card saying a voice message answered it, and the
+/// answer starts no turn of its own. Method: the card, then a memo (a WAV
+/// that says its words, as the scripted model reads them) said as a
+/// message in the chat; the route's transcriptions, and the turn's reply,
+/// which quotes the clarify's answer.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_card_answered_by_a_voice_memo_is_answered_with_its_words() {
+    use sha2::Digest;
+    let (fake, model, chat, c) = hermes_running().await;
+    let said = fake.say(&chat, &person("paul"), json!({ "text": "clarify: Which color? | red | blue" }));
+    let turn = fragment_bridge::records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
+    let card = |w: &support::fake::World| w.bodies(&chat, "work", "turn.prompt").into_iter().find(|p| p["turn"] == turn);
+    within(&fake, &chat, &c, 120_000, "the clarify's card", |w| card(w).is_some()).await;
+    let words = "purple like a plum";
+    let audio = support::model::memo(words);
+    let sha = fragment_bridge::records::hex(&sha2::Sha256::digest(&audio));
+    fake.with(|w| w.fragments.get_mut(&chat).expect("the chat").blobs.insert(sha.clone(), ("audio/wav".into(), bytes::Bytes::from(audio.clone()))));
+    let heard_before = model.calls.lock().unwrap().iter().filter(|c| c.path.ends_with("/audio/transcriptions")).count();
+    fake.say(&chat, &person("paul"), json!({ "attachments": [{ "sha256": sha, "size": audio.len(), "type": "audio/wav", "name": "voice.wav" }] }));
+    within(&fake, &chat, &c, 120_000, "the turn's end", |w| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == turn)).await;
+    let heard = model.calls.lock().unwrap().iter().filter(|c| c.path.ends_with("/audio/transcriptions")).count() - heard_before;
+    fake.with(|w| {
+        let replies: Vec<String> = w.bodies(&chat, "chat", "reply").into_iter().filter(|r| r["turn"] == turn).map(|r| r["text"].as_str().unwrap_or("").to_string()).collect();
+        assert!(replies.last().is_some_and(|r| r.contains(words) && !r.contains("voice.wav")), "the memo's words answered the clarify, not its file: {replies:?}");
+        let closed = w.bodies(&chat, "work", "turn.prompt.closed").into_iter().find(|x| x["turn"] == turn).unwrap();
+        assert_eq!((&closed["option"], &closed["text"]), (&json!("other"), &json!("Voice message")), "{closed}");
+        assert_eq!(w.bodies(&chat, "work", "turn.start").len(), 2, "the answer started no turn of its own (hello, then this one)");
+    });
+    assert_eq!(heard, 1, "the memo transcribed once, through the route");
 }
 
 /// Goal (the owner's commands, docs/chat-records.md; Hermes v0.21.6's

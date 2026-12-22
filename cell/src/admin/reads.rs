@@ -194,7 +194,8 @@ pub(crate) async fn glanced(env: &Env, now_ms: i64, day_start: i64, computers: V
     }
     #[derive(Deserialize)]
     struct Owner {
-        id: String,
+        computer: String,
+        person: String,
         email: Option<String>,
     }
     let reads = vec![Asked::signups(now_ms, day_start), Asked::newest(), Asked::first_agents(), Asked::owners(computers)];
@@ -208,7 +209,8 @@ pub(crate) async fn glanced(env: &Env, now_ms: i64, day_start: i64, computers: V
         let computer = fragment_core::computer::default_computer_of(&p.npub);
         new_people.push(GlancePerson { npub: p.npub, email: p.email, joined_at: p.joined_at, last_sign_in_at: p.last_sign_in_at, seat: p.seat, agent_at, computer, computer_up: None });
     }
-    let owners = owners.into_iter().map(|o| (fragment_core::computer::default_computer_of(&o.id), o.id, o.email)).collect();
+    // a person's own computer, or one of their agents' own
+    let owners = owners.into_iter().map(|o| (o.computer, o.person, o.email)).collect();
     Ok(Glanced {
         signups: GlanceSignups { hour: c.hour, today: c.today, week: c.week, total: c.total },
         signed_in: GlanceSignedIn { day: c.day_in, week: c.week_in },

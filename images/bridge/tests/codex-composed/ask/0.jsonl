@@ -1,0 +1,15 @@
+{"args":["app-server"]}
+{"in":{"method":"initialize"}}
+{"in":{"method":"initialized"}}
+{"in":{"method":"thread/start"}}
+{"out":{"id":1,"result":{"platformFamily":"unix","platformOs":"linux"}}}
+{"out":{"id":2,"result":{"thread":{"id":"thread-ask"}}}}
+{"in":{"method":"turn/start"}}
+{"out":{"id":3,"result":{"turn":{"id":"turn-ask","status":"inProgress","items":[],"error":null}}}}
+{"out":{"method":"turn/started","params":{"threadId":"thread-ask","turn":{"id":"turn-ask","status":"inProgress","items":[],"error":null}}}}
+{"out":{"id":"ask-1","method":"item/tool/requestUserInput","params":{"threadId":"thread-ask","turnId":"turn-ask","itemId":"call_ask","isBlocking":true,"questions":[{"id":"colour","header":"Colour","question":"Red or blue?","isOther":true,"isSecret":false,"options":[{"label":"Red","description":"The warm one"},{"label":"Blue","description":"The cool one"}]}]}}}
+{"in":{"id":"ask-1","result":{}}}
+{"out":{"method":"item/started","params":{"threadId":"thread-ask","turnId":"turn-ask","item":{"type":"agentMessage","id":"msg-ask","text":""}}}}
+{"out":{"method":"item/agentMessage/delta","params":{"threadId":"thread-ask","turnId":"turn-ask","itemId":"msg-ask","delta":"You chose Blue."}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread-ask","turnId":"turn-ask","item":{"type":"agentMessage","id":"msg-ask","text":"You chose Blue.","phase":"final_answer"}}}}
+{"out":{"method":"turn/completed","params":{"threadId":"thread-ask","turn":{"id":"turn-ask","status":"completed","items":[],"error":null}}}}

@@ -21,6 +21,11 @@ account. There is no app to make and no API token to paste: never ask the
 person for an Atlassian password, an API token or a client secret, and
 never run `acli auth login`.
 
+For a dry run, show the requested `fragment connection call atlassian`
+command without running it. Keep the selected cloud ID across follow-ups.
+If the user corrects the project, rebuild the issue key before using it
+in any URL. A request to list transitions is a GET.
+
 What you do in Jira is done as your owner: an issue you create or a comment
 you write shows their name.
 
@@ -49,13 +54,6 @@ stderr and exit 1. Do what its `hint` says, but for a 401 on a change
 (below, "Read only"); its `body` is Jira's own answer: `errorMessages`, and
 `errors` (the field, and what is wrong with it). An issue's link for people
 is `<the site's url>/browse/ENG-123`.
-
-On an older computer: `fragment connection call` came with an image newer
-than a computer awake since before it. If the command is `unrecognized`,
-your computer takes that image when it next restarts. Until then, send the
-same calls with
-`curl -H "Authorization: Bearer $ATLASSIAN_OAUTH_ACCESS_TOKEN"`: the
-computer swaps that the same way.
 
 ## Read only
 
@@ -153,3 +151,4 @@ at https://developer.atlassian.com/cloud/jira/platform/rest/v3/.
 | 403 | Their Jira permissions don't allow it in that project |
 | 404 | The key is wrong, or the issue is one they may not see |
 | 400 | `errors` says which field: an issue type, priority or field the project doesn't have, or a JQL that is not bounded |
+| CLI reports `fragment connection call` as unrecognized | Restarting the computer picks up the newer image. If the owner needs a workaround before restarting, read `references/older-computers.md`. |

@@ -125,6 +125,37 @@ can incur charges until retired. On builds with Calendar, the optional
 attached preview stays read-only. Use a separate worktree to deploy
 changes while keeping that attachment.
 
+For a multi-person fixture, start a world on the preview. No Calendar
+template is required.
+
+```sh
+cargo xtask scenario up world --roles owner,lead,dev --exec ./seed
+cargo xtask scenario open --role lead --path /apps --capture apps.png
+cargo xtask scenario reset --run <id> --exec ./seed
+cargo xtask scenario run world --roles lead,dev --exec ./evaluate
+```
+
+`up` reuses the active run without repeating the callback. `reset` replaces
+its people with the same roles and budget. Pass `--exec` again to seed them.
+`run` creates a separate world and cleans it up on exit. Both commands
+include `owner` automatically (16 roles total). Only the owner receives
+`--max-paid-calls N` (default 0, maximum 200), once per new world.
+
+Give only trusted programs these files. `FRAGMENT_SCENARIO` names the v1
+manifest with `people[role].id`, `providers.paid_calls`, `label_prefix` and
+`label_room`. Start every fragment label with the prefix and keep the
+entire label within that byte count. `FRAGMENT_SCENARIO_PATHS` names the
+private `people[role].cli_home` and `storage_state` map, also available via
+`scenario paths`. The callback may write public JSON to
+`FRAGMENT_SCENARIO_RECEIPT`, for example
+`{"landing_path":"/apps","fragments":{},"world":{"fixture":"demo"}}`.
+All fields are optional. Keep credentials and personal data out.
+`open` defaults to the owner and the landing path (otherwise `/`).
+Use `scenario status` to find the run ID and `scenario clean` to retry
+interrupted cleanup. Cleanup deletes every fragment owned by the world's fresh
+accounts (including ones created while clicking around the UI), while refusing
+to touch any other run's `e2e-` fragments.
+
 To inspect retirement, run `cargo xtask preview down --branch <name> --dry-run`
 with the name from `status`. Removing `--dry-run` permanently deletes the
 owned Cloudflare resources. First retire active scenario runs with
@@ -142,8 +173,10 @@ rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
 ```
 
-No Node to install: xtask fetches its own pinned one into `target/tools`
-and runs its npm ([docs/pinned-node.md](docs/pinned-node.md), which also says how to move the pin).
+No Node or package manager to install: xtask fetches its own pinned Node
+and pnpm into `target/tools`, and pnpm links node_modules from the store
+every checkout on the machine shares ([docs/pinned-node.md](docs/pinned-node.md),
+which also says how to move the pins).
 
 Then:
 

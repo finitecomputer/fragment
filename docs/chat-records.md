@@ -148,9 +148,9 @@ until a reply of that turn replaces it.
   the budget ends with an `error` saying so (docs/bridge.md, "Agents
   asking each other").
 
-**A relayed message**: its owner's words through one of the agent's
-doors (docs/api.md, "An agent's doors"), posted in the chat that door
-mirrors:
+**A relayed message**: its owner's words, or one of their acts, through
+one of the agent's doors (docs/api.md, "An agent's doors"), posted in the
+chat that door mirrors:
 
 ```json
 { "text": "…", "to": ["npub1<agent>"],
@@ -169,7 +169,10 @@ mirrors:
   never posts as its owner.
 - A hosted door's (a connector chat) is published by the connector's
   own app, as its own key, in its own `chat`, its `relayed` exactly
-  `{via, for, agent}`.
+  `{via, for, agent}`. Besides its owner's words, it relays their Stop,
+  a command of the agent's menu and their answer to one of its cards
+  (a `prompt_response` without `answers`, which no app publishes), each
+  the record a page posts, with `relayed` (below).
 - Its `text` is its owner's own words. What they pass on of someone
   else's (Telegram's forwards, inline bots' messages, another chat's
   quoted message) is marked so in it, by its connector, every line of
@@ -178,8 +181,9 @@ mirrors:
   it: the agent itself (SimpleX's), or a key that is none of the chat's
   members in a chat whose members list marks that agent's row as that
   door (`door`, a connector's binding while open: a hosted door's). Then
-  it is the owner's message, asked as them, whether or not a SimpleX
-  link is bound now. Any other `relayed` is read as the record without it:
+  it is the owner's: their message, asked as them, whether or not a
+  SimpleX link is bound now, or their Stop, command or answer. Any other
+  `relayed` is read as the record without it:
   another `for`, another agent's door, a `via` that is no door's id,
   carried by another member, or by any other key (a chat's own, firing a
   record an editor scheduled, say).
@@ -305,8 +309,11 @@ page's id is `pr:<first 32 hex digits of SHA-256 of "<agent>
 - `command` matches `^[a-z0-9_-]{1,32}$` and is on the agent's menu
   (`commands`, below). `args` is optional, at most 32 KiB. `to` is as a
   message's. Any other shape is no command, and starts nothing.
-- A command from anyone but the owner, or one off the menu, is passed
-  over. A message whose text starts with `/` is words, never a command.
+- A command from anyone but the owner (or their door's, relayed: "A
+  relayed message"), or one off the menu, is passed over. A message whose
+  text starts with `/` is words, never a command: a door makes its
+  owner's own line that names a command on the menu (`/usage`, `/model
+  opus`) that command, and any other words (templates/telegram/README.md).
 - The menu says how each command is carried (`runtime::How`): most are
   a turn of their own, the runtime handed `/<command> <args>` as typed;
   some stop the agent's turns in the chat, whoever asked them, or go
@@ -566,11 +573,16 @@ turn was `lost when the computer restarted`, or it was refused.
 { "kind": "commands", "agent": "npub1…",
   "commands": [ { "name": "usage", "description": "Show token usage for this session" },
                 { "name": "steer", "description": "Inject a message after the next tool call (no interrupt)",
-                  "args": "What to tell the agent" } ] }
+                  "args": "What to tell the agent" } ],
+  "relays": ["stop", "command", "prompt_response"] }
 ```
 
 Each entry is a command's name, what it does, and what its words are
-(`args`, absent for a command that takes none). The agent posts it with
+(`args`, absent for a command that takes none). `relays` names what of
+its owner's the agent takes through a door besides their words ("A
+relayed message"); a door relays only those, so a menu without it (an
+older bridge's) gets their commands as words and its questions answered
+in words. The agent posts it with
 the id `cm:<life>`, as it first runs a turn in the chat in a life, so a
 page's window of `work` holds it while the chat is in use. A reader takes
 an agent's latest menu, and only one whose `agent` is its poster. A
@@ -606,9 +618,15 @@ above, it relies on:
 
 - **The window it reads**: the last `CHAT_LAST` records of `chat` and,
   for a viewer, the last `WORK_LAST` of `work` (the reason a menu is
-  posted again each life).
+  posted again each life). The release's members-only chat can include
+  both windows and the member list in the HTML, with the same read checks
+  as the live channels and no storage by the browser. After the live
+  hello, the page subscribes past each window's newest sequence. Without
+  those windows (including when either exceeds its byte budget), the
+  subscriptions bring them as usual.
 - **The helpers working** (`turn.helpers`): each agent's newest set,
-  read once as it opens (`fragment.newest("work")`, past any window), then
+  read as it opens (with `fragment.newest("work")` when the HTML lacks
+  the whole of `work`), then
   each set `work` brings live; shown while its `until` is ahead.
 - **The launcher's chat**: `?sent=1` shows no new chat's start, only the
   message just sent and its waiting line.

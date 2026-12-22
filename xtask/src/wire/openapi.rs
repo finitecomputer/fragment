@@ -114,6 +114,12 @@ pub fn document() -> Result<Value> {
                     "name": "view",
                     "description": "A fragment's share link's token (docs/api.md, Sharing); its page keeps it in a cookie of its origin after.",
                 },
+                "ticket": {
+                    "type": "apiKey",
+                    "in": "query",
+                    "name": "ticket",
+                    "description": "A one-use ticket a person's place's key asked for (docs/api.md, Places), spent from that place's page alone.",
+                },
             },
         },
     }))
@@ -131,6 +137,7 @@ fn operation(route: &Route, out: &mut SchemaGenerator, inn: &mut SchemaGenerator
             Auth::Site => json!({ "site": [] }),
             Auth::Frame => json!({ "frame": [] }),
             Auth::Link => json!({ "link": [] }),
+            Auth::Ticket => json!({ "ticket": [] }),
             Auth::Anyone => json!({}),
         }).collect::<Vec<_>>(),
     });

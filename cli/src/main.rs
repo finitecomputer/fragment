@@ -415,13 +415,17 @@ enum Cmd {
         #[arg(long)]
         before: Option<String>,
     },
-    /// Serve a fragment's described operations as tools to an MCP client
-    /// (Claude Code, Codex) over stdio: its queries, and with --write its
-    /// mutations and jobs too. `claude mcp add <name> -- fragment mcp <fragment>`
+    /// Serve tools to an MCP client (Claude Code, Codex) over stdio: a
+    /// fragment's described operations, its queries and with --write its
+    /// mutations and jobs too; or, naming none, every fragment you reach
+    /// (list, describe, query, read, search, and with --write call an
+    /// operation that changes one, or make one from a template).
+    /// `claude mcp add fragment -- fragment mcp`
     Mcp {
-        name: String,
-        /// Serve its operations that change state too (mutations and jobs);
-        /// without it, its queries alone
+        /// The fragment whose operations are the tools; none: every fragment you reach
+        name: Option<String>,
+        /// Serve what changes state too: a fragment's mutations and jobs,
+        /// or making a fragment; without it, reads alone
         #[arg(long)]
         write: bool,
     },
@@ -503,6 +507,14 @@ enum Cmd {
     Schedule {
         #[command(subcommand)]
         sub: ScheduleCmd,
+    },
+    /// Comments on an app's pages: what its members pointed at and said,
+    /// for its people and for an agent asked to act on them. Each first
+    /// comment names its element (selector, tag, text, a start of its HTML,
+    /// its size) and the page it is on; act on it, then resolve it
+    Comment {
+        #[command(subcommand)]
+        sub: CommentCmd,
     },
     /// As an agent on a computer, from a turn: keep it awake for a job your
     /// turn leaves running (a build, a crawl), up to 8 hours at a time. Its
@@ -1038,6 +1050,88 @@ struct ScheduleAddArgs {
 }
 
 #[derive(Subcommand)]
+enum CommentCmd {
+    /// List its open threads, each with the element it points at and its
+    /// replies (`--all`: resolved ones too)
+    List {
+        app: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Leave a comment on an element of a page, named by a CSS selector
+    /// (none: the page as a whole), as a person picking it would
+    Add {
+        app: String,
+        text: String,
+        /// The element: a CSS selector that finds it on the page
+        #[arg(long, default_value = "body")]
+        on: String,
+        /// The page's path, from its root
+        #[arg(long, default_value = "/")]
+        page: String,
+    },
+    /// Reply to a thread (its first comment's id)
+    Reply { app: String, id: i64, text: String },
+    /// Resolve a thread (an editor): what it asked for is done
+    Resolve { app: String, id: i64 },
+    /// Reopen a resolved thread (an editor)
+    Reopen { app: String, id: i64 },
+    /// Delete a comment (its author, or an editor); a thread's first
+    /// comment takes its replies
+    Rm { app: String, id: i64 },
+}
+
+/// The name a comment list gives someone: an email, an agent's title, or
+/// the start of their npub.
+fn comment_author(list: &fragment_proto::CommentList, id: &str) -> String {
+    match list.authors.get(id) {
+        Some(a) => a.email.clone().or_else(|| a.title.clone()).unwrap_or_else(|| id.chars().take(16).collect()),
+        None => id.chars().take(16).collect(),
+    }
+}
+
+/// `fragment comment list`: each thread, its element and its replies.
+fn print_comments(list: &fragment_proto::CommentList, all: bool) {
+    let firsts: Vec<&fragment_proto::Comment> = list.comments.iter().filter(|c| c.reply_to.is_none()).collect();
+    let mut shown = 0;
+    for (i, c) in firsts.iter().enumerate() {
+        if c.resolved_at.is_some() && !all {
+            continue;
+        }
+        shown += 1;
+        let state = if c.resolved_at.is_some() { "resolved" } else { "open" };
+        println!("#{} (pin {}) {state} · by {} · {}", c.id, i + 1, comment_author(list, &c.author), chrono_like(c.created_at.max(0) as u64 / 1000));
+        if let Some(t) = &c.target {
+            println!("  page:     {}", t.path);
+            if t.viewport > 0 {
+                println!("  element:  <{}> {}×{} on a page {} wide", t.tag, t.width, t.height, t.viewport);
+            }
+            if let (Some(x), Some(y), Some(w), Some(h)) = (t.at_x, t.at_y, t.at_w, t.at_h) {
+                println!("  area:     within it, from {}% across and {}% down, {}% wide and {}% tall", x / 10, y / 10, w / 10, h / 10);
+            }
+            println!("  selector: {}", t.selector);
+            if !t.text.is_empty() {
+                println!("  text:     {:?}", t.text);
+            }
+            if !t.html.is_empty() {
+                println!("  html:     {}", t.html);
+            }
+        }
+        if let Some(live) = &c.live {
+            println!("  left on deploy {}", live.chars().take(12).collect::<String>());
+        }
+        println!("  {}", c.text.replace('\n', "\n  "));
+        for r in list.comments.iter().filter(|r| r.reply_to == Some(c.id)) {
+            println!("  ↳ #{} {}: {}", r.id, comment_author(list, &r.author), r.text.replace('\n', "\n    "));
+        }
+        println!();
+    }
+    if shown == 0 {
+        println!("{}", if all || firsts.is_empty() { "(no comments)" } else { "(no open comments; --all lists resolved ones)" });
+    }
+}
+
+#[derive(Subcommand)]
 enum ScheduleCmd {
     /// Add one: at each minute --cron names (UTC), the fragment appends
     /// --record to --channel, as itself; or, an agent's routine, it asks
@@ -1139,6 +1233,14 @@ fn scheduled_record(channel: Option<String>, record: Option<String>, routine: Op
         (None, None, Some(text), None) => Ok(("tasks".to_string(), json!({ "kind": "routine", "text": text }))),
         _ => Err(usage("say what to append: --channel <channel> --record '<json>', or an agent's --routine '<what to do>' [--chat <chat>]")),
     }
+}
+
+/// `fragment comment resolve|reopen APP ID`.
+fn set_comment(c: &api::Client, j: bool, app: &str, id: i64, resolved: bool) -> Result<()> {
+    let v: fragment_proto::Comment = c.call_as(c.put_json(&format!("/api/f/{app}/comments/{id}"), &fragment_proto::SetComment { resolved })?)?;
+    json_exit(j, &v);
+    println!("{} comment #{} on {app}", if resolved { "resolved" } else { "reopened" }, v.id);
+    Ok(())
 }
 
 /// `fragment schedule pause|resume [FRAGMENT] ID`.
@@ -1334,7 +1436,7 @@ enum SecretCmd {
 #[derive(Subcommand)]
 enum GrantCmd {
     /// Grant source fragment `name` permission to call `op` on `target` via
-    /// `job.invoke` (owner in person only; source must be yours alone)
+    /// `job.invoke` (owner in person only; the source app members only)
     Add { name: String, target: String, op: String },
     /// List cross-fragment call grants held by `name`
     List { name: String },
@@ -1702,7 +1804,14 @@ fn print_identity(v: &IdentityView, this_key: &str) {
             (false, None) => "active",
             (false, Some(_)) => "revoked",
         };
-        println!("  {}  {state}", k.npub);
+        // a place's key names its place (docs/api.md, Places); a connection's
+        // (an MCP client's), what it is and whether it changes things
+        match (&k.place, &k.label, k.writes) {
+            (Some(place), _, _) => println!("  {}  {state}  {place}", k.npub),
+            (None, Some(label), Some(true)) => println!("  {}  {state}  {label}, reads and changes", k.npub),
+            (None, Some(label), _) => println!("  {}  {state}  {label}, reads", k.npub),
+            (None, None, _) => println!("  {}  {state}", k.npub),
+        }
     }
     for a in &v.agents {
         println!("  agent {a}");
@@ -3621,7 +3730,7 @@ fn run(cli: Cli) -> Result<()> {
         },
         Cmd::Mcp { name, write } => {
             // stdout carries the protocol's messages and nothing else
-            mcp::serve(&c, &name, write, std::io::stdin().lock(), std::io::stdout().lock())?;
+            mcp::serve(&c, name.as_deref(), write, std::io::stdin().lock(), std::io::stdout().lock())?;
         }
         Cmd::Post { name, channel, body, id } => {
             let body: Value = serde_json::from_str(&body).map_err(|e| usage(format!("--body must be JSON: {e}")))?;
@@ -3715,6 +3824,34 @@ fn run(cli: Cli) -> Result<()> {
                 _ => {}
             }
         }
+        Cmd::Comment { sub } => match sub {
+            CommentCmd::List { app, all } => {
+                let v: fragment_proto::CommentList = c.call_as(c.get(&format!("/api/f/{app}/comments"))?)?;
+                json_exit(j, &v);
+                print_comments(&v, all);
+            }
+            CommentCmd::Add { app, text, on, page } => {
+                let page = if page.starts_with('/') { page } else { format!("/{page}") };
+                let target = fragment_proto::CommentTarget { path: page, selector: on, tag: String::new(), text: String::new(), html: String::new(), width: 0, height: 0, viewport: 0, at_x: None, at_y: None, at_w: None, at_h: None };
+                let body = fragment_proto::AddComment { text, target: Some(target), reply_to: None };
+                let v: fragment_proto::Comment = c.call_as(c.post_json(&format!("/api/f/{app}/comments"), &body)?)?;
+                json_exit(j, &v);
+                println!("commented on {app}: #{}", v.id);
+            }
+            CommentCmd::Reply { app, id, text } => {
+                let body = fragment_proto::AddComment { text, target: None, reply_to: Some(id) };
+                let v: fragment_proto::Comment = c.call_as(c.post_json(&format!("/api/f/{app}/comments"), &body)?)?;
+                json_exit(j, &v);
+                println!("replied to #{id} on {app}: #{}", v.id);
+            }
+            CommentCmd::Resolve { app, id } => set_comment(&c, j, &app, id, true)?,
+            CommentCmd::Reopen { app, id } => set_comment(&c, j, &app, id, false)?,
+            CommentCmd::Rm { app, id } => {
+                let v = c.call(c.delete(&format!("/api/f/{app}/comments/{id}"))?)?;
+                json_exit(j, &v);
+                println!("deleted comment #{id} from {app}");
+            }
+        },
         Cmd::Schedule { sub } => match sub {
             ScheduleCmd::Add(args) => {
                 let ScheduleAddArgs { fragment, cron, channel, record, routine, chat, new_chat, when_fragment, when_op, when_field, when_input } = *args;

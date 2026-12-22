@@ -245,12 +245,22 @@ pub(crate) fn private_home<'a>(cfg: &'a Config, view: &fragment_proto::IdentityV
     if view.kind != fragment_proto::IdentityKind::Person {
         return None;
     }
+    private_homes(cfg, view).into_iter().next()
+}
+
+/// Every private home the deployment lists for a person (`private_home`'s,
+/// and any other: their places, docs/api.md "Places").
+pub(crate) fn private_homes<'a>(cfg: &'a Config, view: &fragment_proto::IdentityView) -> Vec<&'a fragment_core::private_home::Home> {
+    if view.kind != fragment_proto::IdentityKind::Person {
+        return vec![];
+    }
     let keys = live_keys(view);
-    fragment_core::private_home::home_for(&cfg.private_homes, Some(&view.id), keys.iter().map(String::as_str))
+    fragment_core::private_home::homes_for(&cfg.private_homes, Some(&view.id), keys.iter().map(String::as_str))
 }
 
 /// The keys an identity holds and has not revoked, 64 hex: bounded, as an
-/// identity holds at most KEYS_PER_IDENTITY_MAX keys.
+/// identity holds at most KEYS_PER_IDENTITY_MAX live keys, and its view
+/// lists every one.
 fn live_keys(view: &fragment_proto::IdentityView) -> Vec<String> {
     view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect()
 }

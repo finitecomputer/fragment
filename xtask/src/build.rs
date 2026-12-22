@@ -67,7 +67,11 @@ pub const COMPUTER_WASM_MAX_BYTES: u64 = 2_500_000;
 /// `keys::connection_exchange`, brought it in), and this refuses that; a
 /// guard holds the object's own files to `config::Registry` (guards.rs,
 /// `objects_read_their_own_settings`).
-pub const REGISTRY_WASM_MAX_BYTES: u64 = 1_900_000;
+/// 3 MB on 2026-12-16: MCP connections' sign-in (FIN-949, #1907) brought
+/// the module to 1,914,161 bytes. The Registry is one long-lived object for
+/// the whole fleet, not a cell per fragment, so it needs no tight budget
+/// (Paul, 2026-12-16); this one leaves room for a long while.
+pub const REGISTRY_WASM_MAX_BYTES: u64 = 3_000_000;
 
 /// The most FiniteAgent's own Wasm module may be, raw (cell/src/lib.rs,
 /// "One Worker, several Wasm modules"): every isolate's start compiles it,

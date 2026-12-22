@@ -125,6 +125,11 @@ pub fn sources(root: &Path) -> Result<Vec<Source>> {
         let text = std::fs::read_to_string(root.join(&path)).with_context(|| format!("read {path}"))?;
         out.push(Source { path, text, first_line: 1 });
     }
+    // TypeScript (the shell's `*.ts`), which js_syntax leaves to tsc
+    for path in listed.iter().filter(|p| p.ends_with(".ts") && !p.ends_with(".d.ts") && !crate::js_syntax::vendored(p)) {
+        let text = std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"))?;
+        out.push(Source { path: path.clone(), text, first_line: 1 });
+    }
     for path in listed.iter().filter(|p| p.ends_with(".html") && !crate::js_syntax::vendored(p)) {
         let text = std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"))?;
         out.extend(inline_scripts(path, &text)?);

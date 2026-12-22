@@ -157,8 +157,10 @@ const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: wha
 /// what a sleep ends took it past 20 KiB, which it had reached exactly.
 /// 22 KiB since 2026-12-07: Firecrawl deep-research, OCR, and monitoring
 /// pointers in computer.md (FIN-1128..FIN-1130), and how a long job keeps
-/// its computer awake (FIN-1198), took it past 21 KiB.
-pub const PLATFORM_MAX_BYTES: usize = 22 * 1024;
+/// its computer awake (FIN-1198), took it past 21 KiB. 23 KiB since
+/// 2026-12-16: how an agent acts on people's comments on an app's
+/// elements (FIN-205) took it past 22 KiB, which it had all but reached.
+pub const PLATFORM_MAX_BYTES: usize = 23 * 1024;
 
 /// The platform skill: `cli_skill` (what `fragment skill` prints, a skill
 /// named `fragment`) with the computer's page before its body, and the

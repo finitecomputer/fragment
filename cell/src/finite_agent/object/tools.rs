@@ -14,9 +14,6 @@ use finite_agent::tools::{ToolProvider, ToolSpec};
 use finite_agent::{anyhow, async_trait};
 use fragment_core::tools::agent::{self, Ask, Call};
 use fragment_core::tools::declared::{self, Declared};
-use fragment_proto::search::FoundAcross;
-use fragment_proto::{FragmentList, FragmentStatus};
-use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 use worker::{console_error, Method};
 
@@ -64,11 +61,6 @@ impl FragmentTools {
         self.egress.text(method, &ask.path_for(&self.owner), ask.body.as_ref()).await.map_err(|e| e.message)
     }
 
-    async fn read<T: DeserializeOwned>(&self, ask: &Ask) -> Result<T, String> {
-        let text = self.text(ask).await?;
-        crate::json_text::<T>(&text).map_err(|e| format!("{}: {e}", ask.path))
-    }
-
     /// The tools its owner's skills declare, as its host reads them for
     /// it, whoever asked: none when they have no skills fragment. One that
     /// can't be read, or offered, is said in the log, never in the turn's
@@ -107,7 +99,7 @@ impl ToolProvider for FragmentTools {
     async fn tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let declared = self.declared().await;
         let personal = self.private_turn.as_ref().map(|_| agent::messages_tool());
-        let specs = agent::offered().into_iter().chain(personal).chain(declared.iter().map(declared::spec)).map(spec_of).collect();
+        let specs = agent::offered(false).into_iter().chain(personal).chain(declared.iter().map(declared::spec)).map(spec_of).collect();
         *self.declared.borrow_mut() = declared;
         specs
     }
@@ -125,21 +117,18 @@ impl ToolProvider for FragmentTools {
         if let Some(d) = vendors {
             return self.vendor(&d, arguments).await;
         }
-        let call = Call::read(name, arguments)?;
+        // read-only: the platform's agent calls queries alone
+        let call = Call::read(name, arguments, false)?;
         let first = call.ask();
-        match call {
-            Call::List { kind } => Ok(agent::listed(&self.read::<FragmentList>(&first).await?, kind)),
-            Call::Describe { .. } => Ok(agent::described(&self.read::<FragmentStatus>(&first).await?)),
-            Call::Query { operation, input, .. } => {
-                let status: FragmentStatus = self.read(&first).await?;
-                // each call is its own: a query asked again reads again
-                let ask = agent::query(&status, &operation, input, &format!("fa:{}", js::random_hex::<12>()))?;
-                Ok(agent::answered(&self.read::<Value>(&ask).await?))
-            }
-            Call::Read { path: None, .. } => Ok(agent::files(&self.read::<Value>(&first).await?)),
-            Call::Read { path: Some(_), .. } => self.egress.text_within(&first.path_for(&self.owner), FILE_READ_MAX_BYTES).await.map_err(|e| e.message),
-            Call::Quote(_) => self.text(&first).await,
-            Call::Search(_) => Ok(agent::found(&self.read::<FoundAcross>(&first).await?)),
+        if let Call::Read { path: Some(_), .. } = call {
+            return self.egress.text_within(&first.path_for(&self.owner), FILE_READ_MAX_BYTES).await.map_err(|e| e.message);
         }
+        let text = self.text(&first).await?;
+        // each call is its own: a query asked again reads again
+        let last = match call.then(text.as_bytes(), &format!("fa:{}", js::random_hex::<12>()))? {
+            Some(then) => self.text(&then).await?,
+            None => text,
+        };
+        call.said(last.as_bytes())
     }
 }

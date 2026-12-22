@@ -144,6 +144,16 @@ with its default. What an image sets:
   (docs/computers.md, "Claude Code"). Unset, an agent whose `agent.json`
   names `claude` has its turns refused, saying so; set but not installed
   yet, each turn ends saying how to install it (`NOT_INSTALLED`).
+- `BRIDGE_CODEX_BIN`: the person's own unmodified `codex` (below, "The
+  Codex runtime"), the same way: `BRIDGE_CODEX_USER`, `BRIDGE_CODEX_HOME`
+  and its config that home's `.codex` (`CODEX_HOME`). Our Hermes image
+  sets them to the person's install in `/data` (docs/computers.md,
+  "Codex in our Hermes image").
+- `BRIDGE_ANTIGRAVITY_BIN`: the person's own unmodified `agy` (below,
+  "The Antigravity runtime"), the same way: `BRIDGE_ANTIGRAVITY_USER` and
+  `BRIDGE_ANTIGRAVITY_HOME`, its config that home's `.gemini`. Our Hermes
+  image sets them too (docs/computers.md, "Antigravity in our Hermes
+  image").
 
 ## State, and what it never does twice
 
@@ -763,6 +773,15 @@ never reaches another agent's core.
   ledger, "SimpleX retains the computer's root trust and rewindable
   state").
 
+## The coding agents' CLIs
+
+Claude Code, Codex and Antigravity are one runtime each, on one core (`runtime/cli.rs`,
+One Right Way): a session per agent and chat, its process and its
+eviction, the install card, the sign-in gate, turns and their drafts,
+Stop, the drain of a turn let go, holds, and the menu. Each CLI's own
+wire (`cli::Wire`: its arguments, its lines, its interrupt, its sign-in)
+is its file. Another CLI is another file.
+
 ## The Claude runtime
 
 `runtime/claude.rs`: the person's own unmodified `claude`, signed in with
@@ -851,6 +870,102 @@ reaches it (`withheld`).
   stopped as it ends; the next turn resumes the session. Each runtime is
   told the hold (`RuntimeIo::held`) and counts what of its own the answer
   waits on (`RuntimeIo::unquiet`).
+
+## The Codex runtime
+
+`runtime/codex.rs`: the person's own unmodified `codex`, signed in with
+their own ChatGPT plan (docs/cloudflare-v1.md, decision 60), driven over
+its app server (`codex app-server`, JSON-RPC a line at a time) on the
+same core as Claude's: what is above holds for it too, but for this. No
+`OPENAI_*`, `CODEX_*` or `AZURE_OPENAI_*` variable of anyone's reaches it
+(`withheld`).
+
+- **Not installed**, Install runs OpenAI's installer (`INSTALLER`), which
+  puts its link in its person's `.local/bin` and its releases in their
+  `.codex`, pruning the old.
+- **Signed out** (`codex login status`), a turn asks its person on a
+  card to sign in, as Claude Code's: a short-lived app server starts
+  OpenAI's sign-in (`account/login/start`, `chatgpt`), whose page the card
+  links for their own browser on any device (`sign_in_ask`). Signed in
+  there, their browser goes to the login's address on the computer
+  (`127.0.0.1`), which it can't reach; they paste that address on the
+  card, an answer for the computer alone (`SIGN_IN_OPTION`, never a
+  record), and the bridge hands its query to the login as their browser
+  would have, then follows the login on to its own page there, where it
+  ends (`ask_login`). The login's verifier never leaves it (PKCE).
+  Signed in once the app server says so and `codex login status` agrees;
+  an address the login refuses is asked again, three times at most. A
+  Stop, a let-go or the card expiring ends it, its process group killed.
+  Codex holds one sign-in per computer (its login's port): one started
+  from another chat ends the first, whose turn says so. A code shown on a
+  card instead (OpenAI's device sign-in) would sign in whoever saw it
+  first, and a chat's cards are its members'.
+- **A thread per agent and chat**, and per room and `/new`: the id Codex
+  gives it is kept in its home (`fragment-threads.json`) and resumed
+  (`thread/resume`) by the next process, which opens it before it is told
+  the turn. One Codex no longer has ("no rollout found") is started anew;
+  any other refusal ends the turn saying to send `/new`, and keeps the
+  thread for the next turn to try.
+- **A question it asks as secret** (`isSecret`) is answered on the
+  computer alone, as a sign-in's address is.
+- **Its folder**: an `AGENTS.md` the bridge writes, carrying its
+  `SOUL.md` whole (Codex imports no file), and its own `NOTES.md`. The
+  boot syncs `SOUL.md` and `NOTES.md` with its agent fragment.
+- **A turn** is a `turn/start`: an agent message's deltas the draft, each
+  agent message a reply part, each command, file change or tool call its
+  call (`item/started`) and its step (`item/completed`), and
+  `turn/completed` its end. Codex says nothing of a command until it
+  ends, so a long one shows no call while it runs.
+- **No technical approvals:** `approvalPolicy` `never` and full access,
+  and a request for an approval is declined. `requestUserInput` alone
+  asks, each question a card.
+- **Stop** is `turn/interrupt`.
+- **Its model** is `BRIDGE_CODEX_MODEL`, else the account's default; an
+  agent has none of its own yet.
+
+## The Antigravity runtime
+
+`runtime/antigravity.rs`: the person's own unmodified `agy`, signed in
+with their own Google plan (docs/cloudflare-v1.md, decision 60), driven
+over the Agent Client Protocol (`agy acp`, JSON-RPC a line at a time),
+as an editor drives it, on the same core as Claude's and Codex's. Google's
+terms allow running it unmodified through such an interface
+(antigravity.google/terms, 6). No `GEMINI_*`, `GOOGLE_*`, `AGY_*`,
+`ANTIGRAVITY_*` or `CLOUDSDK_*` variable of anyone's reaches it
+(`withheld`).
+
+- **Not installed**, Install runs Google's installer (`INSTALLER`), which
+  puts `agy` in its person's `.local/bin`.
+- **Signed out** (`agy login --status`), a turn asks its person on a card
+  to sign in: the bridge starts `agy login --no-browser`, whose Google
+  sign-in page the card links for their own browser on any device
+  (`sign_in_ask`). Signed in there, Google shows them a code; they paste
+  it on the card, an answer for the computer alone (`SIGN_IN_OPTION`,
+  never a record), and the bridge hands it to the waiting login. A code
+  the login refuses is asked again on a new login, three times at most;
+  the bridge logs none of what the login says once it has the code. A
+  Stop, a let-go or the card expiring ends it, its process group killed,
+  from the code's hand-off through the check that it signed in.
+- **A session per agent and chat**, and per room and `/new`: the id
+  Antigravity gives it is kept in its config (`fragment-sessions.json`)
+  and resumed (`session/resume`, else `session/load`) by the next process
+  before it is told the turn. One Antigravity no longer has (`-32002`) is
+  started anew; any other refusal ends the turn saying to send `/new`,
+  and keeps the session for the next turn to try.
+- **Its folder**: an `AGENTS.md` the bridge writes, carrying its
+  `SOUL.md` whole, and its own `NOTES.md`, as Codex's. Antigravity reads
+  the `AGENTS.md` of its own folder alone.
+- **A turn** is one `session/prompt`: each of its messages a reply part
+  whose words are the draft, each tool call its call (`tool_call`) and
+  its step (`tool_call_update`), and the prompt's answer (`stopReason`)
+  its end.
+- **No technical approvals:** permissions bypassed
+  (`--dangerously-skip-permissions`), a permission asked anyway allowed
+  once, and anything else it asks of the bridge refused. The bridge
+  offers no forms, so a question for its person is in its words.
+- **Stop** is `session/cancel`.
+- **Its model** is `BRIDGE_ANTIGRAVITY_MODEL` (`session/set_model`), else
+  the account's default; an agent has none of its own yet.
 
 ## Hermes' Relay
 

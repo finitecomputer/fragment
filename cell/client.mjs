@@ -176,6 +176,7 @@ let presenceData = null;
 let presenceSentAt = 0;
 let presenceTimer = null;
 let ended = null; // { code, reason } once the fragment closed the socket for good
+let checkedFrameCookie = false;
 let liveIds = 0;
 const helloWaiters = [];
 const closedHandlers = new Set();
@@ -301,6 +302,21 @@ function connect() {
     const unanswered = [...asked.values()];
     asked.clear();
     unanswered.forEach(viaHttp);
+    // If a framed page's first socket closed before hello ever arrived (for
+    // example, a browser that dropped the partitioned frame cookie on a
+    // direct-served sign-in), check once whether this origin still sees the
+    // session; 401 hands off to __signin?check=frame so the shell shows its
+    // normal blocked-cookies notice. Checked before FINAL_CLOSE_CODES so a
+    // 4003 refusal before hello triggers the same check.
+    if (!hello && !checkedFrameCookie && typeof window !== "undefined" && window.parent !== window) {
+      checkedFrameCookie = true;
+      fetch(new URL("__members", base), { credentials: "same-origin" }).then((resp) => {
+        if (resp.status === 401 && !hello) {
+          const ret = encodeURIComponent(location.pathname + location.search);
+          location.replace(new URL(`__signin?check=frame&return=${ret}`, base));
+        }
+      }, () => {});
+    }
     if (FINAL_CLOSE_CODES.includes(event.code)) {
       ended = { code: event.code, reason: event.reason };
       closedHandlers.forEach((h) => h(ended));
@@ -445,10 +461,12 @@ export function closed(handler) {
 }
 
 /// Who this page is to the fragment: { id, principal, role, platform,
-/// limits, inbox } (`platform` the platform's origin, the one page that
-/// frames it with its person's session; `limits` as `limits()` reads them;
-/// `inbox`, where it isn't the platform, the origin outside senders reach
-/// apps' inboxes at: a self-hosted box's public inbox), once the socket's
+/// limits, inbox } (`platform` the origin of the one page that frames it
+/// with its person's session: the platform's, or a private home's for a
+/// frame session made for it; `limits` as `limits()` reads them;
+/// `inbox`, where it isn't `platform`, the origin outside senders reach
+/// apps' inboxes at: a self-hosted box's public inbox, or the platform's
+/// when `platform` names a private home), once the socket's
 /// hello comes. `me({ email: true })` adds `email` for a signed-in
 /// member, as `__people` gives it (a member's, to a member: decision 48),
 /// none for an anonymous visitor, a link holder or an agent: one more ask,

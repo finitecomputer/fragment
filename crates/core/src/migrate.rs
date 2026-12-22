@@ -133,9 +133,10 @@ pub const FRAGMENT: Class = Class {
         step!("schedule_when", "fragment/0020_schedule_when.sql"),
         step!("agent_wakes_forward_only", "fragment/0021_agent_wakes_forward_only.sql"),
         step!("agent_host_forward_only", "fragment/0022_agent_host_forward_only.sql"),
-        step!("channel_joins", "fragment/0023_channel_joins.sql"),
-        step!("chat_departures", "fragment/0024_chat_departures.sql"),
-        step!("chat_subject", "fragment/0025_chat_subject.sql"),
+        step!("comments", "fragment/0023_comments.sql"),
+        step!("channel_joins", "fragment/0024_channel_joins.sql"),
+        step!("chat_departures", "fragment/0025_chat_departures.sql"),
+        step!("chat_subject", "fragment/0026_chat_subject.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -171,6 +172,10 @@ pub const REGISTRY: Class = Class {
         step!("site_signin_lives", "registry/0020_site_signin_lives.sql"),
         step!("vault_binds", "registry/0021_vault_binds.sql"),
         step!("announcements", "registry/0022_announcements.sql"),
+        step!("signin_allowlist", "registry/0023_signin_allowlist.sql"),
+        step!("places", "registry/0024_places.sql"),
+        step!("mcp_clients", "registry/0025_mcp_clients.sql"),
+        step!("place_keys", "registry/0026_place_keys.sql"),
     ],
     variants: &[],
     kept: &[],
@@ -572,7 +577,7 @@ mod tests {
     #[test]
     fn channel_joins_order_equal_time_records_and_survive_role_changes_and_restarts() {
         let db = Lite::new();
-        migrated(&db, &with(&FRAGMENT.steps[..22]), 1).unwrap();
+        migrated(&db, &with(&FRAGMENT.steps[..23]), 1).unwrap();
         db.exec("INSERT INTO code_channels (channel, read) VALUES ('chat','public'), ('empty','viewer'), ('staff','editor');
                  INSERT INTO records (channel, seq, at, principal, kind, body) VALUES ('chat',7,5,'p','post','{}')").unwrap();
         let join = "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES ('p','viewer','o',5,'person')
@@ -599,7 +604,7 @@ mod tests {
     #[test]
     fn removal_closes_only_unsent_release_chat_messages_for_each_join() {
         let db = Lite::new();
-        migrated(&db, &with(&FRAGMENT.steps[..23]), 1).unwrap();
+        migrated(&db, &with(&FRAGMENT.steps[..24]), 1).unwrap();
         db.exec(r#"INSERT INTO meta (key,value) VALUES ('face','{"chatRelease":true}');
                    INSERT INTO code_channels (channel,read) VALUES ('chat','viewer');
                    INSERT INTO records (channel,seq,at,principal,kind,body) VALUES ('chat',7,5,'o','post','{}')"#).unwrap();

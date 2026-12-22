@@ -277,6 +277,9 @@ const PORT_RETRY_MS: u64 = DESTROY_MS as u64;
 const SIMPLEX_PORT: u16 = 6080;
 /// Awake intervals one flush sends (one is made every five minutes awake).
 const METER_ROWS_MAX: u64 = 64;
+/// The batches of its awake time a wipe's call sends before it marks the
+/// computer (`settle_awake`); more, the next call goes on.
+const SETTLE_BATCHES_MAX: u32 = 8;
 /// Pages of its disk's objects (up to 1000 each) a count of what it keeps
 /// lists, in one pass (`Count`): 100,000 objects, far past a disk's live
 /// ones (FPAC's 16,384 live segments at most, 8 MiB each, and their map
@@ -1494,7 +1497,8 @@ impl ComputerCell {
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
         let changelog = self.cfg.changelog_url();
-        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), changelog: changelog.as_deref(), now_ms: self.now() };
+        let agents_own = id != fragment_core::computer::default_computer_of(&self.must(MetaKey::Owner)?);
+        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), changelog: changelog.as_deref(), now_ms: self.now(), agents_own };
         Ok(said::said(&self.told(&life, &self.saves()?, &self.images()?)?, &facts))
     }
 
@@ -2002,7 +2006,7 @@ impl ComputerCell {
         }
     }
 
-    async fn try_flush_awake(&self) -> CellResult<()> {
+    async fn try_flush_awake(&self) -> Result<(), crate::ledger::LedgerError> {
         let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
         let rows = self.rows("SELECT from_ms, to_ms FROM awake ORDER BY from_ms LIMIT ?", vec![(METER_ROWS_MAX as i64).into()])?;
         let intervals: Vec<(i64, i64)> = rows.iter().filter_map(|r| Some((r["from_ms"].as_i64()?, r["to_ms"].as_i64()?))).collect();
@@ -2010,7 +2014,7 @@ impl ComputerCell {
         let last = intervals.last().map_or(first, |(from, _)| *from);
         let (meter, too_long) = awake_batch(&id, &intervals);
         if let Some(meter) = meter.map(|m| self.clock().real(m)) {
-            let metered = crate::ledger::ask(&self.env, &owner, &meter).await.map_err(CellError::from)?;
+            let metered = crate::ledger::ask(&self.env, &owner, &meter).await?;
             for r in &metered.refused {
                 // a row the ledger refused changed nothing there: it is logged, not kept
                 console_error!("{}", json!({ "computer": id, "awake": meter.rows.get(r.index as usize).map(|m| &m.reference), "refused": r.why }));
@@ -3734,6 +3738,7 @@ impl ComputerCell {
                     connections: unasked.connections.clone(),
                     credentials: vec![],
                     key: None,
+                    grants_unread: false,
                 }
             })
             .collect())
@@ -3741,7 +3746,9 @@ impl ComputerCell {
 
     /// The view, each agent's grants asked of its fragment (`grants_of`):
     /// one that does not answer is logged, and shown as it is used
-    /// meanwhile, with no provider. Whose models each may run is read from
+    /// meanwhile, with no provider; one that did not answer at all (no
+    /// refusal) is marked `grants_unread`, so no one takes that for what it
+    /// was granted. Whose models each may run is read from
     /// its owner's own keys: their Vault's (`own_names`), asked beside the
     /// grants, and any this computer still owes it from before the move. It
     /// hands none over: a view answers lifecycle and guest requests too
@@ -3754,6 +3761,10 @@ impl ComputerCell {
         for (agent, grants) in view.agents.iter_mut().zip(asked) {
             let grants = grants.unwrap_or_else(|e| {
                 self.say_failed(json!({ "computer": id, "agent": agent.fragment, "grants": "unasked", "error": e.code }), json!({ "message": e.message }));
+                // a refusal is its fragment's answer: it runs elsewhere now
+                // (its move cut short), or is gone or made again, and takes
+                // no row from here later; a failure that may pass is unread
+                agent.grants_unread = !matches!(e.code, ErrorCode::Forbidden | ErrorCode::NotFound);
                 Grants::none()
             });
             agent.model_providers = self.cfg.providers.model_providers(&own, grants.connections.as_deref());
@@ -4150,9 +4161,11 @@ impl ComputerCell {
         };
         let images = self.images()?;
         let stored = self.stored_shown();
+        let owner = self.must(MetaKey::Owner)?;
+        let agents_own = id != fragment_core::computer::default_computer_of(&owner);
         Ok(Unasked(ComputerView {
             computer: id,
-            owner: self.must(MetaKey::Owner)?,
+            owner,
             image: self.must(MetaKey::Image)?,
             version: version_running(&life, &saves),
             latest: images.latest(),
@@ -4170,6 +4183,7 @@ impl ComputerCell {
             rollbacks: saves.rollbacks(),
             saves: saves.views(),
             always_on: life.always_on(),
+            agents_own,
             simplex: does_simplex(self.meta(MetaKey::Simplex)?.as_deref(), &life, &saves, &images),
             relay: None,
             relay_targets: None,
@@ -4209,7 +4223,14 @@ impl ComputerCell {
     /// Each part is idempotent: a wipe cut anywhere is done by the next call.
     async fn wipe(&self) -> CellResult<calls::Wiped> {
         let id = self.meta(MetaKey::Id)?;
+        // wiped already, to its end (its record emptied, the mark kept): done
+        // at once, so a wipe over a person's computers, or an agent's delete
+        // asked again, gets past one an earlier call finished
+        if self.wiped.get() && id.is_none() && self.saves()?.every_record().is_empty() {
+            return Ok(calls::Wiped { destroyed: true, records: 0, objects: 0, more: false, settle_ms: 0 });
+        }
         if !self.wiped.get() {
+            self.settle_awake().await?;
             self.sql().exec("INSERT INTO wiped (at) VALUES (?)", vec![self.now().into()])?;
             self.wiped.set(true);
             console_log!("{}", json!({ "computer": id, "wipe": "marked" }));
@@ -4261,10 +4282,50 @@ impl ComputerCell {
         Ok(calls::Wiped { destroyed, records: records.len() as u64, objects, more, settle_ms })
     }
 
+    /// What it owes its owner, before a wipe marks it: its awake time to now
+    /// (`Lifecycle::metered_to_end`) and every interval its ledger has not
+    /// taken, sent now. An agent's delete leaves its person's ledger, which
+    /// would never be told otherwise; a person's wipe empties theirs after
+    /// its computers (`fragment_core::wipe::STEPS`) (Codex, FIN-1223). Sent a
+    /// batch at a time, at most `SETTLE_BATCHES_MAX` a call: any left, or a
+    /// send that failed, fails the call, which its wipe asks again, going on
+    /// from what was sent. The ledger's own refusal (its person wiped, or a
+    /// plan that takes no meter) is owed nowhere: asking again changes
+    /// nothing, so it is logged as never charged, and the wipe goes on.
+    async fn settle_awake(&self) -> CellResult<()> {
+        let (Some(id), Some(owner)) = (self.meta(MetaKey::Id)?, self.meta(MetaKey::Owner)?) else { return Ok(()) };
+        let mut life = self.lifecycle()?;
+        let spans = life.metered_to_end(self.now());
+        if !spans.is_empty() {
+            for (from_ms, to_ms) in &spans {
+                self.exec("INSERT INTO awake (from_ms, to_ms) VALUES (?, ?) ON CONFLICT (from_ms) DO NOTHING", vec![(*from_ms).into(), (*to_ms).into()])?;
+            }
+            self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
+        }
+        let left = || -> CellResult<bool> { Ok(!self.rows("SELECT from_ms FROM awake LIMIT 1", vec![])?.is_empty()) };
+        for _ in 0..SETTLE_BATCHES_MAX {
+            if !left()? {
+                return Ok(());
+            }
+            match self.try_flush_awake().await {
+                Ok(()) => {}
+                Err(e) if e.refused.is_some() => {
+                    console_error!("{}", json!({ "computer": id, "payer": owner, "awake_not_charged": { "refused": e.message } }));
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match left()? {
+            true => Err(CellError::host("its awake time is sent a batch at a time: the next call sends on")),
+            false => Ok(()),
+        }
+    }
+
     /// That `owner` owns it (an export's reads: anyone else finds none).
     fn owned_by(&self, owner: &str) -> CellResult<()> {
         match self.meta(MetaKey::Owner)? {
-            Some(o) if o == owner => Ok(()),
+            Some(o) if permit::owner_is(owner, &o) => Ok(()),
             _ => Err(CellError::new(ErrorCode::NotFound, "no such computer")),
         }
     }
@@ -4361,6 +4422,16 @@ impl ComputerCell {
                 reply::<calls::References>(Ok(calls::ImageReferences { running: image_running(&life, &saves).map(str::to_string), next: images.next().map(str::to_string) }))
             }
             calls::Wipe::PATH => reply::<calls::Wipe>(self.wipe().await),
+            // the agents it runs, for its owner's list of their computers
+            // (computer.rs `theirs`): none made, or another's, 404
+            calls::AgentsRun::PATH => {
+                let b: calls::AgentsRun = decode(&body)?;
+                self.owned_by(&b.owner)?;
+                let rows = self.rows("SELECT identity FROM agents ORDER BY added_at, fragment", vec![])?;
+                assert!(rows.len() as u64 <= AGENTS_MAX, "a computer runs at most AGENTS_MAX agents");
+                let agents = rows.iter().filter_map(|r| r["identity"].as_str().map(str::to_string)).collect();
+                reply::<calls::AgentsRun>(Ok(calls::Running { agents }))
+            }
             calls::WipeView::PATH => reply::<calls::WipeView>(self.wipe_view().await),
             // its owner's export (export.rs): the newest save that restores,
             // and a range of one of its records, read here so its saves have
@@ -4424,7 +4495,13 @@ impl ComputerCell {
             }
             calls::WakeUp::PATH => {
                 let b: calls::WakeUp = decode(&body)?;
-                self.must(MetaKey::Id)?;
+                let id = self.must(MetaKey::Id)?;
+                // an agent's own computer before its agent is assigned there
+                // (an Add cut short: runs_on.rs `own`) runs nothing, and a
+                // wake starts nothing its person would pay for (Codex, FIN-1223)
+                if id != fragment_core::computer::default_computer_of(&self.must(MetaKey::Owner)?) && self.agents()?.is_empty() {
+                    return reply::<calls::WakeUp>(self.view().await);
+                }
                 // its guest told first, before the bookkeeping below
                 if let Some(n) = &b.notice {
                     self.send_notice(n);
@@ -4459,7 +4536,13 @@ impl ComputerCell {
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
             calls::AlwaysOn::PATH => {
                 let b: calls::AlwaysOn = decode(&body)?;
-                self.must(MetaKey::Id)?;
+                let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
+                // an agent's own always sleeps when idle: never pushed one
+                // (registry/object/orgs.rs pushes their own alone), and
+                // refused should one come
+                if b.on && !fragment_core::computer::may_be_always_on(&id, &owner) {
+                    return reply::<calls::AlwaysOn>(Err(CellError::new(ErrorCode::Conflict, "an agent's own computer always sleeps when idle: a seat keeps its person's own awake")));
+                }
                 if self.lifecycle()?.always_on() != b.on {
                     self.drive(Event::AlwaysOn { on: b.on }).await?;
                     // its owner's open pages read it again (Settings' SimpleX
@@ -4676,7 +4759,12 @@ impl ComputerCell {
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         let rest = match (req.method(), segments.as_slice()) {
             // the person's own computer (the router found it by them): made
-            (Method::Post, ["api", "computers"]) => return self.make(&who).await,
+            // the person's own computer, or their agent's own (the router
+            // found it by them, or by the key its agent fragment named)
+            (Method::Post, ["api", "computers"]) => {
+                let agent = req.url()?.query_pairs().find(|(k, _)| k == "agent").map(|(_, v)| v.into_owned());
+                return self.make(&who, agent.as_deref()).await;
+            }
             // what its owner is told, in words (`notices::route`): theirs,
             // or none while it is not made, a deploy since its last look news
             (Method::Get, ["api", "notices"]) => {
@@ -4846,6 +4934,14 @@ impl ComputerCell {
                     "INSERT INTO agents (fragment, identity, owner, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (fragment) DO UPDATE SET identity = excluded.identity",
                     vec![(*fragment).into(), identity.into(), who.as_str().into(), self.now().into()],
                 )?;
+                let id = self.must(MetaKey::Id)?;
+                if id != fragment_core::computer::default_computer_of(&who) {
+                    // an agent's own computer runs that agent alone: its
+                    // fragment refused any other (runs_on.rs, `may_run`)
+                    assert_eq!(id, fragment_core::computer::default_computer_of(identity), "an agent's own computer runs its own agent");
+                    let n = self.rows("SELECT COUNT(*) AS n FROM agents", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
+                    assert!(n <= fragment_core::computer::AGENTS_ON_OWN_MAX, "an agent's own computer runs one agent");
+                }
                 self.view_changed();
                 let view = self.view().await?;
                 // it comes in where its person is (decision 64), once both the
@@ -4855,6 +4951,12 @@ impl ComputerCell {
                 json_response(&view)
             }
             (Method::Delete, ["agents", fragment]) => {
+                // an agent's own computer runs it for its whole life: its
+                // delete ends both (ended.rs), so no agent is left with no
+                // computer, nor a computer with no agent
+                if self.must(MetaKey::Id)? != fragment_core::computer::default_computer_of(&who) {
+                    return Err(CellError::new(ErrorCode::Conflict, "this is its agent's own computer: it runs that agent until the agent is deleted"));
+                }
                 // what it may use stays its fragment's: a row still owed from
                 // before the move is handed over before the agent goes
                 self.hand_over(fragment).await?;
@@ -5002,12 +5104,14 @@ impl ComputerCell {
         take_head(&self.sql(), epoch, line)
     }
 
-    /// Made, for `who`, whose computer this is (`default_computer_of`):
-    /// asleep on the deployment's image, its view; made again, the same.
-    async fn make(&self, who: &str) -> CellResult<Response> {
-        let id = fragment_core::computer::default_computer_of(who);
+    /// Made, for `who`, whose computer this is: their own
+    /// (`default_computer_of` of them), or their agent `agent`'s own (of its
+    /// key, which its fragment named to the router), asleep on the
+    /// deployment's image, its view; made again, the same.
+    async fn make(&self, who: &str, agent: Option<&str>) -> CellResult<Response> {
+        let id = fragment_core::computer::default_computer_of(agent.unwrap_or(who));
         match self.meta(MetaKey::Owner)? {
-            Some(owner) if owner != who => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
+            Some(owner) if !permit::owner_is(who, &owner) => return Err(CellError::new(ErrorCode::Forbidden, "this computer is someone else's")),
             Some(_) => {}
             None => {
                 let image = self.cfg.computer_image.clone().ok_or_else(|| CellError::host("this deployment makes no computers (FRAGMENT_COMPUTER_IMAGE)"))?;
@@ -5026,8 +5130,12 @@ impl ComputerCell {
             }
         }
         let made = self.view().await?;
-        // its seat's push asked for, or the making failed (made again, it asks again)
-        crate::orgs::computer_made(&self.env, who).await?;
+        // its seat's push asked for, or the making failed (made again, it
+        // asks again): their own computer's alone, as an agent's own is
+        // never always on (`may_be_always_on`)
+        if agent.is_none() {
+            crate::orgs::computer_made(&self.env, who).await?;
+        }
         json_response(&made)
     }
 
@@ -5258,15 +5366,16 @@ impl ComputerCell {
         // the agent's person's Vault for, this agent's now that its tag says so
         for (p, target_account) in b.placeholders.iter().zip(targets.iter()).filter(|(p, _)| self.cfg.providers.named(&p.provider, p.connection).is_some()) {
             let provider = self.cfg.providers.named(&p.provider, p.connection).expect("a catalog's, filtered so");
-            // someone else's ask uses the owner's paid tools when the place
-            // lends their credit, and their accounts and keys when it lends
-            // those; else it asks them, on a card (owner_ask.rs)
-            let needs = if provider.kind == Kind::Operator { Lent::Spend } else { Lent::Accounts };
-            if let Some(ask) = permit::lend_asks(grants.lend.unwrap_or(Lend::OWNER), needs) {
-                let unasked = format!("{agent}'s owner hasn't lent it {} for someone else's ask here", if needs == Lent::Spend { "their credit" } else { "their accounts and keys" });
-                return Err(crate::owner_ask::refused(&self.env, agent, None, (&owner, true), crate::owner_ask::lend_card(ask), &unasked).await);
-            }
-            if !grants.may_use(&provider.name) {
+            // what its owner granted it, and on someone else's ask what the
+            // place lends of it, else asked of them on a card (owner_ask.rs):
+            // `permit::may_use` (FIN-1277)
+            let takes = if provider.kind == Kind::Operator { Lent::Spend } else { Lent::Accounts };
+            let hand = permit::Hand::Agent(permit::Agent { lend: grants.lend, takes, narrowed: !grants.may_use(&provider.name) });
+            if let Err(why) = permit::may_use(hand, permit::What::Lent) {
+                if let permit::NotUsable::Unlent(lent) = why {
+                    let unasked = format!("{agent}: {}", why.message());
+                    return Err(crate::owner_ask::refused(&self.env, agent, None, (&owner, true), crate::owner_ask::lend_card(permit::Ask::Lend(lent)), &unasked).await);
+                }
                 let list = grants.connections.as_deref().unwrap_or_default();
                 return Err(CellError::new(
                     ErrorCode::Forbidden,
@@ -5326,7 +5435,10 @@ impl ComputerCell {
             }
             secrets.push(calls::Secret { provider: provider.name.clone(), tag: p.tag.clone(), connection: p.connection, secret });
         }
-        let accounts = grants.lend.is_none_or(|l| l.accounts);
+        // a Vault's secret names no catalog provider (the Vault holds whom
+        // it is granted to): what the ask's place lends of their accounts
+        let theirs = permit::Agent { lend: grants.lend, takes: Lent::Accounts, narrowed: false };
+        let accounts = permit::may_use(permit::Hand::Agent(theirs), permit::What::Lent).is_ok();
         Ok(calls::Found { agent: agent.to_string(), owner, identity, secrets, accounts, grants_ms, own_ms })
     }
 
@@ -5805,7 +5917,7 @@ impl ComputerCell {
             (None, Some(signer)) => Some(signer),
             (None, None) => None,
         };
-        if who.as_deref() != Some(owner.as_str()) {
+        if !who.as_deref().is_some_and(|w| permit::owner_is(w, &owner)) {
             return Err(CellError::new(ErrorCode::Unauthenticated, "sign in to this computer: its owner opens it from the platform"));
         }
         let port: u16 = req.headers().get(PORT_HEADER)?.and_then(|p| p.parse().ok()).filter(|p| (1..=PORT_MAX).contains(p)).ok_or_else(|| CellError::invalid("name a port"))?;

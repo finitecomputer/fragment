@@ -84,6 +84,12 @@ pub struct Config {
     /// `FRAGMENT_CONNECTORS`: the connectors an owner may link, and their
     /// relay targets; absent, `connectors::Policy::default()` (docs/computers.md, "Connector policy").
     pub connectors: fragment_core::connectors::Policy,
+    /// `FRAGMENT_DOORS=off`: the deployment runs no SimpleX doors (no door
+    /// container: a deploy config without `doors`, or a local node's
+    /// `Fleet::doors` off, which drop the class and write this beside it),
+    /// so Settings offers no SimpleX (`connectors::Policy::offered`). Unset,
+    /// it runs them.
+    pub doors: bool,
     /// `CODESTORAGE_ORG` (required) and the settings beside it.
     codestorage: CodeStorageConfig,
     /// `FRAGMENT_HOST_SUFFIX`: fragments are served from `<name>.<suffix>`.
@@ -114,6 +120,12 @@ pub struct Config {
     /// `fragment_core::private_home`). Empty: no one has one, and nothing
     /// of it shows.
     pub private_homes: Vec<fragment_core::private_home::Home>,
+    /// `FRAGMENT_HOME_OF` (a private home's; FIN-1266): the platform this
+    /// cell is its owner's home at, that platform's fragments, and its
+    /// owner's email (`fragment_core::places::HomeOf`). Its shell shows
+    /// that platform's things beside its own, through the key it keeps for
+    /// its owner there (`places::key`). Absent, this cell is no home.
+    pub home_of: Option<fragment_core::places::HomeOf>,
     /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
     /// here is shared beyond its members. Every fragment is served as
     /// members only, whatever its owner set before, a new app is made so,
@@ -416,10 +428,7 @@ impl Computer {
                 assert!(a.parse::<std::net::Ipv4Addr>().is_ok(), "FRAGMENT_COMPUTER_PIN is an IPv4 address, not {a:?}");
                 a
             }),
-            support_url: var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
-                assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
-                u
-            }),
+            support_url: support_url(env),
             changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
@@ -496,6 +505,12 @@ pub struct Registry {
     mail_url: Option<String>,
     host_label_suffix: Option<String>,
     platform_url: String,
+    /// `FRAGMENT_ALLOWED_EMAILS`: optional comma-separated list of verified
+    /// emails allowed to sign in (plus any guest emails operators add live to
+    /// `signin_allowlist`). Absent or empty: unrestricted (production's
+    /// default). Malformed: fails closed at sign-in.
+    #[cfg(feature = "registry")]
+    pub allowed_emails: Option<Result<Vec<String>, String>>,
     /// As `Config`'s.
     preview_callbacks: std::collections::BTreeMap<String, String>,
 }
@@ -546,6 +561,10 @@ impl Registry {
             mail_url: mail_url(env),
             host_label_suffix,
             platform_url: platform_url(env),
+            #[cfg(feature = "registry")]
+            allowed_emails: var(env, "FRAGMENT_ALLOWED_EMAILS")
+                .filter(|raw| !raw.trim().is_empty())
+                .map(|raw| fragment_core::registry::allowlist::parse_env_list(&raw)),
             preview_callbacks: preview_callbacks(env),
         };
         (registry, test_secret)
@@ -664,6 +683,16 @@ fn host_suffix(env: &Env) -> String {
 
 /// `FRAGMENT_HOST_LABEL_SUFFIX`, lower case: a branch deployment's
 /// fragments share its zone with other branches'.
+/// `FRAGMENT_SUPPORT_URL`: where a person whose computer will not start
+/// gets help (`Computer::support_url`), read by each computer and by the
+/// router's list of them (`crate::computer::listed`).
+pub fn support_url(env: &Env) -> Option<String> {
+    var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
+        assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
+        u
+    })
+}
+
 fn host_label_suffix(env: &Env) -> Option<String> {
     let host_label_suffix = var(env, "FRAGMENT_HOST_LABEL_SUFFIX").map(|s| s.to_ascii_lowercase());
     assert!(
@@ -893,6 +922,7 @@ impl Config {
         let embedded_by = embedded_by(env, &platform_url);
         Config {
             connectors: connectors(env),
+            doors: var(env, "FRAGMENT_DOORS").is_none_or(|v| v != "off"),
             codestorage: codestorage(env),
             host_suffix,
             host_label_suffix,
@@ -910,6 +940,7 @@ impl Config {
             egress_local,
             platform_agents: var(env, "FRAGMENT_PLATFORM_AGENTS").is_some_and(|v| v == "on"),
             private_homes: var(env, "FRAGMENT_PRIVATE_HOMES").map_or_else(Vec::new, |l| fragment_core::private_home::parse_homes(&l).unwrap_or_else(|e| panic!("FRAGMENT_PRIVATE_HOMES: {e}"))),
+            home_of: var(env, "FRAGMENT_HOME_OF").map(|h| fragment_core::places::parse_home_of(&h).unwrap_or_else(|e| panic!("FRAGMENT_HOME_OF: {e}"))),
             shareable: fragment_core::permit::Shareable::parse(var(env, "FRAGMENT_SHARING").as_deref()).unwrap_or_else(|e| panic!("{e}")),
             egress_allow,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
@@ -997,6 +1028,16 @@ impl Config {
     /// Its mail settings, as mail.rs sends with them.
     pub fn mailing(&self) -> Mailing<'_> {
         Mailing { from: self.mail_from.as_ref(), url: self.mail_url.as_deref(), test_hooks: self.test_hooks }
+    }
+
+    /// The page a frame session shows in and speaks to, its `embedder`:
+    /// the platform's own, or a private home this deployment lists (its
+    /// key's mint names it: places.rs). None for any other: that session
+    /// is no one's here. The router's serve path decides a frame's page by
+    /// it, and a fragment's socket names it to its page (the hello's
+    /// `platform`, the platform's own for every other session).
+    pub fn frame_page(&self, embedder: Option<&str>) -> Option<String> {
+        embedder.filter(|e| *e == self.platform_url || fragment_core::places::listed(&self.private_homes, e).is_some()).map(str::to_string)
     }
 
     /// Where the platform's own pages show: its origin and its embedder's

@@ -183,7 +183,7 @@ mod tests {
     use fragment_proto::ledger::{Plan, SetPlan};
 
     use super::*;
-    use crate::computer::testing::T;
+    use crate::computer::testing::{owners, T};
     use crate::ledger::{Ledger, Memory};
     use crate::price::PriceBook;
 
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!((row.computer.as_deref(), row.at_ms, row.fragment.clone(), row.agent.clone()), (Some(C), T + DAY, None, None));
         let (mut l, mut st) = ledger();
         let book = PriceBook::defaults();
-        let charged = l.meter(&mut st, &batch, T + DAY, &book).expect("charged");
+        let charged = l.meter(&mut st, &owners(), &batch, T + DAY, &book).expect("charged");
         assert_eq!(charged.charged, book.price(&row.usage).unwrap().charge);
         // 30 GB for a day is a GB-month: $0.015 and half again
         assert_eq!(charged.charged, 22_500);
@@ -299,11 +299,11 @@ mod tests {
         // a day: its row owed, then its send's answer lost
         s.count(T + DAY, GB, 0);
         let first = s.owed_batch(C).unwrap();
-        let sent = l.meter(&mut st, &first, T + DAY, &book).unwrap();
+        let sent = l.meter(&mut st, &owners(), &first, T + DAY, &book).unwrap();
         // the object restarts: its count, and the row owed, read back
         let mut s = Stored::read(&s.text()).expect("its row reads back");
         assert_eq!(s.owed_batch(C).as_ref(), Some(&first), "the row owed is made again the same");
-        let again = l.meter(&mut st, &s.owed_batch(C).unwrap(), T + DAY + 60_000, &book).unwrap();
+        let again = l.meter(&mut st, &owners(), &s.owed_batch(C).unwrap(), T + DAY + 60_000, &book).unwrap();
         assert_eq!((again.charged, again.rows_new), (sent.charged, sent.rows_new), "the same batch answers as it did");
         s.took();
         // the next count is cut before it is kept: the one after it charges from the same start
@@ -312,7 +312,7 @@ mod tests {
         s.count(T + 2 * DAY + 3_600_000, GB, 0);
         let made = s.owed_batch(C).unwrap();
         assert_eq!(cut.owed_batch(C).unwrap().rows[0].reference, made.rows[0].reference, "the same start names it");
-        assert_eq!(l.meter(&mut st, &made, T + 2 * DAY + 3_600_000, &book).unwrap().rows_new, 2, "a day and an hour: a row a day");
+        assert_eq!(l.meter(&mut st, &owners(), &made, T + 2 * DAY + 3_600_000, &book).unwrap().rows_new, 2, "a day and an hour: a row a day");
         assert_eq!(hours(&first) + hours(&made), GB * 49, "49 hours of a GB: once each");
     }
 
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(hours(&batch), one);
         assert_eq!(s.owed_batch(C), Some(batch.clone()), "the same each time");
         let (mut l, mut st) = ledger();
-        let charged = l.meter(&mut st, &batch, to, &PriceBook::defaults()).expect("charged");
+        let charged = l.meter(&mut st, &owners(), &batch, to, &PriceBook::defaults()).expect("charged");
         assert_eq!((charged.rows_new, charged.refused.len()), (43, 0));
         // past BATCH_ROWS_MAX days: its last that many
         let mut old = Stored::default();

@@ -1,0 +1,15 @@
+{"args":["app-server"]}
+{"in":{"method":"initialize"}}
+{"in":{"method":"initialized"}}
+{"in":{"method":"thread/start"}}
+{"out":{"id":1,"result":{"platformFamily":"unix","platformOs":"linux"}}}
+{"out":{"id":2,"result":{"thread":{"id":"thread-secret"}}}}
+{"in":{"method":"turn/start"}}
+{"out":{"id":3,"result":{"turn":{"id":"turn-secret","status":"inProgress","items":[],"error":null}}}}
+{"out":{"method":"turn/started","params":{"threadId":"thread-secret","turn":{"id":"turn-secret","status":"inProgress","items":[],"error":null}}}}
+{"out":{"id":"ask-1","method":"item/tool/requestUserInput","params":{"threadId":"thread-secret","turnId":"turn-secret","itemId":"call_secret","isBlocking":true,"questions":[{"id":"token","header":"Token","question":"What's the deploy token?","isOther":true,"isSecret":true,"options":null}]}}}
+{"in":{"id":"ask-1","result":{}}}
+{"out":{"method":"item/started","params":{"threadId":"thread-secret","turnId":"turn-secret","item":{"type":"agentMessage","id":"msg-secret","text":""}}}}
+{"out":{"method":"item/agentMessage/delta","params":{"threadId":"thread-secret","turnId":"turn-secret","itemId":"msg-secret","delta":"Thanks, I have it."}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread-secret","turnId":"turn-secret","item":{"type":"agentMessage","id":"msg-secret","text":"Thanks, I have it.","phase":"final_answer"}}}}
+{"out":{"method":"turn/completed","params":{"threadId":"thread-secret","turn":{"id":"turn-secret","status":"completed","items":[],"error":null}}}}

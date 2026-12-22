@@ -557,6 +557,10 @@ pub(crate) enum MetaKey {
     /// members only between their look at it and their page's load, as an
     /// owner restricting it then makes it (`members-while-shot`).
     TestMembersWhileShot,
+    /// Test fleets only: how many more fetches that send one of its blobs
+    /// find its door unlinked between their read of the blob and their
+    /// request, as its owner unlinking it then makes it (`unlink-while-read`).
+    TestUnlinkWhileRead,
     /// Test fleets only: how many more calls into its search index fail
     /// before they are sent (`fail-search-index`): the index out of reach.
     TestFailSearchIndex,
@@ -661,6 +665,7 @@ impl MetaKey {
             MetaKey::Cards => "cards",
             MetaKey::TestFailCards => "test_fail_cards",
             MetaKey::TestMembersWhileShot => "test_members_while_shot",
+            MetaKey::TestUnlinkWhileRead => "test_unlink_while_read",
             MetaKey::TestFailSearchIndex => "test_fail_search_index",
             MetaKey::TestFailSigninVisibility => "test_fail_signin_visibility",
             MetaKey::TestConnectors => "test_connectors",
@@ -917,6 +922,11 @@ impl FragmentCell {
         Visibility::parse(stored).ok_or_else(|| CellError::host(format!("stored visibility {stored:?}")))
     }
 
+    /// Whether `who` is its owner (`permit::owner_is`).
+    pub(crate) fn owned_by(&self, who: &str) -> CellResult<bool> {
+        Ok(permit::owner_is(who, &self.must(MetaKey::Owner)?))
+    }
+
     pub(crate) fn member_role(&self, principal: &str) -> CellResult<Option<Role>> {
         let rows = self.rows("SELECT role FROM members WHERE principal = ?", vec![principal.into()])?;
         Ok(rows.first().and_then(|r| r["role"].as_str()).and_then(Role::parse))
@@ -966,7 +976,7 @@ impl FragmentCell {
         // read only on a connector, where it lifts the viewer ceiling
         let owner_in_person = match (&row.door, row.owner) {
             (None, _) => false,
-            (Some(_), Some(owner)) => crate::doors::owner_in_person(signed, &owner),
+            (Some(_), Some(owner)) => signed.owner_in_person(&owner),
             (Some(_), None) => return Err(missing(MetaKey::Owner)),
         };
         Ok(Standing {
@@ -1179,7 +1189,13 @@ impl FragmentCell {
             }
             VisibilityOf::PATH => {
                 self.test_countdown(MetaKey::TestFailSigninVisibility, "its visibility was not read")?;
-                reply::<VisibilityOf>(self.facts().map(|f| f.visibility))
+                reply::<VisibilityOf>(self.facts().and_then(|f| {
+                    let direct_page = self.meta(MetaKey::Blessed)?.is_some_and(|installed| {
+                        let t = installed.split_once('@').map_or(installed.as_str(), |(t, _)| t);
+                        fragment_templates::blessed::first_page(t, "site/index.html").is_some()
+                    });
+                    Ok(calls::FrameTarget { visibility: f.visibility, direct_page })
+                }))
             }
             Picture::PATH => self.picture().await,
             DoorCheck::PATH => reply::<DoorCheck>(self.door_check(decode(body)?)),
@@ -1394,6 +1410,17 @@ impl FragmentCell {
                 let body = body_json(&mut req).await?;
                 self.face_put(&caller, body).await
             }
+            // comments on its pages (comments.rs): its members, signed in
+            (Method::Get, ["api", "comments"]) => self.comments_api(&caller).await,
+            (Method::Post, ["api", "comments"]) => {
+                let body = body_json(&mut req).await?;
+                self.add_comment(&caller, body).await
+            }
+            (Method::Put, ["api", "comments", id]) => {
+                let body = body_json(&mut req).await?;
+                self.set_comment(&caller, id, body).await
+            }
+            (Method::Delete, ["api", "comments", id]) => self.delete_comment(&caller, id).await,
             (Method::Get, ["api", "icon"]) => self.icon_get(&caller, &req).await,
             (Method::Put, ["api", "icon"]) => self.icon_put(&caller, &mut req).await,
             (Method::Delete, ["api", "icon"]) => self.icon_delete(&caller).await,
@@ -1575,42 +1602,57 @@ impl FragmentCell {
         self.set_meta(MetaKey::ClaimedAt, &claim_at.to_string())?;
         // what it waited on, for its client (`Server-Timing`, after the router's)
         let mut laps = js::Laps::start();
-        // the fragment's own key; its secret is kept sealed for this cell
+        // Run independent preparation awaits concurrently (identity check,
+        // blessed manifest read, key generation, and forgetting any prior
+        // life's sign-ins), checking errors in order before committing.
         let made = async {
-            // its maker's own agent, if it names one: asked before anything
-            // is written, so one that is not theirs makes nothing
-            let agent = match &body.agent {
-                Some(who) => {
-                    let target = self.own_agent(who, &owner).await?;
-                    laps.lap("identity");
-                    Some(target)
-                }
-                None => None,
+            let agent_fut = async {
+                let at = js::now_ms();
+                let res = match &body.agent {
+                    Some(who) => self.own_agent(who, &owner).await.map(Some),
+                    None => Ok(None),
+                };
+                (res, js::now_ms() - at)
             };
-            // its face from the start, its own from then on (docs/api.md, "An
-            // agent's name and picture"): the title given, else its blessed
-            // template's; that template's kind, so the owner's list says it is
-            // a chat or an agent at once. A copied template's (an app), or a
-            // blessed one whose manifest did not read, is an app's until its
-            // install says, its title, if none was given, the install's
-            // default. An agent's own is made shared with no one (alone.rs):
-            // refused before anything is made
-            let face = match body.template.as_deref() {
-                Some(t) => {
-                    let blessed = crate::assets::blessed_manifest(&self.env, t).await.ok().and_then(Result::ok);
-                    if blessed.as_ref().is_some_and(|m| m.kind() == fragment_proto::FragmentKind::Agent) && body.visibility.is_some_and(|v| v != Visibility::Members) {
-                        return Err(CellError::new(ErrorCode::Forbidden, crate::alone::AGENT));
+            let face_fut = async {
+                let at = js::now_ms();
+                let res = match body.template.as_deref() {
+                    Some(t) => {
+                        let blessed = crate::assets::blessed_manifest(&self.env, t).await.ok().and_then(Result::ok);
+                        if blessed.as_ref().is_some_and(|m| m.kind() == fragment_proto::FragmentKind::Agent) && body.visibility.is_some_and(|v| v != Visibility::Members) {
+                            Err(CellError::new(ErrorCode::Forbidden, crate::alone::AGENT))
+                        } else {
+                            let (kind, title) = blessed.as_ref().map_or((fragment_proto::FragmentKind::App, None), |m| (m.kind(), m.title()));
+                            Ok(Some(crate::members::face(kind, body.title.as_deref().map(str::trim).or(title), None, None, false)))
+                        }
                     }
-                    laps.lap("manifest");
-                    let (kind, title) = blessed.as_ref().map_or((fragment_proto::FragmentKind::App, None), |m| (m.kind(), m.title()));
-                    Some(crate::members::face(kind, body.title.as_deref().map(str::trim).or(title), None, None, false))
-                }
-                None => None,
+                    None => Ok(None),
+                };
+                (res, js::now_ms() - at)
             };
-            // its own key, this life's alone, which names its repo
-            let (pubkey, sealed) = crate::keys::nostr_keypair(&self.env, &self.scope()).await?;
+            let key_fut = async {
+                let at = js::now_ms();
+                let res = crate::keys::nostr_keypair(&self.env, &self.scope()).await;
+                (res, js::now_ms() - at)
+            };
+            let forget_fut = async {
+                let at = js::now_ms();
+                let res = crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await;
+                (res, js::now_ms() - at)
+            };
+            let ((agent, id_ms), (face, mf_ms), (key, key_ms), (forgotten, fg_ms)) = futures_util::future::join4(agent_fut, face_fut, key_fut, forget_fut).await;
+            if body.agent.is_some() {
+                laps.took("identity", id_ms);
+            }
+            if body.template.is_some() {
+                laps.took("manifest", mf_ms);
+            }
+            laps.took("key", key_ms);
+            laps.took("signins", fg_ms);
+            let agent = agent?;
+            let face = face?;
+            let (pubkey, sealed) = key?;
             let fragment_npub = npub::encode(&pubkey);
-            laps.lap("key");
             // its repo, unless its template's seed makes it after the answer
             let repo = match making.repo_first() {
                 true => {
@@ -1621,10 +1663,9 @@ impl FragmentCell {
                 false => None,
             };
             // no sign-in of an earlier life of the name's carries into this
-            // one (`fragment_core::site_signin`): the registry forgets them,
-            // its last await. A registry that cannot answer makes nothing
-            crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await?;
-            laps.lap("signins");
+            // one (`fragment_core::site_signin`): the registry forgot them
+            // above; a registry that could not answer makes nothing
+            forgotten?;
             Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face))
         };
         // every await of its making is above: what follows is written in
