@@ -37,6 +37,8 @@ function world() {
   w.app = make();
   w.app.put("bot", { id: BOT, username: "maple_bot" });
   w.app.put("paired", { user: OWNER, chat: OWNER, name: "Robin", bot: BOT });
+  // its webhook takes this release's list, as its connect left it
+  w.app.put("updates", ["message", "edited_message", "callback_query"]);
   w.restart = () => {
     w.app = make();
   };

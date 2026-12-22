@@ -58,7 +58,7 @@
 // words), text, photos and files out.
 import { DurableObject } from "cloudflare:workers";
 import { asked, buttoned } from "./applib/question.mjs";
-import { menuOf, typed } from "./applib/command.mjs";
+import { menuOf, relaysOf, typed } from "./applib/command.mjs";
 import { edited } from "./applib/edited.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
@@ -94,10 +94,15 @@ const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
 // What its webhook takes from Telegram (`setWebhook`'s `allowed_updates`):
-// messages, their edits, and taps on a question's buttons. A webhook set
-// before taps were taken gets questions worded as before, with no buttons,
-// until its owner connects it again (`buttons`, below).
+// messages, their edits, and taps on a question's buttons. The one list: a
+// webhook set with another (an older release's) is set again with this one,
+// once (`subscribe`), so a name added here reaches every connection.
 const UPDATES = ["message", "edited_message", "callback_query"];
+// How long a run setting its webhook again holds it (`subscribing`), so two
+// runs at once (an update's and its reply's) set it once: past Telegram's
+// two calls, each tried as the platform retries it, a run cut short meanwhile
+// gives it up.
+const SUBSCRIBING_MS = 10 * 60_000;
 // Telegram messages whose chat record is remembered (`said`), the newest
 // kept, so a reply to one of them, or an edit of one, names its record.
 const SAID_MAX = 2000;
@@ -115,6 +120,7 @@ const BOT_COMMAND = /^[a-z0-9_]{1,32}$/;
 const NOT_YOURS = "Only the Telegram account paired with your agent answers its questions.";
 const TAP_STALE = { answered: "This question was already answered.", expired: "This question has expired.", "not sent yet": "One moment: tap it again." };
 const TAP_CLOSED = "This question is closed.";
+const TAP_ELSEWHERE = "Answer this one in your agent's chat in Finite.";
 // Connect attempts whose answer is kept, the latest last, so a page sees its
 // own however many answered between its polls.
 const ANSWERED_MAX = 16;
@@ -706,6 +712,60 @@ async function cardClosed(job, record) {
   return { sent: 0, unbuttoned: true };
 }
 
+/// Its webhook at its own inbox (`job.inbox`, the platform's word for
+/// where Telegram reaches it), taking UPDATES, with its secret (filled at
+/// the platform's egress, never seen here).
+function setHook(job, api) {
+  const query = new URLSearchParams({ url: job.inbox, allowed_updates: JSON.stringify(UPDATES) }).toString();
+  return telegram(job, api, "setWebhook", { query: `${query}&secret_token={{TELEGRAM_WEBHOOK_SECRET}}` });
+}
+
+/// Its webhook set again with UPDATES, once, when what it last set
+/// differs (`route`'s `resubscribe`): only while Telegram's webhook is its
+/// own inbox, so another connector of the same bot, or a service its owner
+/// moved the bot to, keeps it (said so, and not asked again for this
+/// list). Whether it takes UPDATES now; a refusal is asked again next run.
+async function subscribe(job, api) {
+  // another run setting it now: that one's alone
+  if (!(await job.call("subscribing", {})).claimed) return false;
+  // Telegram not answering (its retries run out: a step that failed) is
+  // no answer either: asked again next run, and this run goes on
+  const asked = async (call) => {
+    try {
+      return await call();
+    } catch {
+      return { ok: false };
+    }
+  };
+  const info = await asked(() => telegram(job, api, "getWebhookInfo"));
+  if (!info.ok) return (await job.call("subscribed", { outcome: "unanswered" }), false);
+  if (typeof job.inbox !== "string" || info.result?.url !== job.inbox) return (await job.call("subscribed", { outcome: "elsewhere" }), false);
+  const hook = await asked(() => setHook(job, api));
+  await job.call("subscribed", { outcome: hook.ok ? "taken" : "unanswered" });
+  return hook.ok;
+}
+
+/// Its route (`route`), its webhook set again first if it takes another
+/// list than UPDATES: what Telegram sends it follows from the one list,
+/// from the first reply after a release (an update's, `intake`, after its
+/// words went, so they never wait on Telegram).
+async function routed(job) {
+  const route = await job.call("route", {});
+  if (!route.resubscribe) return route;
+  await subscribe(job, route.api);
+  // read again: what its webhook takes, and who is paired, as they are
+  // now (its owner may have unpaired it while Telegram answered)
+  return job.call("route", {});
+}
+
+/// Whether its agent's bridge takes `kind` relayed through this door, as
+/// the menu it posted here last says (`relays`): a bridge before it says
+/// nothing, and is sent nothing it would pass over, its owner's commands
+/// going as words and its questions answered in words.
+function takes(menu, door, kind) {
+  return menu?.agent === door?.to && Array.isArray(menu.relays) && menu.relays.includes(kind);
+}
+
 /// The bot's `/` menu (`setMyCommands`), as its agent's menu says: each
 /// command Telegram can name, described as the menu describes it. Whether
 /// Telegram took it; a refusal is no failure of the run.
@@ -719,15 +779,19 @@ async function setMenu(job, api, menu) {
 }
 
 /// The agent's menu, as it posted it here (`commands`): kept, so its
-/// owner's `/name` is that command, and set as the bot's `/` menu.
+/// owner's `/name` is that command, and set as the bot's `/` menu, while
+/// its bridge takes commands through a door (else the bot's menu is
+/// none: they would go as words).
 async function menuSynced(job, record) {
   const menu = menuOf(record.body, record.principal);
   if (!menu) return { sent: 0, why: "not its menu" };
-  const { kept } = await job.call("menu", { agent: record.principal, commands: menu, seq: record.seq });
+  const relays = relaysOf(record.body);
+  const { kept } = await job.call("menu", { agent: record.principal, commands: menu, relays, seq: record.seq });
   if (!kept) return { sent: 0, why: "an older menu" };
   const { api, bot } = await job.call("route", {});
   if (!bot) return { sent: 0, menu: menu.length, why: "no bot connected" };
-  return { sent: 0, menu: menu.length, set: await setMenu(job, api, menu) };
+  const shown = relays.includes("command") ? menu : [];
+  return { sent: 0, menu: shown.length, set: await setMenu(job, api, shown) };
 }
 
 /// A tap on one of a question's buttons (`callback_query`), from the
@@ -739,7 +803,7 @@ async function tapped(job, update) {
   const q = update.callback_query;
   if (typeof q?.id !== "string" || !Number.isInteger(q?.from?.id) || q.from.is_bot) return { ignored: "not a tap" };
   if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-  const { api, paired } = await job.call("route", {});
+  const { api, paired, menu } = await job.call("route", {});
   const answer = async (text) => {
     try {
       await telegram(job, api, "answerCallbackQuery", { body: { callback_query_id: q.id, ...(text ? { text: [...text].slice(0, TAP_SAID_MAX).join("") } : {}) } });
@@ -752,6 +816,12 @@ async function tapped(job, update) {
   if (!job.door) {
     await answer("This chat isn't linked to your agent.");
     return { ignored: "not linked" };
+  }
+  // a bridge that takes no answer through a door (an older one, its
+  // computer not restarted since): not sent, so none is said sent
+  if (!takes(menu, job.door, "prompt_response")) {
+    await answer(TAP_ELSEWHERE);
+    return { ignored: "its agent takes no taps yet" };
   }
   const data = /^q:(\d{1,15}):(\d{1,2})$/.exec(typeof q.data === "string" ? q.data : "");
   const took = data ? await job.call("tap", { n: Number(data[1]), i: Number(data[2]), agent: job.door.to, chat: q.message.chat.id, message: q.message?.message_id }) : { why: "closed" };
@@ -815,18 +885,19 @@ export class App extends DurableObject {
     return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true };
   }
 
-  async connect({ platform, api = TELEGRAM, attempt } = {}, job) {
+  // `platform`, which a page before `job.inbox` named, is not read
+  // (docs/technical-debt-ledger.md, "Telegram's connect takes a `platform`
+  // it does not read")
+  async connect({ api = TELEGRAM, attempt } = {}, job) {
     const base = new URL(api).origin;
     // the attempt its page named, if it named one, with each answer
     const said = typeof attempt === "string" ? { attempt } : {};
-    const inbox = `${new URL(platform).origin}/api/f/${job.fragment}/inbox`;
     const me = await telegram(job, base, "getMe");
     if (!me.ok || typeof me.result?.username !== "string") {
       await job.call("known", { error: `Telegram didn't take that bot token (${me.description}).`, ...said });
       return { connected: false };
     }
-    const query = new URLSearchParams({ url: inbox, allowed_updates: JSON.stringify(UPDATES) }).toString();
-    const hook = await telegram(job, base, "setWebhook", { query: `${query}&secret_token={{TELEGRAM_WEBHOOK_SECRET}}` });
+    const hook = await setHook(job, base);
     if (!hook.ok) {
       await job.call("known", { error: `Telegram didn't take its webhook (${hook.description}).`, ...said });
       return { connected: false };
@@ -835,7 +906,7 @@ export class App extends DurableObject {
     // the bot's `/` menu, as its agent last posted it here: another bot's
     // token has none until it is set
     const { menu } = await job.call("route", {});
-    if (menu && menu.agent === job.door?.to) await setMenu(job, base, menu.commands);
+    if (menu && menu.agent === job.door?.to) await setMenu(job, base, takes(menu, job.door, "command") ? menu.commands : []);
     return { connected: true, bot: me.result.username };
   }
 
@@ -860,6 +931,26 @@ export class App extends DurableObject {
     this.put("held", null);
     // what its webhook takes now, as `connect` set it
     this.put("updates", Array.isArray(updates) ? updates.filter((u) => typeof u === "string").slice(0, 16) : null);
+    this.put("elsewhere", null);
+    return { ok: true };
+  }
+
+  // a run of `subscribe` holding its webhook to set it again, while no
+  // other run holds it (or one cut short has held it SUBSCRIBING_MS)
+  subscribing() {
+    const at = this.get("subscribing");
+    if (Number.isFinite(at) && Date.now() < at + SUBSCRIBING_MS) return { claimed: false };
+    this.put("subscribing", Date.now());
+    return { claimed: true };
+  }
+
+  // its webhook set again by `subscribe` (`taken`: it takes UPDATES now),
+  // found elsewhere than its inbox (so this list is not asked again until
+  // its owner connects it), or not answered (asked again next run); let go
+  subscribed({ outcome }) {
+    if (outcome === "taken") this.put("updates", [...UPDATES]);
+    if (outcome === "elsewhere") this.put("elsewhere", UPDATES.join(","));
+    this.put("subscribing", null);
     return { ok: true };
   }
 
@@ -1071,17 +1162,22 @@ export class App extends DurableObject {
   route() {
     const paired = this.get("paired");
     const bot = this.get("bot");
-    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null, bot: bot ? { username: bot.username } : null, menu: this.get("menu"), buttons: (this.get("updates") ?? []).includes("callback_query") };
+    const updates = this.get("updates");
+    const current = Array.isArray(updates) && updates.length === UPDATES.length && UPDATES.every((u) => updates.includes(u));
+    // set with another list than this release's, and not found elsewhere
+    // for this one: `subscribe` sets it again
+    const resubscribe = bot !== null && !current && this.get("elsewhere") !== UPDATES.join(",");
+    return { api: this.get("api") ?? TELEGRAM, paired: paired ? { user: paired.user, chat: paired.chat } : null, bot: bot ? { username: bot.username } : null, menu: this.get("menu"), buttons: (updates ?? []).includes("callback_query"), resubscribe };
   }
 
   // its agent's menu, as `menuSynced` read it from its `commands` record
   // `seq` on `work`: one posted before the menu kept (its run came late)
   // is not kept, so a runtime's old commands never come back
-  menu({ agent, commands, seq }) {
+  menu({ agent, commands, relays = [], seq }) {
     if (typeof agent !== "string" || !Array.isArray(commands) || !Number.isInteger(seq)) throw new Error("a menu names its agent, its commands and its seq");
     const was = this.get("menu");
     if (Number.isInteger(was?.seq) && was.seq > seq) return { kept: false };
-    this.put("menu", { agent, commands: menuOf({ kind: "commands", agent, commands }, agent), seq });
+    this.put("menu", { agent, commands: menuOf({ kind: "commands", agent, commands }, agent), relays: relaysOf({ relays }), seq });
     return { kept: true };
   }
 
@@ -1154,7 +1250,7 @@ export class App extends DurableObject {
     const m = edit ? update.edited_message : update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
     if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
-    const { api, paired, bot, menu } = await job.call("route", {});
+    const { api, paired, bot, menu, resubscribe } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption, each with its
     // hidden links
     const text = (typeof m.text === "string" ? linked(m.text, m.entities) : typeof m.caption === "string" ? linked(m.caption, m.caption_entities) : "").trim();
@@ -1199,10 +1295,12 @@ export class App extends DurableObject {
     }
     // a command of its agent's menu, typed as its owner's own words: that
     // command, as in the chat (docs/chat-records.md, "A command"); off the
-    // menu (or a menu another agent posted), words
-    const command = own === null ? null : typed(own, menu?.agent === job.door.to ? menu.commands : [], bot?.username);
+    // menu, a menu another agent posted, or one whose bridge takes no
+    // command through a door, words
+    const command = own === null ? null : typed(own, takes(menu, job.door, "command") ? menu.commands : [], bot?.username);
     if (command) {
       await job.publish("chat", { kind: "command", command: command.command, ...(command.args ? { args: command.args } : {}), to: [job.door.to], relayed: job.door.relayed }, "command");
+      if (resubscribe) await subscribe(job, api);
       return { relayed: true, command: command.command };
     }
     // whose words they are, said (`marked`): at most WORDS_MAX_BYTES of
@@ -1251,7 +1349,10 @@ export class App extends DurableObject {
       await job.call("went", { batch });
       return { ignored: lost ?? "nothing came" };
     }
-    return relay(job, m.chat.id, got.parts, batch);
+    const out = await relay(job, m.chat.id, got.parts, batch);
+    // its webhook set again, once its words went (`routed`)
+    if (resubscribe) await subscribe(job, api);
+    return out;
   }
 
   // "typing…" in the paired chat while the agent owes message `id` its
@@ -1303,12 +1404,13 @@ export class App extends DurableObject {
       files = Array.isArray(b.attachments) ? b.attachments : [];
       if (!text && !files.length) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired, buttons } = await job.call("route", {});
+    const { api, paired, buttons, menu } = await routed(job);
     if (!paired) return { sent: 0, why: "no account paired" };
     // its answer, or its question: "typing…" stops, before it goes
     await job.call("answered", {});
-    // with buttons while its webhook takes their taps, else as words
-    if (isWork && buttons && q.buttons.length && typeof b.turn === "string" && typeof b.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
+    // with buttons while its webhook takes their taps and its agent's
+    // bridge their answers, else as words
+    if (isWork && buttons && takes(menu, job.door, "prompt_response") && q.buttons.length && typeof b.turn === "string" && typeof b.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
     if (isWork) return { sent: (await sendPlain(job, api, paired.chat, asked(b))).length };
     // the messages its reply went in are its record as soon as each went,
     // so a reply to one of them in Telegram quotes it, even while the rest
