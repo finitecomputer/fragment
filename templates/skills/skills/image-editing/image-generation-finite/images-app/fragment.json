@@ -2,6 +2,7 @@
   "operations": {
     "draw": {
       "kind": "job",
+      "description": "Draw a JPEG from a prompt and return its path, size and SHA-256.",
       "role": "editor",
       "input": {
         "type": "object",
@@ -9,7 +10,7 @@
         "additionalProperties": false,
         "properties": {
           "prompt": { "type": "string", "minLength": 1, "maxLength": 2000 },
-          "path": { "type": "string", "pattern": "^images/[a-z0-9][a-z0-9._-]{0,120}\\.jpe?g$" },
+          "path": { "type": "string", "description": "Use images/<name>.jpg or images/<name>.jpeg with a lowercase filename." },
           "steps": { "type": "integer", "minimum": 1, "maximum": 8 }
         }
       }

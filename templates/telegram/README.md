@@ -59,6 +59,20 @@ where that frame can't sign in, in a tab.
   New token, and the token pasted again. The webhook's secret is kept, so
   Telegram's deliveries still come in while a token it refused is put
   right; the same bot keeps its account paired, another forgets it.
+- **When it stops working** (FIN-1294): a send Telegram refuses for good
+  (its token revoked: 401; the bot blocked, or the account gone: 403;
+  its chat not found: 400) ends `mirror`'s run, which returns saying so
+  and keeps it as the door's trouble (`refused`, `state`'s `refused`,
+  `applib/refusals.mjs`), never fails it: a held run counts toward
+  pausing its triggers (five in ten minutes), and Telegram would refuse
+  it again however often it was tried. Settings says the trouble under
+  its agent's name ("Telegram refused your bot's token: set it up
+  again."), until what mends it: a connect, for its token; Telegram
+  delivering again from the paired chat, or a pairing, for the rest. `intake`'s own words to
+  Telegram (a pairing's answers, a "not carried" note) are tried and
+  never fail its run. Any other failure past the platform's tries (an
+  outage) still holds its run, and five pause its triggers: Settings
+  then says it is paused, with Resume, and its Set up resumes it too.
 - **Pairing:** `pair` makes one pairing, single-use, for ten minutes, and
   the setup page offers both ways to answer it at once (Paul, 2026-12-18,
   FIN-1286): on a phone, its link, which opens the bot (`/start <nonce>`);
@@ -162,9 +176,14 @@ where that frame can't sign in, in a tab.
 - **Replies and files out:** `mirror` sends each reply an agent posts
   here (not its interim words) via Telegram's native Markdown
   (`sendRichMessage`, falling back once to plain `sendMessage` if
-  Telegram rejects the rich payload), and each question it asks its
-  owner (a card on `work`, worded literally by `applib/question.mjs`, the
-  SimpleX connector's), to the paired chat, while the door is open. A
+  Telegram rejects the rich payload), and what of its turns on `work`
+  its owner hears, as `applib/turn-status.mjs` (the SimpleX connector's,
+  every door's) takes and words it: each question it asks them (worded
+  literally by `applib/question.mjs`), a turn that failed (as the chat's
+  page says it: "Your agent could not finish: …"), and the platform's own
+  card asking them (their credit, their accounts, a delete or a cap),
+  which says to answer it in Finite, to the paired chat, while the door
+  is open. A
   reply's files follow its words, each from this chat's blobs (its agent
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
@@ -177,9 +196,15 @@ where that frame can't sign in, in a tab.
   question that takes words. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
-  until `mirror` sends the agent's answer, a newer message takes over, or
-  about five minutes pass: a turn that ends with no answer there (an
-  error, silence) shows it to that cap. Unlinked, or turned off by the deployment, nothing is
+  as the chat's page shows it working, whichever turn takes the message
+  (its own, or one it answers in words): until `mirror` sends the agent's
+  answer, its work here ends (a turn's end, an error or silence, with no
+  turn after it), a newer message takes over, the account is unpaired, or
+  about five minutes pass; a turn that starts meanwhile (the next one, a
+  cut turn's continuation) shows it again. A message its agent never
+  started on by then (asleep and not woken: out of credit, say) is said so, as the
+  chat's page says it ("Your agent hasn't picked this up yet"), pointing
+  to Finite, whose notices say why. Unlinked, or turned off by the deployment, nothing is
   relayed or sent (the inbox still keeps what Telegram delivers, as any
   inbox does); unlinked, Telegram is told so, and the agent stays a
   viewer of the chat, its words there going nowhere else.

@@ -32,21 +32,32 @@
 //   batch, gathered until it has been quiet a moment (`gather`). A line
 //   of theirs that starts with `/` and names a command on their agent's
 //   menu (`/usage`, `/model opus`, `/stop`: applib/command.mjs) is that
-//   command, as typed in the chat; any other line is words. A tap on one
-//   of a question's buttons (`tapped`) answers it, as pressing it in the
-//   chat does.
-// - `mirror` (each reply an agent posts here, and each question it asks
-//   its owner on `work`, as applib/question.mjs words it) sends it to that
-//   account, while the door is open: a reply's words, then each of its
-//   files (`sendFile`), from this chat's blobs, as Telegram shows it (a
-//   photo, or a document by its name); one that cannot go is said so, in
-//   a line after them. A question's choices go as buttons (`ask`), which
-//   go once it closes, however it was answered; their next message
-//   answers a question that takes words. The agent's menu, as it posts
-//   it, is the bot's `/` menu (`setMenu`).
+//   command, as typed in the chat; any other line is words. A tap on one of a question's buttons (`tapped`) answers
+//   it, as pressing it in the chat does.
+// - `mirror` (each reply an agent posts here, and what of its turns on
+//   `work` its owner hears: its questions, a turn's start and end, and the
+//   platform's own card asking them, as applib/turn-status.mjs takes and
+//   words each) sends it to that account, while the door is open: a
+//   reply's words, then each of its files (`sendFile`), from this chat's
+//   blobs, as Telegram shows it (a photo, or a document by its name); one
+//   that cannot go is said so, in a line after them. A question's choices
+//   go as buttons (`ask`), which go once it closes, however it was
+//   answered; their next message answers a question that takes words. The
+//   agent's menu, as it posts it, is the bot's `/` menu (`setMenu`). A
+//   refusal Telegram would give again however often it is asked (its
+//   bot's token revoked, the bot blocked, the account gone) ends its run,
+//   which returns saying so and keeps it as this door's trouble
+//   (`refused`, applib/refusals.mjs), never thrown, so its trigger is
+//   never paused for it; what Telegram delivers next from the chat that
+//   refused it, or a pairing, ends a chat's, and a connect any.
 // - `typing`, started by `intake` as it relays a message, shows that
-//   account the bot typing until `mirror` sends the agent's answer, or
-//   for at most TYPING_ROUNDS_MAX rounds.
+//   account the bot typing while its agent works on it, as the chat's page
+//   shows it working: until `mirror` sends the agent's answer or its work
+//   here ends (its turn's end, with none after it), again as a turn starts
+//   (the next one, after one before it; a cut turn's continuation), and for
+//   at most TYPING_ROUNDS_MAX rounds from the message, after which a
+//   message its agent never started on is said so. Whichever turn takes
+//   the message (its own, or one it answers in words) is its agent's.
 //
 // No one but its owner edits this chat: its secrets, its code, its pages
 // and the operations here that are an editor's are theirs alone, the
@@ -57,9 +68,11 @@
 // messages, photos and files in (stickers, places, contacts and dice as
 // words), text, photos and files out.
 import { DurableObject } from "cloudflare:workers";
-import { asked, buttoned } from "./applib/question.mjs";
+import { buttoned } from "./applib/question.mjs";
 import { menuOf, relaysOf, typed } from "./applib/command.mjs";
 import { edited } from "./applib/edited.mjs";
+import { Refused, refusing } from "./applib/refusals.mjs";
+import { NOT_PICKED_UP, onWork } from "./applib/turn-status.mjs";
 
 const TELEGRAM = "https://api.telegram.org";
 const PAIRING_MS = 10 * 60_000;
@@ -91,6 +104,26 @@ const MORE_NOTE = "(The rest is in the chat.)";
 // 400s that mean the recipient cannot be reached, so falling back to plain
 // `sendMessage` would only repeat the same refusal.
 const NO_FALLBACK = /chat not found|user is deactivated|blocked/i;
+// The refusals no retry mends, in its owner's words (Telegram's own status
+// and code, never a 500 wrapping one): its bot's token (401), the account
+// (403: it blocked the bot, or is gone), or its chat (400: not found).
+const TOKEN_REFUSED = "Telegram refused your bot's token: set it up again.";
+const BLOCKED = "Your Telegram account blocked the bot: unblock it in Telegram.";
+const UNREACHABLE = "Telegram can't reach your paired account: pair it again.";
+function refusal(sent) {
+  if (sent.status !== sent.code) return null;
+  if (sent.code === 401) return TOKEN_REFUSED;
+  if (sent.code === 403) return /blocked/i.test(sent.description) ? BLOCKED : UNREACHABLE;
+  if (sent.code === 400 && /chat not found|user is deactivated/i.test(sent.description)) return UNREACHABLE;
+  return null;
+}
+// What a send Telegram refused throws: a refusal no retry mends, said
+// (applib/refusals.mjs ends its run with it), or any other, which fails
+// its step, to be tried again.
+function failure(method, sent, chat) {
+  const said = refusal(sent);
+  return said ? new Refused(said, said === TOKEN_REFUSED ? null : chat) : new Error(`${method}: ${sent.description}`);
+}
 // Updates remembered, so a delivery Telegram sends again is taken once.
 const SEEN_MAX = 2000;
 // What its webhook takes from Telegram (`setWebhook`'s `allowed_updates`):
@@ -128,9 +161,15 @@ const ANSWERED_MAX = 16;
 // message, so `typing` says it again this often while the agent works.
 const TYPING_EVERY_MS = 4000;
 // Its hard cap: about five minutes of "typing", three steps a round (a
-// look, the action, a sleep) within a job's JOB_STEPS_MAX of 256. A turn
-// that ends with no answer here (an error, a card, silence) stops it.
+// look, the action, a sleep) within a job's JOB_STEPS_MAX of 256, from the
+// message however often a turn's start shows it again. A turn that ends
+// with no answer here (an error, a card, silence) stops it.
 const TYPING_ROUNDS_MAX = 60;
+const TYPING_MS_MAX = TYPING_ROUNDS_MAX * TYPING_EVERY_MS;
+// Whether a turn's record at `seq` on `work` is older than the newest one
+// heard (`k`, the turns kept): its run came late, as a menu's may, so it
+// changes nothing.
+const late = (k, seq) => Number.isInteger(k?.seq) && Number.isInteger(seq) && seq <= k.seq;
 // The most of a file the Bot API hands a bot (`getFile`): Telegram's own
 // bound, below what a person may attach in the chat
 // (docs/chat-records.md, "Attachments").
@@ -579,7 +618,7 @@ async function relay(job, chat, parts, batch = null) {
   const attachments = parts.flatMap((p) => (p.attachment ? [p.attachment] : []));
   const replyTo = parts.find((p) => Number.isInteger(p.reply_to))?.reply_to;
   // owed before it is published, so an answer however quick ends it
-  const { id } = await job.call("owe", {});
+  const { id } = await job.call("owe", { chat });
   const { seq } = await job.publish("chat", { text, to: [job.door.to], relayed: job.door.relayed, ...(attachments.length ? { attachments } : {}), ...(replyTo ? { reply_to: replyTo } : {}) }, "message");
   // each message's words as it relayed them, so an edit that changes
   // none of them says nothing new
@@ -592,7 +631,7 @@ async function relay(job, chat, parts, batch = null) {
 
 async function send(job, api, chat, text) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text } });
-  if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  if (!sent.ok) throw failure("sendMessage", sent, chat);
   return idOf(sent);
 }
 
@@ -627,7 +666,7 @@ async function sendRich(job, api, chat, said) {
   if (sent.status === 400 && sent.code === 400 && !NO_FALLBACK.test(sent.description)) {
     return sendPlain(job, api, chat, said);
   }
-  throw new Error(`sendRichMessage: ${sent.description}`);
+  throw failure("sendRichMessage", sent, chat);
 }
 
 // A reply's file as `sendFile` sends it, or null: one of this chat's blobs
@@ -692,12 +731,21 @@ const MORE_FILES = (n) => `${n} more ${n === 1 ? "file is" : "files are"} in you
 
 /// What a run says to Telegram when it may: a bound connector whose door
 /// is shut (its deployment turned it off) sends nothing, and that is no
-/// failure of the run.
+/// failure of the run; nor is a note `intake` sends that Telegram refuses
+/// or never answers (an account that blocked the bot, an outage past the
+/// platform's tries): the message it is about went, or never could, and
+/// a run held for it would count toward pausing every message after.
 async function tell(job, api, chat, text) {
   try {
     await send(job, api, chat, text);
   } catch {}
 }
+
+// Where the message `typing` shows its agent at work on stands
+// (`phase`): `waiting` for it to start on anything, `working`, or `idle`
+// (it answered, or its work here ended). A row an older release kept says
+// `answered` instead.
+const phaseOf = (t) => t.phase ?? (t.answered ? "idle" : "working");
 
 /// A pairing answered from Telegram by message `m`'s account, its
 /// `answer` the nonce its link's `/start` carried or the code it sent
@@ -705,8 +753,41 @@ async function tell(job, api, chat, text) {
 async function answerPairing(job, api, m, answer) {
   const { proposed, conflict, why } = await job.call("propose", { ...answer, user: m.from.id, chat: m.chat.id, name: nameOf(m.from) });
   const said = proposed ? PROPOSED : conflict ? TWO_ACCOUNTS : why === "wrong" ? CODE_WRONG : why === "ended" ? CODE_ENDED : answer.nonce !== undefined ? LINK_EXPIRED : CODE_EXPIRED;
-  await send(job, api, m.chat.id, said);
+  await tell(job, api, m.chat.id, said);
   return { proposed, conflict: conflict === true, ...(why ? { why } : {}) };
+}
+
+/// What of its agent's turns on `work` its owner hears in Telegram, as
+/// applib/turn-status.mjs takes and words it: a question (its typing
+/// stopped: the turn waits on them), with buttons while its webhook takes
+/// their taps (`ask`), and their closure, which takes them off
+/// (`cardClosed`); a turn's start (it works: typing that stopped for the
+/// turn before shows again) and end (its typing stopped, a failure said);
+/// the platform's card asking them (its turn goes on, so its typing does);
+/// and its agent's menu (`menuSynced`).
+async function mirrorWork(record, job) {
+  const w = onWork(record, job.door, job.principal);
+  if (w.why) return { sent: 0, why: w.why };
+  if (w.kind === "menu") return menuSynced(job, record);
+  if (w.kind === "closed") return cardClosed(job, record);
+  if (w.kind === "start") {
+    const { again } = await job.call("started", { turn: w.turn, seq: record.seq });
+    if (again) await job.call("typing", again);
+    return { sent: 0, started: true, typing: again !== null };
+  }
+  if (w.kind === "end") await job.call("ended", { turn: w.turn, seq: record.seq });
+  const ended = w.kind === "end" ? { ended: true } : {};
+  if (!w.text) return { sent: 0, ...ended };
+  const { api, paired, buttons, menu } = await routed(job);
+  if (!paired) return { sent: 0, why: "no account paired" };
+  if (w.kind === "question") {
+    await job.call("answered", { turn: w.turn });
+    // with buttons while its webhook takes their taps and its agent's
+    // bridge their answers, else as words
+    const q = buttoned(record.body);
+    if (buttons && takes(menu, job.door, "prompt_response") && q.buttons.length && typeof record.body.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
+  }
+  return { sent: (await sendPlain(job, api, paired.chat, w.text)).length, ...ended };
 }
 
 /// A question its owner answers with a button (`buttoned`): remembered
@@ -734,7 +815,7 @@ async function ask(job, api, paired, record, q) {
   const text = chars.length <= TEXT_MAX ? said : chars.slice(0, TEXT_MAX - more.length).join("") + more;
   const inline_keyboard = q.buttons.map((o, i) => [{ text: label(o, i), callback_data: `q:${n}:${i}` }]);
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: paired.chat, text, reply_markup: { inline_keyboard } } });
-  if (!sent.ok) throw new Error(`sendMessage: ${sent.description}`);
+  if (!sent.ok) throw failure("sendMessage", sent, paired.chat);
   const message = Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null;
   const { closed } = await job.call("card", { ...card, message });
   if (closed && message !== null) await unbutton(job, api, paired.chat, message);
@@ -851,7 +932,7 @@ async function menuSynced(job, record) {
 async function tapped(job, update) {
   const q = update.callback_query;
   if (typeof q?.id !== "string" || !Number.isInteger(q?.from?.id) || q.from.is_bot) return { ignored: "not a tap" };
-  if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+  if (!(await job.call("seen", { update: update.update_id, chat: q.message?.chat?.id })).fresh) return { ignored: "taken already" };
   const { api, paired, menu } = await job.call("route", {});
   const answer = async (text) => {
     try {
@@ -933,7 +1014,27 @@ export class App extends DurableObject {
     // token again included, whatever other connects answered meanwhile
     // `held`: its owner took the bot their Vault held for this chat
     // (`hold`), and it has not connected since
-    return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true };
+    // `refused`: its door's trouble, a refusal of Telegram's no retry mends
+    return { bot: bot ? { username: bot.username } : null, error: this.get("error"), paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], held: this.get("held") === true, refused: this.get("refused") };
+  }
+
+  // its door's trouble (applib/refusals.mjs), in its owner's words, and
+  // the chat that refused it (`at`; none for its token), until that chat
+  // reaches it again or its owner connects or pairs again
+  refused({ error, at = null }) {
+    this.put("refused", String(error).slice(0, 300));
+    this.put("refused_at", at === null ? null : String(at).slice(0, 64));
+    return { ok: true };
+  }
+
+  // what mends its trouble met in a chat: that chat reaching it again
+  // (`at`), or a pairing (any); a token refused, met in none, only a
+  // connect mends (the next refusal says any other again)
+  mend(at) {
+    const where = this.get("refused_at");
+    if (where === null || (at !== undefined && where !== String(at))) return;
+    this.put("refused", null);
+    this.put("refused_at", null);
   }
 
   // `platform`, which a page before `job.inbox` named, is not read
@@ -980,6 +1081,8 @@ export class App extends DurableObject {
     this.put("bot", { id: bot.id, username: String(bot.username).slice(0, 64) });
     this.put("api", api);
     this.put("held", null);
+    this.put("refused", null);
+    this.put("refused_at", null);
     // what its webhook takes now, as `connect` set it
     this.put("updates", Array.isArray(updates) ? updates.filter((u) => typeof u === "string").slice(0, 16) : null);
     this.put("elsewhere", null);
@@ -1062,6 +1165,7 @@ export class App extends DurableObject {
     if (!p?.candidate || p.candidate.user !== user || Date.now() > p.expires) throw new Error("no account is waiting to be confirmed: pair again");
     this.put("paired", { ...p.candidate, bot: this.get("bot")?.id });
     this.put("pairing", null);
+    this.mend();
     return { paired: { name: p.candidate.name } };
   }
 
@@ -1072,10 +1176,12 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // an update taken once: Telegram sends one again until it hears a 2xx
-  seen({ update }) {
+  // an update taken once: Telegram sends one again until it hears a 2xx;
+  // one new, from `chat`, is that chat reaching this door again (`mend`)
+  seen({ update, chat }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (update_id) VALUES (?) ON CONFLICT DO NOTHING RETURNING update_id", update).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE update_id NOT IN (SELECT update_id FROM seen ORDER BY update_id DESC LIMIT ?)", SEEN_MAX);
+    if (fresh && Number.isInteger(chat)) this.mend(chat);
     return { fresh };
   }
 
@@ -1206,23 +1312,72 @@ export class App extends DurableObject {
     return { ok: true };
   }
 
-  // a relayed message the agent owes an answer: `typing` shows it working
-  // while this one is the latest owed and unanswered (a newer message
-  // takes over; the next answer `mirror` sends ends it)
-  owe() {
+  // a relayed message the agent owes an answer, from chat `chat`: `typing`
+  // shows it working while this one is the latest owed (a newer message
+  // takes over), from now: at work at once if a turn of its agent's runs
+  // here (it waits its turn, or that turn takes it: an answer in words),
+  // else waiting on it
+  owe({ chat } = {}) {
     const id = (this.get("typing")?.id ?? 0) + 1;
-    this.put("typing", { id, answered: false });
+    this.put("typing", { id, chat: Number.isInteger(chat) ? chat : null, at: Date.now(), phase: this.get("turns")?.running ? "working" : "waiting" });
     return { id };
   }
 
-  owed({ id }) {
+  // whether `typing` run `id` shows its message worked on, to the account
+  // it came from (`chat`: none unpaired since, nor another paired), and
+  // whether its agent is still to start on anything since it came
+  owed({ id, chat }) {
     const t = this.get("typing");
-    return { typing: t?.id === id && !t.answered };
+    if (t?.id !== id) return { typing: false, why: "answered", waiting: false };
+    const waiting = phaseOf(t) === "waiting";
+    if (chat !== undefined && this.get("paired")?.chat !== chat) return { typing: false, why: "unpaired", waiting };
+    if (phaseOf(t) === "idle") return { typing: false, why: "answered", waiting };
+    if (Number.isInteger(t.at) && Date.now() - t.at >= TYPING_MS_MAX) return { typing: false, why: "cap", waiting };
+    return { typing: true, waiting };
   }
 
-  answered() {
+  // its agent said something to them, in turn `turn`: a reply, or a
+  // question it waits on. One of a turn before the one running now (its
+  // run came late) stops nothing.
+  answered({ turn } = {}) {
     const t = this.get("typing");
-    if (t) this.put("typing", { ...t, answered: true });
+    const running = this.get("turns")?.running;
+    if (t && !(running && typeof turn === "string" && turn !== running)) this.put("typing", { ...t, phase: "idle" });
+    return { ok: true };
+  }
+
+  // a turn of its agent's started here (its record `seq` on `work`): it
+  // works (on the message owed, or on the turn before it, or a cut one's
+  // continuation), and typing that stopped as the turn before ended shows
+  // again, to the account its message came from, within its cap: a new
+  // run (`again`: its input), under a new id, so none before it still
+  // shows. A start older than what was heard since (its run came late)
+  // changes nothing.
+  started({ turn, seq }) {
+    const k = this.get("turns");
+    if (late(k, seq)) return { again: null };
+    this.put("turns", { running: turn, seq: Number.isInteger(seq) ? seq : null });
+    const t = this.get("typing");
+    if (!t) return { again: null };
+    const live = Number.isInteger(t.at) && Date.now() - t.at < TYPING_MS_MAX && Number.isInteger(t.chat) && this.get("paired")?.chat === t.chat;
+    if (phaseOf(t) !== "idle" || !live) {
+      this.put("typing", { ...t, phase: "working" });
+      return { again: null };
+    }
+    const id = t.id + 1;
+    this.put("typing", { ...t, id, phase: "working" });
+    return { again: { chat: t.chat, id } };
+  }
+
+  // a turn of its agent's ended here (its record `seq` on `work`): its work
+  // here ends (a chat's turns run one at a time), unless what was heard
+  // since is newer (its run came late)
+  ended({ seq }) {
+    const k = this.get("turns");
+    if (late(k, seq)) return { ok: true };
+    this.put("turns", { running: null, seq: Number.isInteger(seq) ? seq : null });
+    const t = this.get("typing");
+    if (t) this.put("typing", { ...t, phase: "idle" });
     return { ok: true };
   }
 
@@ -1319,7 +1474,7 @@ export class App extends DurableObject {
     const edit = update?.message == null && update?.edited_message != null;
     const m = edit ? update.edited_message : update?.message;
     if (!Number.isInteger(update?.update_id) || m?.chat?.type !== "private" || !Number.isInteger(m?.from?.id) || m.from.is_bot) return { ignored: "not a direct message" };
-    if (!(await job.call("seen", { update: update.update_id })).fresh) return { ignored: "taken already" };
+    if (!(await job.call("seen", { update: update.update_id, chat: m.chat.id })).fresh) return { ignored: "taken already" };
     const { api, paired, bot, menu, resubscribe } = await job.call("route", {});
     // its words: its text, or a photo's or a file's caption, each with its
     // hidden links
@@ -1338,7 +1493,7 @@ export class App extends DurableObject {
       const code = own === null ? null : codeOf(own);
       if (code !== null) return answerPairing(job, api, m, { code });
       if (own !== null && /^\/start(?:@\w+)?(?:\s|$)/.test(own)) {
-        await send(job, api, m.chat.id, HOW_TO_PAIR);
+        await tell(job, api, m.chat.id, HOW_TO_PAIR);
         return { ignored: "not its owner's", told: "how to pair" };
       }
       return { ignored: "not its owner's" };
@@ -1349,13 +1504,13 @@ export class App extends DurableObject {
     if (edit && !text) return { ignored: "an edit with no words" };
     // a video message is not carried, so nothing spoken in it is half heard
     if (m.video_note != null) {
-      await send(job, api, m.chat.id, NO_VIDEO_NOTE);
+      await tell(job, api, m.chat.id, NO_VIDEO_NOTE);
       return { ignored: "a video message" };
     }
     const file = edit ? null : fileOf(m);
     const words = text || described(m) || "";
     if (!words && !file) {
-      await send(job, api, m.chat.id, NOT_CARRIED);
+      await tell(job, api, m.chat.id, NOT_CARRIED);
       return { ignored: "not text or a file" };
     }
     // its binding, as the platform tells it: no guess at which agent
@@ -1426,16 +1581,24 @@ export class App extends DurableObject {
     return out;
   }
 
-  // "typing…" in the paired chat while the agent owes message `id` its
-  // answer: a look, the action, a sleep, a round; bounded by
+  // "typing…" in chat `chat` while the agent works on message `id`, still
+  // paired: a look, the action, a sleep, a round; bounded by
   // TYPING_ROUNDS_MAX, and by Telegram refusing it (a shut door fetches
   // nothing). A look then the action, so an answer sent leaves at most one
-  // action already on its way.
+  // action already on its way. Past its rounds, a message its agent never
+  // started on (asleep and not woken: out of credit, say) is said so, as
+  // the chat's page says it, where Finite says why; one whose turn runs
+  // long just stops showing. Started by `intake`, and again by a turn's
+  // start once it stopped (`started`).
   async typing({ chat, id } = {}, job) {
     if (job.via !== "job") return { rounds: 0, why: "only intake starts it" };
     const { api } = await job.call("route", {});
     for (let rounds = 0; rounds < TYPING_ROUNDS_MAX; rounds += 1) {
-      if (!(await job.call("owed", { id })).typing) return { rounds, why: "answered" };
+      const now = await job.call("owed", { id, chat });
+      if (!now.typing) {
+        if (now.why === "cap" && now.waiting) await tell(job, api, chat, NOT_PICKED_UP);
+        return { rounds, why: now.why };
+      }
       let said;
       try {
         said = await telegram(job, api, "sendChatAction", { body: { chat_id: chat, action: "typing" } });
@@ -1445,44 +1608,34 @@ export class App extends DurableObject {
       if (!said.ok) return { rounds, why: "not sent" };
       await job.sleep(TYPING_EVERY_MS);
     }
+    const now = await job.call("owed", { id, chat });
+    if (now.waiting && (now.typing || now.why === "cap")) await tell(job, api, chat, NOT_PICKED_UP);
     return { rounds: TYPING_ROUNDS_MAX, why: "cap" };
   }
 
-  async mirror({ record } = {}, job) {
-    // its triggers' runs alone: each reply an agent posts here, each
-    // question it asks
+  async mirror(input, job) {
+    return refusing(job, () => this.relay(input, job));
+  }
+
+  // `mirror`'s run, a refusal of Telegram's no retry mends ending it
+  async relay({ record } = {}, job) {
+    // its triggers' runs alone: each reply an agent posts here, and what
+    // of its turns its owner hears
     if (job.via !== "channel") return { sent: 0, why: "only its triggers send" };
     // unlinked, or its door shut: the agent's words stay in the chat; and
     // only the bound agent's replies reach Telegram, never another's here
     if (!job.door) return { sent: 0, why: "not linked" };
+    if (record?.channel === "work") return mirrorWork(record, job);
     if (record?.principal !== job.door.to) return { sent: 0, why: "not its bound agent's" };
     const b = record?.body;
-    const isWork = record.channel === "work";
-    let text = "";
-    let files = [];
-    let q = null;
-    if (isWork) {
-      // its menu, and its cards' closures, as its agent posts them
-      if (b?.kind === "commands") return menuSynced(job, record);
-      if (b?.kind === "turn.prompt.closed") return cardClosed(job, record);
-      // a question, only one that asks its owner (whom the door is theirs)
-      q = buttoned(b);
-      if (!q) return { sent: 0, why: "not a question" };
-      if (b.asks !== job.door.relayed?.for) return { sent: 0, why: "it asks someone else" };
-    } else {
-      if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
-      text = typeof b.text === "string" ? b.text.trim() : "";
-      files = Array.isArray(b.attachments) ? b.attachments : [];
-      if (!text && !files.length) return { sent: 0, why: "nothing said" };
-    }
-    const { api, paired, buttons, menu } = await routed(job);
+    if (!b || typeof b.turn !== "string" || b.interim === true || (b.kind !== undefined && b.kind !== "message")) return { sent: 0, why: "not a reply" };
+    const text = typeof b.text === "string" ? b.text.trim() : "";
+    const files = Array.isArray(b.attachments) ? b.attachments : [];
+    if (!text && !files.length) return { sent: 0, why: "nothing said" };
+    const { api, paired } = await routed(job);
     if (!paired) return { sent: 0, why: "no account paired" };
-    // its answer, or its question: "typing…" stops, before it goes
-    await job.call("answered", {});
-    // with buttons while its webhook takes their taps and its agent's
-    // bridge their answers, else as words
-    if (isWork && buttons && takes(menu, job.door, "prompt_response") && q.buttons.length && typeof b.turn === "string" && typeof b.prompt === "string") return { sent: await ask(job, api, paired, record, q) };
-    if (isWork) return { sent: (await sendPlain(job, api, paired.chat, asked(b))).length };
+    // its answer: "typing…" stops, before it goes
+    await job.call("answered", { turn: b.turn });
     // the messages its reply went in are its record as soon as each went,
     // so a reply to one of them in Telegram quotes it, even while the rest
     // of it is still going

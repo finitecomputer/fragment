@@ -653,7 +653,7 @@ named `box-` and its date: its file and its checksum
 the engine or macrofiche changed with it, and name the commits to build.
 To be emailed each new release, choose **Watch → Custom → Releases** on
 github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
-write the release's agents' system image to
+write the release's system images, the agents' and the SimpleX doors', to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup ([by hand](#backups)), and note its snapshot's ID
@@ -692,7 +692,7 @@ write the release's agents' system image to
    files against its own list, and refuses one it didn't ship.
 
    `check` warns that `/etc/sandcastle/release-images.json` does not
-   name this release's image. That is expected before `activate`, which
+   name this release's images. That is expected before `activate`, which
    writes it. It also warns if your box has no placer yet: step 4 adds
    it. Fix any other warning first. `activate` says whether you
    can roll back to the release before. When the new release changes how

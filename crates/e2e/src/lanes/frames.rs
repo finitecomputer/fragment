@@ -837,7 +837,11 @@ fn dropped_chat_cookie(s: &mut Suite, api: &Api, chat: &str, session: &str) -> R
 
 /// A warm chat opened directly after its frame cookie expired or was cleared
 /// falls back once through `/auth/frame` and opens signed in (never throwing
-/// or staying blocked).
+/// or staying blocked). It is warmed at its own address (`?chat=`, as an
+/// alert opens it): the owner has no agent of their own, so `/` with
+/// nothing asked is their first agent's making (FIN-1287); reloaded, and
+/// back from another account, the page opens the chat it was on, never
+/// the first run in its place.
 fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str, other_session: &str) -> Result<()> {
     let wait = Duration::from_secs(20);
     let Some(mut fresh) = safari_like(s)? else {
@@ -846,7 +850,7 @@ fn warm_chat_fallback(s: &mut Suite, api: &Api, chat: &str, session: &str, other
     };
     let chrome = &mut fresh;
     chrome.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
-    let shell = chrome.open(&format!("{}/", api.base))?;
+    let shell = chrome.open(&format!("{}/?chat={chat}", api.base))?;
     let ready = s.eventually(wait, || {
         chrome.eval_in_frame(&shell, chat, "document.getElementById('say')?.dataset.ready === '1'").ok() == Some(json!(true))
     });

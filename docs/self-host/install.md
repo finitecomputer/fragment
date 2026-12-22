@@ -245,8 +245,9 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
-  MiB ([prepare.md](prepare.md#hardware)). The rest is for chats, pages
-  and apps, and 2 GiB of it for the system. `fragment-box check` shows
+  MiB ([prepare.md](prepare.md#hardware)). Agents' computers and SimpleX
+  doors share it. The rest is for chats, pages and apps, and 2 GiB of it
+  for the system. `fragment-box check` shows
   this split, and refuses a budget that leaves chats and pages less than
   2 GiB. Take the box's memory as Linux in the box counts it, which is
   about 2% less than the VM was given in `box.yaml`, and print the
@@ -258,6 +259,12 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 
   On a large VM, a budget worked out from `box.yaml`'s memory leaves
   chats and pages too little, and `check` refuses it.
+- `vms_max`: how many VMs the engine runs at once. Each awake agent's
+  computer is one, and so is each person's SimpleX door, which is always
+  on from the moment they set SimpleX up. Set 16, as sandcastle's guide
+  does, plus one for each person who may set up SimpleX (66 for 50
+  people), so doors never take an agent's place. The memory budget then
+  limits how many agents are awake at once.
 - `front_door`: sends the box's own names on port 443 to nginx in the
   box, on a port nginx keeps for agents' computers (8443, Step 8), so
   agents can open your platform and apps:
@@ -276,8 +283,9 @@ no secrets, and `fragment-box check` reads it as `fragment`.
 
   The engine won't start with a `front_door` that breaks these rules.
 - `trusted_images`: `"/etc/sandcastle/release-images.json"`, the file
-  where each Fragment release lists the agents' system image it names
-  (Step 6 writes it). The engine then prepares that image on the box
+  where each Fragment release lists the system images it names, the
+  agents' and the SimpleX doors' (Step 6 writes it). The engine then
+  prepares each image on the box
   itself, in a few minutes, rather than in a virtual machine of its own,
   which on a Mac runs nested and takes about half an hour. It reads the
   file only while it is root's and writable by root alone, as Step 6
@@ -384,8 +392,9 @@ same name ending `.sha256`. Its notes name the sandcastle commit to build
 ([Step 4](#step-4-the-sandcastle-engine)) and the macrofiche commit
 (below). A release holds everything Fragment runs: Fragment
 itself, celld, OpenBao (which keeps Fragment's own secrets) and the
-name of the agents' system image, which Finite builds for your box's
-architecture and the box downloads at its first start. It holds none of
+names of the agents' system image and the SimpleX doors' (a small one),
+which Finite builds for your box's architecture and the box downloads at
+its first start. It holds none of
 your data.
 
 In the box, download both files into `~/fragment-box/`, with the
@@ -1067,7 +1076,8 @@ journalctl -fu fragment-box      # follow the first start
 ```
 
 The first start downloads the agents' system image the release names (a
-few GB), once, and the engine prepares it on the box: a few minutes.
+few GB) and the SimpleX doors' (a small one), once, and the engine
+prepares them on the box: a few minutes.
 Nothing is built from source on the box. `fragment-box check` stops if
 `engine.json` names no `trusted_images` or `front_door` (Step 4), and
 warns if the engine would still prepare the image in its own virtual

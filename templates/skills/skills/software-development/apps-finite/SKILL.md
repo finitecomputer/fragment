@@ -85,6 +85,15 @@ of markdown as a live site), `calories` (a channel trigger whose job asks
 a model, then logs), `doc` (a page its readers leave notes on, paragraph
 by paragraph, in the margin; notes any page can add). Start from the closest one and read its files: they are working examples.
 
+Check who can change the data before you share a template. Visibility
+controls who can open the app. Each operation's `role` in `fragment.json`
+controls who can call it. A viewer can still run a `public` mutation,
+even in a members-only app. For read-only viewers, set each write to
+`"role": "editor"` and reads to `"role": "viewer"`. For example, the
+todo template ships with public writes. Change `add`, `toggle` and
+`remove`, deploy, and verify the roles in `fragment status` before inviting
+anyone. Hiding a button alone leaves the operation callable.
+
 When the human wants one of the platform's templates as it is, with no
 folder of yours, make it on the platform alone:
 
