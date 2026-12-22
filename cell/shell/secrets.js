@@ -838,7 +838,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     if (info.needsConnect) {
       inner.append(el("p", "muted provider-detail", `Connect ${info.providerName} again in Settings → Connections: its apps use the account as soon as it is.`));
     } else if (info.gone) {
-      inner.append(el("p", "muted provider-detail", `This ${info.providerName} account was disconnected, and its apps with it. Connecting it again adds it as a new account: lend that one, and remove this.`));
+      inner.append(el("p", "muted provider-detail", `This ${info.providerName} account was disconnected, and its apps with it. Connecting it again adds it as a new account: remove this, then lend that one.`));
     }
 
     // Apps bound to this connected account
