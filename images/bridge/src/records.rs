@@ -207,6 +207,29 @@ pub enum Task {
     Other,
 }
 
+/// Why a record on an agent's own `tasks` asks it nothing, if it does
+/// not: the one rule, for the engine (`task.ignored`) and for the driver,
+/// which reads the chat a task names only for one taken. Only the agent's
+/// owner and its own fragment (its cron, the platform's `joined`: by the
+/// fragment's key, whose npub is the agent's identity) ask it anything
+/// there. Another agent, though it acts for the owner and may post there,
+/// starts no routine: it would start a turn no hop counts. Nor does app
+/// code, whoever it names: it speaks for no one. A routine runs only as
+/// its owner's (or the agent's, for them): a non-owner editor's schedule
+/// carries their own `asker`. An answer is only its own bridge's: what the
+/// platform appends under the fragment's key names the agent too, but no
+/// bridge wrote it.
+pub fn task_refused(record: &Record, owner: &str, identity: &str) -> Option<&'static str> {
+    if record.by_code() || (record.principal != owner && record.principal != identity) {
+        return Some("only the agent's owner, or its own fragment, asks it on tasks");
+    }
+    match task(&record.body) {
+        Task::Routine { .. } if record.written_for().is_some_and(|w| w != owner && w != identity) => Some("only the agent's owner may schedule routines"),
+        Task::Answer { .. } if record.principal != identity || record.by_platform() => Some("only the agent's own bridge posts its answers"),
+        _ => None,
+    }
+}
+
 impl Task {
     /// The chat whose turn it starts (a routine's, an answer's), when it
     /// names one.

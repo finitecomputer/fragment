@@ -213,8 +213,10 @@ async fn an_unlinked_telegram_doors_chat_is_relay_and_its_turns_still_end() {
     let end = |w: &World, t: &str| w.bodies(&door, "work", "turn.end").into_iter().find(|e| e["turn"] == t);
     let slow = turn(&fake.say_as_door(&door, "npub1telegram", relayed));
     fake.until(WAIT, "a draft", |w| w.drafts.iter().any(|x| x.2 == slow)).await;
-    // unlinked: the door gone from the agent's row; a join makes the chat's
-    // view stale (`Reader::look_again`), so its next record reads it again
+    // unlinked: the door gone from the agent's row. A real unlink announces
+    // nothing: the chat's view is read again past `VIEW_TTL_MS`. Here a join
+    // stands in for that wait: it makes the view stale
+    // (`Reader::look_again`), so the chat's next record reads it again.
     fake.with(|w| w.fragments.get_mut(&door).expect("the door's chat").members.iter_mut().filter(|m| m.principal == "npub1juniper").for_each(|m| m.door = None));
     fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "joined", "fragment": door })));
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -243,17 +245,26 @@ async fn an_unlinked_telegram_doors_chat_is_relay_and_its_turns_still_end() {
 /// anything was said there this life (a computer its routine woke) runs in
 /// that chat's Telegram session, as the chat's members say (the driver
 /// reads the chat a task names); a routine in any other chat is `relay`.
+/// A task the agent ignores (an answer another agent posted) reads no
+/// chat, so one whose chat does not read holds up none behind it.
 #[tokio::test]
 async fn a_routine_in_a_telegram_doors_chat_is_telegram() {
     let (fake, bridge, hermes, _dir) = setup("relay-telegram-routine", &["juniper"]).await;
     let door = fake.connector("telegram", "juniper", Some("telegram"));
     let plain = fake.chat("talk", &["juniper"]);
-    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 3).await;
+    let hush = fake.chat("hush", &["juniper"]);
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 4).await;
     let routine = |chat: &str, text: &str| {
         let fired = fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": text, "chat": chat })));
         records::turn_id("juniper--k3x9", "juniper--k3x9", "tasks", fired["seq"].as_u64().unwrap())
     };
     let end = |w: &World, chat: &str, t: &str| w.bodies(chat, "work", "turn.end").into_iter().find(|e| e["turn"] == t);
+    // invalid: another agent's answer, which the agent ignores, naming a
+    // chat whose members answer 503 for as long as this test runs
+    fake.with(|w| {
+        w.fail_members_of.insert(hush.clone(), 10_000);
+        w.append("juniper--k3x9", "tasks", "npub1rowan", json!({ "kind": "answer", "chat": hush, "text": "not yours", "by": "npub1rowan", "name": "rowan", "hop": 1 }));
+    });
     let tg = routine(&door, "water the plants");
     let web = routine(&plain, "feed the cat");
     fake.until(WAIT, "both routines' ends", |w| end(w, &door, &tg).is_some() && end(w, &plain, &web).is_some()).await;

@@ -1264,14 +1264,9 @@ impl Engine {
                 }
             }
             records::TASKS if fragment == agent.fragment => {
-                // Only the agent's own fragment (its cron, the platform's
-                // `joined`: by the fragment's key, whose npub is the agent's
-                // identity) and its owner ask it anything here. Another
-                // agent, though it acts for the owner and may post here,
-                // starts no routine: it would start a turn no hop counts.
-                // Nor does app code, whoever it names: it speaks for no one.
-                if record.by_code() || (record.principal != agent.owner && record.principal != agent.identity) {
-                    crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "principal": record.principal, "why": "only the agent's owner, or its own fragment, asks it on tasks" });
+                // who asks it anything here (`records::task_refused`)
+                if let Some(why) = records::task_refused(&record, &agent.owner, &agent.identity) {
+                    crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "principal": record.principal, "asker": record.written_for(), "why": why });
                     return;
                 }
                 self.task(&agent, &record)
@@ -1562,14 +1557,9 @@ impl Engine {
 
     fn task(&mut self, agent: &Agent, record: &Record) {
         match records::task(&record.body) {
+            // as its owner asked it (`records::task_refused`: only theirs
+            // runs)
             Task::Routine { text, chat } => {
-                // Only the agent's owner (or the agent acting for them) may
-                // start a routine on `tasks`; a non-owner editor's schedule
-                // carries their own `asker` and must never execute as owner.
-                if record.written_for().is_some_and(|w| w != agent.owner && w != agent.identity) {
-                    crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "asker": record.written_for(), "why": "only the agent's owner may schedule routines" });
-                    return;
-                }
                 let cause = Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq };
                 let m = Message { text, ..Message::default() };
                 let owner = agent.owner.clone();
@@ -1589,8 +1579,8 @@ impl Engine {
             // depth and spends that chat's budget. Its bridge posts it
             // signed as the agent; what the platform appends under the
             // fragment's key (a schedule firing) names the agent too, but
-            // no bridge wrote it, so it answers nothing.
-            Task::Answer { chat, text, by, name, hop, refused, files, asked } if record.principal == agent.identity && !record.by_platform() => {
+            // no bridge wrote it, so it answers nothing (`records::task_refused`).
+            Task::Answer { chat, text, by, name, hop, refused, files, asked } => {
                 let cause = Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq };
                 // what the asked agent sent: blobs of the chat it was asked
                 // in, which this agent, its asker, reads as itself (#721)
@@ -1601,7 +1591,6 @@ impl Engine {
                 let hop = if refused { 0 } else { hop.clamp(1, limits::HOPS_MAX) };
                 self.admit(agent, &chat, cause, record.at, (&by, None), name, &m, hop, ask);
             }
-            Task::Answer { .. } => crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "why": "only the agent's own bridge posts its answers" }),
             Task::Other => {}
         }
     }
