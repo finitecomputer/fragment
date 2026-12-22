@@ -17,11 +17,13 @@
 //!   their messages. An install that changes them (a channel's read role
 //!   tightened past `viewer`, a channel gone, a new one) drops the log's
 //!   messages of the channels no longer searched and sends every row again
-//!   (`search_fence`): a copy never outlives every member's right to read it.
+//!   (`search_fence`). Release chat messages are delivered only after the
+//!   person's join, under that grant. Received copies survive leaving.
 //! - **The outbox.** Each person holds a cursor, `search_outbox`: the last
 //!   `n` their list took. It follows their index row (`index_change`): made
-//!   at 0 when a role is named (a new member gets the log from its start),
-//!   gone with the role (the row's removal drops their entries there). A
+//!   at 0 when a role is named, gone with the role. On leaving a release
+//!   chat, the removal saves the unsent chat range in `chat_departures`
+//!   first. The index outbox drains it under the old grant, even on rejoin. A
 //!   cursor behind the log is due (`next_at`); one caught up is idle
 //!   (`NULL`) until the log grows. The alarm sends each due cursor its next
 //!   batch (`flush_search`, after the index's, so a new member's row is
@@ -45,7 +47,7 @@ use crate::principal::calls::{SearchApplied, SearchBatch, SearchEntry};
 const FLUSH_PEOPLE_MAX: i64 = 32;
 /// How long a flush holds the cursors it is sending: another flush skips
 /// them meanwhile, and a flush that died lets them go after this.
-const CLAIM_MS: i64 = 60_000;
+pub(crate) const CLAIM_MS: i64 = 60_000;
 
 /// Whether a channel read by `read` is searched: every member may read it.
 fn searched(read: Role) -> bool {
@@ -63,15 +65,15 @@ struct Cursor {
 impl FragmentCell {
     /// Logs a record's text for search, when it is a message's on a channel
     /// every member may read (`read`). Runs in its append's turn.
-    pub(crate) fn log_search(&self, read: Role, channel: &str, seq: i64, at: i64, body: &Value) -> CellResult<()> {
+    pub(crate) fn log_search(&self, read: Role, channel: &str, seq: i64, at: i64, body: &Value, subject: Option<&str>) -> CellResult<()> {
         if !searched(read) {
             return Ok(());
         }
         let Some(text) = search::record_text(body) else { return Ok(()) };
         assert!(seq >= 1 && text.len() <= limits::SEARCH_TEXT_MAX_BYTES, "a logged record has a place and bounded text");
         self.exec(
-            "INSERT INTO search_log (channel, seq, at, text) VALUES (?, ?, ?, ?)",
-            vec![channel.into(), SqlStorageValue::Integer(seq), SqlStorageValue::Integer(at), text.into()],
+            "INSERT INTO search_log (channel, seq, at, text, subject) VALUES (?, ?, ?, ?, ?)",
+            vec![channel.into(), SqlStorageValue::Integer(seq), SqlStorageValue::Integer(at), text.into(), subject.map_or(SqlStorageValue::Null, Into::into)],
         )?;
         self.exec(
             "DELETE FROM search_log WHERE n <= (SELECT MAX(n) FROM search_log) - ?",
@@ -108,10 +110,13 @@ impl FragmentCell {
     /// install and before each index flush.
     pub(crate) fn search_fence(&self) -> CellResult<()> {
         let now = serde_json::to_string(&self.searched_channels()?).expect("names serialize");
-        if self.meta(MetaKey::Searched)?.as_deref() == Some(now.as_str()) {
+        // A release chat also needs each person's join on the index row.
+        // Re-send pre-upgrade rows even when the channel names didn't change.
+        let fence = if self.face_now()?.chat_release { format!("chat:{now}") } else { now.clone() };
+        if self.meta(MetaKey::Searched)?.as_deref() == Some(fence.as_str()) {
             return Ok(());
         }
-        self.set_meta(MetaKey::Searched, &now)?;
+        self.set_meta(MetaKey::Searched, &fence)?;
         self.exec("DELETE FROM search_log WHERE channel NOT IN (SELECT value FROM json_each(?))", vec![now.into()])?;
         self.reindex()
     }
@@ -177,9 +182,19 @@ impl FragmentCell {
     /// again meanwhile (a member who left and came back) is left as made.
     async fn send_search(&self, name: &str, incarnation: i64, cursor: &Cursor) -> CellResult<()> {
         assert!(cursor.sent >= 0 && cursor.attempts >= 0, "a cursor counts up from 0");
+        // Read the grant and its messages in the same turn, before the send.
+        // Never guess a missing boundary, even for a cursor claimed before a leave.
+        let (chat_grant, after) = if self.face_now()?.chat_release {
+            let Some((version, after)) = self.join_boundary(&cursor.principal, "chat")? else { return Ok(()) };
+            // A channel absent at join has no provable start. A NULL bound
+            // skips it and lets the cursor deliver other channels and idle.
+            (Some(version), after.map_or(SqlStorageValue::Null, SqlStorageValue::Integer))
+        } else {
+            (None, SqlStorageValue::Integer(0))
+        };
         let entries: Vec<SearchEntry> = self.typed(
-            "SELECT n, channel, seq, at, text FROM search_log WHERE n > ? ORDER BY n LIMIT ?",
-            vec![SqlStorageValue::Integer(cursor.sent), SqlStorageValue::Integer(limits::SEARCH_BATCH_MAX as i64)],
+            "SELECT n, channel, seq, at, text, subject FROM search_log WHERE n > ? AND (channel != 'chat' OR seq > ?) ORDER BY n LIMIT ?",
+            vec![SqlStorageValue::Integer(cursor.sent), after, SqlStorageValue::Integer(limits::SEARCH_BATCH_MAX as i64)],
         )?;
         let Some(last) = entries.last().map(|e| e.n) else {
             return self.exec(
@@ -188,14 +203,16 @@ impl FragmentCell {
             );
         };
         assert!(last > cursor.sent && entries.len() <= limits::SEARCH_BATCH_MAX, "a batch moves its cursor forward, bounded");
-        let batch = SearchBatch { fragment: name.to_string(), incarnation, entries };
+        let batch = SearchBatch { fragment: name.to_string(), incarnation, chat_grant, entries };
+        let grant = chat_grant.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
         match self.deliver_search(&cursor.principal, &batch).await {
             Ok(SearchApplied { member: true, .. }) => {
                 let more = !self.rows("SELECT n FROM search_log WHERE n > ? LIMIT 1", vec![SqlStorageValue::Integer(last)])?.is_empty();
                 let next_at = if more { SqlStorageValue::Integer(js::now_ms()) } else { SqlStorageValue::Null };
                 self.exec(
-                    "UPDATE search_outbox SET sent = ?, attempts = 0, next_at = ? WHERE principal = ? AND sent = ?",
-                    vec![SqlStorageValue::Integer(last), next_at, cursor.principal.as_str().into(), SqlStorageValue::Integer(cursor.sent)],
+                    "UPDATE search_outbox SET sent = ?, attempts = 0, next_at = ? WHERE principal = ? AND sent = ?
+                     AND (?5 IS NULL OR ?5 = (SELECT version FROM channel_joins WHERE principal = search_outbox.principal))",
+                    vec![SqlStorageValue::Integer(last), next_at, cursor.principal.as_str().into(), SqlStorageValue::Integer(cursor.sent), grant],
                 )
             }
             // not taken: the list holds no role here yet (its row is on its
@@ -203,12 +220,14 @@ impl FragmentCell {
             refused => {
                 let attempts = cursor.attempts + 1;
                 self.exec(
-                    "UPDATE search_outbox SET attempts = ?, next_at = ? WHERE principal = ? AND sent = ?",
+                    "UPDATE search_outbox SET attempts = ?, next_at = ? WHERE principal = ? AND sent = ?
+                     AND (?5 IS NULL OR ?5 = (SELECT version FROM channel_joins WHERE principal = search_outbox.principal))",
                     vec![
                         SqlStorageValue::Integer(attempts),
                         SqlStorageValue::Integer(js::now_ms() + fragment_core::backoff::outbox_retry_ms(attempts)),
                         cursor.principal.as_str().into(),
                         SqlStorageValue::Integer(cursor.sent),
+                        grant,
                     ],
                 )?;
                 match refused {

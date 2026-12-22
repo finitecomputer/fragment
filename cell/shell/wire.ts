@@ -892,6 +892,8 @@ export type MessageHit = {
   at: number;
   channel: string;
   fragment: string;
+  /** A received copy with no current membership. Show the snippet without a link. */
+  retained?: boolean;
   /** The record's place in its channel. */
   seq: number;
   snippet: string;
@@ -1556,7 +1558,7 @@ export type ScheduleWhen = {
 /**
  * `GET /api/search?q=` (any signer): the signer's fragments whose title
  * or name match every word of the query, then the messages that do,
- * newest first, from the fragments they hold a role on now.
+ * newest first, including chat messages kept after leaving.
  */
 export type SearchAnswer = {
   fragments: ListedFragment[];

@@ -1255,6 +1255,21 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/channels/{channel}` | the channel's `post` role | `PostRecord` → `Posted` (docs/wire, `channels.post`): `body` (any JSON, at most `RECORD_BODY_MAX_BYTES`, 413; with an object whose first key, keys sorted, is serde_json's own `$serde_json::private::RawValue`, 400: `fragment_proto::kept_raw`) appended as a `message` record naming the poster, with no app code, reaching sockets, subscriptions and triggers. The same id and body again answer that record (and finish what the first left); the same id otherwise 409. A channel without `post`, and `events`, `ops`, `inbox`, 403; `signedIn` refuses an anonymous poster (401); `from` refuses all but a member of that kind posting as itself (403). A `public` poster spends a public call |
 | `PUT /api/f/{name}/channels/{channel}/draft` | the channel's `post` role | `PutDraft` → `Done` (docs/wire, `channels.draft`): a record its poster is writing, whole so far (at most `RECORD_BODY_MAX_BYTES`), to the sockets following the channel (`draft` on `__live`), never stored; `text: null` stops it. At most 10 a second a fragment (429); `turn` is `^[A-Za-z0-9._:-]{1,128}$` |
 
+With `GET /api/f/{name}/channels?joined={channel}`, a signed-in person
+who is a direct member can also get `join` alongside `channels`. It holds
+`{fragment, principal, role, channel, version, after}`. The fragment is
+the life's npub. The version identifies this membership within that life,
+increases on rejoin and stays the same on a role change. The first
+subscription uses `after`, the last sequence at join (zero when empty).
+Resume from saved progress only for the same life, person, channel and
+version. A channel can expire records in the meantime.
+
+This applies to declared app channels readable by viewers both at join
+and now. The creator starts at zero for channels installed after creation.
+For memberships predating Fragment step 24 the snapshot starts at upgrade.
+Without a known boundary or a direct person membership, `join` is absent.
+The cursor grants no access. Page and socket reads still check permission.
+
 ### Search (decision 9; docs/cloudflare-v1.md, lesson 12)
 
 Search is FTS5 in each person's `Principal` cell, fed by the fragments as
@@ -1265,13 +1280,26 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   `text`, its first `SEARCH_TEXT_MAX_BYTES`. Only channels every member may
   read (`viewer` or weaker) are searched, never `events`, `ops` or `inbox`.
   Titles and labels are searched from the list. Files are not.
-- **Who gets it.** A fragment sends its messages to its members who are
-  not agents, from an outbox, in batches; one who joins gets what it still
-  logs.
-- **The fence.** A list takes a fragment's messages only while its row for
-  that fragment names a role, at the fragment's incarnation, each once.
-  Leaving, a delete, or a channel tightened past `viewer` drops its
-  entries. Search sees only what the person can see now.
+- **Who gets it.** A fragment sends its messages in batches to its people.
+  The release chat template delivers messages on `chat` only after the
+  person's join sequence, even on rejoin. Other channels send the log
+  they still hold. Agents receive no search deliveries.
+- **Received chat messages.** Live delivery requires a matching role,
+  fragment incarnation and join. Leaving or being removed closes delivery
+  at the last post already made. The fragment retries unsent chat snippets
+  still in its bounded log under the original join, even after a rejoin.
+  A retry never duplicates a hit. Former members can search these snippets.
+  These hits carry `retained: true` and appear without a link. They confer
+  no channel access and return no list row or title. Delivery skips posts
+  made before joining or while away. Earlier removals have no saved range
+  to retry.
+  Entries indexed before this upgrade remain searchable during membership,
+  even if they predate the join. They have no recorded grant and go away
+  on removal, as do messages on other channels.
+- **Deletion.** A deletion notification or a new incarnation clears the
+  fragment's entries. Former members may receive no deletion notification.
+  A channel that stops being readable by all members loses its entries
+  when the person's list receives the updated channel set.
 - **Limits.** `SEARCH_ENTRIES_PER_FRAGMENT_MAX` a fragment and
   `SEARCH_ENTRIES_MAX` in all, oldest first out; an answer has at most
   `SEARCH_FRAGMENTS_MAX` fragments and `SEARCH_MESSAGES_MAX` messages, each
@@ -1280,7 +1308,7 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   dropped) must be in the message as a word or a word's start, ignoring
   case and accents. FTS5's syntax is never read.
 
-A chat's newest entry is its row's `preview`.
+A chat's `preview` and unread count use the current membership only.
 
 ### Who wrote a record
 
@@ -3128,6 +3156,34 @@ turn is open).
 | `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
 | `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
 | `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
+
+In a members-only chat its owner holds with just this agent, a turn the
+owner's own message starts also offers `fragment-search-messages`. The
+model decides whether to call it, and it takes only keywords (`q`), never
+a person, a chat or a turn. The platform checks the asking post (the
+owner's own, at that sequence and time) and the chat's current readers,
+then searches the owner's existing personal index. When the asking post
+has a verified `fragmentSubject` in the chat's search log, messages
+linked to that life can also match after a rename, and the model sees
+`sameFragment: true` on them; a different linked life is excluded, also
+from neighboring context. Unlinked text stays keyword evidence. The
+model receives snippets and times, including retained messages, without
+source handles or access to the original chats.
+
+The newest whole quotes that fit the tool's byte budget appear oldest
+first, with a marker when older matches were left out. Spare bytes can
+add `then`, the next message after a match in the same chat, which may be
+unrelated: both must be consecutive in the chat and the search log and
+share their recorded membership grant, so a gap, a rejoin or the asking
+post stops it, and a message already among the matches is shown once.
+
+No `for` delegation is added to personal search. An outside tool and a
+personal lookup never run in the same turn: after a lookup only another
+lookup may run. A turn that looked something up keeps its reply out of
+the agent's memory for later turns. The runtime marks private drafts and
+answers with `privateReply=1`, so the chat refuses them if it has since
+been shared. A reply already posted is part of that chat's history like
+any other message.
 
 ### An agent's awake hold (FIN-1198)
 

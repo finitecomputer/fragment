@@ -537,6 +537,23 @@ impl FragmentCell {
                 self.hosted_on(body["host"].as_str().unwrap_or(""))?;
                 Ok(json!({ "identity": self.must(MetaKey::AgentIdentity)?, "owner": self.must(MetaKey::Owner)? }))
             }
+            "private-chat" => {
+                let b: Value = crate::json_body(body)?;
+                let agent = b["identity"].as_str().ok_or_else(|| CellError::invalid("missing agent"))?;
+                let owner = b["owner"].as_str().ok_or_else(|| CellError::invalid("missing owner"))?;
+                let seq = b["seq"].as_i64().filter(|s| *s > 0).ok_or_else(|| CellError::invalid("missing sequence"))?;
+                self.require_private_chat(agent, owner)?;
+                let post = self.read_channel(finite_agent::CHAT, seq - 1, 1)?;
+                if !self.face_now()?.chat_release || !post.first().is_some_and(|r| r.seq == seq && b["at"] == r.at
+                    && r.principal == owner && r.author == Some(fragment_proto::Author::Person)) {
+                    return Err(CellError::new(ErrorCode::Forbidden, "only the owner's own message in a private chat may search personal history"));
+                }
+                // Read the checked link from the append, independent of
+                // asynchronous delivery to the owner's index.
+                let rows = self.rows("SELECT subject FROM search_log WHERE channel = 'chat' AND seq = ? AND subject IS NOT NULL",
+                    vec![SqlStorageValue::Integer(seq)])?;
+                Ok(json!({"subject": rows.first().map(|r| &r["subject"])}))
+            }
             "sign" => {
                 let b: Sign = crate::json_body(body)?;
                 self.hosted_on(&b.host)?;

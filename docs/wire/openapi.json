@@ -2206,6 +2206,11 @@
           "fragment": {
             "type": "string"
           },
+          "retained": {
+            "default": false,
+            "description": "A received copy with no current membership. Show the snippet without a link.",
+            "type": "boolean"
+          },
           "seq": {
             "description": "The record's place in its channel.",
             "format": "int64",
@@ -3743,7 +3748,7 @@
         "x-fragment-direction": "both"
       },
       "SearchAnswer": {
-        "description": "`GET /api/search?q=` (any signer): the signer's fragments whose title\nor name match every word of the query, then the messages that do,\nnewest first, from the fragments they hold a role on now.",
+        "description": "`GET /api/search?q=` (any signer): the signer's fragments whose title\nor name match every word of the query, then the messages that do,\nnewest first, including chat messages kept after leaving.",
         "properties": {
           "fragments": {
             "items": {

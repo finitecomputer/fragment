@@ -100,6 +100,12 @@ until a reply of that turn replaces it.
 
 - `text`: at most 32 KiB (more is cut). `kind` is absent or `"message"`.
   A body that is a bare string is a message with that text.
+- A person posting through the platform API to a release chat may add
+  `"fragmentSubject": {"name": "…", "npub": "…"}` to a message. The target
+  checks viewer access and its current life at send time. A stale or
+  unreadable link is refused. Readers of the message see the link. It
+  grants no access. A title, a pasted ID and the source chat alone
+  establish no association.
 - `reply_to`, optional: the `chat` seq of the message it quotes, a
   positive integer (anything else makes the body no message). The
   runtime is handed the quoted text, and whether it is the agent's own.
