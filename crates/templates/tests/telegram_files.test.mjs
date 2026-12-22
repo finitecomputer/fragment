@@ -223,11 +223,11 @@ test("a voice message reaches the agent as an audio attachment, named and typed 
   assert.deepEqual(w.sent, ["That file is 25 MB: your agent takes files up to 20 MB from Telegram. Send a smaller one, or attach it in your agent's chat in Finite."]);
 });
 
-test("a video message and a sticker are answered so, and go nowhere", async () => {
+test("a video message and a kind it does not carry (a poll) are answered so, and go nowhere", async () => {
   const w = await world();
   const videoNote = await w.deliver(update(8, { video_note: { file_id: "vn", file_unique_id: "vn", length: 240, duration: 3 } }));
-  const sticker = await w.deliver(update(9, { sticker: { file_id: "s", file_unique_id: "s", type: "regular", width: 512, height: 512 } }));
-  assert.deepEqual([videoNote.ignored, sticker.ignored], ["a video message", "not text or a file"]);
+  const poll = await w.deliver(update(9, { poll: { id: "p", question: "Lunch?", options: [{ text: "Yes", voter_count: 0 }], total_voter_count: 0, is_closed: false, is_anonymous: true, type: "regular", allows_multiple_answers: false } }));
+  assert.deepEqual([videoNote.ignored, poll.ignored], ["a video message", "not text or a file"]);
   assert.deepEqual(w.published, []);
   assert.deepEqual(w.sent, [
     "Video messages don't reach your agent from Telegram yet. Send a voice message, type it, or send the video as a file.",
