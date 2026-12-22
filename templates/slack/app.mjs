@@ -24,6 +24,12 @@
 //   Slack: in the thread of the message its turn answers, or, with none
 //   known, in its room or its owner's DM. A question goes where its
 //   owner's answer counts: the room its turn was asked in, or their DM.
+//   A refusal Slack would give again however often it is asked (its
+//   token, or a room that will not take it) ends its run, which returns
+//   saying so and keeps it as this door's trouble (`refused`,
+//   applib/refusals.mjs), never thrown, so its trigger is never paused
+//   for it; a connect mends a token, and what Slack delivers next from
+//   that room a room's.
 //
 // Anyone in a room the bot was added to, and anyone who DMs it, may ask
 // (decision 5), on its owner's computer and credits: a room takes at most
@@ -38,6 +44,7 @@
 // member of a room reads what the agent says there. Text only, for now.
 import { DurableObject } from "cloudflare:workers";
 import { asked } from "./applib/question.mjs";
+import { Refused, refusing } from "./applib/refusals.mjs";
 
 const SLACK = "https://slack.com";
 const PAIRING_MS = 10 * 60_000;
@@ -186,13 +193,28 @@ async function maybe(fn, otherwise) {
   }
 }
 
+// The refusals no retry mends, in its owner's words: its token (revoked,
+// or its workspace gone), or a room that will not take its reply (its app
+// taken out of it, or the room archived or gone).
+const TOKEN_REFUSED = "Slack refused your app's token: set it up again.";
+const ROOM_REFUSED = "Slack wouldn't take your agent's reply in a channel: add its app to that channel again.";
+const REFUSALS = {
+  ...Object.fromEntries(["invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"].map((e) => [e, TOKEN_REFUSED])),
+  ...Object.fromEntries(["not_in_channel", "channel_not_found", "is_archived"].map((e) => [e, ROOM_REFUSED])),
+};
+
 async function post(job, api, channel, thread, text) {
   const sent = await slack(job, api, "chat.postMessage", { body: { channel, markdown_text: text, ...(thread ? { thread_ts: thread } : {}) } });
-  if (!sent.ok) throw new Error(`chat.postMessage: ${sent.error}`);
+  if (sent.ok) return;
+  if (!Object.hasOwn(REFUSALS, sent.error)) throw new Error(`chat.postMessage: ${sent.error}`);
+  // a token's refusal is no one room's
+  throw new Refused(REFUSALS[sent.error], REFUSALS[sent.error] === TOKEN_REFUSED ? null : channel);
 }
 
 /// What a run says to Slack when it may: a connector whose door is shut
-/// sends nothing, and that is no failure of the run.
+/// sends nothing, and that is no failure of the run; nor is a note
+/// `intake` sends that Slack refuses or never answers: a run held for it
+/// would count toward pausing every message after.
 async function tell(job, api, channel, thread, text) {
   try {
     await post(job, api, channel, thread, text);
@@ -261,7 +283,17 @@ export class App extends DurableObject {
     const pairing = p && Date.now() <= p.expires ? { code: p.code, expires: p.expires, candidate: p.candidate ? { user: p.candidate.user, name: p.candidate.name } : null } : null;
     // `verified`: a delivery signed by its secret came (Slack's URL check,
     // or any event since), so Slack sends here
-    return { bot: bot ? { name: bot.name, team: bot.teamName } : null, error: this.get("error"), verified: this.get("verified") === true, paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [] };
+    // `refused`: its door's trouble, a refusal of Slack's no retry mends
+    return { bot: bot ? { name: bot.name, team: bot.teamName } : null, error: this.get("error"), verified: this.get("verified") === true, paired: paired ? { name: paired.name } : null, pairing, answered: this.get("answered") ?? [], refused: this.get("refused") };
+  }
+
+  // its door's trouble (applib/refusals.mjs), in its owner's words, and
+  // the room that refused it (`at`; none for its token), until what mends
+  // it: a connect, for its token; that room reaching it again, for a room
+  refused({ error, at = null }) {
+    this.put("refused", String(error).slice(0, 300));
+    this.put("refused_at", at === null ? null : String(at).slice(0, 64));
+    return { ok: true };
   }
 
   async connect({ api = SLACK, attempt } = {}, job) {
@@ -296,6 +328,8 @@ export class App extends DurableObject {
     }
     this.put("bot", { team: bot.team, teamName: oneLine(bot.teamName), user: bot.user, name: oneLine(bot.name) });
     this.put("api", api);
+    this.put("refused", null);
+    this.put("refused_at", null);
     return { ok: true };
   }
 
@@ -342,10 +376,17 @@ export class App extends DurableObject {
   }
 
   // a message taken once (`<channel>:<ts>`): Slack sends one again until it
-  // hears a 2xx, and a DM's mention as two events
-  seen({ key }) {
+  // hears a 2xx, and a DM's mention as two events. One new, from
+  // `channel`, mends its door's trouble met there; a token refused, met in
+  // no room, only a connect mends (the next refusal says any other again)
+  seen({ key, channel }) {
     const fresh = this.ctx.storage.sql.exec("INSERT INTO seen (key, at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING key", String(key).slice(0, 200), Date.now()).toArray().length === 1;
     this.ctx.storage.sql.exec("DELETE FROM seen WHERE key NOT IN (SELECT key FROM seen ORDER BY at DESC, key LIMIT ?)", SEEN_MAX);
+    const where = this.get("refused_at");
+    if (fresh && where !== null && where === channel) {
+      this.put("refused", null);
+      this.put("refused_at", null);
+    }
     return { fresh };
   }
 
@@ -423,7 +464,7 @@ export class App extends DurableObject {
     if (p.team_id !== bot.team) return { ignored: "another workspace's" };
     const m = taken(p.event, bot);
     if (!m) return { ignored: "not a message to the agent" };
-    if (!(await job.call("seen", { key: `${m.channel}:${m.ts}` })).fresh) return { ignored: "taken already" };
+    if (!(await job.call("seen", { key: `${m.channel}:${m.ts}`, channel: m.channel })).fresh) return { ignored: "taken already" };
     // a reply in the thread of a channel's message; in a DM, in its thread
     // if it has one
     const thread = m.dm ? m.thread : (m.thread ?? m.ts);
@@ -433,8 +474,8 @@ export class App extends DurableObject {
     if (pairing) {
       const who = await names(job, api, [m.user]);
       const { proposed, conflict } = await job.call("propose", { code: pairing[1], user: m.user, dm: m.channel, name: who.get(m.user) ?? "someone" });
-      if (proposed) await post(job, api, m.channel, null, "Almost there: confirm it's you on the page where you started.");
-      if (conflict) await post(job, api, m.channel, null, "Two accounts sent that code, so it was cancelled. Start again from the page.");
+      if (proposed) await tell(job, api, m.channel, null, "Almost there: confirm it's you on the page where you started.");
+      if (conflict) await tell(job, api, m.channel, null, "Two accounts sent that code, so it was cancelled. Start again from the page.");
       return { proposed, conflict: conflict === true };
     }
     // its binding, as the platform tells it: no guess at which agent
@@ -481,7 +522,12 @@ export class App extends DurableObject {
     return { relayed: owner, heard: !owner, room: inRoom ? m.channel : null, turn };
   }
 
-  async mirror({ record } = {}, job) {
+  async mirror(input, job) {
+    return refusing(job, () => this.relay(input, job));
+  }
+
+  // `mirror`'s run, a refusal of Slack's no retry mends ending it
+  async relay({ record } = {}, job) {
     // its triggers' runs alone: each reply an agent posts here, each
     // question it asks
     if (job.via !== "channel") return { sent: 0, why: "only its triggers send" };

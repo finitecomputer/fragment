@@ -391,16 +391,21 @@ test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-fo
     { method: "sendMessage", chat_id: 424242, text: "**Hello**" },
   ]);
 
-  // 400 chat not found, 401 unauthorized, and synthetic HTTP 500 with error_code 400 must NOT duplicate.
-  for (const resp of [
-    { ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: chat not found" }) },
-    { ok: false, status: 401, json: () => ({ ok: false, error_code: 401, description: "Unauthorized" }) },
-    { ok: false, status: 500, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) },
+  // 400 chat not found and 401 unauthorized must NOT duplicate: refusals
+  // no retry mends, said and kept as its door's trouble, never thrown
+  // (door_refusals.test.mjs); a synthetic HTTP 500 with error_code 400
+  // must not either, and still fails its step.
+  for (const [resp, refused] of [
+    [{ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: chat not found" }) }, "Telegram can't reach your paired account: pair it again."],
+    [{ ok: false, status: 401, json: () => ({ ok: false, error_code: 401, description: "Unauthorized" }) }, "Telegram refused your bot's token: set it up again."],
   ]) {
     const r = runWith(() => resp);
-    await assert.rejects(() => r.reply("**Hello**"), /sendRichMessage:/);
+    assert.deepEqual(await r.reply("**Hello**"), { sent: 0, why: "refused", refused });
     assert.equal(r.sent.length, 1);
   }
+  const r = runWith(() => ({ ok: false, status: 500, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) }));
+  await assert.rejects(() => r.reply("**Hello**"), /sendRichMessage:/);
+  assert.equal(r.sent.length, 1);
 });
 
 // Pairing (FIN-1286): one pairing, answered either way. On a phone its

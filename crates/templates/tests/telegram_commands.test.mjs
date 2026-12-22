@@ -25,6 +25,8 @@ const AGENT = "npub1juniper";
 const RELAYED = { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" };
 // where Telegram reaches it, as the platform says (`job.inbox`)
 const INBOX = "https://finite.example/api/f/telegram--k3x9/inbox";
+// the one list its webhook takes (app.mjs, UPDATES)
+const UPDATES = ["message", "edited_message", "callback_query"];
 // what its agent's bridge takes through a door, as its menu says
 const RELAYS = ["stop", "command", "prompt_response"];
 const MENU = {
@@ -213,7 +215,7 @@ test("the same update again is one command; its menu outlives a restart", async 
 test("connected by this release, its webhook takes taps, and a question's choices go as buttons, each naming its card", async () => {
   const w = world();
   await w.connect();
-  assert.deepEqual(w.calls("setWebhook").map((c) => [c.url, JSON.parse(c.allowed_updates), c.secret_token]), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]], "at the inbox the platform says, its secret filled at egress");
+  assert.deepEqual(w.calls("setWebhook").map((c) => [c.url, JSON.parse(c.allowed_updates), c.secret_token]), [[INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]], "at the inbox the platform says, its secret filled at egress");
   w.app.put("paired", { user: OWNER, chat: OWNER, name: "Paul", bot: 7 });
   await w.mirror({ channel: "work", body: MENU });
   assert.deepEqual(await w.mirror(card()), { sent: 1 });
@@ -364,7 +366,7 @@ test("connected before taps were taken, its webhook its own inbox: its first rep
   const w = await paired({ hook: OLD_HOOK, menu: MENU });
   assert.deepEqual(await w.mirror(card()), { sent: 1 });
   assert.equal(w.calls("getWebhookInfo").length, 1);
-  assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]], "the inbox the platform says, never one read back; its secret filled at egress");
+  assert.deepEqual(hooked(w), [[INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]], "the inbox the platform says, never one read back; its secret filled at egress");
   assert.deepEqual(w.calls("sendMessage")[0].reply_markup.inline_keyboard[0][0], { text: "Allow once", callback_data: "q:1:0" });
   // replay: every later update and reply takes it as it is
   await w.mirror(card({ prompt: "p-2" }));
@@ -380,7 +382,7 @@ test("connected before taps were taken, its webhook its own inbox: its first rep
 test("its first update after a release sets it again too, after its words are relayed, so they never wait on Telegram", async () => {
   const w = await paired({ hook: OLD_HOOK, menu: MENU, onFetch: (w, method) => method === "getWebhookInfo" && assert.deepEqual(w.published.map((p) => p.body.text), ["hello"], "relayed first") });
   assert.deepEqual(await w.deliver(says("hello")), { relayed: true, file: false, typing: 9 });
-  assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
+  assert.deepEqual(hooked(w), [[INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
   assert.deepEqual(w.published.map((p) => p.body.text), ["hello"]);
   assert.equal(w.app.route().buttons, true);
 });
@@ -397,7 +399,7 @@ test("a webhook Telegram has elsewhere (another connector of the same bot, a ser
     assert.deepEqual(w.hook, hook, "left as it was");
     // its owner connects it again: here, with the list, asked no more
     await w.connect();
-    assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
+    assert.deepEqual(hooked(w), [[INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
     assert.deepEqual(await w.mirror(card({ prompt: "p-3" })), { sent: 1 });
     assert.ok(w.calls("sendMessage").at(-1).reply_markup, "with buttons now");
     assert.equal(w.calls("getWebhookInfo").length, 1);
@@ -413,7 +415,7 @@ test("Telegram refusing to say its webhook, or to set it, is asked again at the 
     refuse.clear();
     assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
     assert.ok(w.calls("sendMessage").at(-1).reply_markup, "then with buttons");
-    assert.deepEqual(hooked(w).at(-1), [INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]);
+    assert.deepEqual(hooked(w).at(-1), [INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]);
     assert.equal(w.app.route().resubscribe, false);
   }
 });
@@ -424,11 +426,14 @@ test("a connection set by a release whose list was another is set again with thi
   w.app.put("updates", ["message"]);
   w.hook = OLD_HOOK;
   await w.deliver(says("hello"));
-  assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
-  assert.deepEqual(w.app.get("updates"), ["message", "callback_query"]);
+  assert.deepEqual(hooked(w), [[INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
+  assert.deepEqual(w.app.get("updates"), UPDATES);
   // a list of the same names in another order is this one
-  w.app.put("updates", ["callback_query", "message"]);
+  w.app.put("updates", ["callback_query", "edited_message", "message"]);
   assert.equal(w.app.route().resubscribe, false);
+  // the list the release before this one set (taps, no edits) is another
+  w.app.put("updates", ["message", "callback_query"]);
+  assert.equal(w.app.route().resubscribe, true);
 });
 
 // --- an agent whose bridge is from before relayed commands and answers ---
@@ -486,7 +491,7 @@ test("Telegram not answering at all as its webhook is set again (the platform's 
     raise.clear();
     assert.deepEqual(await w.mirror(card({ prompt: "p-2" })), { sent: 1 });
     assert.ok(w.calls("sendMessage").at(-1).reply_markup, "then with buttons");
-    assert.deepEqual(hooked(w).at(-1), [INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]);
+    assert.deepEqual(hooked(w).at(-1), [INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]);
   }
 });
 
@@ -518,7 +523,7 @@ test("a run cut short as it set its webhook (its hold left behind) holds it no l
   w.app.put("subscribing", Date.now() - 10 * 60_000 - 1);
   w.restart();
   await w.mirror(card({ prompt: "p-2" }));
-  assert.deepEqual(hooked(w), [[INBOX, ["message", "callback_query"], "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
+  assert.deepEqual(hooked(w), [[INBOX, UPDATES, "{{TELEGRAM_WEBHOOK_SECRET}}"]]);
   assert.ok(w.calls("sendMessage").at(-1).reply_markup);
   assert.equal(w.app.get("subscribing"), null, "let go");
 });
