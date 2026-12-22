@@ -1018,9 +1018,11 @@ export function mount(root) {
     }
     const to = Array.isArray(body.to) ? body.to.filter((x) => typeof x === "string") : [];
     if (body.kind === "command") {
-      // a person's command for an agent's runtime: shown as they typed it
+      // a person's command for an agent's runtime: shown as they typed it,
+      // as its owner's when relayed through its agent's door (Telegram's)
       if (typeof body.command !== "string" || !COMMAND.test(body.command)) return;
-      keep(record, historical, { seq: record.seq, at: record.at, n, principal: record.principal, text: typeof body.args === "string" ? body.args : "", command: body.command, turn: null, to, attachments: [], replyTo: null, post: sentIds.get(record.seq) ?? null, code });
+      const { relayed } = parseDoorFields(body, record.principal, null, code);
+      keep(record, historical, { seq: record.seq, at: record.at, n, principal: record.principal, text: typeof body.args === "string" ? body.args : "", command: body.command, turn: null, to, attachments: [], replyTo: null, post: sentIds.get(record.seq) ?? null, relayed, author, code });
       if (caughtUp && !stuck && !historical && record.seq > latestSeq) newMessages++;
       latestSeq = Math.max(latestSeq, record.seq);
       want(record.principal);
