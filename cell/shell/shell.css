@@ -1077,7 +1077,12 @@ label.settings-line { cursor: pointer; }
 .secret-hosts-form input, .secret-replace-form input { flex: 1; min-width: 180px; }
 .secret-add-form { display: flex; flex-direction: column; gap: 12px; }
 .secret-field-label { display: flex; flex-direction: column; gap: 5px; font: var(--type-body-sm); color: var(--text-secondary); }
-.secret-field-label input { font: var(--type-field); height: 34px; width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
+.secret-field-label input, .secret-field-label select { font: var(--type-field); height: 34px; width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
+.secret-actions-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.secret-app-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; }
+.secret-app-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.secret-app-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.secret-app-form select, .secret-app-form input { font: var(--type-field); height: 34px; flex: 1 1 150px; min-width: 140px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
 .secret-said { margin: 4px 0 0; font: var(--type-body-sm); }
 .secret-form-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 .provider-accounts { display: flex; flex-direction: column; gap: 10px; margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--border-strong); }

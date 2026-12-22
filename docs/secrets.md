@@ -148,6 +148,21 @@ their Vault and never move, and an app's own stay with the app).
   code can make it use the key toward its hosts (the binding is its
   owner's grant to that app), so the CLI says so where it binds one. An
   app's inbox-verification keys stay its own.
+- **Connected accounts lent to apps** (FIN-1101): a Vault entry may name a
+  connected account (`connection: {provider, account?}`) instead of a
+  pasted value (`sealed = ""`, no token stored): a grant from that account
+  to the apps it names, nothing more. Its provider's catalog row sets the
+  allowed hosts and placements (`swap::AppPlan` behind `Plan::of`),
+  `permit::may_use(Hand::App, What::Lent)` decides whether a run may use
+  it, and `connections::lent_token` asks for the account's token on each
+  fetch through `custody::access_token`, as a computer's swap does, with
+  the response redacted. The account's own state decides the rest, as it
+  does for agents: a disconnect stops it, and connecting the same account
+  again (whatever its scopes) keeps every lend working. A single-account
+  provider's lend is that provider's account, whichever the person
+  connects; one of several names the account's id, and a disconnect of
+  that account ends its lends, as it ends its nickname and default:
+  connected again, it is a new account, lent to nothing until lent again.
 - **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
   what is bound to a fragment or agent is bound to its life, its npub).
   Its person names agents and apps by their fragments' names; as a secret
