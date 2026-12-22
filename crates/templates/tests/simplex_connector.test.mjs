@@ -163,7 +163,7 @@ test("only a question its bound agent asks its owner goes, and nothing else of i
   const w = world();
   assert.deepEqual(await w.app.mirror(card(1, { asks: "npub1someone" }), w.job("channel")), { sent: 0, why: "it asks someone else" });
   assert.deepEqual(await w.app.mirror({ record: { ...card(2).record, principal: "npub1other" } }, w.job("channel")), { sent: 0, why: "not its bound agent's" });
-  assert.deepEqual(await w.app.mirror({ record: { channel: "work", seq: 3, principal: AGENT, body: { kind: "turn.start", turn: "t1" } } }, w.job("channel")), { sent: 0, why: "not a question" });
+  assert.deepEqual(await w.app.mirror({ record: { channel: "work", seq: 3, principal: AGENT, body: { kind: "turn.step", turn: "t1" } } }, w.job("channel")), { sent: 0, why: "nothing its door tells" });
   assert.deepEqual(await w.app.mirror(card(4), w.job("channel", null)), { sent: 0, why: "not linked" });
   assert.deepEqual(await w.app.mirror(card(5), w.job("call")), { sent: 0, why: "only its triggers send" });
   assert.deepEqual(w.asked, []);

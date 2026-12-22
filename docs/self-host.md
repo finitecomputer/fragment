@@ -187,7 +187,9 @@ during a start.
   box to chats and pages (FIN-1237). The whole e2e keeps more awake than
   that, so its later computer sections on celld meet refusals; each runs
   alone within it. A box sizes the budget for the computers it keeps awake
-  (a stub guest uses about 250 MB of its 6 GiB).
+  (a stub guest uses about 250 MB of its 6 GiB), and for its SimpleX
+  doors: each a `lite` VM (256 MiB), admitted the same way and always on
+  while its account is linked.
 - **Cleanup:** a dev or e2e node reaps its VMs when it stops and when it
   starts again on its project; a run killed outright has devstack destroy
   its node's by celld's naming, and celld's image builder when the celld
@@ -836,7 +838,7 @@ app's own trust and tailnet).
 | Codex runtime | the person's own ChatGPT plan | its sign-in's address, pasted back to the computer, needs nothing inbound |
 | Antigravity runtime | the person's own Google plan | its code-paste sign-in needs nothing inbound |
 | Own OpenRouter key (`own` provider, PKCE) | a browser redirect to `/api/connections/openrouter/callback` | the tailnet is enough |
-| SimpleX door | simplex-chat in the computer; SMP and XFTP on 443 | needs an always-on computer (seam 2) |
+| SimpleX door | the platform's door (cell/door.mjs), one `lite` VM per linked account on the krun engine, its image the release's (`door_image`, images.yml's `publish (door)`); SMP and XFTP on 443 | each door is always on: 256 MiB of the computers' budget and one of the engine's `vms_max` (self-host/prepare.md, Hardware). A release packed before `door_image` runs none; its cell is told so (`FRAGMENT_DOORS=off`), and the person's own view (`messengers` on `GET /api/identities/me`) then names no SimpleX, so Settings offers none, and `check` says so. In the box's `messengers` by default (`celld::messengers`); a link an agent's computer made before FIN-947 (an always-on computer, seam 2) is its computer's, and `messengers` don't reach it |
 | code.storage sync | polling | the account itself needs setup (below) |
 | Jobs' `fetch` to public hosts | outbound | |
 | CLI approval at `/cli` | nothing | its "asked from city/country" line is blank (no `request.cf`) |
@@ -868,8 +870,8 @@ app's own trust and tailnet).
 | Feature | Inbound need | Alternative |
 |---|---|---|
 | A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | **the public inbox, opt in** (FIN-1068): the box's config names `public_inbox`, and `fragment-box` listens on `<state_dir>/public-inbox.sock` for Tailscale Funnel on a tailnet node of the box's own. Its proxy (crates/devstack/src/public_inbox.rs) forwards that route alone, every other path refused before the platform sees it; the `public-inbox` e2e section proves it on both runtimes |
-| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` keeps Slack in its connectors (`celld::connectors(true)`) and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, off, as Telegram's is (below) |
-| Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
+| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` offers Slack unless its `messengers` leave it out, and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, `messengers` naming `slack` is refused, and Slack is off |
+| Telegram connector | its webhook into the chat's inbox | **off on self-host:** a box's `messengers` refuse `telegram` (until FIN-1071), so its connectors (`FRAGMENT_CONNECTORS`) never name it: Settings doesn't offer it and its door is refused. `getUpdates` long-polling from the computer is not built |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |
 
@@ -910,10 +912,13 @@ browser, so the tailnet is enough.
 8. Plans and operators: `fragment operator key`; `operators`;
    `default_plan`.
 9. Computers: the krun engine installed and running, its memory budget
-   sized for the computers awake at once (6 GiB each); the Hermes image
+   sized for the computers awake at once (6 GiB each) and the SimpleX
+   doors (256 MiB each, always on); the Hermes image
    built (with `FRAGMENT_HOST`) and loaded into it (seam 2).
 10. Providers: rows dropped or keys brought; an OAuth client for Google.
-11. Connectors: SimpleX alone, for now.
+11. Messengers: `messengers` names those people may use (operate.md,
+    "Messengers"): SimpleX, on a release that names `door_image`; Slack,
+    with the public inbox; no Telegram.
 12. Left out: `stripe`, `mail_from`, `ai_gateway`, `observability_read`,
     `migrations`, `test_secret_file`.
 13. Devices: the tailnet joined; the CLI's `--host`; the iOS server field.
@@ -943,7 +948,8 @@ CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box \
   CODESTORAGE_PRIVATE_KEY_FILE=… cargo xtask dev --runtime celld --codestore external
 MACROFICHE_BIN=… FRAGMENT_E2E_CODESTORE=macrofiche cargo xtask e2e --only codestore,create,…
 # a box's release, then the box (self-host/install.md)
-cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:…
+cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:… \
+  --door-image <registry>/fragment-door@sha256:…
 <prefix>/releases/<version>/bin/fragment-box activate
 <prefix>/current/bin/fragment-box run --config box.jsonc
 ```

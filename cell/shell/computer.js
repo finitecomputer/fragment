@@ -78,7 +78,7 @@ export function platformImage(img, path) {
 // `computers`: every computer of theirs, their own first, then each
 // agent's own (a computer per agent, FIN-1223); `wakeTargets`: those a
 // sign of use wakes.
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, computers = () => (computer() ? [computer()] : []), wakeTargets = () => (computer() ? [computer()] : []), notices, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, computers = () => (computer() ? [computer()] : []), wakeTargets = () => (computer() ? [computer()] : []), notices, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, signInHref, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computers: each awake while the person uses its agent, and
   // their updates ----
   // The person's own computer (`agent` none), made once (making it again is
@@ -482,7 +482,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     });
     if (next.length) tick = timers.setTimeout(countdown, Math.min(...next));
   }
-  // the page's own rows: a deploy, a read that failed, a restart under way
+  // the page's own rows: signed out, a deploy, a read that failed, a restart under way
   // (`id`, its computer's)
   function pageRow(kind, id = null) {
     const row = el("div", "computer-notice");
@@ -520,6 +520,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         status.setAttribute("role", "status");
         actions.append(status);
       }
+    } else if (kind === "signed-out") {
+      copy.append(el("strong", null, "You're signed out"), el("p", null, "Sign in to pick up where you left off."));
+      const go = el("a", "primary", "Sign in");
+      go.dataset.action = "sign-in";
+      go.href = signInHref();
+      // back to the page they are on by then
+      go.onclick = () => { go.href = signInHref(); };
+      actions.append(go);
     } else if (kind === "deploying") {
       copy.append(el("strong", null, "Updating — back in a moment"));
     } else {
@@ -824,7 +832,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     for (const [id, f] of gone) if (!f.refused) failed.delete(id);
     counting = [];
     // a read that failed, its notices' too: what the last said stays, under its line
-    const own = reads().updating ? ["deploying"] : computerFailed() || reads().listFailed || reads().noticesFailed ? ["refresh"] : [];
+    const own = reads().signedOut ? ["signed-out"] : reads().updating ? ["deploying"] : computerFailed() || reads().listFailed || reads().noticesFailed ? ["refresh"] : [];
     const refusals = gone.filter(([, f]) => f.refused).map(([id, f]) => refusalRow(id, f));
     // a field whose notice is not drawn goes, with whatever it held
     for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
@@ -1197,7 +1205,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     return true;
   }
   return {
-    computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act, focusNotice,
+    computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act, focusNotice, readAgain,
     noticeError: (id) => failed.get(id)?.said ?? "",
     noticePending: (id) => pending.has(id),
     dispose: () => {

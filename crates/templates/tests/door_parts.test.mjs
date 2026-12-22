@@ -1,12 +1,12 @@
-// The connectors' shared reply modules (templates/slack/applib/parts.mjs
-// and turn.mjs, Slack's and Telegram's): a long reply goes whole, in
-// marked parts cut where a reader would, and a turn's id is the one the
-// bridge gives the turn a relayed message starts.
+// The connectors' shared reply modules: a long reply goes whole, in
+// marked parts cut where a reader would (applib/parts.mjs, Slack's and
+// Telegram's), and a turn's id is the one the bridge gives the turn a
+// relayed message starts (applib/turn-status.mjs, every door's).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { parts, prose } from "../../../templates/slack/applib/parts.mjs";
-import { continuations, turnOf } from "../../../templates/slack/applib/turn.mjs";
+import { continuations, turnOf } from "../../../templates/slack/applib/turn-status.mjs";
 
 const unmarked = (said) => said.map((p) => p.replace(/\n\n\(\d+\/\d+\)$/, ""));
 

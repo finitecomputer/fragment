@@ -343,7 +343,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?, messengers?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `messengers` on `me` alone: the connector templates Settings offers them to set up (of `simplex`, `telegram` and `slack`, in that order): those the deployment's `FRAGMENT_CONNECTORS` allows, and SimpleX only where it runs doors; `[]` none. A release before it sends none, and a client then offers all three. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added; a person is mailed (Mail). Held by someone else, or revoked: 409. At most `KEYS_PER_IDENTITY_MAX` live keys (revoked ones don't count), else 400 saying to revoke one; and `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, which the view lists: past that, the oldest revoked key, of any kind, is let go, with its sign-in session and pairing tickets; never the key the identity is named by. A revoked key stays revoked while it is kept; one let go of comes back only as a new key does, added by its person |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, and stays revoked (above). An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -2450,7 +2450,9 @@ steps:
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);
 `job.door` is a connector's `{relayed, to}` while it is an open door (An
-agent's doors), else null.
+agent's doors), else null; `job.inbox` is the URL outside senders reach
+its inbox at (a webhook's: `FRAGMENT_INBOX_URL`'s origin, else the
+platform's, as a page's hello says `inbox`, never a home's).
 
 The method re-runs from the top at every step with the answers so far, so
 it must reach its steps in the same order and change nothing but through

@@ -31,13 +31,13 @@ import { createChatList, newestChat } from "./chat-list.js";
 import { createSessionArchive } from "./session-archive.js";
 import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
-import { createOnboarding } from "./onboarding.js";
+import { createOnboarding, signInHref } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes, moveAlone } from "./agent-runtimes.js";
-import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
+import { createConnections, createAgentHomes, createSimplex, createConnectors, DOOR_CHAT } from "./connections.js";
 import { createSecrets } from "./secrets.js";
 import { createConnectorSetup } from "./connector-setup.js";
 import { el, section, line, actionLine, createSettings } from "./settings.js";
@@ -1141,7 +1141,7 @@ const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownA
   data: { byName, own, chats, shown, titleOf, chatTitle: (name) => (byName(name)?.kind === "sessions" ? sessionArchive.title() : chatTitle(name)), homeMark: (f) => homeMark(f), isGroup, agentOfChat: (name) => agentOfChat(name), agentsOf,
     agents: () => state.agents, allFragments: () => state.fragments, computerFor, isGuest: () => state.guest, personId: () => state.me?.id,
     isThread: (f) => threads.isPair(f), waitingOn: (name) => threads.waitingOn(name), renderThreads: () => threads.render(),
-    offers: (agent, what) => offers(agent, what) },
+    offers: (agent, what) => offers(agent, what), firstAgentOffer },
   selection: { current: () => state.current, page: () => state.page, getFrame: (name) => state.frames.get(name), making: () => state.making,
     onScreen: () => making.shownChat(state.making, state.current, state.page),
     reading: () => making.readChat(state.making, state.current, state.page) },
@@ -1700,8 +1700,9 @@ async function setPinned(name, pinned) {
 // which the list never shows). An agent's home is one of those (connections.js
 // `homeChatOf`), so this is known from the list alone, before any door is
 // read. Asked once more in the shell's dialog, which names it, and asked
-// again as it is confirmed. ----
-const DOOR_CHAT = new RegExp(`-(?:${[TELEGRAM.door, SLACK.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
+// again as it is confirmed (`may`: Settings' Remove of a connector whose
+// way in is off, which asks whether it is theirs still: connections.js
+// `offRow`). ----
 function deleteItems(name) {
   const f = byName(name);
   if (!f || f.kind !== "chat" || !own(f) || f.sharing?.reach === true || DOOR_CHAT.test(labelOf(name)) || threads.isPair(f)) return [];
@@ -1713,10 +1714,13 @@ const deleteDialog = $("delete-chat-dialog");
 let deleting = null;
 // its place when Delete was asked (`places.held`): the delete goes there, or nowhere
 let deleteAt = null;
-function askDelete(name) {
+// whether it may be deleted still, asked as it is confirmed
+let deleteMay = () => false;
+function askDelete(name, may = () => deleteItems(name).length > 0) {
   if (deleting) return;
   deleteDialog.dataset.fragment = name;
   deleteAt = places.held(name);
+  deleteMay = may;
   named($("delete-chat-title"), name, (t) => `Delete ${t}?`);
   $("delete-chat-error").hidden = true;
   $("delete-chat-go").textContent = "Delete";
@@ -1731,7 +1735,7 @@ $("delete-chat-form").onsubmit = async (e) => {
   const at = deleteAt;
   if (!name || !at || deleting) return;
   // gone from there meanwhile (its name another place's now): nothing to delete
-  if (!at.holds() || !deleteItems(name).length) return deleteDialog.close();
+  if (!at.holds() || !deleteMay()) return deleteDialog.close();
   deleting = name;
   for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = true;
   $("delete-chat-go").textContent = "Deleting…";
@@ -2070,8 +2074,10 @@ const { computerRow, computerKey, nameSimplex } = createSimplex({
 });
 const { telegramSection, slackSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
   api, el, section, actionLine, named, seg, computerAgents, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
-  connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  labelOf, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  removeChat: (name) => askDelete(name, () => own(byName(name) ?? {})),
   doorsRead: () => (forgetDoors(), renderChats()),
+  messengers: () => state.me?.messengers,
 });
 // Their seat as an action answered it (Billing's sleep choice, #609's
 // review): Settings' SimpleX follows it at once.
@@ -2504,12 +2510,12 @@ const launcher = createLauncher({
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 let renderNotifications = () => {};
-const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act: actNotice, focusNotice, noticeError, noticePending, readAgain } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer, computers: () => state.computers, wakeTargets,
   notices: () => state.notices, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); viewTaken(c); }, computerIs, reopenSettings, openScreen, markOffer,
-  reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
+  reads: () => reads, load, signInHref, openPage: (url) => openPage(url), openNoticeLink,
   onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
   // the open chat, its agents and where it keeps room, for a notice about
@@ -3032,7 +3038,7 @@ const settings = createSettings({
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
   sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
-  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
+  agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, firstAgentOffer, firstAgentOffered: () => onboarding.offered(), renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   // their skills fragment is this place's own, as its computers pick it
   allFragments: () => hereFragments(), own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
@@ -3059,17 +3065,37 @@ const { secretsSection, secretsChanged } = createSecrets({
 });
 
 const onboarding = createOnboarding({
-  api, ui: { $, el, notice },
+  api, ui: { $, el, notice, hideNotice, noticeCurrent: (gen) => asks.current(gen) },
   account: { person: () => state.me, isGuest: () => state.guest, setGuest, told: () => state.notices.length },
   // a first run makes its agent and chat here, and finds them here
-  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
+  fragments: { allFragments: () => hereFragments(), chats, own, labelOf, titleOf, primaryAgent, ownAgents, agentsOwnChat, freeLabel, slug, seg, atHere: (name) => places.of(name) === places.here },
   // the first run is put off while their agents could not be read: their
   // computer's, or an operator's on the platform (`readPlatformAgents`)
-  computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs },
-  navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME },
+  computer: { computerView: () => state.computer, computerFor, computerFailed: () => state.computerFailed || platformUnread(), agents: () => state.agents, computerOf, computerIs, readAgain },
+  navigation: { start, openChat, atHome: () => location.pathname === "/" && !state.page, hasFrame: (name) => state.frames.has(name), page: () => state.page, welcomePath: WELCOME,
+    // the chat whose messages are on screen (making.js `readChat`), opened on this page
+    shownChat: () => {
+      const on = making.readChat(state.making, state.current, state.page);
+      return on && state.frames.has(on) ? on : null;
+    } },
   reads: () => reads, load, skillsFragment, rosterChanged, platformHosted: (fragment, identity) => platformHosted(fragment, identity),
+  // "Set up your agent" offered or taken away (`firstAgentOffer`)
+  offerChanged: () => { renderChats(); settingsAgentsChanged(); },
 });
 const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirstAgent, resumeFirstRun, creatingAgent } = onboarding;
+
+// A first agent owed is made by a page that starts at home (`start`:
+// `owesFirstAgent`, then `creatingAgent`); a page that starts anywhere else
+// opens as asked and starts nothing, and with no chat there is no row that
+// goes home. So the sidebar's empty row and Settings' Agents offer the way
+// there, a page started at home, which makes it (FIN-1287): exactly while
+// the decider says owed and nothing is making it (onboarding.js `offered`).
+function firstAgentOffer(cls) {
+  if (!onboarding.offered()) return [];
+  const go = el("a", cls, "Set up your agent");
+  go.href = "/";
+  return [go];
+}
 
 // ---- the person's things, read again whenever they may have changed ----
 // One read of their list is the sidebar: each chat's row names its agents
@@ -3081,7 +3107,7 @@ const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirst
 // Retry only a confirmed release mismatch, at 3, 6, 12, 24, then 30s,
 // bounded by eight minutes; other failures keep their usual Try again.
 const READ_DEPLOY_WAIT_MS = 8 * 60_000;
-const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
+const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false, signedOut: false };
 async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
@@ -3154,6 +3180,7 @@ async function load(changed = false) {
   if (listRead.error && !listRead.deploying) {
     reads.updating = false;
     reads.listFailed = true;
+    signedOutIs(listRead.error.status === 401);
     renderComputer();
     throw listRead.error;
   }
@@ -3163,6 +3190,7 @@ async function load(changed = false) {
   const left = deploying ? READ_DEPLOY_WAIT_MS - (Date.now() - reads.since) : 0;
   reads.updating = left > 0 && ![listRead, computerRead, noticesRead].some((r) => r.error && !r.deploying);
   reads.listFailed = !!listRead.error;
+  signedOutIs(false);
   if (reads.updating) {
     reads.timer = setTimeout(() => load().catch(() => {}), Math.min(reads.wait, left));
     reads.wait = Math.min(reads.wait * 2, 30_000);
@@ -3224,6 +3252,8 @@ async function load(changed = false) {
   // answered, it goes on with what a failure put off, whoever asked
   if (computers && unknown) reopenSettings().catch(() => {});
   if (list && computers && onboarding.putOff()) resumeFirstRun();
+  // else asked again all the same, on any page, so what offers it is the decider's word now
+  else if (list && computers) onboarding.offerAgain();
   const touched = changed ? new Set(state.fragments.filter((f) => before.get(f.name) !== JSON.stringify(f)).map((f) => f.name)) : null;
   cardsLoad.wait = 0;
   loadCards(touched).catch(() => {});
@@ -3272,14 +3302,39 @@ function watchOn(watching, placeOf) {
     socketOn(watching, ws, placeOf);
   }, () => {
     watching.socket = null;
+    if (reads.signedOut) return;
     watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   });
 }
+// Whether no one is signed in here any more (their session ran out, or
+// ended in another tab): each read of the list says (`load`), and nothing
+// else. Then no wait brings a live list back, so none is waited for, and
+// the band says so with Sign in (computer.js `pageRow`). The page stays as
+// it is, for an app's window may hold words this page can't see. Looked at
+// again, it reads the list again, and once that answers its live lists
+// open again.
+function signedOutIs(on) {
+  const before = reads.signedOut;
+  reads.signedOut = on;
+  if (on) for (const w of [watching, watchingThere]) clearTimeout(w.timer);
+  else if (before) watchAgain();
+}
+// each live list that is shut opens again now
+function watchAgain() {
+  if (watching.on && !watching.socket) watchList();
+  if (watchingThere.on && !watchingThere.socket) watchThere();
+}
+// A browser hides why an upgrade was refused, so a socket that shut before
+// it opened asks who is signed in, as the fragment library's does
+// (cell/client.mjs, `checkedFrameCookie`): no one, and the list is read again.
+const askWho = () => api("GET", "/api/identities/me").catch((e) => { if (e.status === 401) listChanged(); });
 function socketOn(watching, ws, placeOf) {
   watching.socket = ws;
+  let opened = false;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
+    opened = true;
     clearTimeout(opening);
     watching.wait = 1000;
     listChanged();
@@ -3302,14 +3357,18 @@ function socketOn(watching, ws, placeOf) {
       watching.on = false;
       return;
     }
+    if (reads.signedOut) return;
+    // (the platform's own, at a private home, is refused by its key's: home-place.ts)
+    if (!opened && placeOf() === places.here) askWho();
     watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   };
 }
 // back on the page, a socket waiting to open again opens now
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && watching.on && !watching.socket) watchList();
-  if (!document.hidden && watchingThere.on && !watchingThere.socket) watchThere();
+  if (document.hidden) return;
+  if (reads.signedOut) listChanged();
+  else watchAgain();
 });
 
 const refresh = createSessionRefresh({
@@ -3379,7 +3438,8 @@ async function start(open) {
   // a deploy refused their list (`load` throws any other failure): what
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
-  setGuest(!!mine?.guest);
+  // their seat unread: unknown, not a seat (`owesFirstAgent` asks it again)
+  setGuest(mine ? !!mine.guest : null);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();
   // the first agent is made at home; settings open as asked, chats or not;
@@ -3390,12 +3450,33 @@ async function start(open) {
   // after it is given: its first run waits for it (`seatFirst`)
   // settings or the Apps page, as the address asks
   const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
-  if (!open && !settings && await owesFirstAgent()) return creatingAgent(mine?.seat ? {} : null);
+  // The first run never takes the place of what the page was asked to
+  // show: the chat at its address (an alert's `?chat=`) or the one it was
+  // on (`state.current`). With nothing asked, or the making's own chat,
+  // owed, it is made at home, before any chat opens; not owed, a making a
+  // reload cut short goes on there first too, so its chat opens as its
+  // making's (`resumeAdd`). A chat asked that it does not go on in opens,
+  // and it goes on beside it, its chat coming to the sidebar
+  // (`resumeFirstRun`, below). A page that starts away from home (a
+  // reload at Apps while it went on) makes nothing there, and their way
+  // home asks again and goes on with what is owed (`resumeFirstRun`), as
+  // after a failed read; unknown, it is put off until a read answers
+  // their seat: as first read, else as the decider read it again
+  const seat = () => mine ?? onboarding.seat();
+  const asked = byName(state.current) ? state.current : null;
+  const beside = !open && !settings && onboarding.beside(asked);
+  let owed = null;
+  if (!open) {
+    owed = await owesFirstAgent();
+    if (settings) onboarding.putOffFirstRun();
+    else if (!beside && owed === "owed") return creatingAgent(seat()?.seat ? {} : null);
+    else if (!beside && owed === "not owed" && (await onboarding.resumeAdd())) return;
+  }
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();
   const askMatch = !open ? location.pathname.match(ASK_PATH) : null;
   state.focusAsk = askMatch ? `vault_ask:${askMatch[1]}` : null;
-  const pick = open ?? (byName(state.current) ? state.current : (shown(chats())[0] ?? chats()[0])?.name);
+  const pick = open ?? asked ?? (shown(chats())[0] ?? chats()[0])?.name;
   if (settings && location.pathname === APPS) openApps(false);
   else if (settings && location.pathname === BRAINS) openBrains(false);
   else if (settings && location.pathname === HISTORY) openHistory(false);
@@ -3409,11 +3490,14 @@ async function start(open) {
   // awake then, and for the idle wait after (computer.js `prewake`).
   // an ask's link keeps its path until the ask is answered or gone
   else if (pick) openChat(pick, !state.focusAsk);
-  else if (state.guest) guestHome(mine.offer);
-  else if (!state.focusAsk) notice("No chats yet", "Make an agent to start.");
+  else if (state.guest) guestHome(seat()?.offer);
+  else if (!state.focusAsk) onboarding.nothingYet();
   if (state.focusAsk) renderComputer();
-  // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
-  if (!settings) resumeFirstRun().catch(() => {});
+  // owed beside what was asked: made there, its seat waited for, nothing
+  // said over it; a making a reload cut short beside it, or unknown, asked
+  // again (`resumeFirstRun`: their seat, if it was unread)
+  if (!settings && owed === "owed") creatingAgent(seat()?.seat ? {} : null);
+  else if (!settings && (beside || owed !== "not owed")) resumeFirstRun().catch(() => {});
   // an invite waits, and nothing it shares is open yet: a phone's sidebar,
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were

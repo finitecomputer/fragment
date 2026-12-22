@@ -14,7 +14,9 @@
 //!   owner's same ask does, and its model call goes;
 //! - a teammate's DM is a room of its own;
 //! - a delivery not signed by its secret is refused, and one Slack sends
-//!   again is taken once.
+//!   again is taken once;
+//! - turned off after it was paired (FIN-1289), its owner's delete (Settings'
+//!   Remove) leaves nothing paired.
 //!
 //! A self-hosted stack without its public inbox allows no Slack (its
 //! platform is not on the internet): its door is refused, and the rest
@@ -146,9 +148,12 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let threaded = s.eventually(c.wake, || sent_to(DEPLOYS, asked).is_some_and(|m| m["thread_ts"] == "1790000004.000100"));
     let reply = agent_replies(&chat(), c.identity).into_iter().find(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains(asked))).unwrap_or_default();
     let start = start_of(&reply["body"]["turn"]);
-    let eyes: Vec<Value> = slack.reactions().into_iter().filter(|r| r["timestamp"] == "1790000004.000100").collect();
+    let eyes_of = || slack.reactions().into_iter().filter(|r| r["timestamp"] == "1790000004.000100").collect::<Vec<Value>>();
+    // its turn's end takes it off (FIN-1294), once
+    s.eventually(c.wake, || eyes_of().len() == 2);
+    let eyes = eyes_of();
     s.ok(
-        "its agent answers them asked as them (`slack:<user>`), in that room, and the reply goes to the message's thread, 👀 on it until then",
+        "its agent answers them asked as them (`slack:<user>`), in that room, and the reply goes to the message's thread, 👀 on it until its turn ends",
         threaded
             && start["body"]["asker"] == format!("slack:{MAPLE}")
             && start["body"]["room"] == DEPLOYS
@@ -158,6 +163,22 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     );
     let twice = ran(&deliver(&mention, SIGNING.as_bytes())?);
     s.ok("a delivery Slack sends again is taken once", twice["output"]["ignored"] == "taken already", &twice);
+
+    // how a teammate's turns end (FIN-1294, applib/turn-status.mjs): one
+    // that says nothing takes its 👀 off and says nothing; one that fails
+    // says so in its thread, by the bot's name (a room's people know it so),
+    // its 👀 off too
+    let eyes_on = |ts: &str| slack.reactions().into_iter().filter(|r| r["timestamp"] == ts).map(|r| r["method"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    let in_thread = |ts: &str| slack.sent().into_iter().filter(|m| m["channel"] == DEPLOYS && m["thread_ts"] == ts).collect::<Vec<_>>();
+    ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, "end this turn with exactly [silent]", "1790000009.000100"), SIGNING.as_bytes())?);
+    ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, "the message that fails", "1790000010.000100"), SIGNING.as_bytes())?);
+    let off = s.eventually(c.wake, || eyes_on("1790000009.000100") == ["reactions.add", "reactions.remove"] && eyes_on("1790000010.000100") == ["reactions.add", "reactions.remove"]);
+    let failed = in_thread("1790000010.000100");
+    s.ok(
+        "a teammate's turn that says nothing takes its 👀 off and says nothing; one that fails says so in its thread, by the bot's name, its 👀 off too",
+        off && in_thread("1790000009.000100").is_empty() && failed.len() == 1 && failed[0]["markdown_text"].as_str().is_some_and(|t| t.ends_with(" could not finish: the script was asked to fail.") && !t.starts_with("Your agent")),
+        json!({ "sent": slack.sent(), "reactions": slack.reactions() }),
+    );
 
     // its owner shared it into this room (their door): on a teammate's
     // ask it acts for its owner, as if they had asked (FIN-896). Its
@@ -183,16 +204,24 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let maples = said_to(&theirs);
     let owners_ask = whoami("owner-private");
     ran(&deliver(&Slack::dm(PAUL, &owners_ask, "1790000007.000100"), SIGNING.as_bytes())?);
-    let owners = said_to(&owners_ask);
+    // The stub appends the bridge's audience note after the fetched JSON.
+    // Check both parts so a missing private marker cannot pass unnoticed.
+    let owner_reply = said_to(&owners_ask);
+    let (owners, note) = owner_reply.split_once("\n\n(told: ").unwrap_or((&owner_reply, ""));
     // and its model call, which its owner's account pays (their own key too)
     let decide = "decide kale chips";
     ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, decide, "1790000008.000100"), SIGNING.as_bytes())?);
     let decided = said_to(decide);
+    s.ok(
+        "only the paired DM gets the private Slack audience note",
+        note.starts_with("This turn is a private Slack DM with your paired owner.") && maples.contains("a room others share") && !maples.contains("a private Slack DM"),
+        &owner_reply,
+    );
     let (in_app, in_chat) = maples.split_once(" then ").unwrap_or((maples.as_str(), ""));
     let whose = |said: &str| serde_json::from_str::<Value>(said.strip_prefix("fetched 200: ").unwrap_or("")).map(|v| v["result"].clone()).unwrap_or(Value::Null);
     s.ok(
         "on a teammate's ask the agent acts for its owner, as if they had asked: its call to its owner's private app (the agent an editor there) goes as its owner's same ask does, its call in the chat goes, and its model call goes",
-        in_app.starts_with("fetched 200") && whose(in_app) == whose(&owners) && whose(&owners)["role"] == "editor" && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
+        in_app.starts_with("fetched 200") && whose(in_app) == whose(owners) && whose(owners)["role"] == "editor" && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
         json!({ "maple": maples, "owner": owners, "decided": decided }),
     );
 
@@ -204,6 +233,55 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
         "a teammate's DM is heard in a room of its own, and answered in that DM",
         run["output"]["heard"] == true && rec["body"]["room"] == json!({ "id": format!("D{MAPLE}"), "name": "DM" }) && answered,
         json!({ "run": run, "record": rec, "sent": slack.sent() }),
+    );
+
+    // a door that stops working says so (FIN-1294, B2): its token revoked,
+    // its agent's reply that Slack refuses (`invalid_auth`, as the fake
+    // refuses any token but its bot's) ends its run, which succeeds saying
+    // so, never held (five held would pause its triggers), and keeps it as
+    // its door's trouble, which Settings says; a connect with its token
+    // again mends it, and it relays again
+    const REFUSED: &str = "Slack refused your app's token: set it up again.";
+    let token = |value: &str| api.signed(c.owner, "PUT", &format!("/api/f/{name}/secrets/SLACK_BOT_TOKEN"), Some(&json!({ "value": value, "hosts": ["127.0.0.1"] })));
+    let mirrors = || api.signed(c.owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).map(|r| r.body.clone()).unwrap_or_default();
+    let held = |runs: &Value| runs["counts"]["held"].as_u64().unwrap_or(0);
+    let listed = mirrors();
+    let (before, since) = (held(&listed), listed["runs"][0]["id"].as_i64().unwrap_or(0));
+    anyhow::ensure!(token("xoxb-revoked-by-its-workspace")?.status == 200, "its token replaced");
+    let run = ran(&deliver(&Slack::dm(PAUL, "after its token was revoked", "1790000020.000100"), SIGNING.as_bytes())?);
+    let mut refused = Value::Null;
+    s.eventually(c.wake, || {
+        refused = super::jobs::first_after(api, c.owner, &name, "mirror", since, |r| r["output"]["refused"] == REFUSED);
+        !refused.is_null()
+    });
+    let (after, trouble) = (held(&mirrors()), state()["refused"].clone());
+    anyhow::ensure!(token(TOKEN)?.status == 200, "its token put back");
+    let r = api.op(c.owner, &name, "connect", "connect-after-revoke", json!({ "api": slack.url }))?;
+    let mended = s.eventually(c.wake, || state()["refused"].is_null());
+    let back = "after its token was put right";
+    ran(&deliver(&Slack::dm(PAUL, back, "1790000021.000100"), SIGNING.as_bytes())?);
+    let answered = s.eventually(c.wake, || sent_to(&format!("D{PAUL}"), back).is_some());
+    s.ok(
+        "its token revoked, its agent's reply that Slack refuses ends its run, which succeeds saying so, never held, and keeps it as its door's trouble; a connect with its token again mends it, and its owner's DM is answered again",
+        run["output"]["relayed"] == true && refused["status"] == "succeeded" && refused["output"] == json!({ "sent": 0, "why": "refused", "refused": REFUSED }) && after == before && trouble == REFUSED && r.status == 200 && mended && answered,
+        json!({ "intake": run, "mirror": refused, "held": [before, after], "refused": trouble, "connect": r.body, "sent": slack.sent() }),
+    );
+
+    // its admin turns Slack off after its owner paired it (the lever, on
+    // this connector alone, stands in for the deployment's `messengers`,
+    // FIN-1289): its way out is Settings' Remove, the platform's delete,
+    // which needs no egress (#1932's review); its pairing, secrets and
+    // binding go with it
+    let lever = |p: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "connectors", "policy": p })));
+    anyhow::ensure!(lever(json!([{ "id": "simplex" }]))?.status == 200, "the connectors lever");
+    let before = state();
+    let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let door = api.signed(c.owner, "GET", &format!("/api/f/{name}/door"), None)?;
+    let after = api.op(c.owner, &name, "state", "state-removed", json!({}))?;
+    s.ok(
+        "Slack turned off after its owner paired it: its owner's delete (Settings' Remove) goes, and leaves nothing paired: no connector, binding or state left to read",
+        before["paired"]["name"] == "Paul" && gone.status == 200 && door.status == 404 && after.status == 404,
+        json!({ "before": before, "delete": gone.body, "door": door.status, "state": [after.status, after.body] }),
     );
     Ok(())
 }

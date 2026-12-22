@@ -19,6 +19,15 @@ use crate::Msg;
 const WRITER_MAX: usize = 64;
 /// The end of the core's stderr kept, for why it ended.
 const STDERR_TAIL_BYTES: usize = 2_048;
+/// Its bot API answers within this of its process starting, or the start
+/// failed. A computer's core is given `run::CONNECT_MS_MAX`; a door's runs on
+/// a `lite` instance's 1/16 of a CPU, which a self-hosted box's engine holds
+/// it to, and a new core's first start builds its databases there: 24 s for
+/// the core alone on a box's Mac (2026-12-18, 0.2 s on its whole CPU), so
+/// the 30 s a computer's has ended every first start there. A start of a
+/// core whose databases exist took 1.4 s at the same share. Under the setup
+/// page's wait for a link (templates/simplex `STEP_WAIT_MS`, 2 minutes).
+const CONNECT_MS_MAX: u64 = 100_000;
 
 pub struct Core {
     pid: u32,
@@ -69,7 +78,7 @@ pub async fn start(cfg: &run::Config, dir: &Path, name: &str, socks: Option<u16>
         };
         match dialed {
             Ok(ws) => break ws,
-            Err(_) if t0.elapsed() < Duration::from_millis(run::CONNECT_MS_MAX) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(_) if t0.elapsed() < Duration::from_millis(CONNECT_MS_MAX) => tokio::time::sleep(Duration::from_millis(100)).await,
             Err(e) => return Err(format!("its bot API: {e}")),
         }
     };

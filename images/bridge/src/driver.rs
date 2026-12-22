@@ -2175,7 +2175,7 @@ impl RuntimeLane {
                     ts.note = (!notes.is_empty()).then(|| notes.join("\n\n"));
                     // (its own, a card's turn, in the cut note's place; a
                     // room's in a history's or a recap's: `note_for`)
-                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::DISK_NOTE_MAX_BYTES + limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 8), "a turn's notes are bounded");
+                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::TURN_NOTES_MAX_BYTES), "a turn's notes are bounded");
                     ts.quote = quote;
                 }
                 // room for it first, then at once to its runtime while its

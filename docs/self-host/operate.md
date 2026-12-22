@@ -653,7 +653,7 @@ named `box-` and its date: its file and its checksum
 the engine or macrofiche changed with it, and name the commits to build.
 To be emailed each new release, choose **Watch → Custom → Releases** on
 github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
-write the release's agents' system image to
+write the release's system images, the agents' and the SimpleX doors', to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup ([by hand](#backups)), and note its snapshot's ID
@@ -692,7 +692,7 @@ write the release's agents' system image to
    files against its own list, and refuses one it didn't ship.
 
    `check` warns that `/etc/sandcastle/release-images.json` does not
-   name this release's image. That is expected before `activate`, which
+   name this release's images. That is expected before `activate`, which
    writes it. It also warns if your box has no placer yet: step 4 adds
    it. Fix any other warning first. `activate` says whether you
    can roll back to the release before. When the new release changes how
@@ -865,6 +865,47 @@ everything since that backup.
 
 Operators also have the operators' page, at
 `https://chat.example.net/admin`, for people's plans and credit.
+
+## Messengers
+
+People can message their agents from a chat app as well as from
+Fragment: SimpleX Chat, Slack or Telegram. You choose which of these
+your box offers, in `/etc/fragment-box/box.jsonc`:
+
+```jsonc
+  "messengers": ["simplex", "slack"]
+```
+
+- **Left out,** your box offers SimpleX, and Slack when the public inbox
+  is on ([webhooks.md](webhooks.md)). An upgrade keeps that.
+- **`[]`** offers none.
+- `check` refuses a name it doesn't know, a name given twice, `slack`
+  without the public inbox (Slack's events come in through it), and
+  `telegram`: Telegram doesn't run on a box yet.
+
+Check it, and restart Fragment:
+
+```sh
+/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc | grep messengers
+sudo systemctl restart fragment-box
+```
+
+`check` prints what your box offers and what it leaves off, such as
+`messengers: SimpleX, Slack; off: Telegram`. A release from before
+SimpleX ran on a box can't run it, so while `messengers` names it the
+line ends `SimpleX: not on this release, so Settings doesn't offer it`.
+Upgrading offers it with no change to your config.
+
+People see only what your box offers in Settings. When you turn one off:
+
+- Settings no longer offers to set it up.
+- A person who set it up before keeps a row for it, saying **Off on this
+  platform**, with **Open** for its chat and **Remove**. The chat and
+  everything said in it are kept until they remove it. Remove deletes
+  that chat, and with it the account it paired and its token.
+- Nothing passes between the app and the agent while it's off: messages
+  sent from the app are dropped.
+- Turned back on, it works again as before. Nobody sets it up again.
 
 ## A public copy of an app
 
