@@ -226,13 +226,13 @@ test("a room takes others' messages up to its cap an hour, then says once that t
   assert.equal(w.published.length, 31);
 });
 
-test("a reply goes to the thread its turn answers, 👀 off; one whose turn it doesn't know to its room; one with neither to its owner's DM", async () => {
+test("a reply goes to the thread its turn answers, 👀 left for its turn's end; one whose turn it doesn't know to its room; one with neither to its owner's DM", async () => {
   const w = await paired(await connected(world()));
   await w.app.intake({ record: mention(MAPLE, "<@U0BOT> is it green?", "1790000300.000100") }, w.job());
   w.calls.length = 0;
   const reply = (body, principal = "npub1juniper") => ({ principal, body: { kind: "message", text: "Green.", ...body } });
   assert.deepEqual(await w.app.mirror({ record: reply({ turn: turnOf(1), room: "C0DEPLOY" }) }, w.job()), { sent: 1 });
-  assert.deepEqual(w.calls.map((c) => [c.method, c.body.channel, c.body.thread_ts ?? c.body.timestamp]), [["chat.postMessage", "C0DEPLOY", "1790000300.000100"], ["reactions.remove", "C0DEPLOY", "1790000300.000100"]]);
+  assert.deepEqual(w.calls.map((c) => [c.method, c.body.channel, c.body.thread_ts ?? c.body.timestamp]), [["chat.postMessage", "C0DEPLOY", "1790000300.000100"]]);
   w.calls.length = 0;
   await w.app.mirror({ record: reply({ turn: "bg0000000000000000000001", room: "C0OTHER" }) }, w.job());
   assert.deepEqual(w.calls.map((c) => [c.method, c.body.channel, c.body.thread_ts]), [["chat.postMessage", "C0OTHER", undefined]]);
@@ -256,7 +256,7 @@ test("owner questions only reach the paired DM, including a channel turn continu
   const card = (turn, asks = "npub1paul") => ({ channel: "work", principal: "npub1juniper", body: { kind: "turn.prompt", turn, prompt: "p1", text: "Deploy now?", asks, options: [{ id: "yes", label: "Yes" }, { id: "w", label: "Other", words: true }] } });
   assert.deepEqual(await w.app.mirror({ record: card(turnOf(1)) }, w.job()), { sent: 1 });
   assert.deepEqual(w.calls.map((c) => [c.method, c.body.channel, c.body.thread_ts]), [["chat.postMessage", `D${PAUL}`, undefined]]);
-  assert.match(w.calls[0].body.markdown_text, /^Deploy now\?[\s\S]*card in Fragment/);
+  assert.match(w.calls[0].body.markdown_text, /^Deploy now\?[\s\S]*card in Finite/);
   const [next] = await continuations(turnOf(1));
   await w.app.mirror({ record: card(next) }, w.job());
   assert.equal(w.calls.at(-1).body.channel, `D${PAUL}`);
@@ -265,7 +265,7 @@ test("owner questions only reach the paired DM, including a channel turn continu
   assert.deepEqual(w.calls.map((c) => c.body.channel), [`D${PAUL}`]);
   w.calls.length = 0;
   assert.equal((await w.app.mirror({ record: card(turnOf(1), "slack:U0MAPLE") }, w.job())).why, "it asks someone else");
-  assert.equal((await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.step", turn: turnOf(1) } } }, w.job())).why, "not a question");
+  assert.equal((await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.step", turn: turnOf(1) } } }, w.job())).why, "nothing its door tells");
   assert.equal(w.calls.length, 0);
   w.app.unpair({}, w.owner);
   assert.equal((await w.app.mirror({ record: card(turnOf(1)) }, w.job())).sent, 0);
@@ -297,7 +297,7 @@ test("a teammate DM never receives the owner's card, and channel mentions keep t
   w.calls.length = 0;
   await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.prompt", turn: turnOf(1), prompt: "p", text: "Sure?", asks: "npub1paul", options: [{ id: "w", label: "Other", words: true }] } } }, w.job());
   assert.equal(w.calls[0].body.channel, `D${PAUL}`);
-  assert.match(w.calls[0].body.markdown_text, /card in Fragment/);
+  assert.match(w.calls[0].body.markdown_text, /card in Finite/);
   await w.app.intake({ record: mention(PAUL, "<@U0BOT>: yes, go", "1790000601.000100", { thread_ts: "1790000600.000100" }) }, w.job());
   assert.equal(w.published.at(-1).body.text, "yes, go");
   await w.app.intake({ record: mention(PAUL, "ask <@U0BOT> later", "1790000602.000100") }, w.job());

@@ -154,6 +154,18 @@ pub(super) fn runs(api: &Api, keys: &Keys, name: &str, query: &str) -> Vec<Value
         .unwrap_or_default()
 }
 
+/// The first of `op`'s runs after run `after` that `is` answers, each read
+/// whole: the list leaves out a run's output.
+pub(super) fn first_after(api: &Api, keys: &Keys, name: &str, op: &str, after: i64, is: impl Fn(&Value) -> bool) -> Value {
+    runs(api, keys, name, &format!("&op={op}"))
+        .iter()
+        .filter_map(|r| r["id"].as_i64())
+        .filter(|id| *id > after)
+        .filter_map(|id| run(api, keys, name, id).ok().map(|r| r.body))
+        .find(|r| is(r))
+        .unwrap_or(Value::Null)
+}
+
 /// The newest 500 events.
 pub(super) fn events(api: &Api, keys: &Keys, name: &str) -> Vec<Value> {
     let last = api

@@ -28,9 +28,10 @@ Fragment names are `<label>--<suffix>`; people are email addresses. Provider han
 
 # Nostr Agent Interface CLI
 
-## What This Skill Does
-
-This skill teaches agents to use `nostr-agent-interface cli` as the primary interface for local shell-based Nostr work. It focuses on safe command selection, live schema discovery, structured output, stdin-based secret handling, and conservative behavior around destructive actions.
+Start with `nostr-agent-interface cli list-tools --json` and inspect
+the tool's `--help`. For the latest note, **compute the winner in the
+terminal** using the pipeline below. Never choose by eye from raw events.
+Relay order is unreliable. A duplicated event still counts once.
 
 ## When To Use
 
@@ -91,9 +92,48 @@ nostr-agent-interface cli <toolName> --help
 7. Prefer `--json` for machine parsing.
 8. Prefer `NOSTR_JSON_ONLY=true` with `--json` when stderr noise could break downstream parsing.
 9. Use read-first workflows before writes.
-10. Routine writes may proceed when the user intent is explicit.
+10. Keep drafts in chat. For an explicit publishing request, inspect the
+    posting tool's schema, then check the configured signer. If the signer
+    is missing, stop before calling the posting tool and explain why.
+    Submit the approved text **once**. When the CLI reports acceptance
+    and an event ID, return that ID and stop. A missing result on a later
+    read does not cancel acceptance. Never post again to verify delivery.
+    If the result is uncertain, use read-only checks and report what
+    remains unconfirmed. Ask the owner before another submission.
 11. Ask for extra confirmation before destructive or account-shaping actions such as `deleteEvent`, `deleteBlob`, `unfollow`, `setRelayList`, or `setBlossomServers`.
 12. Normalize ambiguous keys or entities with `analyzeNip19` or `convertNip19` before mutating when needed.
+
+## Find the latest original note
+
+Run the query and selection together. Set `author` to the hex pubkey
+and `topic` to the requested hashtag without `#`. Adapt flags to the
+installed schema. If no topic was requested, omit the topic test.
+This example accepts an array or an object with an `events` array.
+
+```bash
+NOSTR_JSON_ONLY=true nostr-agent-interface cli queryEvents \
+  --authors "$(jq -cn --arg pk "$author" '[$pk]')" --kinds '[1]' --json |
+jq --arg author "$author" --arg topic "$topic" '
+  (if type == "array" then . else .events end)
+  | map(select(.kind == 1 and .pubkey == $author)
+        | select(any(.tags[]; .[0] == "t" and .[1] == $topic))
+        | select(all(.tags[]; .[0] != "e" or .[3] == "mention")))
+  | unique_by(.id)
+  | max_by(.created_at)
+  | if . then {id, created_at, content} else null end
+'
+```
+
+Use only the selected event's content to answer. If the tool returns a
+different shape or jq is unavailable, do the same filtering in code,
+keep one copy per ID and take the greatest numeric `created_at`. A
+single-result query can miss the latest original when a reply is newer.
+
+A [thread reference](https://github.com/nostr-protocol/nips/blob/master/10.md)
+marked `root` or `reply` makes a note a reply. The example also excludes
+ambiguous legacy unmarked `e` references. Check those separately if the
+distinction matters. If no note matches, check whether the query was
+truncated before reporting that you found none.
 
 ## Validation
 

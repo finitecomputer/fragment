@@ -300,6 +300,9 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let marks = Marks::new(held_rx.clone());
     for (serves, runtime) in runtimes.into_inner() {
         engine = engine.with_runtime(&serves, runtime.menu());
+        if runtime.hears() {
+            engine = engine.hearing(&serves);
+        }
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(256);
         let (event_tx, mut event_rx) = mpsc::channel::<Event>(1024);
         let (name, memory) = (runtime.name(), runtime.memory());
@@ -1467,13 +1470,15 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
     } else {
         record
     };
-    // an owner's answer to a card of the agent's that no running turn of
-    // this life holds is a late one, read against the journal first
+    // an owner's answer to a card of the agent's (posted as them, or
+    // relayed through its door: `ChatView::owners`) that no running turn
+    // of this life holds is a late one, read against the journal first
     // (cards.rs): a read that failed (a deploy's 503, a timeout) ends the
     // follow, which reads it again from the cursor after a wait, so a card
     // is never closed for a blip. (A turn that ends between this look and
     // the engine's is a race of a few ms; its answer is passed over.)
-    let late = !tasks && record.at >= since && record.seq > shared.cursor(&agent.fragment, fragment, &record.channel) && record.by(&agent.owner) && matches!(records::said(&record.body), records::Said::PromptResponse { prompt, card, .. } if card.as_ref().is_none_or(|c| c.agent == agent.identity) && !shared.holds(&agent.fragment, fragment, &prompt));
+    let owners = input_view.as_ref().is_some_and(|v| v.owners(agent, &record));
+    let late = !tasks && record.at >= since && record.seq > shared.cursor(&agent.fragment, fragment, &record.channel) && owners && matches!(records::said(&record.body), records::Said::PromptResponse { prompt, card, .. } if card.as_ref().is_none_or(|c| c.agent == agent.identity) && !shared.holds(&agent.fragment, fragment, &prompt));
     let input = if late {
         let read = tokio::time::timeout(Duration::from_millis(limits::CARD_READ_MS_MAX), card_history(api, agent, fragment, &record)).await;
         let history = read.unwrap_or(Err(Unavailable::Read));
@@ -2125,11 +2130,12 @@ impl RuntimeLane {
                             *told = files;
                         }
                     }
-                    Command::Answer { turn, words, attached, .. } => {
+                    Command::Answer { turn, words, attached, files: told, .. } => {
                         if let Some(a) = attached.take() {
                             let files = download(&api, &a.agent, &a.fragment, &a.refs, &scratch).await;
                             keep(turn, &files);
                             *words = Some(crate::runtime::with_files(words.as_deref().unwrap_or(""), &a.by_name, a.refs.len(), &files));
+                            *told = files;
                         }
                     }
                     _ => {}

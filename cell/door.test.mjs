@@ -111,10 +111,14 @@ function bucket() {
   return b;
 }
 
-// A container: `registering`, when set, is awaited as its egress registers.
+// A container: `registering`, when set, is awaited as its egress registers;
+// `intercepts`, each host registered, in turn.
 function container() {
-  const c = { running: false, starts: [], signals: [], registering: null };
-  c.interceptOutboundHttp = async () => c.registering && (await c.registering());
+  const c = { running: false, starts: [], signals: [], registering: null, intercepts: [] };
+  c.interceptOutboundHttp = async (host) => {
+    if (c.registering) await c.registering();
+    c.intercepts.push(host);
+  };
   c.start = (opts) => {
     c.running = true;
     c.starts.push(opts);
@@ -347,6 +351,30 @@ test("a first start whose egress fails to register is tried again by its watch",
   assert.equal(d.st.alarms.length, 1, "its watch set before the start was tried");
   await d.o.alarm();
   assert.deepEqual(d.c.starts.map((o) => o.env.DOOR_GENERATION), ["2"], "started by its watch");
+});
+
+// Goal: a runner kept running across its node's restart (a box keeps its
+// containers, CELLD_KEEP_CONTAINERS) reaches its door again: the new
+// isolate registers its egress, which is an isolate's own, as a computer's
+// is (entry.mjs `arm`). Valid: the new isolate's watch registers it and
+// starts nothing. Replay: its next watch registers nothing more. Invalid:
+// a registration that fails is tried again at its next watch.
+test("a new isolate that finds its runner running registers its egress again, once, and starts nothing", async () => {
+  const d = door();
+  await d.start();
+  assert.deepEqual(d.c.intercepts, ["door.fragment.internal"], "its start registered its egress");
+  const again = d.again();
+  d.c.registering = async () => {
+    d.c.registering = null;
+    throw new Error("the runtime refused it");
+  };
+  await again.alarm();
+  assert.deepEqual(d.c.intercepts, ["door.fragment.internal"], "refused, nothing registered");
+  await again.alarm();
+  assert.deepEqual(d.c.intercepts, ["door.fragment.internal", "door.fragment.internal"], "the new isolate's own, at its next watch");
+  await again.alarm();
+  assert.equal(d.c.intercepts.length, 2, "once an isolate: its next watch registers nothing more");
+  assert.equal(d.c.starts.length, 1, "its running runner kept, never started again");
 });
 
 test("its connector's jobs ask only their own door, and only their asks", async () => {

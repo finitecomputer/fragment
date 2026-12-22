@@ -71,16 +71,37 @@ from Settings, its secrets theirs, a fork no door again.
   the first says once that the agent is resting, and the rest are left
   until the hour turns. Its owner's are never counted. Its owner pauses
   it all as any fragment's runs pause, or unlinks it.
+- **When it stops working** (FIN-1294): a post Slack refuses for good
+  (its token: `invalid_auth`, `token_revoked`, `account_inactive`, …; a
+  room that won't take it: `not_in_channel`, `channel_not_found`,
+  `is_archived`) ends `mirror`'s run, which returns saying so and keeps
+  it as the door's trouble (`refused`, `state`'s `refused`,
+  `applib/refusals.mjs`, Telegram's), never fails it, so its triggers are
+  never paused for it. Settings says it under its agent's name until
+  what mends it: a connect, for its token; what Slack delivers next
+  from that room, for a room's. A pairing's answers are tried and never fail `intake`'s
+  run. Anything else past the platform's tries still holds its run, and
+  five in ten minutes pause its triggers: Settings then says it is
+  paused, with Resume, and its Set up resumes it too.
 - **What goes out** (`mirror`, each reply its bound agent posts here,
   not interim): in the thread of the message its turn answers (`took`,
-  kept as its record is published: the turn's id is the record's), 👀
-  off once it goes; a reply whose turn it doesn't know, in its `room`, or
-  else its owner's DM. As Markdown (`markdown_text`), at most 4 messages
+  kept as its record is published: the turn's id is the record's); a
+  reply whose turn it doesn't know, in its `room`, or else its owner's
+  DM. As Markdown (`markdown_text`), at most 4 messages
   of 12,000 characters; the rest, and any file, stays in this chat.
-  A question for the owner goes only to the paired DM. If unpaired,
-  the card stays in Fragment. For a room's question, answer on the
-  card in Fragment. A DM cannot answer a different room's question.
-  The final reply still goes to the originating conversation.
+  What of its turns on `work` Slack hears is taken and worded by
+  `applib/turn-status.mjs`, every connector's. A question the agent asks
+  its owner (worded by `applib/question.mjs`) goes only to their paired
+  DM, never to a room or anyone else's DM, even when its turn was asked
+  in a room; with no account paired it stays in Finite. Their words in
+  that DM answer only a question asked there, so one from a room's turn
+  says to answer it on the card in Finite; the turn's reply still goes
+  where it was asked. One asking anyone else stays here. A turn's end
+  takes its message's 👀 off, and one that failed says so in its thread,
+  by the bot's name ("juniper could not finish: …"), or else in its
+  owner's DM. The platform's own card asking its owner (their credit,
+  their accounts, a delete or a cap) goes to their DM, saying to answer
+  it in Finite.
 - **Remembered, each bounded:** messages taken (2000), names (2000, a
   day each), turns' threads (1000), and each room's count this hour.
 
