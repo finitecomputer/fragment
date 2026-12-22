@@ -490,24 +490,22 @@ pub struct Relayed {
     pub agent: String,
 }
 
-/// A relayed message's `relayed` (docs/chat-records.md): what an agent's
-/// owner said elsewhere, carried into a chat through one of that agent's
-/// doors (`{"via": <door>, "for": <owner>, "agent": <its fragment>, …}`).
-/// The platform takes such a record only through a door its owner opened
-/// (signed by the door's key, or published by the connector they bound),
-/// and no other. None for any other body, a message of another shape, or
-/// a `via` that is no door's id. Whether it is honored (by whom, for whom)
-/// is the engine's.
+/// A relayed record's `relayed` (docs/chat-records.md): what an agent's
+/// owner did elsewhere, carried into a chat through one of that agent's
+/// doors (`{"via": <door>, "for": <owner>, "agent": <its fragment>, …}`):
+/// their words, their Stop, a command of the agent's menu, or their answer
+/// to one of its cards, each of the shape `said` reads. The platform takes
+/// such a record only through a door its owner opened (signed by the
+/// door's key, or published by the connector they bound), and no other.
+/// None for any other body, one of another shape, or a `via` that is no
+/// door's id. Whether it is honored (by whom, for whom) is the engine's.
 pub fn relayed(body: &Value) -> Option<Relayed> {
     let Value::Object(o) = body else { return None };
-    if !matches!(o.get("kind"), None | Some(Value::Null)) && o.get("kind") != Some(&Value::String("message".into())) {
-        return None;
-    }
     let r = o.get("relayed")?.as_object()?;
     let via = r.get("via")?.as_str().filter(|v| door_ok(v))?.to_string();
     let for_ = r.get("for")?.as_str().filter(|p| is_identity(p) && p.len() <= 128)?.to_string();
     let agent = r.get("agent")?.as_str().filter(|a| fragment_name_ok(a))?.to_string();
-    matches!(message(o), Said::Message(_)).then_some(Relayed { for_, via, agent })
+    matches!(said(body), Said::Message(_) | Said::Stop { .. } | Said::Command(_) | Said::PromptResponse { .. }).then_some(Relayed { for_, via, agent })
 }
 
 /// A relayed message's body: `text` (cut as a person's is), `to` its agent
@@ -1127,9 +1125,16 @@ pub fn refused_text(by: &str, chat: &str, asked: &str, why: &str) -> String {
     format!("{} wasn't asked: {why}. (Your question in {chat}: \"{}\")", flat(by), cut_bytes(&flat(asked.trim()), limits::ANSWER_ASKED_MAX_BYTES))
 }
 
+/// What of its owner's an agent takes through a door besides their words
+/// (`relayed`), as its menu says (`relays`): a door relays only these, so
+/// a bridge before them, whose menu says none, is never sent one it would
+/// pass over (FIN-1294).
+pub const RELAYS: [&str; 3] = ["stop", "command", "prompt_response"];
+
 /// The commands an agent's runtime takes from its owner (its menu,
 /// `runtime::MenuItem`), as the chat's page offers them: each one's name,
-/// what it does, and what its argument is. Posted by the agent on a chat's
+/// what it does, and what its argument is; and what a door may relay of
+/// its owner's (`RELAYS`). Posted by the agent on a chat's
 /// `work` as it first runs a turn there in a life (`menu_id`), so the
 /// page's window of `work` holds it while the chat is used.
 pub fn commands(agent: &str, menu: &[crate::runtime::MenuItem]) -> Value {
@@ -1144,7 +1149,7 @@ pub fn commands(agent: &str, menu: &[crate::runtime::MenuItem]) -> Value {
             c
         })
         .collect();
-    json!({ "kind": "commands", "agent": agent, "commands": items })
+    json!({ "kind": "commands", "agent": agent, "commands": items, "relays": RELAYS })
 }
 
 /// The menu's post id in a chat: once a life (`cm:<life>`), so a menu a
@@ -1216,9 +1221,10 @@ mod tests {
         assert_eq!(heard(&json!({ "kind": "stop", "heard": { "via": "slack", "from": "U0456", "name": "Maple" } })), None, "only a message is heard");
     }
 
-    /// Goal: a relayed message is a message that names a door (any door's
-    /// id) and a person, nothing else; its body round-trips through `said` as a
-    /// message to its agent; its id is the same for the same message.
+    /// Goal: a relayed record is a message, a Stop, a command or a card's
+    /// answer that names a door (any door's id) and a person, nothing else;
+    /// a message's body round-trips through `said` as a message to its
+    /// agent; its id is the same for the same message.
     #[test]
     fn a_relayed_message_reads_strictly() {
         let juniper = crate::runtime::Agent { fragment: "juniper--k3x9".into(), identity: "npub1juniper".into(), name: "juniper".into(), owner: "npub1paul".into(), credentials: vec![], key: None, runtime: None, claude: Default::default() };
@@ -1240,12 +1246,29 @@ mod tests {
             json!({ "text": "x", "relayed": { "via": "simplex", "for": "npub1paul", "agent": "../x" } }),
             json!({ "text": "x", "relayed": { "via": "simplex" } }),
             json!({ "text": "x", "relayed": "simplex" }),
-            json!({ "kind": "stop", "relayed": { "via": "simplex", "for": "npub1paul", "agent": "juniper--k3x9" } }),
+            json!({ "kind": "stop", "turn": "has space", "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } }),
+            json!({ "kind": "command", "command": "Usage", "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } }),
+            json!({ "kind": "prompt_response", "prompt": "p-1", "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } }),
+            json!({ "kind": "draft", "text": "x", "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } }),
+            json!({ "kind": "history", "messages": [], "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } }),
             json!({ "text": 3, "relayed": { "via": "simplex", "for": "npub1paul", "agent": "juniper--k3x9" } }),
             json!({ "text": "x" }),
             json!("x"),
         ] {
             assert_eq!(relayed(&bad), None, "{bad}");
+        }
+        // its owner's other acts through the door, each of the shape `said`
+        // reads (FIN-1294): a Stop, a command, a card's answer
+        let door = json!({ "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" });
+        for act in [
+            json!({ "kind": "stop", "relayed": door }),
+            json!({ "kind": "stop", "turn": "t1", "relayed": door }),
+            json!({ "kind": "command", "command": "usage", "to": ["npub1juniper"], "relayed": door }),
+            json!({ "kind": "command", "command": "model", "args": "opus", "relayed": door }),
+            json!({ "kind": "prompt_response", "prompt": "p-1", "option": "once", "agent": "npub1juniper", "turn": "t1", "relayed": door }),
+        ] {
+            assert_eq!(relayed(&act).map(|r| r.via), Some("telegram".into()), "{act}");
+            assert!(!matches!(said(&act), Said::Other | Said::Message(_)), "{act}: read as the act it is");
         }
         let voice = AttachmentRef { sha256: "a".repeat(64), size: 10, media_type: "audio/mp4".into(), name: "voice.m4a".into() };
         let with = relayed_message("", &juniper, VIA_SIMPLEX, std::slice::from_ref(&voice));
@@ -1326,9 +1349,33 @@ mod tests {
         let menu = [MenuItem { name: "steer", description: "Steer it", args: Some("What to tell it"), how: How::Steer, refuse: &[] }, MenuItem { name: "usage", description: "Usage", args: None, how: How::Turn, refuse: &[] }];
         assert_eq!(
             commands("npub1a", &menu),
-            json!({ "kind": "commands", "agent": "npub1a", "commands": [{ "name": "steer", "description": "Steer it", "args": "What to tell it" }, { "name": "usage", "description": "Usage" }] })
+            json!({ "kind": "commands", "agent": "npub1a", "commands": [{ "name": "steer", "description": "Steer it", "args": "What to tell it" }, { "name": "usage", "description": "Usage" }], "relays": ["stop", "command", "prompt_response"] })
         );
         assert!(valid_post_id(&menu_id(&"0".repeat(32))));
+    }
+
+    /// What a menu says its agent takes through a door besides words
+    /// (`relays`) is what `relayed` reads as its owner's, no more and no
+    /// less: a door goes by it (FIN-1294), so it never says what this
+    /// bridge passes over.
+    #[test]
+    fn a_menu_says_what_a_door_may_relay() {
+        let stamp = json!({ "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" });
+        let of = |kind: &str| match kind {
+            "stop" => json!({ "kind": "stop", "relayed": stamp }),
+            "command" => json!({ "kind": "command", "command": "usage", "relayed": stamp }),
+            "prompt_response" => json!({ "kind": "prompt_response", "prompt": "p1", "option": "once", "relayed": stamp }),
+            other => json!({ "kind": other, "relayed": stamp }),
+        };
+        for kind in RELAYS {
+            assert!(relayed(&of(kind)).is_some(), "{kind}: on the menu, so read as its owner's");
+        }
+        for kind in ["history", "draft", "commands", "turn.prompt"] {
+            assert!(relayed(&of(kind)).is_none() && !RELAYS.contains(&kind), "{kind}");
+        }
+        use crate::runtime::{How, MenuItem};
+        let menu = [MenuItem { name: "stop", description: "Stop", args: None, how: How::Stop, refuse: &[] }];
+        assert_eq!(commands("npub1a", &menu)["relays"], json!(RELAYS));
     }
 
     #[test]

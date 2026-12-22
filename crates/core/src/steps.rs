@@ -105,13 +105,19 @@ pub struct Fetch {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    /// One of its fragment's blobs as the body (`{blob: <sha256>}`): a
-    /// SimpleX connector's to its own door alone (cell/src/jobs.rs).
+    /// One of its fragment's blobs sent (`{blob: <sha256>}`), as the body
+    /// or as `form`'s file. Who may move a file out or in is one rule
+    /// (cell/src/jobs.rs `step_fetch`): a connector to or from its own
+    /// door, or an open hosted door with its vendor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<String>,
+    /// `blob` sent as the one file of a multipart form, after its text
+    /// fields (`Form::around`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<Form>,
     /// The answer's body kept as one of its fragment's blobs (`{keep:
-    /// true}`): a SimpleX connector's own door's answer, or a hosted
-    /// door's GET of a file its owner sent through it (cell/src/jobs.rs).
+    /// true}`): a connector's own door's answer, or an open hosted door's
+    /// GET of a file its owner sent through it (cell/src/jobs.rs).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
     /// The type a kept file is served as (`{keep: true, type}`), when it
@@ -120,6 +126,63 @@ pub struct Fetch {
     /// serves every file as `application/octet-stream`).
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub kept_type: Option<String>,
+}
+
+/// A multipart form a fetch sends (`job.fetch(url, {form: {<field>: <text>,
+/// <field>: {blob, name, type}}})`, platform.mjs): its text fields, then
+/// one of its fragment's blobs (`Fetch::blob`) as its one file, which the
+/// cell streams between the halves `around` writes, with the whole's
+/// length (a Bot API upload: Telegram's `sendDocument`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Form {
+    pub fields: BTreeMap<String, String>,
+    pub file: FormFile,
+}
+
+/// The file's part: its field, the name it goes by and its type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FormFile {
+    pub field: String,
+    pub name: String,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// A form's text, its fields' names and values, at most: a fetch's text
+/// body's bound.
+pub const FORM_TEXT_MAX_BYTES: usize = fragment_proto::limits::FETCH_BODY_MAX_BYTES;
+
+impl Form {
+    /// What goes before its file's bytes and after them, with `boundary`
+    /// (its caller's, random), or why it is no form a fetch sends: a
+    /// field's name or the file's type no header carries as it is
+    /// (`multipart::header_safe`), the file's name none its quotes carry
+    /// (`multipart::file_name`), a field named twice, more fields than a
+    /// form has parts, or more text than a fetch's body.
+    pub fn around(&self, boundary: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+        use crate::multipart::{self, Field};
+        if self.fields.len() >= multipart::PARTS_MAX {
+            return Err(format!("a form has at most {} fields beside its file", multipart::PARTS_MAX - 1));
+        }
+        let text: usize = self.fields.iter().map(|(k, v)| k.len() + v.len()).sum();
+        if text > FORM_TEXT_MAX_BYTES {
+            return Err(format!("a form's fields are at most {FORM_TEXT_MAX_BYTES} bytes"));
+        }
+        if let Some(bad) = self.fields.keys().chain([&self.file.field]).find(|k| !multipart::header_safe(k)) {
+            return Err(format!("a form's field name {:?} is 1 to {} printable ASCII characters, with no quote, backslash or `;`", bad.chars().take(64).collect::<String>(), multipart::HEADER_VALUE_MAX_BYTES));
+        }
+        if self.fields.contains_key(&self.file.field) {
+            return Err(format!("a form's field {:?} is its file's, named once", self.file.field));
+        }
+        let kind = self.file.kind.as_deref().unwrap_or("application/octet-stream");
+        if !multipart::header_safe(kind) {
+            return Err("a form's file's type is a media type (`type/subtype`), as a header carries it".into());
+        }
+        let name = multipart::file_name(&self.file.name).ok_or_else(|| format!("a form's file's name is 1 to {} bytes with no control character", multipart::FILE_NAME_MAX_BYTES))?;
+        let fields: Vec<Field<'_>> = self.fields.iter().map(|(k, v)| Field { name: k, filename: None, content_type: None, data: v.as_bytes() }).collect();
+        let file = Field { name: &self.file.field, filename: Some(&name), content_type: Some(kind), data: b"" };
+        multipart::around(boundary, &fields, file).ok_or_else(|| "a form's boundary was in its fields: send it again".into())
+    }
 }
 
 /// `job.files.write(path, content, {expect})`: one commit to `main`.
@@ -395,6 +458,35 @@ mod tests {
             assert_eq!(wire["kind"], kind);
             assert_eq!(step(kind, wire["args"].clone()), Ok(s), "{kind} round trips");
         }
+    }
+
+    /// Valid: a form's step (as platform.mjs builds it) decodes, and is
+    /// written as its text fields, then its blob's part, named and typed.
+    /// Invalid: each shape no form a fetch sends is refused, saying why.
+    #[test]
+    fn a_form_is_written_around_its_file_or_refused() {
+        let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "POST", "headers": {}, "blob": "ab", "form": { "fields": { "chat_id": "42" }, "file": { "field": "document", "name": "report.pdf", "type": "application/pdf" } } })) else { panic!() };
+        let form = f.form.unwrap();
+        let (before, after) = form.around("fragment-7").unwrap();
+        let sent = [before, b"%PDF".to_vec(), after].concat();
+        let p = crate::multipart::parts(&sent, "fragment-7").unwrap();
+        assert_eq!(p.iter().map(|p| (p.name.as_str(), p.filename.as_deref(), p.content_type.as_deref(), p.data)).collect::<Vec<_>>(), [("chat_id", None, None, &b"42"[..]), ("document", Some("report.pdf"), Some("application/pdf"), &b"%PDF"[..])]);
+        let untyped = Form { file: FormFile { kind: None, ..form.file.clone() }, ..form.clone() };
+        assert!(String::from_utf8_lossy(&untyped.around("b").unwrap().0).ends_with("Content-Type: application/octet-stream\r\n\r\n"), "a file of no type said is bytes");
+        let with = |edit: &dyn Fn(&mut Form)| {
+            let mut f = form.clone();
+            edit(&mut f);
+            f.around("fragment-7").unwrap_err()
+        };
+        assert!(with(&|f| f.file.name = "a\r\nb.pdf".into()).contains("control character"));
+        assert!(with(&|f| f.file.kind = Some("text/plain\r\nX-Evil: 1".into())).contains("media type"));
+        assert!(with(&|f| f.file.kind = Some("text/plain; charset=utf-8".into())).contains("media type"));
+        assert!(with(&|f| f.file.field = "doc\"ument".into()).contains("field name"));
+        assert!(with(&|f| _ = f.fields.insert("a;b".into(), "1".into())).contains("field name"));
+        assert!(with(&|f| _ = f.fields.insert("document".into(), "1".into())).contains("named once"));
+        assert!(with(&|f| f.fields = (0..crate::multipart::PARTS_MAX).map(|i| (format!("f{i}"), String::new())).collect()).contains("at most 15 fields"));
+        assert!(with(&|f| _ = f.fields.insert("caption".into(), "x".repeat(FORM_TEXT_MAX_BYTES))).contains("at most"));
+        assert!(with(&|f| _ = f.fields.insert("caption".into(), "--fragment-7".into())).contains("send it again"));
     }
 
     #[test]

@@ -130,6 +130,11 @@ async function store(bucket, key, body, length, sha, code) {
 export class SimplexDoor extends DurableObject {
   #watching = 0;
   #starting = null;
+  // its runner's egress registered by this isolate: an isolate's own, so
+  // a new one that finds its runner running (its node restarted, its
+  // container kept) registers it again, as a computer's does (entry.mjs
+  // `arm`)
+  #armed = false;
   // the save keys an upload holds, one upload each
   #uploading = new Set();
   // the files on their way in: each key's length, held against the room
@@ -915,17 +920,24 @@ export class SimplexDoor extends DurableObject {
     if (!c) throw new Error("this deployment runs no doors (no container for them)");
     const d = this.#door();
     if (!d || d.stopped) return;
-    if (c.running) return this.#watch(d.started);
+    const egress = this.ctx.exports.DoorEgress({ props: { door: d.door } });
+    if (c.running) {
+      if (!this.#armed) {
+        await settled(() => c.interceptOutboundHttp(HOST, egress));
+        this.#armed = true;
+      }
+      return this.#watch(d.started);
+    }
     // a door that saved starts only from a save, never as a new one
     if (!startable(this.#saves(), d.saved)) return this.#stop("no save of this door restores");
     const started = d.generation + 1;
     this.ctx.storage.sql.exec("UPDATE door SET started = ?, generation = ? WHERE id = 1", started, started);
     const opts = { env: { DOOR_GENERATION: String(started), DOOR_NAME: d.agent }, enableInternet: this.env.FRAGMENT_DOOR_INTERNET !== "off", instance: "lite" };
     if (c.images && c.images.door) opts.image = c.images.door;
-    const egress = this.ctx.exports.DoorEgress({ props: { door: d.door } });
     // a stop asked while its egress registered starts nothing
     const overtaken = () => this.#door()?.started !== started || !!this.#door()?.stopped;
     if (await startIntercepted(c, opts, () => settled(() => c.interceptOutboundHttp(HOST, egress)), overtaken)) {
+      this.#armed = true;
       this.#log("door.started", { generation: started, why });
       this.#watch(started);
     }

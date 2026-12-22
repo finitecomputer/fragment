@@ -10,8 +10,10 @@
 // answer it on its card in the chat, which sends it to the computer alone.
 // One way for every door, as the computer's own SimpleX shows one
 // (images/bridge/src/driver.rs `for_simplex`), the two held to the same
-// cases (images/bridge/src/questions.json). Shared by every connector,
-// one file (templates/telegram's is a link to templates/simplex's).
+// cases (images/bridge/src/questions.json); a door that shows buttons
+// (Telegram) words it with them (`buttoned`), held to those cases too.
+// Shared by every connector, one file (templates/telegram's is a link to
+// templates/simplex's).
 //
 // Who may answer is the platform's: a connector sends only a card that
 // asks its owner, and decides nothing of what the agent may do.
@@ -26,4 +28,24 @@ export function asked(body) {
   if (!words) return `${text}\n\n(This one needs a button: answer it in our chat.)`;
   if (labels.length === 0) return text;
   return `${text}\n\n(Answer with one of: ${labels.join(", ")}, or in your own words.)`;
+}
+
+// An option's id, as a card names one (docs/chat-records.md, `turn.prompt`).
+const OPTION = /^[A-Za-z0-9._-]{1,32}$/;
+
+// `body`'s question as a door that shows buttons sends it (Telegram's
+// inline keyboard): `{text, buttons}`, each button an option its owner
+// presses (`{id, label}`, in the card's order), or null when it is no
+// question. Pressed, a button answers the card as pressing it in the chat
+// does. An option answered in words is answered so still (their next
+// message); a card answered on the computer, or with nothing to press, is
+// worded as `asked` words it, with no buttons.
+export function buttoned(body) {
+  const said = asked(body);
+  if (said === null) return null;
+  if (body.options.some((o) => o?.computer === true)) return { text: said, buttons: [] };
+  const buttons = body.options.filter((o) => o?.words !== true && typeof o?.id === "string" && OPTION.test(o.id) && typeof o?.label === "string" && o.label.trim()).map((o) => ({ id: o.id, label: o.label }));
+  if (buttons.length === 0) return { text: said, buttons };
+  const text = typeof body.text === "string" ? body.text : "";
+  return { text: body.options.some((o) => o?.words === true) ? `${text}\n\n(Tap one, or answer in your own words.)` : text, buttons };
 }

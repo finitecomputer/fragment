@@ -27,6 +27,7 @@ function world(bots) {
   let token = null;
   const job = {
     fragment: "telegram--k3x9",
+    inbox: "https://finite.example/api/f/telegram--k3x9/inbox",
     call: async (op, input) => app[op](input, owner),
     fetch: async (url) => {
       const method = new URL(url.replace("{{TELEGRAM_BOT_TOKEN}}", token)).pathname.split("/").pop();
@@ -37,7 +38,7 @@ function world(bots) {
   };
   const connect = (t, attempt) => {
     token = t;
-    return app.connect({ platform: "https://finite.example", ...(attempt ? { attempt } : {}) }, job);
+    return app.connect(attempt ? { attempt } : {}, job);
   };
   return { app, connect };
 }
@@ -197,8 +198,11 @@ test("a forwarded pairing command pairs no one: only its owner's own /start prop
 });
 
 // its mirror's job, as the platform hands one a trigger's record: its door
-// bound to the agent, and Telegram's sends kept
-function mirroring(door = { relayed: { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" }, to: "npub1juniper" }) {
+// bound to the agent, and Telegram's sends kept: a JSON body's fields, or
+// an upload's form as the job hands it the platform. `answer(method, init)`
+// says what Telegram answers, else its ok; one that throws is a step that
+// failed.
+function mirroring(door = { relayed: { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" }, to: "npub1juniper" }, answer = () => null) {
   const { app } = world(BOTS);
   app.put("paired", { user: 424242, chat: 424242, name: "Paul", bot: 7 });
   const sent = [];
@@ -206,7 +210,11 @@ function mirroring(door = { relayed: { via: "telegram", for: "npub1paul", agent:
     via,
     door,
     call: async (op, input) => app[op](input, { agent: null }),
-    fetch: async (url, init) => (sent.push({ method: new URL(url).pathname.split("/").pop(), ...JSON.parse(init.body) }), { ok: true, status: 200, json: () => ({ ok: true, result: {} }) }),
+    fetch: async (url, init) => {
+      const method = new URL(url).pathname.split("/").pop();
+      sent.push(init.form ? { method, form: init.form } : { method, ...JSON.parse(init.body) });
+      return answer(method, init) ?? { ok: true, status: 200, json: () => ({ ok: true, result: {} }) };
+    },
   });
   return { app, sent, job };
 }
@@ -225,16 +233,359 @@ test("its bound agent's question to its owner goes to the paired chat, worded as
   m.app.put("typing", { id: 3, answered: false });
   assert.deepEqual(await m.app.mirror(card(9), m.job()), { sent: 1 });
   assert.deepEqual(m.sent, [{ method: "sendMessage", chat_id: 424242, text: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" }]);
-  assert.deepEqual(m.app.owed({ id: 3 }), { typing: false }, "it waits on its owner now: no longer typing");
+  assert.equal(m.app.owed({ id: 3 }).typing, false, "it waits on its owner now: no longer typing");
 });
 
 test("only a question its bound agent asks its owner goes to Telegram, and nothing else of its turns' work", async () => {
   const m = mirroring();
   assert.deepEqual(await m.app.mirror(card(1, { asks: "npub1someone" }), m.job()), { sent: 0, why: "it asks someone else" });
   assert.deepEqual(await m.app.mirror({ record: { ...card(2).record, principal: "npub1other" } }, m.job()), { sent: 0, why: "not its bound agent's" });
-  assert.deepEqual(await m.app.mirror({ record: { channel: "work", seq: 3, principal: "npub1juniper", body: { kind: "turn.end", turn: "t1" } } }, m.job()), { sent: 0, why: "not a question" });
+  assert.deepEqual(await m.app.mirror({ record: { channel: "work", seq: 3, principal: "npub1juniper", body: { kind: "turn.step", turn: "t1" } } }, m.job()), { sent: 0, why: "nothing its door tells" });
   assert.deepEqual(await m.app.mirror(card(4), m.job("call")), { sent: 0, why: "only its triggers send" });
   assert.deepEqual(m.sent, []);
   const unbound = mirroring(null);
   assert.deepEqual(await unbound.app.mirror(card(5), unbound.job()), { sent: 0, why: "not linked" });
+});
+
+// a reply's file as its agent's bridge names it (docs/chat-records.md)
+const PDF = { sha256: "a".repeat(64), size: 48_213, type: "application/pdf", name: "report.pdf" };
+const PNG = { sha256: "b".repeat(64), size: 912_004, type: "image/png", name: "chart.png" };
+const sentAs = (method, field, f, type = f.type) => ({ method, form: { chat_id: "424242", [field]: { blob: f.sha256, name: f.name, type } } });
+const replying = (m, text, extra = {}, via) => m.app.mirror({ record: { channel: "chat", seq: 10, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, m.job(via));
+
+test("agent replies go via sendRichMessage with native Markdown, bounded with its note (FIN-1280)", async () => {
+  const m = mirroring();
+  assert.deepEqual(await replying(m, "## Report\n\n**Passed** with `code`"), { sent: 1 });
+  assert.deepEqual(m.sent, [{ method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "## Report\n\n**Passed** with `code`" } }]);
+
+  // Past Telegram's 32,768-char rich limit, its truncation note within cap.
+  m.sent.length = 0;
+  assert.deepEqual(await replying(m, "a".repeat(35_000)), { sent: 1 });
+  assert.equal(m.sent.length, 1);
+  assert.equal(m.sent[0].method, "sendRichMessage");
+  const md = m.sent[0].rich_message.markdown;
+  assert.ok([...md].length <= 32_768);
+  assert.ok(md.endsWith("\n\n(The rest is in the chat.)"));
+});
+
+test("a reply's files reach Telegram after its words: an image within a photo's bound as a photo, anything else as a document, each from the chat's blobs (FIN-1279)", async () => {
+  const m = mirroring();
+  m.app.put("typing", { id: 3, answered: false });
+  assert.deepEqual(await replying(m, "Here's the **report**.", { attachments: [PDF, PNG] }), { sent: 3, files: 2 });
+  assert.deepEqual(m.sent, [
+    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "Here's the **report**." } },
+    sentAs("sendDocument", "document", PDF),
+    sentAs("sendPhoto", "photo", PNG),
+  ]);
+  assert.equal(m.app.owed({ id: 3 }).typing, false, "its answer went: no longer typing");
+  // its files alone: no words sent first
+  m.sent.length = 0;
+  assert.deepEqual(await replying(m, "", { attachments: [PDF] }), { sent: 1, files: 1 });
+  assert.deepEqual(m.sent, [sentAs("sendDocument", "document", PDF)]);
+  // an image past a photo's 10 MB, or a GIF, goes as a document
+  m.sent.length = 0;
+  const big = { ...PNG, size: 10 * 1024 * 1024 + 1 };
+  const gif = { ...PNG, type: "image/gif", name: "wave.gif" };
+  assert.deepEqual(await replying(m, "", { attachments: [big, gif] }), { sent: 2, files: 2 });
+  assert.deepEqual(m.sent, [sentAs("sendDocument", "document", big), sentAs("sendDocument", "document", gif)]);
+});
+
+test("a file past what a bot sends, one Telegram refuses, one whose step failed, and one out of shape are each named in one line after the rest, saying where it is (FIN-1279)", async () => {
+  const refuse = (description, status = 400) => ({ ok: false, status, json: () => ({ ok: false, error_code: status, description }) });
+  const m = mirroring(undefined, (method, init) => {
+    const name = init.form?.document?.name ?? init.form?.photo?.name;
+    if (name === "wide.png" && method === "sendPhoto") return refuse("Bad Request: PHOTO_INVALID_DIMENSIONS");
+    if (name === "refused.zip") return refuse("Bad Request: wrong file identifier/HTTP URL specified");
+    if (name === "huge.mov") return refuse("Request Entity Too Large", 413);
+    if (name === "gone.txt") throw new Error("fetch: ab… is none of its blobs");
+    return null;
+  });
+  const files = [
+    { ...PNG, name: "wide.png" },
+    { sha256: "c".repeat(64), size: 51 * 1024 * 1024, type: "video/mp4", name: "film.mp4" },
+    { sha256: "d".repeat(64), size: 9_000, type: "application/zip", name: "refused.zip" },
+    { sha256: "e".repeat(64), size: 30 * 1024 * 1024, type: "video/quicktime", name: "huge.mov" },
+    { sha256: "f".repeat(64), size: 12, type: "text/plain", name: "gone.txt" },
+    { sha256: "not-a-sha", size: 1, type: "text/plain", name: "odd.txt" },
+  ];
+  assert.deepEqual(await replying(m, "Done.", { attachments: files }), { sent: 3, files: 1 });
+  assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendPhoto", "sendDocument", "sendDocument", "sendDocument", "sendDocument", "sendMessage"], "a photo Telegram will not show goes again as a document; a file past 50 MB is asked of no one");
+  assert.deepEqual(m.sent[2], sentAs("sendDocument", "document", files[0]));
+  assert.equal(m.sent.at(-1).text, [
+    "\u201cfilm.mp4\u201d is 51 MB, more than a Telegram bot can send (50 MB): it's in your agent's chat in Finite.",
+    "\u201crefused.zip\u201d didn't come through here: it's in your agent's chat in Finite.",
+    "\u201chuge.mov\u201d is too big for Telegram: it's in your agent's chat in Finite.",
+    "\u201cgone.txt\u201d didn't come through here: it's in your agent's chat in Finite.",
+    "A file didn't come through here: it's in your agent's chat in Finite.",
+  ].join("\n"));
+});
+
+test("at most as many files as one message carries go, the rest said so; a name goes on one line within its bound, a type as a form carries one (FIN-1279)", async () => {
+  const m = mirroring();
+  const many = Array.from({ length: 10 }, (_, i) => ({ ...PDF, sha256: String(i).repeat(64), name: `page-${i}.pdf` }));
+  assert.deepEqual(await replying(m, "", { attachments: many }), { sent: 9, files: 8 });
+  assert.equal(m.sent.filter((s) => s.method === "sendDocument").length, 8);
+  assert.equal(m.sent.at(-1).text, "2 more files are in your agent's chat in Finite.");
+  m.sent.length = 0;
+  const odd = { sha256: "a".repeat(64), size: 5, type: "Text/Plain; charset=utf-8", name: "line\r\nbreak\u0000.txt" };
+  const long = { sha256: "b".repeat(64), size: 5, type: "not a type", name: "\u00e9".repeat(150) };
+  assert.deepEqual(await replying(m, "", { attachments: [odd, long, { ...odd, name: "" }] }), { sent: 3, files: 3 });
+  assert.deepEqual(m.sent.map((s) => [s.form.document.name, s.form.document.type]), [["line break .txt", "text/plain"], ["\u00e9".repeat(100), "application/octet-stream"], ["file", "text/plain"]]);
+});
+
+test("an account unpaired, or another paired, while a reply's files go gets nothing more of it: no file after, no photo sent again as a document, no note (FIN-1279)", async () => {
+  const refuse = (description) => ({ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description }) });
+  const OTHER = { user: 456, chat: 456, name: "Someone", bot: 7 };
+  // unpaired, or another account paired, as its first file goes
+  for (const meanwhile of [(app) => app.unpair({}, { agent: null }), (app) => app.put("paired", OTHER)]) {
+    const m = mirroring(undefined, (method) => {
+      if (method === "sendDocument") meanwhile(m.app);
+      return null;
+    });
+    assert.deepEqual(await replying(m, "Here.", { attachments: [PDF, PNG] }), { sent: 2, files: 1, why: "no longer paired" });
+    assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage", "sendDocument"], "its first file went before; nothing after it, to either account");
+  }
+  // unpaired as Telegram refuses a photo: not sent again as a document
+  const photo = mirroring(undefined, (method) => {
+    if (method !== "sendPhoto") return null;
+    photo.app.unpair({}, { agent: null });
+    return refuse("Bad Request: PHOTO_INVALID_DIMENSIONS");
+  });
+  assert.deepEqual(await replying(photo, "", { attachments: [PNG] }), { sent: 0, files: 0, why: "no longer paired" });
+  assert.deepEqual(photo.sent.map((s) => s.method), ["sendPhoto"]);
+  // unpaired as its only file is refused: no note of it after
+  const noted = mirroring(undefined, () => {
+    noted.app.unpair({}, { agent: null });
+    return refuse("Bad Request: wrong file identifier/HTTP URL specified");
+  });
+  assert.deepEqual(await replying(noted, "", { attachments: [PDF] }), { sent: 0, files: 0, why: "no longer paired" });
+  assert.deepEqual(noted.sent.map((s) => s.method), ["sendDocument"]);
+});
+
+test("sendRichMessage falls back once to plain sendMessage only on a 400 rich-format refusal (FIN-1280)", async () => {
+  const runWith = (onRich) => {
+    const { app } = world(BOTS);
+    app.put("paired", { user: 424242, chat: 424242, name: "Paul", bot: 7 });
+    const sent = [];
+    const job = {
+      via: "channel",
+      door: { relayed: { via: "telegram", for: "npub1paul", agent: "juniper--k3x9" }, to: "npub1juniper" },
+      call: async (op, input) => app[op](input, { agent: null }),
+      fetch: async (url, init) => {
+        const method = new URL(url).pathname.split("/").pop();
+        const body = JSON.parse(init.body);
+        sent.push({ method, ...body });
+        if (method === "sendRichMessage") return onRich();
+        return { ok: true, status: 200, json: () => ({ ok: true, result: { message_id: sent.length } }) };
+      },
+    };
+    const reply = (text, extra = {}) => app.mirror({ record: { channel: "chat", seq: 11, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, job);
+    return { sent, reply };
+  };
+
+  // 400 rich-message rejection -> falls back to plain sendMessage.
+  const fb = runWith(() => ({ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) }));
+  assert.deepEqual(await fb.reply("**Hello**"), { sent: 1 });
+  assert.deepEqual(fb.sent, [
+    { method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "**Hello**" } },
+    { method: "sendMessage", chat_id: 424242, text: "**Hello**" },
+  ]);
+
+  // 400 chat not found and 401 unauthorized must NOT duplicate: refusals
+  // no retry mends, said and kept as its door's trouble, never thrown
+  // (door_refusals.test.mjs); a synthetic HTTP 500 with error_code 400
+  // must not either, and still fails its step.
+  for (const [resp, refused] of [
+    [{ ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: chat not found" }) }, "Telegram can't reach your paired account: pair it again."],
+    [{ ok: false, status: 401, json: () => ({ ok: false, error_code: 401, description: "Unauthorized" }) }, "Telegram refused your bot's token: set it up again."],
+  ]) {
+    const r = runWith(() => resp);
+    assert.deepEqual(await r.reply("**Hello**"), { sent: 0, why: "refused", refused });
+    assert.equal(r.sent.length, 1);
+  }
+  const r = runWith(() => ({ ok: false, status: 500, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) }));
+  await assert.rejects(() => r.reply("**Hello**"), /sendRichMessage:/);
+  assert.equal(r.sent.length, 1);
+});
+
+// Pairing (FIN-1286): one pairing, answered either way. On a phone its
+// owner taps its link (`/start <nonce>`); on a computer, their Telegram on
+// their phone, they send the bot its code. Either way the account that
+// answers is proposed, never paired, until its owner says it's theirs; a
+// try that pairs no one is told so in Telegram, with what to do.
+const SAM = { id: 77, is_bot: false, first_name: "Sam" };
+const SAM_CHAT = { id: 77, type: "private", first_name: "Sam" };
+const ALMOST = "Almost there: confirm it's you on the page where you started.";
+const HOW_TO_PAIR = "To pair this Telegram, send the 6-digit code shown in Finite's Telegram setup.";
+
+// a connector connected, no account paired, a pairing made
+function pairing() {
+  const at = inbox();
+  at.app.put("paired", null);
+  return { ...at, made: at.app.pair({}, { agent: null }) };
+}
+const told = (sent) => sent.map((s) => [s.chat_id, s.text]);
+const nonceOf = (made) => made.link.split("start=")[1];
+const another = (code) => (code === "000000" ? "111111" : "000000");
+
+test("pair makes one pairing with two ways to answer it, for ten minutes: its link, and a six-digit code", () => {
+  const { app, made } = pairing();
+  assert.match(made.link, /^https:\/\/t\.me\/maple_bot\?start=[0-9a-f]{32}$/);
+  assert.match(made.code, /^\d{6}$/);
+  const left = made.expires - Date.now();
+  assert.ok(left > 9 * 60_000 && left <= 10 * 60_000, String(left));
+  assert.deepEqual(app.state().pairing, { link: made.link, code: made.code, expires: made.expires, candidate: null });
+  // each pairing its own code
+  const codes = new Set(Array.from({ length: 16 }, () => app.pair({}, { agent: null }).code));
+  assert.ok(codes.size > 1 && [...codes].every((c) => /^\d{6}$/.test(c)), [...codes].join());
+});
+
+test("the account that sends its code, spaced or dashed as it is typed, is proposed, not paired, until its owner says it's them", async () => {
+  const { app, deliver, sent, made } = pairing();
+  assert.deepEqual(await deliver({ text: ` ${made.code.slice(0, 3)} ${made.code.slice(3)} ` }), { proposed: true, conflict: false });
+  assert.deepEqual([app.state().pairing.candidate, app.state().paired], [{ user: OWNER.id, name: "Robin" }, null]);
+  // the same account sending it again is still the one proposed
+  assert.deepEqual(await deliver({ text: `${made.code.slice(0, 3)}-${made.code.slice(3)}` }), { proposed: true, conflict: false });
+  assert.deepEqual(told(sent), [[OWNER.id, ALMOST], [OWNER.id, ALMOST]]);
+  assert.deepEqual(app.confirm({ user: OWNER.id }, { agent: null }), { paired: { name: "Robin" } });
+  assert.deepEqual([app.state().paired, app.state().pairing], [{ name: "Robin" }, null]);
+});
+
+test("a code typed in another script's digits (a Persian or Arabic keyboard's, Devanagari, fullwidth, a mathematical font's) is the same code, each digit read as its value; numerals that are no decimal digits are no code (FIN-1286, Paul 12-18)", async () => {
+  // each script's zero: its digit d is that zero plus d
+  for (const zero of [0x06f0, 0x0660, 0x0966, 0xff10, 0x1d7d8]) {
+    const { app, deliver, sent, made } = pairing();
+    const typed = (code) => [...code].map((d) => String.fromCodePoint(zero + Number(d)));
+    const right = typed(made.code);
+    // a wrong code in those digits is a wrong code, a miss as any
+    assert.deepEqual(await deliver({ text: typed(another(made.code)).join("") }), { proposed: false, conflict: false, why: "wrong" }, zero.toString(16));
+    assert.deepEqual(await deliver({ text: `${right.slice(0, 3).join("")} ${right.slice(3).join("")}` }), { proposed: true, conflict: false }, zero.toString(16));
+    assert.deepEqual([app.state().pairing.candidate, app.get("pairing").misses], [{ user: OWNER.id, name: "Robin" }, 1]);
+    assert.deepEqual(told(sent).map(([, text]) => text), ["That code didn't match. Check it on the page where you started, and send it again.", ALMOST]);
+  }
+  // circled digits and superscripts are numerals, not decimal digits:
+  // no code, no miss, no answer
+  const { app, deliver, sent } = pairing();
+  for (const text of ["①②③④⑤⑥", "¹²³⁴⁵⁶"]) {
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text }), { ignored: "not its owner's" }, text);
+  }
+  assert.deepEqual([app.state().pairing.candidate, app.get("pairing").misses, told(sent)], [null, 0, []]);
+});
+
+test("its link pairs as before: the account whose /start carries it is proposed, the page's question the same", async () => {
+  const { app, deliver, sent, made } = pairing();
+  assert.deepEqual(await deliver({ text: `/start ${nonceOf(made)}` }), { proposed: true, conflict: false });
+  assert.deepEqual(app.state().pairing.candidate, { user: OWNER.id, name: "Robin" });
+  assert.deepEqual(told(sent), [[OWNER.id, ALMOST]]);
+});
+
+test("No leaves nothing paired, whichever way the account answered, and its code or link pairs no one after", async () => {
+  for (const answer of [(made) => made.code, (made) => `/start ${nonceOf(made)}`]) {
+    const { app, deliver, sent, made } = pairing();
+    assert.equal((await deliver({ text: answer(made) })).proposed, true);
+    app.unpair({}, { agent: null });
+    assert.deepEqual([app.state().paired, app.state().pairing], [null, null]);
+    const again = await deliver({ text: answer(made) });
+    assert.deepEqual([again.proposed, app.state().pairing, app.state().paired], [false, null, null]);
+    assert.match(sent.at(-1).text, /^That (code|link) has expired\. Start again from the page\.$/);
+  }
+});
+
+test("two accounts answering one pairing, by its link or by its code, propose no one, and its owner pairs again", async () => {
+  for (const [first, second] of [["code", "link"], ["link", "code"], ["code", "code"]]) {
+    const { app, deliver, sent, made } = pairing();
+    const answer = (how) => (how === "code" ? made.code : `/start ${nonceOf(made)}`);
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: answer(first) }), { proposed: true, conflict: false });
+    assert.deepEqual(await deliver({ text: answer(second) }), { proposed: false, conflict: true });
+    assert.deepEqual([app.state().pairing, app.state().paired], [null, null]);
+    assert.deepEqual(told(sent).at(-1), [OWNER.id, "Two accounts answered this pairing, so it was cancelled. Start again from the page."]);
+  }
+});
+
+test("a mistyped code is answered so in Telegram, and five wrong codes, from anyone, end the pairing: its right code then pairs no one", async () => {
+  const { app, deliver, sent, made } = pairing();
+  const wrong = another(made.code);
+  // a wrong code, from a stranger and from its owner, and one too short
+  for (const [from, chat, text] of [[SAM, SAM_CHAT, wrong], [SAM, SAM_CHAT, wrong], [OWNER, CHAT, `${made.code.slice(0, 5)}`], [OWNER, CHAT, wrong]]) {
+    assert.deepEqual(await deliver({ from, chat, text }), { proposed: false, conflict: false, why: "wrong" });
+  }
+  assert.deepEqual(told(sent).at(-1), [OWNER.id, "That code didn't match. Check it on the page where you started, and send it again."]);
+  assert.equal(app.state().pairing.candidate, null, "still waiting");
+  assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: wrong }), { proposed: false, conflict: false, why: "ended" });
+  assert.deepEqual(told(sent).at(-1), [SAM.id, "Too many wrong codes, so pairing was cancelled. Start again from the page."]);
+  assert.equal(app.state().pairing, null);
+  assert.deepEqual(await deliver({ text: made.code }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual([app.state().pairing, app.state().paired], [null, null]);
+  // a pairing made again takes its own code
+  const again = app.pair({}, { agent: null });
+  assert.deepEqual(await deliver({ text: again.code }), { proposed: true, conflict: false });
+});
+
+test("a pairing's candidate is lost to too many wrong codes after it, and its owner's Yes then pairs no one", async () => {
+  const { app, deliver, made } = pairing();
+  assert.equal((await deliver({ text: made.code })).proposed, true);
+  for (let i = 0; i < 5; i++) await deliver({ from: SAM, chat: SAM_CHAT, text: another(made.code) });
+  assert.equal(app.state().pairing, null);
+  assert.throws(() => app.confirm({ user: OWNER.id }, { agent: null }), /pair again/);
+  assert.equal(app.state().paired, null);
+});
+
+test("a link of an earlier pairing's is answered as expired, and costs the pairing nothing", async () => {
+  const { app, deliver, sent, made } = pairing();
+  for (let i = 0; i < 6; i++) assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: `/start ${"0".repeat(32)}` }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual(told(sent).at(-1), [SAM.id, "That link has expired. Start again from the page."]);
+  assert.deepEqual(await deliver({ text: made.code }), { proposed: true, conflict: false });
+});
+
+test("past its ten minutes, its code and its link are each answered as expired, and propose no one", async () => {
+  const { app, deliver, sent, made } = pairing();
+  app.put("pairing", { ...app.get("pairing"), expires: Date.now() - 1 });
+  assert.equal(app.state().pairing, null);
+  assert.deepEqual(await deliver({ text: made.code }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual(await deliver({ text: `/start ${nonceOf(made)}` }), { proposed: false, conflict: false, why: "expired" });
+  assert.deepEqual(told(sent), [[OWNER.id, "That code has expired. Start again from the page."], [OWNER.id, "That link has expired. Start again from the page."]]);
+  assert.equal(app.get("pairing").candidate, null);
+});
+
+test("a bare /start from an account not paired (the bot opened without its link) is told to send the code; the paired account's is its words, as before", async () => {
+  const { app, deliver, sent, published } = pairing();
+  assert.deepEqual(await deliver({ text: "/start" }), { ignored: "not its owner's", told: "how to pair" });
+  assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text: "/start@maple_bot" }), { ignored: "not its owner's", told: "how to pair" });
+  assert.deepEqual(told(sent), [[OWNER.id, HOW_TO_PAIR], [SAM.id, HOW_TO_PAIR]]);
+  assert.notEqual(app.state().pairing, null, "it changes no pairing");
+  app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 7 });
+  sent.length = 0;
+  assert.equal((await deliver({ text: "/start" })).relayed, true);
+  assert.deepEqual([published.at(-1).body.text, told(sent)], ["/start", []]);
+});
+
+test("the paired account's digits are its words to its agent, never a code; anything else from an account not paired is answered by no one, as before", async () => {
+  const { app, deliver, sent, published, made } = pairing();
+  app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 7 });
+  assert.equal((await deliver({ text: made.code })).relayed, true);
+  assert.equal(published.at(-1).body.text, made.code);
+  assert.equal(app.get("pairing").misses ?? 0, 0);
+  for (const text of ["let me in", "my code is 123456", "+1 555 0100"]) {
+    assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, text }), { ignored: "not its owner's" });
+  }
+  // a photo captioned with its code is no code either
+  assert.deepEqual(await deliver({ from: SAM, chat: SAM_CHAT, caption: made.code, photo: [{ file_id: "p1", width: 1, height: 1 }] }), { ignored: "not its owner's" });
+  assert.deepEqual(told(sent), []);
+  assert.equal(app.state().pairing.candidate, null);
+});
+
+test("a forwarded code, or one sent through an inline bot, pairs no one and costs nothing: only its owner's own words answer", async () => {
+  const { app, deliver, sent, made } = pairing();
+  assert.deepEqual(await deliver({ forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Ana" }, text: made.code }), { ignored: "not its owner's" });
+  assert.deepEqual(await deliver({ via_bot: { id: 5, is_bot: true, first_name: "Wiki", username: "wiki" }, text: made.code }), { ignored: "not its owner's" });
+  assert.deepEqual([app.get("pairing").candidate, app.get("pairing").misses ?? 0, told(sent)], [null, 0, []]);
+});
+
+test("a pairing made before codes (its link alone, as a release before kept it) still pairs by its link, and shows no code", async () => {
+  const { app, deliver } = pairing();
+  const nonce = "c".repeat(32);
+  app.put("pairing", { nonce, expires: Date.now() + 60_000, link: `https://t.me/maple_bot?start=${nonce}`, candidate: null });
+  assert.equal(app.state().pairing.code, null);
+  assert.deepEqual(await deliver({ text: "123456" }), { proposed: false, conflict: false, why: "wrong" });
+  assert.deepEqual(await deliver({ text: `/start ${nonce}` }), { proposed: true, conflict: false });
 });

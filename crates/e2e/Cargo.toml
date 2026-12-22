@@ -33,3 +33,9 @@ tar = { version = "0.4", default-features = false }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 # a computer's room, as the move-big section gives its CLI one (setrlimit)
 libc = "=0.2.189"
+
+[build-dependencies]
+# The Apps page race probe's positions in the shell bundle.
+fragment-templates = { path = "../templates", features = ["embed"] }
+anyhow = "1"
+serde_json = "1"

@@ -3,7 +3,9 @@
 //! a few fields. Pure and bounded: each part is a slice of the body, never
 //! a copy, and a body out of shape is refused whole, saying where. A form
 //! is written the same way (`form`): a transcription sent on to an
-//! OpenAI-compatible API.
+//! OpenAI-compatible API; or around a file too big to hold (`around`), its
+//! bytes streamed between the two halves written: a job's fetch carrying
+//! one of its blobs as a form's file (`steps::Form`).
 //!
 //! Ours rather than the runtime's `Request::form_data()`: the route's
 //! NIP-98 signature binds the body's hash, so the cell reads the bytes
@@ -131,32 +133,82 @@ pub fn header_safe(s: &str) -> bool {
     (1..=HEADER_VALUE_MAX_BYTES).contains(&s.len()) && s.bytes().all(|b| (0x20..0x7f).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
 }
 
-/// `fields` as a `multipart/form-data` body with `boundary`, 1 to
-/// `BOUNDARY_MAX` letters, digits and `-`; `None` when the boundary occurs
-/// in a field's bytes (a random one does not: its caller picks another).
-pub fn form(boundary: &str, fields: &[Field<'_>]) -> Option<Vec<u8>> {
+/// A file's name, in UTF-8 bytes, as `file_name` writes it at most.
+pub const FILE_NAME_MAX_BYTES: usize = 256;
+
+/// A file's name from anyone (a job's, its agent's) as a form's
+/// `filename` carries it, quoted: a quote and a backslash percent-encoded
+/// (`%22`, `%5C`), as a browser writes a quote (HTML's form encoding), so
+/// neither ends its parameter, and the rest as it is, UTF-8 included, as
+/// a browser sends it. `None` for an empty one, one past
+/// `FILE_NAME_MAX_BYTES` written, or one with a control character (a line
+/// break would end its header).
+pub fn file_name(s: &str) -> Option<String> {
+    let written = s.replace('"', "%22").replace('\\', "%5C");
+    (!written.is_empty() && written.len() <= FILE_NAME_MAX_BYTES && !written.chars().any(char::is_control)).then_some(written)
+}
+
+/// Whether a file's name may be written in its quotes as it is: as
+/// `file_name` writes one.
+fn quotable(s: &str) -> bool {
+    (1..=FILE_NAME_MAX_BYTES).contains(&s.len()) && !s.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+}
+
+/// Writes `f`'s boundary line and headers, through the blank line its
+/// bytes follow.
+fn head(out: &mut Vec<u8>, open: &str, f: &Field<'_>) {
+    assert!(header_safe(f.name) && f.filename.is_none_or(quotable) && f.content_type.is_none_or(header_safe), "a form's fields are its writer's own, header-safe");
+    out.extend(format!("{open}\r\nContent-Disposition: form-data; name=\"{}\"", f.name).as_bytes());
+    if let Some(file) = f.filename {
+        out.extend(format!("; filename=\"{file}\"").as_bytes());
+    }
+    if let Some(kind) = f.content_type {
+        out.extend(format!("\r\nContent-Type: {kind}").as_bytes());
+    }
+    out.extend(b"\r\n\r\n");
+}
+
+/// `fields`, each whole, after the boundary line their caller wrote:
+/// `None` when the boundary occurs in a field's bytes.
+fn fields_of(boundary: &str, fields: &[Field<'_>], room: usize) -> Option<(String, Vec<u8>)> {
     assert!((1..=BOUNDARY_MAX).contains(&boundary.len()) && boundary.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "a form's boundary is the writer's own: {boundary:?}");
-    let named = |f: &Field<'_>| [Some(f.name), f.filename, f.content_type].into_iter().flatten().all(header_safe);
-    assert!(fields.len() <= PARTS_MAX && fields.iter().all(named), "a form's fields are the writer's own, header-safe");
+    assert!(fields.len() <= PARTS_MAX, "a form has at most {PARTS_MAX} parts");
     let open = format!("--{boundary}");
     if fields.iter().any(|f| find(f.data, open.as_bytes(), 0).is_some()) {
         return None;
     }
-    let mut out = Vec::with_capacity(fields.iter().map(|f| f.data.len() + 256).sum::<usize>() + open.len() + 4);
+    let mut out = Vec::with_capacity(fields.iter().map(|f| f.data.len() + 256).sum::<usize>() + room);
     for f in fields {
-        out.extend(format!("{open}\r\nContent-Disposition: form-data; name=\"{}\"", f.name).as_bytes());
-        if let Some(file) = f.filename {
-            out.extend(format!("; filename=\"{file}\"").as_bytes());
-        }
-        if let Some(kind) = f.content_type {
-            out.extend(format!("\r\nContent-Type: {kind}").as_bytes());
-        }
-        out.extend(b"\r\n\r\n");
+        head(&mut out, &open, f);
         out.extend(f.data);
         out.extend(b"\r\n");
     }
+    Some((open, out))
+}
+
+/// `fields` as a `multipart/form-data` body with `boundary`, 1 to
+/// `BOUNDARY_MAX` letters, digits and `-`; `None` when the boundary occurs
+/// in a field's bytes (a random one does not: its caller picks another).
+pub fn form(boundary: &str, fields: &[Field<'_>]) -> Option<Vec<u8>> {
+    let (open, mut out) = fields_of(boundary, fields, boundary.len() + 6)?;
     out.extend(format!("{open}--\r\n").as_bytes());
     Some(out)
+}
+
+/// A form around a file its writer does not hold: `fields`, then `file`'s
+/// part (its name, file name and type; it carries no bytes here), whose
+/// bytes its caller sends between the two halves answered: what comes
+/// before them, through the blank line after the file's headers, and what
+/// comes after, from the line break before the closing boundary. `None`
+/// when the boundary occurs in a field's bytes. The file's own bytes are
+/// not looked at: a random boundary (its caller's) is in them only by a
+/// chance of one in 2^128.
+pub fn around(boundary: &str, fields: &[Field<'_>], file: Field<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
+    assert!(file.data.is_empty() && file.filename.is_some(), "the file a form goes around is named, and carries no bytes");
+    assert!(fields.len() < PARTS_MAX, "a form has at most {PARTS_MAX} parts, its file one");
+    let (open, mut before) = fields_of(boundary, fields, 512)?;
+    head(&mut before, &open, &file);
+    Some((before, format!("\r\n{open}--\r\n").into_bytes()))
 }
 
 /// The parts of `body`, a `multipart/form-data` body with `boundary`.
@@ -269,6 +321,37 @@ mod tests {
             assert!(!header_safe(bad), "{bad:?}");
         }
         assert!(header_safe("voice memo (1).m4a") && header_safe("audio/mp4"));
+    }
+
+    /// Valid: a form written around a file, the file's bytes sent between
+    /// its halves, reads back as `form` writes the same fields whole, its
+    /// file's name as a browser writes it (UTF-8 as it is, a quote and a
+    /// backslash percent-encoded).
+    #[test]
+    fn a_form_around_a_file_reads_as_written_whole() {
+        let bytes = b"%PDF-1.7\r\n--fragment-y\r\n\x00\xff".to_vec();
+        let name = file_name("R\u{e9}sum\u{e9} \"final\" a\\b.pdf").unwrap();
+        assert_eq!(name, "R\u{e9}sum\u{e9} %22final%22 a%5Cb.pdf");
+        let fields = [Field { name: "chat_id", filename: None, content_type: None, data: b"424242" }];
+        let file = Field { name: "document", filename: Some(&name), content_type: Some("application/pdf"), data: b"" };
+        let (before, after) = around("fragment-0a1b", &fields, file).unwrap();
+        let sent = [before.as_slice(), &bytes, &after].concat();
+        let whole = super::form("fragment-0a1b", &[fields[0], Field { data: &bytes, ..file }]).unwrap();
+        assert_eq!(sent, whole, "its halves and its file are the form written whole");
+        let p = parts(&sent, "fragment-0a1b").unwrap();
+        assert_eq!(p.iter().map(|p| (p.name.as_str(), p.filename.as_deref(), p.content_type.as_deref(), p.data)).collect::<Vec<_>>(), [("chat_id", None, None, &b"424242"[..]), ("document", Some(name.as_str()), Some("application/pdf"), &bytes[..])]);
+        assert_eq!(around("fragment-0a1b", &[Field { data: b"--fragment-0a1b", ..fields[0] }], file), None, "its boundary in a field: another is picked");
+        assert_eq!(around("b", &[], file).map(|(b, a)| [b, a].concat()), super::form("b", &[file]), "a file alone, empty");
+    }
+
+    /// Invalid: a file's name no form may carry in its quotes is none.
+    #[test]
+    fn a_file_name_out_of_shape_is_none() {
+        for bad in ["", "a\r\nX: y.pdf", "tab\there", "nul\0", &"a".repeat(FILE_NAME_MAX_BYTES + 1), &"\"".repeat(FILE_NAME_MAX_BYTES / 3 + 1)] {
+            assert_eq!(file_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(file_name(&"\u{e9}".repeat(FILE_NAME_MAX_BYTES / 2)).map(|n| n.len()), Some(FILE_NAME_MAX_BYTES), "its bound in bytes, written");
+        assert_eq!(file_name("a;b (1).pdf").as_deref(), Some("a;b (1).pdf"), "in its quotes, a `;` ends nothing");
     }
 
     /// Invalid: what is no multipart form is refused, saying which way.

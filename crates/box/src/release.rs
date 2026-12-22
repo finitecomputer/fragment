@@ -8,9 +8,10 @@
 //! - `cell/`: the cell's release build, as `cargo xtask build` made it,
 //!   with its configs and the Sandbox SDK's JavaScript its entry imports;
 //! - `release.json`: its `Manifest`, which names the agents' computer image
-//!   by its registry reference, pinned by its digest: built for every
-//!   architecture before the release is packed, and pulled by the box's
-//!   engine at its first start. A box builds nothing.
+//!   and the SimpleX doors' image, each by its registry reference, pinned
+//!   by its digest: built for every architecture before the release is
+//!   packed, and pulled by the box's engine at its first start. A box
+//!   builds nothing.
 //!
 //! Releases sit side by side under a prefix (`/opt/fragment-box`), as
 //! `releases/<version>`, and `current` names the one the box runs, with
@@ -34,7 +35,7 @@ pub const FILES_MAX: usize = 20_000;
 /// The manifest at most.
 pub const MANIFEST_BYTES_MAX: u64 = 8 << 20;
 /// The images a release names its engine's trust in at most (the agents'
-/// image is one; sandcastle reads 256).
+/// image and the doors' are two; sandcastle reads 256).
 pub const TRUSTED_MAX: usize = 16;
 /// Where the box's engine reads the current release's images
 /// (sandcastle's `trusted_images`, its engine.json; install.md Step 4).
@@ -79,11 +80,18 @@ pub struct Manifest {
     /// rolled back to, but runs only with a config's `computer_image`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer_image: Option<String>,
+    /// The image SimpleX doors run (images/simplex-door: SimpleX's core and
+    /// its runner, one `lite` VM per linked account), pinned as
+    /// `computer_image` is. The box runs doors only when its release names
+    /// one: `None` in a release packed before releases named one, which
+    /// runs none, so its people can't link SimpleX.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door_image: Option<String>,
     /// The images whose root disk the box's engine builds on its own host,
     /// not in a build VM (sandcastle's trusted images, its trust.rs): each
-    /// an id (`valid_image_id`), the config digest of the agents' image for
-    /// this release's architecture, read from the image itself by `box
-    /// pack`. A build VM is nested on a Mac's box: the agents' image took
+    /// an id (`valid_image_id`), the config digest of the agents' image, and
+    /// of the doors', for this release's architecture, read from the image
+    /// itself by `box pack`. A build VM is nested on a Mac's box: the agents' image took
     /// about 29 minutes there. Empty in a release packed before, and in one
     /// whose image the engine already holds (`celld-image:`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -119,6 +127,9 @@ impl Release {
         anyhow::ensure!(manifest.files.len() <= FILES_MAX, "{}: past {FILES_MAX} files", path.display());
         if let Some(image) = &manifest.computer_image {
             anyhow::ensure!(crate::config::pinned_reference(image), "{}: its computer_image {image:?} is no reference pinned by its digest", path.display());
+        }
+        if let Some(image) = &manifest.door_image {
+            anyhow::ensure!(crate::config::pinned_reference(image), "{}: its door_image {image:?} is no reference pinned by its digest", path.display());
         }
         anyhow::ensure!(manifest.trusted_images.len() <= TRUSTED_MAX, "{}: past {TRUSTED_MAX} trusted images", path.display());
         if let Some(id) = manifest.trusted_images.iter().find(|id| !valid_image_id(id)) {
@@ -385,6 +396,7 @@ mod tests {
             schema: schema.into(),
             celld: "celld 0.6.3".into(),
             computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64))),
+            door_image: Some(format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "d".repeat(64))),
             trusted_images: vec![image_id(version)],
             cli: Some("0.15.26".into()),
             files,
@@ -451,9 +463,11 @@ mod tests {
         let old = release(&root, "c3", "s1");
         let mut text: serde_json::Value = serde_json::from_slice(&fs::read(old.dir.join(MANIFEST)).unwrap()).unwrap();
         text.as_object_mut().unwrap().remove("computer_image");
+        text.as_object_mut().unwrap().remove("door_image");
         text.as_object_mut().unwrap().remove("trusted_images");
         text.as_object_mut().unwrap().remove("cli");
         fs::write(old.dir.join(MANIFEST), text.to_string()).unwrap();
+        assert_eq!(Release::at(&old.dir).unwrap().manifest.door_image, None, "a release from before doors: it runs none");
         assert!(prefix.activate(&Release::at(&old.dir).unwrap(), &trust).unwrap().contains("c3 is current"));
         assert_eq!(listed(&trust).0, vec![image_id("b2")], "a release that names none: only the previous one's");
         // that old release's own binary, rolling forward again, writes no
@@ -586,6 +600,11 @@ mod tests {
         m.computer_image = Some("ghcr.io/finitecomputer/fragment-hermes:latest".into());
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
         assert!(Release::at(&a.dir).unwrap_err().to_string().contains("pinned by its digest"));
+        // nor its doors' image
+        let mut m = a.manifest.clone();
+        m.door_image = Some("ghcr.io/finitecomputer/fragment-door:latest".into());
+        fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(Release::at(&a.dir).unwrap_err().to_string().contains("its door_image"));
         // a trusted image named by anything but its id: the engine would
         // read a name as trust in whatever it names
         let mut m = a.manifest.clone();

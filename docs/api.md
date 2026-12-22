@@ -2356,7 +2356,7 @@ steps:
 - `job.call(op, input)`: an operation of this fragment as the run's
   principal, its id `job:<run>:<step>`. Calling a job starts it (`{run,
   status}`), one hop deeper.
-- `job.fetch(url, {method, headers, body, blob?, keep?, type?})` → `{status, ok, headers,
+- `job.fetch(url, {method, headers, body, blob?, form?, keep?, type?})` → `{status, ok, headers,
   text(), json(), blob}`, the app's one way out. `{{NAME}}` in a header value,
   or in the URL's path or query, is the secret `NAME`, filled at the
   egress toward its hosts only (Control API); a fetch elsewhere fails the
@@ -2375,20 +2375,31 @@ steps:
   `FETCH_RESPONSE_MAX_BYTES`, `FETCH_TIMEOUT_MS`. Each carries
   `x-fragment-hops`, and one not GET or HEAD an `Idempotency-Key:
   <fragment>-<life>-r<run>-s<step>` (the same on every try) unless the job
-  set one. A SimpleX connector's fetch of its own door (An agent's doors),
-  and no other, may carry one of its blobs as its body (`blob: <sha256>`,
-  streamed with its length; none such fails the step) or keep the door's
-  answer as one of its blobs (`keep: true`: a 2xx's body, the file
-  `x-door-sha256` names, at most `BLOB_MAX_BYTES`, its bytes checked
-  against that name as they are stored). An open hosted door's GET
-  elsewhere, and no other app's, may keep its answer too: a file its
-  owner sent through it (Telegram's), whose 2xx body names no SHA-256, so
-  it is hashed as it streams, at most the deployment's
-  `limits.uploadMaxBytes` (a person's file; past it the step fails for
-  good), then asked again and stored under that name, its bytes checked
-  against it. A kept file is served as `type` says, or else as its answer
-  said, when that is passive media; answered `blob: {sha256, size, type}`
-  and no body.
+  set one. **A file moves** by one rule: a connector's, to or from its own
+  door (a SimpleX connector's, An agent's doors), or with the internet
+  while it is an open hosted door (its vendor: Telegram's), and no other
+  app's, since an open door's code is the platform's template and only
+  its owner edits it. Its door is read again in the turn its request
+  goes: a connector unlinked, linked to another agent or shut while its
+  step waited sends nothing, and the step fails. Out, one of its blobs (`blob: <sha256>`; none such
+  fails the step) goes as its body, streamed with its length, or as the
+  one file of a multipart form (`form: {<field>: <text>, <field>: {blob,
+  name, type}}`: its text fields, at most 15 and `FETCH_BODY_MAX_BYTES`
+  between them, then the blob's part, its name in UTF-8 with a quote or
+  backslash percent-encoded as a browser writes them, its type a plain
+  media type, else `application/octet-stream`; streamed between the
+  form's halves with the whole's length, around a random boundary, its
+  `content-type` the platform's): Telegram's `sendDocument`. In, its
+  answer is kept as one of its blobs (`keep: true`): from its door, a
+  2xx's body, the file `x-door-sha256` names, at most `BLOB_MAX_BYTES`,
+  its bytes checked against that name as they are stored; from its
+  vendor, a GET's alone (a file its owner sent through it: Telegram's
+  file link), whose 2xx body names no SHA-256, so it is hashed as it
+  streams, at most the deployment's `limits.uploadMaxBytes` (a person's
+  file; past it the step fails for good), then asked again and stored
+  under that name, its bytes checked against it. A kept file is served
+  as `type` says, or else as its answer said, when that is passive
+  media; answered `blob: {sha256, size, type}` and no body.
 - `job.publish(channel, body, kind)`: a record.
 - `job.sleep(ms | "N seconds|minutes|hours|days")`, up to 30 days.
 - `job.members()`, `job.people(ids)` (at most 64), `job.presence()`: as the
@@ -2439,7 +2450,9 @@ steps:
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);
 `job.door` is a connector's `{relayed, to}` while it is an open door (An
-agent's doors), else null.
+agent's doors), else null; `job.inbox` is the URL outside senders reach
+its inbox at (a webhook's: `FRAGMENT_INBOX_URL`'s origin, else the
+platform's, as a page's hello says `inbox`, never a home's).
 
 The method re-runs from the top at every step with the answers so far, so
 it must reach its steps in the same order and change nothing but through
@@ -2879,7 +2892,7 @@ is what other parties rely on.
 | `GET /about`, `/privacy`, `/terms` | static pages, for anyone |
 | `GET /admin` | the operators' page (Operators: the admin) |
 | `GET /share/<name>` | the share sheet (Sharing) |
-| `GET /__shell/<file>` | the shell's files. Its page's script and stylesheets are named by their hash (`shell.<hash>.js`, with its source map) and `immutable`; its script is one bundle, so its modules have no address of their own. The rest keep their names: asked for by version (`?v=<hash>`) `immutable`, else revalidated |
+| `GET /__shell/<file>` | the shell's files. Its page's script and stylesheets are named by their hash (`shell.<hash>.js`) and `immutable`. Its script is one bundle. The release serves neither its individual modules nor its source map. The rest keep their names: asked for by version (`?v=<hash>`) `immutable`, else revalidated |
 
 **The shell's session.** A request on the platform's host is taken as the
 signed-in person when it carries `x-fragment-shell: 1` and
@@ -3192,12 +3205,12 @@ nor speak through one (`fragment_core::door`):
   connectors may each be a door of one agent; an unlink leaves the agent
   a viewer. Its bound agent, acting as itself, uploads the files its
   replies there carry (`PUT /api/f/{name}/blobs/{sha256}`: rule 5's one
-  exception, `fragment_core::permit`), which its door sends on where it
-  can (a SimpleX door's) and says are in the chat where it cannot
-  (Telegram's); it is a viewer there for all else. Its owner's files come
-  in through either: kept as the connector's blobs (`job.fetch`'s `keep`)
-  and named by the relayed record's `attachments`, as a file attached in
-  the chat is. Its rules are
+  exception, `fragment_core::permit`), which its door sends on (a SimpleX
+  door's through its door, Telegram's as a Bot API upload: `job.fetch`'s
+  `blob` and `form`); it is a viewer there for all else. Its owner's
+  files come in through either: kept as the connector's blobs
+  (`job.fetch`'s `keep`) and named by the relayed record's
+  `attachments`, as a file attached in the chat is. Its rules are
   cell/src/doors.rs's.
 - **A SimpleX connector's door** (`simplex`) is the platform's SimpleX
   door of the connector's life (cell/door.mjs): named for its name and

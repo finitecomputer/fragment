@@ -1,4 +1,4 @@
-//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
+//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> --door-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
 //! self-hosted box's release (crates/box, release.rs), made from this
 //! checkout: the directory `<out>/<version>/` and its tarball,
 //! `<out>/fragment-box-<version>-linux-<arch>.tar.gz`, with its SHA-256
@@ -24,8 +24,9 @@
 //! - `deploy/providers/`: the connection rows a box's config may name
 //!   (`connections`; devstack::rows), as this checkout tested them;
 //! - `release.json`: its manifest (version, commit, architecture, schema,
-//!   celld, the agents' computer image and its id, the CLI release its
-//!   people install, and every file's SHA-256).
+//!   celld, the agents' computer image and the SimpleX doors' image and
+//!   their ids, the CLI release its people install, and every file's
+//!   SHA-256).
 //!
 //! That CLI release is `--cli`, else the one finite.chat names as it is
 //! packed (`x-fragment-cli`: production's, which CI published and
@@ -36,17 +37,18 @@
 //! The agents' image is not built here, nor on the box: `--computer-image`
 //! names it, as CI built and published it for every architecture, by its
 //! registry reference pinned to the digest of its multi-architecture index.
-//! The box's engine pulls it once, at its first start, and builds its
-//! root disk on its own host when the release names the image's id
-//! (`Manifest::trusted_images`, which `fragment-box activate` writes for
-//! the engine). That id, the config digest of the image for this
+//! `--door-image` names the SimpleX doors' image the same way (images.yml's
+//! `publish (door)`, its `door-image.json`). The box's engine pulls each
+//! once, at its first start, and builds its root disk on its own host when
+//! the release names the image's id (`Manifest::trusted_images`, which
+//! `fragment-box activate` writes for the engine). That id, the config digest of the image for this
 //! architecture, is read from the registry here, each document by its
 //! digest and checked against it (`registry`): never copied by hand, and
 //! another whenever the pinned image is.
 //!
 //! The version is the commit's (12 hex digits), `-dirty` after it when
 //! the tree has changes, then 8 hex digits of what the release holds (its
-//! files' SHA-256s, and the image it names), unless `--version` names one:
+//! files' SHA-256s, and the images it names), unless `--version` names one:
 //! two packs of one commit with another celld, or another image, are two
 //! releases, never one directory unpacked over the other on a box.
 //!
@@ -68,6 +70,7 @@ use fragment_devstack as devstack;
 struct Args {
     celld: PathBuf,
     computer_image: String,
+    door_image: String,
     /// The CLI release its people install: `--cli`, else finite.chat's.
     cli: Option<String>,
     out: PathBuf,
@@ -75,15 +78,16 @@ struct Args {
 }
 
 fn args(args: &[String]) -> Result<Args> {
-    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]";
+    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> --door-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]";
     let Some(("pack", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) else { bail!("{usage}") };
-    let (mut celld, mut image, mut cli, mut out, mut version) = (None, None, None, None, None);
+    let (mut celld, mut image, mut door, mut cli, mut out, mut version) = (None, None, None, None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().context(usage);
         match a.as_str() {
             "--celld" => celld = Some(PathBuf::from(value()?)),
             "--computer-image" => image = Some(value()?),
+            "--door-image" => door = Some(value()?),
             "--cli" => cli = Some(value()?),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--version" => version = Some(value()?),
@@ -95,10 +99,17 @@ fn args(args: &[String]) -> Result<Args> {
         fragment_box::config::pinned_reference(&computer_image),
         "--computer-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the box's engine holds (`celld-image:<64 hex>`), not {computer_image:?}: a box builds no image"
     );
+    // every release runs SimpleX doors (FIN-1289): one packed without would
+    // take that way in away from a box that upgraded to it
+    let door_image = door.context(usage)?;
+    anyhow::ensure!(
+        fragment_box::config::pinned_reference(&door_image),
+        "--door-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`: images.yml's door-image.json), or an image the box's engine holds (`celld-image:<64 hex>`), not {door_image:?}: a box builds no image"
+    );
     if let Some(v) = cli.as_deref() {
         anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "--cli is a published CLI release, major.minor.patch, not {v:?}");
     }
-    Ok(Args { celld: celld.context(usage)?, computer_image, cli, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
+    Ok(Args { celld: celld.context(usage)?, computer_image, door_image, cli, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
 }
 
 pub fn run(argv: &[String]) -> Result<()> {
@@ -150,10 +161,11 @@ pub fn run(argv: &[String]) -> Result<()> {
     release::walk(&dir, &dir, &mut files)?;
     let version = match a.version {
         Some(v) => v,
-        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image, &cli)[..8]),
+        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &[&a.computer_image, &a.door_image], &cli)[..8]),
     };
-    let trusted_images = trusted_images(&a.computer_image, arch)?;
-    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, cli: Some(cli), files };
+    let mut trusted = trusted_images(&a.computer_image, arch)?;
+    trusted.extend(trusted_images(&a.door_image, arch)?);
+    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), door_image: Some(a.door_image), trusted_images: trusted, cli: Some(cli), files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
     // named for its version: a pack of the same contents again replaces
     // its own copy here, under --out, and nothing else
@@ -170,8 +182,9 @@ pub fn run(argv: &[String]) -> Result<()> {
     let name = tarball.file_name().and_then(|n| n.to_str()).context("the tarball's name")?;
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
     println!("box release {version} ({arch}, schema {}, {}): {} files; computers on {}", manifest.schema, manifest.celld, manifest.files.len(), manifest.computer_image.as_deref().unwrap_or_default());
+    println!("  doors:     {}", manifest.door_image.as_deref().unwrap_or_default());
     println!("  cli:       {}", manifest.cli.as_deref().unwrap_or_default());
-    println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the image)".to_string() } else { manifest.trusted_images.join(", ") });
+    println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the images)".to_string() } else { manifest.trusted_images.join(", ") });
     println!("  directory: {}", dir.display());
     println!("  cell:      {}", dir.join("cell").display());
     println!("  tarball:   {} (sha256 {sum})", tarball.display());
@@ -335,14 +348,16 @@ mod registry {
 
 /// The SHA-256 of a release's files as its manifest lists them (each path
 /// and its SHA-256, in order): what it holds, in hex.
-fn contents_key(files: &BTreeMap<String, String>, computer_image: &str, cli: &str) -> String {
+fn contents_key(files: &BTreeMap<String, String>, images: &[&str], cli: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
-    // the image and CLI release it names, which no file holds: one commit
-    // packed again with another is another release, never one unpacked
-    // over it
-    hasher.update(computer_image.as_bytes());
-    hasher.update(b"\n");
+    // the images (the agents', the doors') and CLI release it names, which
+    // no file holds: one commit packed again with another is another
+    // release, never one unpacked over it
+    for image in images {
+        hasher.update(image.as_bytes());
+        hasher.update(b"\n");
+    }
     hasher.update(cli.as_bytes());
     hasher.update(b"\n");
     for (path, sum) in files {
@@ -379,8 +394,9 @@ fn install(from: &Path, to: &Path) -> Result<()> {
 
 /// The cell, staged at `to` as the e2e stages it (its release build, its
 /// configs less `build`, its shim), less what the box names itself: the
-/// computers' images (the release's pinned one, `Manifest::computer_image`) and
-/// the SimpleX doors' class, which a box runs none of. Beside it, the npm
+/// computers' images and the SimpleX doors' (the release's pinned ones,
+/// `Manifest::computer_image` and `door_image`), each container class kept
+/// with none, which the box fills (fragment_box::stack::plan), or drops. Beside it, the npm
 /// packages its entry imports (`npm_closure`), which celld's esbuild finds
 /// above the entry.
 fn stage_cell(root: &Path, to: &Path) -> Result<PathBuf> {
@@ -388,9 +404,10 @@ fn stage_cell(root: &Path, to: &Path) -> Result<PathBuf> {
     let path = cell.join("wrangler.jsonc");
     let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
     let containers = config["containers"].as_array_mut().context("the cell's config names its containers")?;
-    containers.retain(|c| c["class_name"] != devstack::DOOR_CLASS);
-    let computer = containers.iter_mut().find(|c| c["class_name"] == devstack::COMPUTER_CLASS).context("the cell's config has the computers' class")?;
-    computer["images"] = serde_json::json!({});
+    for class in [devstack::COMPUTER_CLASS, devstack::DOOR_CLASS] {
+        let container = containers.iter_mut().find(|c| c["class_name"] == class).with_context(|| format!("the cell's config has the {class} class"))?;
+        container["images"] = serde_json::json!({});
+    }
     fs::write(&path, serde_json::to_string_pretty(&config)?)?;
     for (package, dir) in npm_closure(root)? {
         copy_dir(&dir, &cell.join("node_modules").join(&package))?;
@@ -497,11 +514,15 @@ fn write_tarball(dir: &Path, version: &str, to: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// Goal: a release names its agents' image pinned by its digest, or is
-    /// not packed: a box builds nothing and trusts no moving tag.
+    /// Goal: a release names its agents' image and its doors' image, each
+    /// pinned by its digest, or is not packed: a box builds nothing and
+    /// trusts no moving tag.
     #[test]
     fn a_release_names_a_pinned_image() {
-        let argv = |image: &str| -> Vec<String> { ["pack", "--celld", "/x/celld", "--computer-image", image].iter().map(|s| s.to_string()).collect() };
+        let argv = |image: &str| -> Vec<String> {
+            let door = format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "b".repeat(64));
+            ["pack", "--celld", "/x/celld", "--computer-image", image, "--door-image", &door].iter().map(|s| s.to_string()).collect()
+        };
         let pinned = format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64));
         assert_eq!(args(&argv(&pinned)).unwrap().computer_image, pinned);
         for bad in ["ghcr.io/finitecomputer/fragment-hermes:latest", "ghcr.io/finitecomputer/fragment-hermes@sha256:abc", ""] {
@@ -509,6 +530,15 @@ mod tests {
         }
         let without: Vec<String> = ["pack", "--celld", "/x/celld"].iter().map(|s| s.to_string()).collect();
         assert!(args(&without).err().expect("refused").to_string().contains("--computer-image"));
+        // and the doors' image, as pinned, or none is packed
+        let door = format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "b".repeat(64));
+        assert_eq!(args(&argv(&pinned)).unwrap().door_image, door);
+        let doorless: Vec<String> = argv(&pinned).into_iter().take(5).collect();
+        assert!(args(&doorless).err().expect("refused").to_string().contains("--door-image"));
+        for bad in ["ghcr.io/finitecomputer/fragment-door:latest", "images/simplex-door/Dockerfile", ""] {
+            let a: Vec<String> = [doorless.clone(), vec!["--door-image".into(), bad.into()]].concat();
+            assert!(args(&a).err().unwrap_or_else(|| panic!("taken: {bad:?}")).to_string().contains("--door-image"), "{bad:?}");
+        }
         // the CLI release: finite.chat's unless named, and named only exactly
         assert_eq!(args(&argv(&pinned)).unwrap().cli, None);
         let with_cli = |v: &str| args(&[argv(&pinned), vec!["--cli".into(), v.into()]].concat());
@@ -526,12 +556,15 @@ mod tests {
         let mut other = files.clone();
         other.insert("bin/celld".into(), "c".repeat(64));
         let image = format!("ghcr.io/o/hermes@sha256:{}", "d".repeat(64));
-        let key = |files: &BTreeMap<String, String>, image: &str| contents_key(files, image, "0.15.26");
+        let door = format!("ghcr.io/o/door@sha256:{}", "f".repeat(64));
+        let key = |files: &BTreeMap<String, String>, image: &str| contents_key(files, &[image, &door], "0.15.26");
         assert_eq!(key(&files, &image), key(&files.clone(), &image));
         assert_ne!(key(&files, &image), key(&other, &image));
-        // the same files naming another image, or another CLI release: another release
+        // the same files naming another image, another doors' image, or
+        // another CLI release: another release
         assert_ne!(key(&files, &image), key(&files, &image.replace('d', "e")));
-        assert_ne!(key(&files, &image), contents_key(&files, &image, "0.15.27"));
+        assert_ne!(key(&files, &image), contents_key(&files, &[&image, &door.replace('f', "e")], "0.15.26"));
+        assert_ne!(key(&files, &image), contents_key(&files, &[&image, &door], "0.15.27"));
         assert_eq!(key(&files, &image).len(), 64);
     }
 
