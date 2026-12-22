@@ -237,6 +237,24 @@ mod tests {
         }
     }
 
+    /// images.yml publishes the SimpleX door's image for boxes on a master
+    /// push that changes any of its inputs, which it builds: each is in its
+    /// `door` filter, and the filter names nothing else but the workflow.
+    #[test]
+    fn the_door_image_watches_every_input() {
+        let root = devstack::repo_root();
+        let workflow = fs::read_to_string(root.join(".github/workflows/images.yml")).unwrap();
+        let lines: Vec<&str> = workflow.lines().collect();
+        let at = lines.iter().position(|l| l.trim() == "door:" && l.starts_with("            ")).expect("the `door` filter");
+        let globs: Vec<&str> = lines[at + 1..].iter().map(|l| l.trim()).take_while(|l| l.starts_with("- ") || l.starts_with('#')).filter_map(|l| l.strip_prefix("- ")).collect();
+        let mut want: Vec<String> = by_name("door").unwrap().inputs.iter().map(|input| if root.join(input).is_dir() { format!("{input}/**") } else { input.to_string() }).collect();
+        want.push(".github/workflows/images.yml".into());
+        want.sort();
+        let mut got: Vec<String> = globs.iter().map(|g| g.to_string()).collect();
+        got.sort();
+        assert_eq!(got, want, "the door filter is the door image's inputs and the workflow");
+    }
+
     /// images.yml's `check` runs on a change to anything the images'
     /// workspace compiles in: images/, and each file outside it that one of
     /// its sources includes (`include_str!`, `include_bytes!`), each in

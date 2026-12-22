@@ -334,9 +334,13 @@ pub const COMPUTER_CLASS: &str = "Computer";
 
 /// The SimpleX door's container class (cell/door.mjs): in a local node's
 /// config only when it runs doors (`Fleet::doors`). Its image (SimpleX's
-/// core and its runner, built from source) would be every stack's cost; a
-/// node without it still has the door's object, which says it runs none.
+/// core and its runner, built from source, or a box's pinned one,
+/// `Fleet::door_image`) would be every stack's cost; a node without it
+/// still has the door's object, which says it runs none.
 pub const DOOR_CLASS: &str = "SimplexDoor";
+
+/// The image a node's door class runs (cell/door.mjs takes `images.door`).
+const DOOR_IMAGE: &str = "door";
 
 /// `config` less the container class `class`: a node's that runs none of
 /// its containers (`COMPUTER_CLASS`, `DOOR_CLASS`) builds none of its images.
@@ -376,13 +380,15 @@ pub fn cleaner_local_config(project: &Path) -> PathBuf {
 /// remote-only bindings, its secrets bound by name (`secrets`, each a
 /// binding and its secret's name) in the local node's store (wrangler's,
 /// or celld's backend), as a deploy binds them in the account's, `images`
-/// beside its own computer images, and, for a wrangler node (`own_images`),
+/// beside its own computer images, `door_image` (a box's, pinned) in place
+/// of the door class's own, and, for a wrangler node (`own_images`),
 /// every one built from a Dockerfile of its own (`containers::scope_images`),
 /// so that no other stack's teardown removes its computers. A celld node's
 /// are the images' own: celld names its containers itself, and an image
 /// labeled for a project would be a new image every run, which its krun
 /// engine loads again and keeps (docs/self-host.md, seam 2).
-fn write_local_config(project: &Path, secrets: &[(String, &str)], admin_secrets: &[(String, &str)], images: &[(String, serde_json::Value)], computers: bool, doors: bool, own_images: bool) -> Result<PathBuf> {
+#[allow(clippy::too_many_arguments)]
+fn write_local_config(project: &Path, secrets: &[(String, &str)], admin_secrets: &[(String, &str)], images: &[(String, serde_json::Value)], computers: bool, doors: bool, door_image: Option<&serde_json::Value>, own_images: bool) -> Result<PathBuf> {
     let mut config = read_config(project)?;
     for (runs, class) in [(computers, COMPUTER_CLASS), (doors, DOOR_CLASS)] {
         if !runs {
@@ -395,6 +401,12 @@ fn write_local_config(project: &Path, secrets: &[(String, &str)], admin_secrets:
         for (name, image) in images {
             anyhow::ensure!(named.insert(name.clone(), image.clone()).is_none(), "the image {name} is the config's own already");
         }
+    }
+    if let Some(image) = door_image {
+        anyhow::ensure!(doors, "a door image is for a node that runs doors");
+        let containers = config["containers"].as_array_mut().context("the config names its containers")?;
+        let door = containers.iter_mut().find(|c| c["class_name"] == DOOR_CLASS).with_context(|| format!("{} has no {DOOR_CLASS} class to run doors in", project.join("wrangler.jsonc").display()))?;
+        door["images"] = serde_json::json!({ DOOR_IMAGE: image });
     }
     absolute_images(&mut config, project)?;
     if own_images {
@@ -653,6 +665,11 @@ pub struct Fleet {
     /// as its config names one: dev's Hermes image (`hermes_image`), with
     /// `cargo xtask dev --real-agent`.
     pub images: Vec<(String, serde_json::Value)>,
+    /// The SimpleX doors' image in place of the config's own (its
+    /// Dockerfile, built as the node starts), as its config names one: a
+    /// box's, pinned by its digest (its release's `door_image`), which its
+    /// engine pulls. Only with `doors`.
+    pub door_image: Option<serde_json::Value>,
     pub computer_snapshots: bool,
     /// Whether it runs computers (`COMPUTER_CLASS`'s container, and its
     /// images built as the node starts): dev's always, an e2e run's when a
@@ -837,7 +854,7 @@ impl Fleet {
         let bound = self.bound();
         // wrangler's store is wrangler's alone: its node is wrangler's
         let on_wrangler = matches!(self.secrets, Secrets::Store);
-        write_local_config(project, &bound.cell(), &bound.admin(), &self.images, self.computers, self.doors, on_wrangler)?;
+        write_local_config(project, &bound.cell(), &bound.admin(), &self.images, self.computers, self.doors, self.door_image.as_ref(), on_wrangler)?;
         match &self.secrets {
             Secrets::Store => {
                 let tools = tools.context("wrangler's local Secrets Store is seeded by its own wrangler: name the tools")?;
@@ -1573,7 +1590,7 @@ mod tests {
             std::fs::copy(super::cell_dir().join(c), dir.join(c)).unwrap();
         }
         let classes = |computers, doors| {
-            let path = super::write_local_config(&dir, &[], &[], &[], computers, doors, true).unwrap();
+            let path = super::write_local_config(&dir, &[], &[], &[], computers, doors, None, true).unwrap();
             let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             config["containers"].as_array().unwrap().iter().map(|c| c["class_name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
         };
@@ -1582,7 +1599,17 @@ mod tests {
         assert_eq!(classes(false, true), [super::DOOR_CLASS]);
         assert!(classes(false, false).is_empty(), "no container, so no image built at boot");
         let hermes = [("hermes".to_string(), serde_json::json!({ "dockerfile": "/x/Dockerfile", "build_context": "/x" }))];
-        assert!(super::write_local_config(&dir, &[], &[], &hermes, false, false, true).is_err(), "a computer image for a node with no computers");
+        assert!(super::write_local_config(&dir, &[], &[], &hermes, false, false, None, true).is_err(), "a computer image for a node with no computers");
+        // a box's doors: its pinned image in place of the Dockerfile, which
+        // no node then builds; refused for a node that runs no doors
+        let pinned = serde_json::json!({ "image": format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "d".repeat(64)) });
+        for _ in 0..2 {
+            let path = super::write_local_config(&dir, &[], &[], &[], true, true, Some(&pinned), false).unwrap();
+            let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let door = config["containers"].as_array().unwrap().iter().find(|c| c["class_name"] == super::DOOR_CLASS).unwrap();
+            assert_eq!(door["images"], serde_json::json!({ "door": pinned }), "the pinned image alone");
+        }
+        assert!(super::write_local_config(&dir, &[], &[], &[], true, false, Some(&pinned), false).unwrap_err().to_string().contains("runs doors"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1602,7 +1629,7 @@ mod tests {
             std::fs::copy(super::cell_dir().join(c), dir.join(c)).unwrap();
         }
         let stub = |own_images| {
-            let path = super::write_local_config(&dir, &[], &[], &[], true, false, own_images).unwrap();
+            let path = super::write_local_config(&dir, &[], &[], &[], true, false, None, own_images).unwrap();
             let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
             config["containers"][0]["images"]["stub"]["dockerfile"].as_str().unwrap().to_string()
         };

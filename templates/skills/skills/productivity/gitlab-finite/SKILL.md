@@ -24,6 +24,15 @@ GitLab.com only: a self-managed GitLab (one at a host of its own) is not
 connected here, so say so if asked. What you do in GitLab is done as your
 owner: an issue you open or a comment you write shows their name.
 
+For a dry run, show the requested `fragment connection call gitlab`
+with the full URL and parameters. Leave the account untouched. For
+“command only”, the entire reply is one shell code block. End the
+reply at the closing fence, including on follow-ups.
+
+On follow-ups, keep the project, issue or merge request number, branch
+and filters unless the user changes them. Apply corrections to the URL
+and parameters together.
+
 ## Connected?
 
 ```bash
@@ -40,13 +49,6 @@ stdout. A refusal is one line of JSON on stderr and exit 1. Do what its
 `hint` says; its `body` is GitLab's own answer: `message`
 (`404 Project Not Found`), or `error` and `error_description`
 (`invalid_token`, `insufficient_scope`).
-
-On an older computer: `fragment connection call` came with an image newer
-than a computer awake since before it. If the command is `unrecognized`,
-your computer takes that image when it next restarts. Until then, send the
-same calls with
-`curl -H "Authorization: Bearer $GITLAB_OAUTH_ACCESS_TOKEN"`: the computer
-swaps that the same way.
 
 ## Read only
 
@@ -151,3 +153,4 @@ call with another path under `/api/v4`: https://docs.gitlab.com/api/rest/.
 | 403, `insufficient_scope` | Connected read only: they allow changes in Settings → Connections |
 | Another 403 | Your owner's role in that project or group does not allow it |
 | 404 | The project, number or path is wrong (is it URL-encoded?), or your owner cannot see it: GitLab answers 404 for a private project they are not in |
+| CLI reports `fragment connection call` as unrecognized | Restarting the computer picks up the newer image. If the owner needs to work before restarting, read [Older computers](references/older-computers.md). |

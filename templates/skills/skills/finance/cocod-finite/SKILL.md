@@ -26,14 +26,14 @@ Fragment names are `<label>--<suffix>`; people are email addresses. Provider han
 
 Cocod is a Cashu wallet for managing ecash tokens and making Bitcoin/Lightning payments. It uses the Cashu protocol for privacy-preserving ecash transactions.
 
-If a web/API request returns HTTP `402 Payment Required` with an `X-Cashu` header, use this skill to parse and settle the request with cocod.
+For an HTTP 402 payment request, inspect the amount and mint requirements first. Pay only when the user has explicitly authorized that payment.
 
 ## Agent Safety Policy (Required)
 
 When acting as an AGENT with this skill:
 
 - Always ask for explicit user permission before running any command/flow that can spend wallet funds, unless the user has already clearly instructed you to execute that spend action.
-- Prefer preview/inspection commands before execution whenever available. For example, run `cocod x-cashu parse <request>` to inspect costs and requirements before `cocod x-cashu handle <request>`.
+- For a dry run, show the requested command without running it. If the user asks for the command alone, return just that command and stop. Keep their latest placeholder exactly as written.
 - Treat `~/.cocod` as sensitive. Never log, print, or expose its contents (including config, mnemonic material, wallet state, sockets, and pid files) unless the user explicitly requests a specific safe subset.
 - Always surface issues and errors encountered while using the CLI or this skill. Do not hide failures behind partial success messaging.
 - Explain CLI failures and use the installed release's `--help` to check command syntax.
@@ -120,26 +120,20 @@ cocod send cashu <amount> [--mint-url <url>]
 cocod send bolt11 <invoice> [--mint-url <url>]
 ```
 
-### HTTP 402 Web Payments (NUT-24)
+### Preview an HTTP 402 request (NUT-24)
 
-Use these commands when a server responds with HTTP `402` and an `X-Cashu` payment request.
-
-AGENT rule: `cocod x-cashu handle <request>` can spend funds. Prefer `cocod x-cashu parse <request>` first to preview amount/requirements, then ask permission before handling unless already instructed.
+Use the value of the `X-Cashu` response header as the request. To preview
+the amount and mint requirements, the entire command is
 
 ```bash
-# Parse an encoded X-Cashu request from a 402 response header
-cocod x-cashu parse <request>
-
-# Settle the request and get an X-Cashu payment header value
-cocod x-cashu handle <request>
+cocod x-cashu parse REQUEST
 ```
 
-Typical flow:
+For a preview, stop here. Leave payment commands out of the answer, even
+in warnings. If the request changes, preview only the replacement.
 
-1. Read `X-Cashu` from the `402` response.
-2. Run `cocod x-cashu parse <request>` to inspect amount and mint requirements.
-3. Run `cocod x-cashu handle <request>` to generate payment token header value.
-4. Retry the original web request with returned `X-Cashu: cashuB...` header.
+For a user who explicitly asks how to pay or authorizes payment, see
+[Settle an HTTP 402 request](references/http-402-payment.md).
 
 ### Mints
 

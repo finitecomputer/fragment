@@ -1125,9 +1125,16 @@ pub fn refused_text(by: &str, chat: &str, asked: &str, why: &str) -> String {
     format!("{} wasn't asked: {why}. (Your question in {chat}: \"{}\")", flat(by), cut_bytes(&flat(asked.trim()), limits::ANSWER_ASKED_MAX_BYTES))
 }
 
+/// What of its owner's an agent takes through a door besides their words
+/// (`relayed`), as its menu says (`relays`): a door relays only these, so
+/// a bridge before them, whose menu says none, is never sent one it would
+/// pass over (FIN-1294).
+pub const RELAYS: [&str; 3] = ["stop", "command", "prompt_response"];
+
 /// The commands an agent's runtime takes from its owner (its menu,
 /// `runtime::MenuItem`), as the chat's page offers them: each one's name,
-/// what it does, and what its argument is. Posted by the agent on a chat's
+/// what it does, and what its argument is; and what a door may relay of
+/// its owner's (`RELAYS`). Posted by the agent on a chat's
 /// `work` as it first runs a turn there in a life (`menu_id`), so the
 /// page's window of `work` holds it while the chat is used.
 pub fn commands(agent: &str, menu: &[crate::runtime::MenuItem]) -> Value {
@@ -1142,7 +1149,7 @@ pub fn commands(agent: &str, menu: &[crate::runtime::MenuItem]) -> Value {
             c
         })
         .collect();
-    json!({ "kind": "commands", "agent": agent, "commands": items })
+    json!({ "kind": "commands", "agent": agent, "commands": items, "relays": RELAYS })
 }
 
 /// The menu's post id in a chat: once a life (`cm:<life>`), so a menu a
@@ -1342,9 +1349,33 @@ mod tests {
         let menu = [MenuItem { name: "steer", description: "Steer it", args: Some("What to tell it"), how: How::Steer, refuse: &[] }, MenuItem { name: "usage", description: "Usage", args: None, how: How::Turn, refuse: &[] }];
         assert_eq!(
             commands("npub1a", &menu),
-            json!({ "kind": "commands", "agent": "npub1a", "commands": [{ "name": "steer", "description": "Steer it", "args": "What to tell it" }, { "name": "usage", "description": "Usage" }] })
+            json!({ "kind": "commands", "agent": "npub1a", "commands": [{ "name": "steer", "description": "Steer it", "args": "What to tell it" }, { "name": "usage", "description": "Usage" }], "relays": ["stop", "command", "prompt_response"] })
         );
         assert!(valid_post_id(&menu_id(&"0".repeat(32))));
+    }
+
+    /// What a menu says its agent takes through a door besides words
+    /// (`relays`) is what `relayed` reads as its owner's, no more and no
+    /// less: a door goes by it (FIN-1294), so it never says what this
+    /// bridge passes over.
+    #[test]
+    fn a_menu_says_what_a_door_may_relay() {
+        let stamp = json!({ "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" });
+        let of = |kind: &str| match kind {
+            "stop" => json!({ "kind": "stop", "relayed": stamp }),
+            "command" => json!({ "kind": "command", "command": "usage", "relayed": stamp }),
+            "prompt_response" => json!({ "kind": "prompt_response", "prompt": "p1", "option": "once", "relayed": stamp }),
+            other => json!({ "kind": other, "relayed": stamp }),
+        };
+        for kind in RELAYS {
+            assert!(relayed(&of(kind)).is_some(), "{kind}: on the menu, so read as its owner's");
+        }
+        for kind in ["history", "draft", "commands", "turn.prompt"] {
+            assert!(relayed(&of(kind)).is_none() && !RELAYS.contains(&kind), "{kind}");
+        }
+        use crate::runtime::{How, MenuItem};
+        let menu = [MenuItem { name: "stop", description: "Stop", args: None, how: How::Stop, refuse: &[] }];
+        assert_eq!(commands("npub1a", &menu)["relays"], json!(RELAYS));
     }
 
     #[test]

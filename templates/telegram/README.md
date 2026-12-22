@@ -59,6 +59,20 @@ where that frame can't sign in, in a tab.
   New token, and the token pasted again. The webhook's secret is kept, so
   Telegram's deliveries still come in while a token it refused is put
   right; the same bot keeps its account paired, another forgets it.
+- **When it stops working** (FIN-1294): a send Telegram refuses for good
+  (its token revoked: 401; the bot blocked, or the account gone: 403;
+  its chat not found: 400) ends `mirror`'s run, which returns saying so
+  and keeps it as the door's trouble (`refused`, `state`'s `refused`,
+  `applib/refusals.mjs`), never fails it: a held run counts toward
+  pausing its triggers (five in ten minutes), and Telegram would refuse
+  it again however often it was tried. Settings says the trouble under
+  its agent's name ("Telegram refused your bot's token: set it up
+  again."), until what mends it: a connect, for its token; Telegram
+  delivering again from the paired chat, or a pairing, for the rest. `intake`'s own words to
+  Telegram (a pairing's answers, a "not carried" note) are tried and
+  never fail its run. Any other failure past the platform's tries (an
+  outage) still holds its run, and five pause its triggers: Settings
+  then says it is paused, with Resume, and its Set up resumes it too.
 - **Pairing:** `pair` makes one pairing, single-use, for ten minutes, and
   the setup page offers both ways to answer it at once (Paul, 2026-12-18,
   FIN-1286): on a phone, its link, which opens the bot (`/start <nonce>`);
@@ -98,6 +112,26 @@ where that frame can't sign in, in a tab.
   reads as theirs; a reply to another chat's message keeps their words
   theirs, after a line naming where the message came from and the part
   they quoted, quoted so. Only their own `/start` pairs.
+- **Whole, as they sent it** (FIN-1294): a reply to a message of this
+  chat, theirs or their agent's, quotes that message's record
+  (`reply_to`, as the chat's own Reply does), so their agent's runtime is
+  handed its words, and the chat shows the quote; the part of it they
+  chose to quote, if any (from a rich message, as an agent's replies
+  go, its rich texts' words), comes quoted after a line saying so. The
+  connector remembers which record each Telegram message is (`said`: the
+  message it relayed, with a digest of its words, and each message an
+  agent's reply went in, as each goes; the newest 2,000), so a reply to
+  one it never saw (before this release, a question, a pairing's answer)
+  quotes nothing. A hidden link (`text_link`) keeps its address after
+  its words, while the addresses fit beside every word (24 KiB). An edit
+  (`edited_message`, one of the updates its webhook takes) reaches their
+  agent as a message of its own, worded as every door words one
+  (`applib/edited.mjs`) and quoting the message it edits; its words
+  alone, never its file again. An edit with no words (a live location
+  moving), or one that leaves its words as they were (its formatting
+  changed), says nothing. A sticker (its emoji), a location or a
+  place (with a map's link), a contact (name and number) and a roll of
+  the dice reach the agent as a line of words.
 - **Files in:** a photo, voice message, or document, video or audio file,
   they send the bot reaches their agent as a file attached in the chat
   does: the connector asks Telegram for it (`getFile`, then its file
@@ -110,15 +144,20 @@ where that frame can't sign in, in a tab.
   memo). The agent's runtime gets it as any attachment, and the chat
   shows it. A file past Telegram's 20 MB (the most its Bot API hands a
   bot, below what a person may attach in the chat) is answered so in
-  Telegram, with what to do instead, as is a video message (`video_note`),
-  a sticker, and anything else that is neither words nor a file; none of
-  it goes on.
+  Telegram, with what to do instead, as is a video message (`video_note`)
+  and anything else that is neither words, a file nor one of the kinds
+  above (a poll, a game); none of it goes on.
 - **Replies and files out:** `mirror` sends each reply an agent posts
   here (not its interim words) via Telegram's native Markdown
   (`sendRichMessage`, falling back once to plain `sendMessage` if
-  Telegram rejects the rich payload), and each question it asks its
-  owner (a card on `work`, worded literally by `applib/question.mjs`, the
-  SimpleX connector's), to the paired chat, while the door is open. A
+  Telegram rejects the rich payload), and what of its turns on `work`
+  its owner hears, as `applib/turn-status.mjs` (the SimpleX connector's,
+  every door's) takes and words it: each question it asks them (worded
+  literally by `applib/question.mjs`), a turn that failed (as the chat's
+  page says it: "Your agent could not finish: …"), and the platform's own
+  card asking them (their credit, their accounts, a delete or a cap),
+  which says to answer it in Finite, to the paired chat, while the door
+  is open. A
   reply's files follow its words, each from this chat's blobs (its agent
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
@@ -131,9 +170,15 @@ where that frame can't sign in, in a tab.
   question that takes words. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
-  until `mirror` sends the agent's answer, a newer message takes over, or
-  about five minutes pass: a turn that ends with no answer there (an
-  error, silence) shows it to that cap. Unlinked, or turned off by the deployment, nothing is
+  as the chat's page shows it working, whichever turn takes the message
+  (its own, or one it answers in words): until `mirror` sends the agent's
+  answer, its work here ends (a turn's end, an error or silence, with no
+  turn after it), a newer message takes over, the account is unpaired, or
+  about five minutes pass; a turn that starts meanwhile (the next one, a
+  cut turn's continuation) shows it again. A message its agent never
+  started on by then (asleep and not woken: out of credit, say) is said so, as the
+  chat's page says it ("Your agent hasn't picked this up yet"), pointing
+  to Finite, whose notices say why. Unlinked, or turned off by the deployment, nothing is
   relayed or sent (the inbox still keeps what Telegram delivers, as any
   inbox does); unlinked, Telegram is told so, and the agent stays a
   viewer of the chat, its words there going nowhere else.
@@ -156,11 +201,21 @@ where that frame can't sign in, in a tab.
   question closes, however it was answered, its buttons go; a tap on one
   still shown says it was answered or expired, and a tap from anyone else
   answers nothing. A question with an option done on the agent's
-  computer goes in words, as before. A connector connected before
-  buttons came takes no taps (its webhook was not told to bring them):
-  its questions go in words, and one that needs a button says to answer
-  it in the chat, until its owner connects again (Settings, Set up, New
-  token, the same token).
+  computer goes in words, as before.
+- **What Telegram sends it:** its webhook takes the updates one list in
+  `app.mjs` names (`UPDATES`), at the inbox the platform says
+  (`job.inbox`), with its secret filled at the platform's egress. A
+  connection whose webhook was set with another list (a release before)
+  is set again at the first update or reply after (`subscribe`), once,
+  while Telegram's webhook is still its own inbox; one Telegram has
+  elsewhere (the same bot's other connector, a service its owner moved
+  it to) is left there, and its questions go in words until its owner
+  connects again.
+- **What its agent takes:** its owner's commands and taps go to their
+  agent only as its bridge says it takes them (its menu's `relays`); a
+  bridge from before them (a computer not restarted since) gets their
+  `/` lines as words, its questions go in words, a tap is told to
+  answer in the chat, and the bot's `/` menu is none.
 - **Marked so:** its setup page and Settings tag it "Experimental" and "Less secure" (Paul,
   2026-10-31), the latter literally: Telegram's servers read its messages,
   where SimpleX's (tagged "Secure" in Settings) are end to end.

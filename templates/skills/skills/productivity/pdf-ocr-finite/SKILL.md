@@ -1,6 +1,6 @@
 ---
 name: pdf-ocr-finite
-description: "Fast 100% private local OCR for scanned PDFs (Tesseract)"
+description: "Read scanned PDFs locally and verify IDs, tables and amounts"
 ---
 
 # Private Local PDF OCR
@@ -14,6 +14,26 @@ Read and OCR scanned (image-only) PDFs **locally inside this computer** using `$
 - **Dense tables & exact financial numbers:** Run local OCR first to extract text and locate key pages fast; if a dense table or low-contrast figure looks ambiguous or missing a cell, render just that page via `pymupdf` and double-check it with Finite Private `vision_analyze`.
 - **Non-English or handwritten pages:** Only English (`eng`) traineddata is installed automatically. For other scripts (Arabic, Cyrillic, CJK, accented European text), handwriting, or blurry ink, render the page(s) and use Finite Private `vision_analyze` instead (or install `tesseract-ocr-<lang>` via `sudo apt-get install` for large foreign-language packets).
 - **Never upload local or private PDFs to external/non-ZDR OCR services.**
+
+## Exact fields
+
+Choose the requested issue first. An original and a correction can have
+the same gross amount. Cite the page you actually used. On a follow-up,
+recheck that issue, row and column, even if the ID looks familiar.
+
+When a key spells out an ID, assemble it in local code before answering.
+Keep single letters literal. Convert only explicit digit names and
+punctuation. For example, `O dash zero six` becomes
+`''.join(['O', '-', '0', '6'])` → `O-06`. Compare that result with the
+row, checking O/0, I/1 and S/5. Copy the computed string exactly.
+
+Keep leading zeros, signs and decimal places. Leave blank cells empty.
+If asked for fields only, omit comparisons and verification notes.
+
+If a character is unclear, recheck just that page locally with
+`--pages N --dpi 350 --psm 6`. Compare with the printed glyphs on the page.
+If the evidence still conflicts, flag the character and page instead of
+guessing. Respect any request to keep the document entirely on-device.
 
 ## Commands
 
