@@ -205,7 +205,8 @@ async fn private_agent(env: &Env, cfg: &Config, req: &Request, url: &url::Url, b
 
 /// A person's page for operators: as the list shows them, their ledger,
 /// their computer, and the whole references of the image it runs and of
-/// the one its next start runs (both `null` without a computer).
+/// the one its next start runs (both `null` without a computer), and each
+/// of their agents' own computers (`agentComputers`).
 async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
     if !fragment_core::npub::is_identity(person) {
         return Err(CellError::new(ErrorCode::NotFound, format!("no person {person}")));
@@ -218,7 +219,21 @@ async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
         Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, None),
         Err(e) => return Err(e),
     };
-    Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references }))
+    // each of their agents' own computers, named by its agent, whose npub
+    // the computer routes below take in place of theirs (its id is derived
+    // from it as theirs is from them): none for an agent on their own
+    let on_theirs = |a: &str| computer["agents"].as_array().is_some_and(|l| l.iter().any(|x| x["identity"] == a));
+    let agents = ask_registry(env, &crate::registry::calls::AgentsOf { person: person.to_string() }).await?.agents;
+    let mut own = vec![];
+    // bounded: their agents are
+    for agent in agents.into_iter().filter(|a| !on_theirs(a)) {
+        match crate::computer::call_as::<_, serde_json::Value>(env, &fragment_core::computer::default_computer_of(&agent), &computer_calls::View {}).await {
+            Ok(v) => own.push(serde_json::json!({ "agent": agent, "computer": for_operators(v) })),
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references, "agentComputers": own }))
 }
 
 /// An operator pins a person's computer to another of the deployment's

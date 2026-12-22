@@ -154,6 +154,18 @@ pub(super) fn runs(api: &Api, keys: &Keys, name: &str, query: &str) -> Vec<Value
         .unwrap_or_default()
 }
 
+/// The first of `op`'s runs after run `after` that `is` answers, each read
+/// whole: the list leaves out a run's output.
+pub(super) fn first_after(api: &Api, keys: &Keys, name: &str, op: &str, after: i64, is: impl Fn(&Value) -> bool) -> Value {
+    runs(api, keys, name, &format!("&op={op}"))
+        .iter()
+        .filter_map(|r| r["id"].as_i64())
+        .filter(|id| *id > after)
+        .filter_map(|id| run(api, keys, name, id).ok().map(|r| r.body))
+        .find(|r| is(r))
+        .unwrap_or(Value::Null)
+}
+
 /// The newest 500 events.
 pub(super) fn events(api: &Api, keys: &Keys, name: &str) -> Vec<Value> {
     let last = api
@@ -353,6 +365,26 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
             && finish["output"]["status"] == 404
             && ![&delivered, &finish].iter().any(|v| said(v).contains("no call")),
         json!({ "delivered": delivered, "finish": finish, "inbox": kept }),
+    );
+    // a file moves only as a connector's (FIN-1279, cell jobs.rs
+    // `step_fetch`): an app that is none sends none of its blobs out, as
+    // its body or as a form's file, nor keeps an answer as one
+    let file = b"an app's own file".to_vec();
+    let sha = fragment_core::blob::sha256_hex(&file);
+    let put = api.call(Call { method: "PUT", url: format!("{}/api/f/{forger}/blobs/{sha}", api.base), body: Some(file), keys: Some(&owner), ..Call::default() })?;
+    anyhow::ensure!(put.status == 200, "the forger's own blob: {put}");
+    let carried = |id: &str, init: Value| {
+        let r = api.op(&owner, &forger, "carry", id, json!({ "url": upstream.url("/carried"), "init": init }))?;
+        anyhow::Ok(settle(api, &owner, &forger, started(&r), &["succeeded", "held"], long))
+    };
+    let raw = carried("carry-raw", json!({ "method": "PUT", "blob": sha }))?;
+    let form = carried("carry-form", json!({ "method": "POST", "form": { "chat_id": "1", "document": { "blob": sha, "name": "notes.txt", "type": "text/plain" } } }))?;
+    let keep = carried("carry-keep", json!({ "keep": true }))?;
+    let refused = |v: &Value| v["status"] == "held" && v["error"].as_str().is_some_and(|e| e.contains("moves one of its blobs"));
+    s.ok(
+        "an app that is no connector sends none of its blobs out (as its body, or as a form's file) and keeps no answer as one: each fails its step, naming the rule, and reaches nothing",
+        refused(&raw) && refused(&form) && refused(&keep) && upstream.hits("/carried").is_empty(),
+        json!({ "raw": raw, "form": form, "keep": keep, "hits": upstream.hits("/carried").len() }),
     );
 
     // held, then replayed after the cause is fixed

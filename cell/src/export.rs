@@ -1211,7 +1211,7 @@ impl PrincipalCell {
 
     /// Whose it is and what it holds: the person and their agents (the
     /// registry, which refuses a person a wipe of whom runs), the fragments
-    /// on their list and their agents' lists, and their computer.
+    /// on their list and their agents' lists, and their computers.
     async fn plan(&self, run: &mut Run) -> Step {
         let person = run.job.person.clone();
         let me = match ask_registry(&self.env, &calls::View { identity: None, by: By::Identity(person.clone()) }).await {
@@ -1245,13 +1245,18 @@ impl PrincipalCell {
         if shared.len() > limits::SHARED_MAX {
             return Err(fail(ExportFailure::TooMany, format!("{} fragments are shared with them; an export names at most {}", shared.len(), limits::SHARED_MAX)));
         }
-        let computer = fragment_core::computer::default_computer_of(&person);
-        let computers = match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
-            Ok(v) if fragment_core::permit::owner_is(&person, &v.owner) => vec![computer],
-            Ok(_) => vec![],
-            Err(e) if e.code == ErrorCode::NotFound => vec![],
-            Err(e) => return Err(e.into()),
-        };
+        // their own and each of their agents' own (`computer::theirs`):
+        // those made and theirs
+        let mut computers = vec![];
+        // bounded: their agents are
+        for computer in crate::computer::theirs(&self.env, &person).await? {
+            match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
+                Ok(v) if fragment_core::permit::owner_is(&person, &v.owner) => computers.push(computer),
+                Ok(_) => {}
+                Err(e) if e.code == ErrorCode::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         run.job.total = 1 + fragments.len() as u32 + computers.len() as u32;
         run.job.at = if shared.is_empty() { At::Readme } else { At::Owners { next: 0 } };
         run.job.plan = Some(Plan { email: me.email, agents: me.agents, fragments, shared, computers });

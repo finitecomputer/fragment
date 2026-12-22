@@ -28,8 +28,9 @@ routes are docs/api.md, Ledger; seats and Stripe are docs/billing.md.
   is charged nothing (`ledger.unknown-usage`).
 - **Plans** (decision 25): `guest`, for someone who never had a seat;
   `seat` (`SEAT_INCLUDED` a month); `seat_always_on`
-  (`SEAT_ALWAYS_ON_INCLUDED`, its awake time not metered), the one seat
-  sold. Included credit arrives each UTC month while the seat is
+  (`SEAT_ALWAYS_ON_INCLUDED`, and the awake time of the one computer it
+  keeps always on, its person's own, not metered: `ledger::covers`; every
+  other computer's is, an agent's own included), the one seat sold. Included credit arrives each UTC month while the seat is
   `active` and expires at the month's end; a seat that becomes active or
   a plan that grows mid-month gets the difference once, and nothing is
   taken back when one shrinks. Purchased credit stays until spent. A
@@ -329,8 +330,9 @@ left this month, okay to proceed?"), and reads the balance rather than
 guessing after a refusal. Each item is a row's usage times its calls,
 charged by `ledger::row_charge`, the function a ledger's own rows are
 charged by, with the book the answering release charges with: so it
-prices every key and unit the book has (`Catalog::key_prices`), the always-on
-seat's awake time at nothing, and a name the book does not price is
+prices every key and unit the book has (`Catalog::key_prices`), awake time
+at its price on every seat (a quote names no computer, and a $200 seat
+covers its person's own alone), and a name the book does not price is
 unknown, never guessed. Its payer is the one a charge resolves to (an
 agent's owner). It is as accurate as the units it is given: a unit its
 vendor's answer counts (speech's characters, Grok's ticks:

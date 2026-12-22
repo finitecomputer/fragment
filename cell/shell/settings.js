@@ -50,7 +50,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
   const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
-  const { getComputer, getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
+  const { getComputer, getComputers = () => [], getAgents, faceControls, agentSettings, addAgentForm, firstAgentOffer = () => [], firstAgentOffered = () => false, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
   // The CLI's one-line install, for macOS and Linux, from the exact release
@@ -361,7 +361,11 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       return tell();
     }
     const c = getComputer();
-    const computer = computerSection(c);
+    // their own computer's section (until one is made, where it will be,
+    // unless only agents' own are theirs), then each agent's own computer's
+    // (docs/computers.md, "What a computer is")
+    const alone = getComputers().filter((x) => x.agentsOwn);
+    const computers = [...(c || !alone.length ? [computerSection(c)] : []), ...alone.map((x) => computerSection(x))];
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
@@ -370,7 +374,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };
     returnSaid(back);
-    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), appsSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
+    renderSettingsPage(page, [account, ...billing, ...computers, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), appsSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
     // a home read that answered while these were built shown now they are in
     paintHomes();
@@ -382,7 +386,8 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   // roster that changes while settings are shown is drawn again in place
   // (`agentsChanged`)
   let drawnAgents = null;
-  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ");
+  // and whether the first agent is offered (`firstAgentOffer`), drawn under "None yet."
+  const rosterOf = () => [...[...getAgents().values()].map((a) => a.fragment), firstAgentOffered() ? "+first" : ""].join(" ");
   // An agent's card in Settings' Agents (its summary a box of one size:
   // agent-settings.js `SETTINGS_READ_MS`), and the line its picture and
   // name say what came of a change on: [card, said].
@@ -420,7 +425,8 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const cards = cardsFor(mine, kept, (a) => cardOf(a, modeled));
     const out = [];
     if (mine.length && modeled.length) out.push(say("Each agent runs on the platform's own model, included in your credit, unless you pick one of a provider you connected, which your account there pays for."));
-    out.push(...(mine.length ? mine.flatMap((a) => cards.get(a.fragment)) : [el("p", "muted", "None yet.")]), ...addAgentForm());
+    // none yet: their first is the first run's (`firstAgentOffer`), not New agent's
+    out.push(...(mine.length ? mine.flatMap((a) => cards.get(a.fragment)) : [el("p", "muted", "None yet."), ...firstAgentOffer("quiet agent-add-open")]), ...addAgentForm());
     return { out, cards };
   }
   // The roster changed (shell.js `load`): settings shown draw their Agents

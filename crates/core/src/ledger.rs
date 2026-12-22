@@ -776,13 +776,28 @@ pub fn included(plan: Plan, seat: SeatState) -> i64 {
 }
 
 /// What a row of `usage` is charged on a ledger of `plan`, priced with
-/// `book`: its price, and the charge it draws. A $200 seat's awake time is
-/// not metered (decision 25; one computer per person, decision 13). A
-/// ledger's rows and a quote's items (`quote`) are charged by this alone.
-pub fn row_charge(usage: &Usage, book: &PriceBook, plan: Plan) -> Result<(Priced, i64), PriceError> {
+/// `book`: its price, and the charge it draws. A $200 seat covers one
+/// always-on computer, its person's own (decision 25): the awake time of
+/// the computer it keeps always on (`always_on`: `covers`) is not
+/// metered. Every other computer's is, as any computer's that sleeps: an
+/// agent's own included (Paul, 2026-12-16). A ledger's rows and a quote's
+/// items (`quote`, which names no computer) are charged by this alone.
+pub fn row_charge(usage: &Usage, always_on: bool, book: &PriceBook, plan: Plan) -> Result<(Priced, i64), PriceError> {
     let priced = book.price(usage)?;
-    let waived = matches!(usage, Usage::Awake { .. }) && plan == Plan::SeatAlwaysOn;
+    let waived = matches!(usage, Usage::Awake { .. }) && always_on && plan == Plan::SeatAlwaysOn;
     Ok((priced, if waived { 0 } else { priced.charge }))
+}
+
+/// Whether a row of `computer`'s, on `payer`'s ledger, is the computer a
+/// $200 seat keeps always on: its person's own, by the rule that keeps it
+/// awake (`computer::may_be_always_on`), so the waiver follows the
+/// always-on computer. An agent's own computer, another person's, a row
+/// that names none, and an org's ledger are not.
+pub fn covers(payer: &org::Payer, computer: Option<&str>) -> bool {
+    match (payer, computer) {
+        (org::Payer::Person(person), Some(computer)) => crate::computer::may_be_always_on(computer, person),
+        _ => false,
+    }
 }
 
 /// A person's standing, from their plan, seat, balance, and whether the
@@ -1120,10 +1135,6 @@ impl Ledger {
         self.money.roll(Month::of(now_ms));
     }
 
-    /// A usage's price, and its charge here (`row_charge`).
-    fn charge_for(&self, usage: &Usage, book: &PriceBook) -> Result<(Priced, i64), PriceError> {
-        row_charge(usage, book, self.money.plan)
-    }
 
     /// A charge to the balance, counted in its fragment's month.
     fn charge(&mut self, store: &mut impl Store, amount: i64, fragment: Option<&str>, month: Month) {
@@ -1255,12 +1266,13 @@ impl Ledger {
 
     // Meters: usage that already happened, charged once by reference.
 
-    /// A batch, its rows priced with `book`: the configured book of the
-    /// release applying it (every call into a ledger is its own release's),
-    /// kept once as a command (`book:<digest>`) the first time it prices a
-    /// batch, for the audit.
-    pub fn meter(&mut self, store: &mut impl Store, m: &Meter, now_ms: i64, book: &PriceBook) -> Result<Metered, Refused> {
+    /// A batch on `payer`'s ledger (this one), its rows priced with `book`:
+    /// the configured book of the release applying it (every call into a
+    /// ledger is its own release's), kept once as a command
+    /// (`book:<digest>`) the first time it prices a batch, for the audit.
+    pub fn meter(&mut self, store: &mut impl Store, payer: &org::Payer, m: &Meter, now_ms: i64, book: &PriceBook) -> Result<Metered, Refused> {
         assert_eq!(book.validate(), Ok(()), "a ledger charges with a valid book");
+        assert_eq!(matches!(payer, org::Payer::Org(_)), self.is_org(), "a ledger is metered as its own payer's");
         self.roll(now_ms);
         if !valid_id(&m.batch) {
             return Err(invalid(Invalid::Id));
@@ -1285,7 +1297,7 @@ impl Ledger {
         let mut at_ms = now_ms;
         // bounded by BATCH_ROWS_MAX, checked above
         for (index, row) in m.rows.iter().enumerate() {
-            match self.meter_row(store, row, now_ms, book) {
+            match self.meter_row(store, payer, row, now_ms, book) {
                 Ok(Some(charge)) => {
                     answer.charged += charge;
                     answer.rows_new += 1;
@@ -1305,7 +1317,7 @@ impl Ledger {
 
     /// One row: `Some(charge)` when charged now, `None` when an earlier
     /// batch charged it with the same body.
-    fn meter_row(&mut self, store: &mut impl Store, row: &MeterRow, now_ms: i64, book: &PriceBook) -> Result<Option<i64>, Refused> {
+    fn meter_row(&mut self, store: &mut impl Store, payer: &org::Payer, row: &MeterRow, now_ms: i64, book: &PriceBook) -> Result<Option<i64>, Refused> {
         if self.org.is_some() && !org::orgs_row(row) {
             return Err(Refused::PersonsOnly);
         }
@@ -1325,7 +1337,7 @@ impl Ledger {
             // another body under this reference, or a record from before
             Some(_) => return Err(Refused::ConflictingBody),
         }
-        let (priced, charge) = self.charge_for(&row.usage, book)?;
+        let (priced, charge) = row_charge(&row.usage, covers(payer, row.computer.as_deref()), book, self.money.plan)?;
         // a row counts in its own month: a late one from last month does
         // not spend this month's cap
         self.charge(store, charge, row.fragment.as_deref(), Month::of(row.at_ms));

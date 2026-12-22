@@ -261,7 +261,8 @@ pub(crate) fn private_homes<'a>(cfg: &'a Config, view: &fragment_proto::Identity
 }
 
 /// The keys an identity holds and has not revoked, 64 hex: bounded, as an
-/// identity holds at most KEYS_PER_IDENTITY_MAX keys.
+/// identity holds at most KEYS_PER_IDENTITY_MAX live keys, and its view
+/// lists every one.
 fn live_keys(view: &fragment_proto::IdentityView) -> Vec<String> {
     view.keys.iter().filter(|k| k.revoked_at.is_none()).filter_map(|k| fragment_core::npub::parse(&k.npub)).collect()
 }

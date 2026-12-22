@@ -591,6 +591,18 @@ pub fn passed_on(body: JsValue) -> JsValue {
     body.unchecked_ref::<Passed>().pipe_through(&PassThrough::new())
 }
 
+/// `before`, a stream of `size` bytes, then `after`, as one body of their
+/// whole length (a `FixedLengthStream`, which a fetch sends with its
+/// `content-length`): a form around a file too big to hold
+/// (`multipart::around`; cell/src/jobs.rs), its chunks handed on as they
+/// are read. A stream of another length fails the request.
+pub fn between(before: Vec<u8>, body: ReadableStream, size: u64, after: Vec<u8>) -> JsValue {
+    use futures_util::StreamExt;
+    let length = before.len() as u64 + size + after.len() as u64;
+    let parts = futures_util::stream::iter([Ok(before)]).chain(worker::ByteStream::from(body)).chain(futures_util::stream::iter([Ok(after)]));
+    worker::Data::from(worker::FixedLengthStream::wrap(parts, length)).into()
+}
+
 /// The SHA-256 (hex) and CRC-32 of a stream's bytes, read to its end:
 /// each chunk summed here for its CRC-32 (a zip's own check of a file,
 /// which nothing native computes), then handed to `crypto.DigestStream`,
@@ -608,6 +620,29 @@ pub async fn digest_and_crc(body: ReadableStream) -> CellResult<(String, u32)> {
     }
     JsFuture::from(writer.close()).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
     Ok((hex::encode(digest.digest().await?.to_vec()), crc.finalize()))
+}
+
+/// The SHA-256 (hex) and length of a stream's bytes, read to its end
+/// through `crypto.DigestStream` as `blob_put` hashes, keeping none of
+/// them; `None` once they pass `max`, where reading stops.
+pub async fn digest_within(body: ReadableStream, max: u64) -> CellResult<Option<(String, u64)>> {
+    use futures_util::StreamExt;
+    let digest = DigestStream::new(DigestStreamAlgorithm::Sha256);
+    let writer = digest.raw().get_writer().map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    let mut size: u64 = 0;
+    let mut chunks = worker::ByteStream::from(body);
+    // bounded: reading stops at the chunk that passes `max`
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| CellError::host(format!("reading the bytes: {e}")))?;
+        size += chunk.len() as u64;
+        if size > max {
+            let _ = JsFuture::from(writer.abort()).await;
+            return Ok(None);
+        }
+        JsFuture::from(writer.write_with_chunk(&js_sys::Uint8Array::from(chunk.as_slice()))).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    }
+    JsFuture::from(writer.close()).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    Ok(Some((hex::encode(digest.digest().await?.to_vec()), size)))
 }
 
 /// A blob's bytes as a stream: (body, whole size, the served range as

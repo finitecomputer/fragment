@@ -725,6 +725,10 @@ impl FragmentCell {
                     "channels": self.declared_channel_names()?,
                     // a connector's binding, its door's (doors.rs), or null
                     "door": self.job_door()?,
+                    // where outside senders reach its inbox (a webhook's
+                    // URL): the public inbox's origin, else the platform's,
+                    // as a page's hello says (live.rs), never a home's
+                    "inbox": format!("{}/api/f/{}/inbox", self.cfg.inbox().unwrap_or_else(|| self.cfg.platform()), self.name()?),
                 });
                 let results: Vec<Value> = results.iter().map(|r| serde_json::to_value(r).expect("a step result serializes")).collect();
                 let answer = facet.call("__job", &[op.as_str().into(), input, meta, Value::Array(results)]).await.map_err(|e| match e.code {
@@ -1222,14 +1226,46 @@ impl FragmentCell {
         let blessed = self.blessed().map_err(|e| StepFail::Retry(e.public_message()))?;
         let door = fragment_core::door::door_route(&f.url, blessed.as_deref()).map_err(permanent)?;
         let to_door = door.is_some();
-        // a file of its owner's SimpleX app, or for it: between the
-        // connector's blobs and its own door alone, never the internet
-        if (f.blob.is_some() || f.keep) && !to_door {
-            return Err(permanent(format!("a fetch carries one of its blobs, or keeps its answer as one, to and from https://{}/ alone", fragment_core::door::DOOR_HOST)));
+        // One rule moves a file, out (one of its blobs: `blob`, as the body
+        // or a form's file) or in (its answer kept as one: `keep`): a
+        // connector's, between its owner and their agent. To or from its
+        // own door (a SimpleX connector's), or with the internet while it is
+        // an open hosted door (Telegram's: a file its owner sent, its
+        // agent's reply's file). Never another app's: an open door's code is
+        // the platform's template, unforked, and only its owner edits it
+        // (doors.rs), so which of its files go where is the platform's
+        // code's choice, toward the hosts its owner's secrets name. The
+        // open door's agent is read again in the turn it is sent (below).
+        let moves = (f.blob.is_some() || f.keep) && !to_door;
+        let opened = match moves {
+            true => match self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))? {
+                Some(open) => Some(open.agent),
+                None => return Err(permanent("a fetch moves one of its blobs (sends it, or keeps its answer as one) to or from its own door, or as an open connector's, and no other way")),
+            },
+            false => None,
+        };
+        // its shapes: a kept answer from elsewhere is asked for twice
+        // (`keep_sent`), so a GET's alone; a body is one thing
+        if f.keep && !to_door && !f.method.eq_ignore_ascii_case("GET") {
+            return Err(permanent("a fetch keeps a file from elsewhere than its own door with a GET alone: it is asked for twice"));
         }
         if f.blob.is_some() && f.body.is_some() {
             return Err(permanent("a fetch's body is its text or one of its blobs, not both"));
         }
+        if f.form.is_some() && f.blob.is_none() {
+            return Err(permanent("a form's file is one of its blobs: it sends text as its body"));
+        }
+        let kept_from_vendor = f.keep && !to_door;
+        // a form's text and its file's headers, written before anything is
+        // asked, around a random boundary (`multipart::around`)
+        let form = match &f.form {
+            Some(form) => {
+                let boundary = format!("fragment-{}", js::random_hex::<16>());
+                let (before, after) = form.around(&boundary).map_err(permanent)?;
+                Some((format!("multipart/form-data; boundary={boundary}"), before, after))
+            }
+            None => None,
+        };
         let url = match door {
             Some(url) => url,
             None => egress::check(&f.url, self.cfg.egress_local, &self.cfg.egress_allow).map_err(permanent)?,
@@ -1321,16 +1357,30 @@ impl FragmentCell {
             }
             false => None,
         };
-        // one of its blobs, streamed as the body with its length
-        let blob = match &f.blob {
+        // one of its blobs, streamed as the body with its length, or as its
+        // form's file, between the form's halves, with the whole's (its
+        // type the form's own, whatever the job set: the boundary is ours)
+        let blob: Option<JsValue> = match &f.blob {
             Some(sha) => {
                 let found = match fragment_core::blob::valid_sha(sha) {
                     true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.public_message()))?, None).await.map_err(|e| StepFail::Retry(e.public_message()))?,
                     false => None,
                 };
                 let found = found.ok_or_else(|| permanent(format!("{} is none of its blobs", sha.chars().take(64).collect::<String>())))?;
-                headers.set("content-length", &found.size.to_string()).map_err(|e| permanent(e.to_string()))?;
-                Some(found.body)
+                // test fleets: its owner unlinks it while its blob was read
+                if self.test_countdown(MetaKey::TestUnlinkWhileRead, "unlinked while its blob was read").is_err() {
+                    self.unbind_door("unlinked while its blob was read (a test hook)").map_err(|e| StepFail::Retry(e.public_message()))?;
+                }
+                match form {
+                    Some((kind, before, after)) => {
+                        headers.set("content-type", &kind).map_err(|e| permanent(e.to_string()))?;
+                        Some(js::between(before, found.body, found.size, after))
+                    }
+                    None => {
+                        headers.set("content-length", &found.size.to_string()).map_err(|e| permanent(e.to_string()))?;
+                        Some(found.body.into())
+                    }
+                }
             }
             None => None,
         };
@@ -1348,13 +1398,23 @@ impl FragmentCell {
             // to its door, another object, through a stream of its own
             // (`js::passed_on`, Cloudflare's reorder)
             let body = match door {
-                Some(_) => js::passed_on(body.into()),
-                None => body.into(),
+                Some(_) => js::passed_on(body),
+                None => body,
             };
             init.with_body(Some(body));
         }
         let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
         same_life("before its fetch was sent")?;
+        // its door, as it was when this step began, read again in the turn
+        // it is sent: its secrets were filled and its blob read meanwhile,
+        // each a wait, and a connector shut, unlinked or linked to another
+        // agent since sends nothing (its owner's unlink is the last word)
+        if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.public_message()))? {
+            return Err(permanent(why));
+        }
+        if moves && self.hosted_door().map_err(|e| StepFail::Retry(e.public_message()))?.map(|open| open.agent) != opened {
+            return Err(permanent("its connector was unlinked, or linked to another agent, while this fetch was made: nothing was sent"));
+        }
         // a lent key goes only while it may (`permit::may_use`), decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
@@ -1365,8 +1425,12 @@ impl FragmentCell {
         let host = url.host_str().unwrap_or("").to_string();
         let max = limits::FETCH_RESPONSE_MAX_BYTES;
         let deadline = Duration::from_millis(limits::FETCH_TIMEOUT_MS);
+        let kept_type = f.kept_type.as_deref().and_then(fragment_core::blob::served_type);
+        if kept_from_vendor {
+            return self.keep_sent(req, deadline, &host, (life, kept_type), &redact).await;
+        }
         let answer = match &door {
-            Some(name) if f.keep => return self.keep_file(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, &host, &redact).await,
+            Some(name) if f.keep => return self.keep_file(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, &host, (life, kept_type), &redact).await,
             Some(name) => crate::cs::answer_all(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, max).await,
             None => crate::cs::fetch_all(req, deadline, max).await,
         };
@@ -1385,11 +1449,16 @@ impl FragmentCell {
     /// A door's answer to a fetch that keeps it (`keep`): a 2xx's body, the
     /// file its `FILE_SHA_HEADER` names, stored as that blob of this
     /// fragment's, its bytes checked against the name as they stream in
-    /// (stored and recorded already, nothing is read), typed as the door said when that
-    /// is passive media; answered `{status, headers, blob: {sha256, size,
-    /// type}}`. Any other answer, as a fetch's.
-    async fn keep_file(&self, send: impl std::future::Future<Output = CellResult<Response>>, deadline: Duration, host: &str, redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
+    /// (stored and recorded already, nothing is read), typed as its job
+    /// named it, else as the door said, when that is passive media;
+    /// answered `{status, headers, blob: {sha256, size, type}}`. Any other
+    /// answer, as a fetch's.
+    async fn keep_file(&self, send: impl std::future::Future<Output = CellResult<Response>>, deadline: Duration, host: &str, (life, kept_type): (i64, Option<&str>), redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
         let retry = |e: CellError| StepFail::Retry(redact(format!("{host}: {}", e.message)));
+        // its run's life still the fragment's after each await, before it
+        // names a key under its npub or records a row (FIN-678: a name
+        // deleted and made again keeps nothing of the life before)
+        let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
         let kept = async {
             let mut resp = send.await.map_err(retry)?;
             let status = resp.status_code();
@@ -1403,7 +1472,8 @@ impl FragmentCell {
             }
             let sha = headers.get(fragment_core::door::FILE_SHA_HEADER).and_then(Value::as_str).filter(|s| fragment_core::blob::valid_sha(s)).ok_or_else(|| permanent(format!("{host} named no file ({})", fragment_core::door::FILE_SHA_HEADER)))?.to_string();
             let size = headers.get("content-length").and_then(Value::as_str).and_then(|l| l.parse::<u64>().ok()).filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).ok_or_else(|| permanent(format!("{host} answered a file of no length it said, or past {} bytes", limits::BLOB_MAX_BYTES)))?;
-            let mime = headers.get("content-type").and_then(Value::as_str).and_then(fragment_core::blob::served_type);
+            let mime = kept_type.or_else(|| headers.get("content-type").and_then(Value::as_str).and_then(fragment_core::blob::served_type));
+            same_life("while its file was asked for")?;
             let key = self.blob_key(&sha).map_err(retry)?;
             // stored already only where a verified write recorded it (its
             // row): bytes at the key with none are hashed again here
@@ -1420,6 +1490,77 @@ impl FragmentCell {
                     return Err(StepFail::Retry(format!("{host}'s file came damaged on its way: it hashes to {digest}, not {sha}")));
                 }
             }
+            same_life("while its file was stored")?;
+            self.record_blob(&sha, size, mime).map_err(retry)?;
+            Ok(json!({ "status": status, "headers": headers, "body": "", "blob": { "sha256": sha, "size": size, "type": mime } }))
+        };
+        let timer = Delay::from(deadline);
+        futures_util::pin_mut!(kept, timer);
+        match futures_util::future::select(kept, timer).await {
+            futures_util::future::Either::Left((kept, _)) => kept,
+            futures_util::future::Either::Right(_) => Err(StepFail::Retry(format!("{host}: no whole file within {deadline:?}"))),
+        }
+    }
+
+    /// An open hosted door's GET that keeps a file its owner sent through
+    /// it, asked of its vendor (`keep`, not to its own door: Telegram's
+    /// file link), whose answer names no SHA-256: a 2xx's body hashed as it
+    /// streams (`js::digest_within`), at most what its owner may attach in
+    /// the chat (`uploads`: a person's file, as one attached there is),
+    /// then, unless that blob is stored and recorded already, asked again
+    /// and stored under that name as an upload is (`js::blob_put`: R2
+    /// checks the bytes against it, so a second answer unlike the first is
+    /// never kept, and the step is asked again). Read twice rather than
+    /// held, so no file up to the upload limit sits in the isolate's
+    /// memory. Typed as its job named it, else as the vendor said, when
+    /// that is passive media. Answered as `keep_file` answers; a file past
+    /// the limit fails the step for good, saying so.
+    async fn keep_sent(&self, req: Request, deadline: Duration, host: &str, (life, kept_type): (i64, Option<&str>), redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(redact(format!("{host}: {}", e.message)));
+        // as `keep_file`: its run's life still the fragment's after each await
+        let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
+        let unsent = |e: crate::cs::FetchFailed| StepFail::Retry(redact(format!("{host}: {}", e.0)));
+        let max = self.cfg.uploads.upload_max_bytes;
+        let past = || permanent(format!("{host} answered a file past the {max} bytes a person's file may be here"));
+        let again = req.clone().map_err(|e| permanent(redact(e.to_string())))?;
+        let kept = async {
+            let mut resp = crate::cs::fetch(req, deadline).await.map_err(unsent)?;
+            let status = resp.status_code();
+            if status == 429 || status >= 500 {
+                return Err(StepFail::Retry(format!("{host} answered {status}")));
+            }
+            let headers: Map<String, Value> = resp.headers().entries().map(|(k, v)| (k.to_ascii_lowercase(), Value::String(redact(v)))).gathered();
+            if !(200..300).contains(&status) {
+                let (body, _) = crate::cs::read_answer(&mut resp, limits::FETCH_RESPONSE_MAX_BYTES).await.map_err(retry)?;
+                return Ok(json!({ "status": status, "headers": headers, "body": redact(String::from_utf8_lossy(&body).into_owned()) }));
+            }
+            if headers.get("content-length").and_then(Value::as_str).and_then(|l| l.parse::<u64>().ok()).is_some_and(|n| n > max) {
+                return Err(past());
+            }
+            let ResponseBody::Stream(body) = resp.body() else { return Err(permanent(format!("{host} answered no bytes"))) };
+            let (sha, size) = js::digest_within(body.clone(), max).await.map_err(retry)?.ok_or_else(past)?;
+            if size == 0 {
+                return Err(permanent(format!("{host} answered an empty file")));
+            }
+            let mime = kept_type.or_else(|| headers.get("content-type").and_then(Value::as_str).and_then(fragment_core::blob::served_type));
+            same_life("while its file was read")?;
+            let key = self.blob_key(&sha).map_err(retry)?;
+            // stored already only where a verified write recorded it (its
+            // row): bytes at the key with none are stored again here
+            let recorded = !self.rows("SELECT 1 FROM blobs WHERE sha = ?", vec![sha.as_str().into()]).map_err(retry)?.is_empty();
+            if !recorded || js::blob_head(&self.env, &key).await.map_err(retry)?.is_none() {
+                let resp = crate::cs::fetch(again, deadline).await.map_err(unsent)?;
+                let second = resp.status_code();
+                let ResponseBody::Stream(body) = resp.body() else { return Err(StepFail::Retry(format!("{host} answered no bytes the second time"))) };
+                if !(200..300).contains(&second) {
+                    return Err(StepFail::Retry(format!("{host} answered {second} the second time")));
+                }
+                let digest = js::blob_put(&self.env, &key, body.clone(), size, &sha).await.map_err(retry)?;
+                if digest != sha {
+                    return Err(StepFail::Retry(format!("{host} answered other bytes the second time: they hash to {digest}, not {sha}")));
+                }
+            }
+            same_life("while its file was stored")?;
             self.record_blob(&sha, size, mime).map_err(retry)?;
             Ok(json!({ "status": status, "headers": headers, "body": "", "blob": { "sha256": sha, "size": size, "type": mime } }))
         };

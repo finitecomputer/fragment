@@ -637,6 +637,42 @@ second.
 themselves and free their memory. If this happens at your busiest times,
 the box needs more memory ([prepare.md](prepare.md#hardware)).
 
+### SimpleX's setup says "Couldn't reach SimpleX"
+
+**Cause:** each person who sets up SimpleX gets a small VM that stays on:
+256 MB of the computers' budget and one of the engine's `vms_max`. Its
+first start sets up its databases, which takes about a minute on a Mac.
+When the budget or `vms_max` is full, it can't start at all.
+
+**Fix:** press **Try again** once, since a first link on a busy box can
+outlast the first try. If it fails again, check in the box that
+`/etc/sandcastle/engine.json` leaves room for it: `memory_mib_max` and
+`vms_max` as [install.md](install.md) sizes them for your people.
+
+Change nothing if they already do. Restarting the engine ends every
+awake agent's computer, each back from its last save, so if you raise
+them, do it at a quiet hour. Check that the file still reads as JSON
+before you stop anything:
+
+```sh
+sudo jq -e . /etc/sandcastle/engine.json >/dev/null && echo valid
+```
+
+Once it prints `valid`, stop Fragment and restart the engine:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep 'serving on'
+```
+
+Once the last line prints `serving on`, start Fragment again. If it
+prints nothing, run it again a few seconds later.
+
+```sh
+sudo systemctl start fragment-box
+```
+
 ### Agents can't reach a service on your network
 
 **Cause:** by default, agents' apps and jobs reach only public internet
@@ -764,10 +800,14 @@ desktop, needs its memory beside the VM and macOS's 16 GB.
 
 **Cause:** the computers' budget takes nearly all of the box's memory.
 Chats, pages and apps then have no room once computers are busy, and the
-box answers them "the server is busy right now".
+box answers them "the server is busy right now". It happens to a large
+box whose budget was worked out from the memory the VM was given in
+`box.yaml`: Linux in the box has about 2% less, several GB on a large
+VM.
 
 **Fix:** set `memory_mib_max` in `/etc/sandcastle/engine.json` to at most
-the number `check` gives ([Step 4](install.md#step-4-the-sandcastle-engine)).
+the number `check` gives. The budget
+[Step 4](install.md#step-4-the-sandcastle-engine) prints is below it.
 Then stop Fragment, restart the engine, and start Fragment again, so chats
 and pages get their share:
 
@@ -827,3 +867,18 @@ app instead of to `tailscaled`.
 **Cause:** the VM's files are under one of those folders.
 
 **Fix:** keep everything under `~/fragment-box`.
+
+## Copying files to a Mac
+
+### `rsync` on a Mac says ``unrecognized option `--append-verify'``
+
+**Cause:** macOS's own `rsync` is openrsync. It has `--partial` and
+`--append`, which pick up a copy that was cut short, but not
+`--append-verify`, which also checks the part already copied. Run on a
+Mac, it refuses that option. When another machine's `rsync` sends to a
+Mac, don't count on that check either.
+
+**Fix:** copy with `--partial --append`. Once the copy is done, compare
+the file's checksum at both ends: `shasum -a 256 <file>` on the Mac,
+and `sha256sum <file>` (or `shasum -a 256`) where it came from. If they
+differ, delete the copy and send it again.

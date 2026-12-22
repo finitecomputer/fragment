@@ -1265,6 +1265,7 @@ impl Suite {
             // seam 2)
             computer_image: (self.runtime_runs_computers() && self.node_computers).then(|| "stub".into()),
             images: vec![],
+            door_image: None,
             computer_snapshots: false,
             // each container class, and its images built at every boot, only
             // for a run whose sections use it (`node_classes`)

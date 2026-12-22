@@ -127,7 +127,7 @@ function topLayer() {
   };
 }
 
-function page(t, first, c = clock(Date.now())) {
+function page(t, first, c = clock(Date.now()), more = {}) {
   const box = new Node("div", "computer-notices");
   const layer = topLayer();
   // the page's one cover (index.html `#must-answer`), a modal dialog
@@ -159,6 +159,7 @@ function page(t, first, c = clock(Date.now())) {
     api, el: (tag, cls, text) => new Node(tag, cls, text), seg: (s) => s, named: (n) => n, section: stub, line: stub, actionLine: stub,
     computer: () => shell.computer, notices: () => shell.notices, agents: () => new Map(), computerFailed: () => false, setupPending: () => true,
     made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => reads, load, timers: c, now: c.now, openPage: (url) => opened.push(url),
+    ...more,
   });
   ui.renderComputer();
   t.after(() => {
@@ -291,6 +292,25 @@ test("the computer's Restart is its restart, followed where the notice was, and 
   assert.deepEqual([p.calls[0].method, p.calls[0].path, p.calls[0].body], ["POST", RESTART, { generation: 3 }], "the restart's own ask, of the start shown");
   assert.deepEqual(p.shown().map((r) => r.id ?? r.words[0]), ["Restarting your computer", "disk_filling"], "its progress where the update was; the disk's notice stays");
   assert.deepEqual(p.shown()[0].words, ["Restarting your computer"]);
+});
+
+// A computer per agent (FIN-1223): an agent's own computer's Restart, in
+// its notice, is that computer's restart, followed there and named by its
+// agent; their own computer's notices stay as they are.
+test("an agent's own computer's Restart restarts that computer, its progress named by its agent", async (t) => {
+  const THEIRS = "computer:bb";
+  const own = { computer: COMPUTER, phase: "awake", generation: 3, notices: [], agents: [{ fragment: "wren--e5f6" }] };
+  const clios = { computer: THEIRS, agentsOwn: true, phase: "wont_wake", generation: 7, notices: [], agents: [{ fragment: "clio--a1b2" }] };
+  const wont = { id: "wont_wake", kind: "wont_wake", level: "warn", title: "Clio's computer won't start", actions: [{ label: "Restart", post: `/api/computers/${THEIRS}/restart`, body: { generation: 7 } }] };
+  const disk = { id: "disk_filling", kind: "disk_filling", level: "warn", title: "Your computer is almost full", actions: [] };
+  const p = page(t, [wont, disk], undefined, {
+    computer: () => own,
+    computers: () => [own, clios],
+    named: (n, fragment, make) => { n.textContent = make(fragment === "clio--a1b2" ? "Clio" : fragment); return n; },
+  });
+  p.tap("wont_wake", "Restart");
+  assert.deepEqual([p.calls[0].method, p.calls[0].path, p.calls[0].body], ["POST", `/api/computers/${THEIRS}/restart`, { generation: 7 }], "that computer's restart, of the start its notice named");
+  assert.deepEqual(p.shown().map((r) => r.id ?? r.words[0]), ["Restarting Clio's computer", "disk_filling"], "its progress where its notice was, named by its agent; their own computer's notice stays");
 });
 
 test("the notices' read failing: what it last said stays, under the page's own Couldn't refresh line with Try again", async (t) => {

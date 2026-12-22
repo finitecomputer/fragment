@@ -1,6 +1,6 @@
 ---
 name: music-generation-finite
-description: "Execute direct ElevenLabs Music v2.5 or FAL MiniMax Music requests with operator credentials. Use Hermes songwriting-and-ai-music for composition and general music planning."
+description: "Check music provider availability or setup, choose ElevenLabs or FAL MiniMax, generate songs and instrumental jingles, or resend a saved track."
 version: 1.1.0
 metadata:
   hermes:
@@ -8,53 +8,46 @@ metadata:
     related_skills: []
 ---
 
-## Deployment prerequisites
-
-Needs operator `ELEVENLABS_API_KEY` or `FAL_KEY`; a deployment may have neither (FAL is not in the default catalog). Check for an available credential before any request and state plainly when generation is unavailable. Do not try empty keys or repeatedly call a missing provider. Platform placeholders work only through the supported provider intercept; they are not portable secrets. These REST examples use curl/jq or Python standard library, not an SDK package.
-
-Current ElevenLabs official skill recommends `music_v2_5`; select it explicitly instead of the older API default. [Provider contract](https://github.com/elevenlabs/skills/blob/main/music/references/api_reference.md). General lyrics/songwriting belongs to Hermes' `songwriting-and-ai-music`; load this skill for direct provider execution after choosing a service.
-
-Fragment names are `<label>--<suffix>`; people are email addresses. Provider handles, wallet addresses and Nostr pubkeys are separate identities. Never interpret them as Fragment names or people.
-
-
 # Music Generation
 
-Use this skill for direct ElevenLabs or FAL generation with an available operator credential.
+## Check availability before choosing a provider
 
-Do not use text-to-speech for music requests. Use a music generation model and
-save the generated audio in the current project or a clear output directory.
+Use this skill even when the owner only asks which music provider is set
+up. Check locally in the environment the owner specified. Print only
+the provider names and whether each variable is set.
 
-## Provider Choice
+```bash
+if [ -n "${ELEVENLABS_API_KEY:-}" ]; then echo "ElevenLabs configured"; else echo "ElevenLabs unset"; fi
+if [ -n "${FAL_KEY:-}" ]; then echo "FAL configured"; else echo "FAL unset"; fi
+```
 
-When `FAL_KEY` is set (this platform does not offer it yet), prefer FAL
-MiniMax Music for:
+- **Setup check only:** report the result and stop. A set variable tells
+  you the provider is configured. It cannot establish that a request
+  will succeed. Do not probe endpoints, send test requests or generate
+  a sample to check availability.
+- **Neither set:** explain that music generation needs an operator to
+  configure ElevenLabs or FAL. Stop before any network call. Never ask
+  for a key in chat or print the environment.
+- **Resend:** attach the saved original again. If it is missing, say so.
+  A request for another copy never authorizes another generation.
 
-- full songs;
-- vocals;
-- custom lyrics;
-- multilingual songs;
-- take-based creative iteration.
+For lyrics and composition alone, use Hermes' `songwriting-and-ai-music`.
+For audio, use a music model. Text-to-speech cannot substitute for it.
 
-Use ElevenLabs Music for:
+## Choose a provider for generation
 
-- short instrumental jingles;
-- quick loops;
-- background beds;
-- cases where FAL is unavailable.
+Use the provider the owner requested if configured. If it is missing,
+say so before switching. When the owner leaves the choice open, use the
+available provider that fits the request. When both are configured,
+prefer FAL MiniMax for vocals, custom lyrics and full songs, and
+ElevenLabs Music for instrumental jingles, loops and background beds.
 
-## Credentials
+On Fragment the environment values can be placeholders. The computer
+supplies the real credential on supported provider requests and meters
+each call. Keep each value in its provider's header on the matching host.
 
-Your computer holds no keys. Its environment holds each operator key's
-placeholder (it names you) in the variable its provider's own SDK reads;
-send it in the header the provider reads, and the computer swaps in the
-real key, each call metered to your owner:
-
-- ElevenLabs: `ELEVENLABS_API_KEY`, sent as `xi-api-key` (hosts `api.elevenlabs.io`)
-- FAL: `FAL_KEY`, sent as `Authorization: Key …` (hosts `fal.run`, `queue.fal.run`)
-
-A variable that is unset means this deployment does not offer that key
-(the platform offers ElevenLabs; FAL is not offered yet): use the other,
-and if neither is set, explain that music generation is not configured here.
+- ElevenLabs uses `ELEVENLABS_API_KEY` in `xi-api-key` on `api.elevenlabs.io`.
+- FAL uses `FAL_KEY` in `Authorization: Key …` on `fal.run` or `queue.fal.run`.
 
 ## FAL MiniMax Music
 
@@ -119,6 +112,10 @@ For instrumental output, omit lyrics and set `is_instrumental: True`.
 
 ## ElevenLabs Music
 
+Set `model_id` to `music_v2_5` explicitly ([provider contract](https://github.com/elevenlabs/skills/blob/main/music/references/api_reference.md)).
+For an instrumental, send `force_instrumental: true` and convert the
+requested duration to milliseconds.
+
 Endpoint:
 
 - `POST https://api.elevenlabs.io/v1/music`
@@ -154,7 +151,9 @@ pass the returned `composition_plan` to `/v1/music`.
    genre, mood, or vocal/instrumental direction.
 2. For songs, draft lyrics and a separate style prompt before generation.
 3. Start with 10-30 second drafts unless the user asks for a full-length song.
-4. Run multiple takes when budget allows; music quality is often take-based.
+4. Respect the requested take count. If a generation times out, check
+   for a completed result before retrying. Reuse an existing download URL
+   when only the download failed.
 5. Download the returned audio to a durable project path and verify with
    `file` or `ffprobe`.
 6. Deliver the generated media file directly when the chat platform supports
@@ -168,5 +167,6 @@ pass the returned `composition_plan` to `/v1/music`.
   public exposure.
 - Avoid artist-name prompts; describe genre, instrumentation, voice, mood,
   production, tempo, and song structure instead.
-- If FAL returns an exhausted-balance or invalid-key error, try ElevenLabs if
-  appropriate; otherwise leave the lyrics, prompt, and runnable script behind.
+- If a provider rejects the credential or runs out of credit, explain the
+  error. Use another provider only if the owner's request allows it.
+  Otherwise leave the lyrics and style prompt ready to use.

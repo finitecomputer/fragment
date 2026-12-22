@@ -11,9 +11,10 @@ import { providerLabel } from "./connections.js";
 export const NEW_AGENT_RUNTIMES = [["hermes", "Hermes"]];
 // An operator's choice, while the deployment runs agents on the platform
 // (`GET /api/identities/me`'s `platformAgents`; docs/cloudflare-v1.md,
-// decision 15): Claude Code too, and the platform's own runtime, which
-// needs no computer.
-export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["finite", "FiniteAgent"]];
+// decision 15): Claude Code, Codex and Antigravity too, each signed in
+// with its person's own plan (decision 60), and the platform's own
+// runtime, which needs no computer.
+export const OPERATOR_RUNTIMES = [["hermes", "Hermes"], ["claude", "Claude Code"], ["codex", "Codex"], ["antigravity", "Antigravity"], ["finite", "FiniteAgent"]];
 // A Claude agent's model and thinking (agent.json `claude`), as the bridge
 // reads them (images/bridge, Claude's `--model` and `--effort`): Claude
 // Code's own aliases and levels; none is Claude Code's default.
@@ -129,7 +130,7 @@ export function editTenancy(current) {
   };
 }
 
-export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
+export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computerFor, models, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
   // ---- an agent's name and picture (docs/api.md, "An agent's name and
   // picture"): its face's title (`retitle`) and its avatar.png, a commit to
   // main, which shows it with no deploy. Every page and the platform show
@@ -719,7 +720,8 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
   // no record of who did what when, unless its owner lets it, for a day:
   // then its computer's log lines name it and its agents, each call's
   // status and timing, never what was said. The flag is its computer's
-  // (`diagnoseUntil`), so every agent's row on it says the same, drawn
+  // (`diagnoseUntil`; an agent's own computer's is its alone), so every
+  // agent's row on one computer says the same, drawn
   // again with each view of the computer (`renderDiagnose`). ----
   function diagnoseRow(a) {
     const line = el("div", "agent-diagnose");
@@ -728,7 +730,7 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     return line;
   }
   function drawDiagnose(line) {
-    const c = computer();
+    const c = computerFor(line.dataset.diagnose);
     const until = c?.diagnoseUntil ?? 0;
     const on = until > Date.now();
     // drawn again as it ends by itself
@@ -798,9 +800,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
   // name and its model's id; one the view no longer lists is shown as
   // picked, saying the default it runs on (the agent is not told). Vision
   // and voice notes stay on the platform's own models.
-  const routes = () => computer()?.models?.choices ?? [];
+  const routes = () => models()?.choices ?? [];
   const listed = (name) => routes().find((r) => r.name === name);
-  const routeOf = (tier) => listed(tier) ?? listed(computer()?.models?.default);
+  const routeOf = (tier) => listed(tier) ?? listed(models()?.default);
   const routesOffered = () => routes().filter((r) => r.label);
   const routeName = (tier) => {
     const r = routeOf(tier);
@@ -876,9 +878,10 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       pick.value = pick.dataset.was = value;
     };
     const show = (j) => {
-      // a Claude agent's model is Claude Code's (`claudePickers`); the
-      // platform's runs on the deployment's default route
-      if (j?.runtime === "claude" || j?.runtime === "finite") {
+      // Hermes alone runs on these routes: a Claude agent's model is
+      // Claude Code's (`claudePickers`), a Codex or Antigravity agent's its
+      // CLI's own, and the platform's runs on the deployment's default route
+      if (typeof j?.runtime === "string" && j.runtime !== "hermes") {
         fastRow.hidden = deepRow.hidden = true;
         delete fastRow.dataset.summary;
         return;

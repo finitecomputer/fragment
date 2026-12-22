@@ -1,6 +1,6 @@
 ---
 name: disk-space-finite
-description: "Your computer's disk holds 20 GB. Use this before a big download, dataset or build, when a write fails with \"No space left on device\", when you are told your computer is almost full, or when your owner says so: make room by moving big files you aren't using into storage (fragment offload), safely, and bring them back when needed."
+description: "Use before fragment offload or --back. Resume interrupted moves, restore files from notes, check disk usage or free space. Keep newer files at the exact local paths requested and report total bytes."
 ---
 
 # Room on your disk
@@ -8,6 +8,12 @@ description: "Your computer's disk holds 20 GB. Use this before a big download, 
 Your computer's disk holds 20 GB for everything under `/data`: your work,
 your home and their tools. A full disk stops your computer saving your
 work, so keep room on it.
+
+For a command example or dry run, show the exact commands and stop.
+Use the path and destination the person supplied. Leave their files alone.
+
+For a specific move or restore, go straight to Storage. Work only on
+the paths requested. Leave unrelated folders and caches alone.
 
 ## Check
 
@@ -47,48 +53,77 @@ Never move or delete:
 
 ## Storage
 
-One members-only fragment of your owner's per agent holds what you move.
-Make it once, named for you; `fragment list` shows its full name later:
+Use the existing members-only fragment the owner names. In “move it to
+my storage fragment archive”, the word `archive` is the label, even
+without quotes. Copy that exact label or full name after `--into`.
+Check the command against the request before replying. A placeholder
+would send the owner looking for a name they already gave you.
 
-```
-fragment create <your name>-storage --visibility members
-```
+The CLI resolves a unique label. If it is ambiguous, use `fragment list`
+and confirm the full name before moving anything.
 
-Then move a file or a folder, named by its whole path:
+For a file or directory, keep the absolute path. Later, append
+`.offloaded.md` to that same path to restore it once there is room.
 
-```
-fragment offload /data/work/downloads/talk.mp4 --into <storage>
-fragment offload /data/work/datasets/census --into <storage>
-fragment deploy <storage>
-```
-
-Deploy once, after your first move: its page then lists what is there,
-for your owner too.
-
-`offload` copies each file into storage, reads it back and checks it, and
-only then removes it here, leaving a note in its place
-(`talk.mp4.offloaded.md`) that says where it went. If it fails, nothing
-was removed: read why, fix it, and run it again. Cut off, run it again and
-it finishes. A disk with no room at all can't take the note: delete a
-cache first (step 1). A folder holding links, a `.env` or a key, or more
-than 10,000 files, is refused: move its folders one at a time, or delete
-it if tools make it again. If it says your storage is full, make another,
-`<your name>-storage-2`, and move into that.
-
-To bring something back, once there is room for it:
-
-```
+```sh
+fragment offload /data/work/downloads/talk.mp4 --into archive
+# Later, to restore the file
 fragment offload --back /data/work/downloads/talk.mp4.offloaded.md
 ```
 
-Storage keeps its copy after it comes back. If `fragment offload` is not
-a command on this computer, it needs its update: tell your owner to
-restart it from Settings.
+If the agent has no storage yet, create one members-only fragment named
+for the agent (for example, `fragment create finch-storage --visibility members`).
+After the first move, deploy it once with `fragment deploy finch-storage`
+so the owner can see its contents.
 
-## Tell your owner
+`offload` reads each stored file back and verifies it before writing
+the note and removing the local file. Quote paths that contain spaces.
+Add `--json` to either command for exact byte counts.
 
-Always tell your owner, in plain words, what you moved and how much room
-it made, never a path or a command: "I moved 3 GB of old downloads and
-datasets into your storage, so your computer has room again. I can bring
-any of them back." Storage is billed to them like any app's files, a few
-cents a month per GB.
+### Resume an interrupted move
+
+If the note and original are both present, rerun the same offload with
+the original path and destination. The CLI checks the stored copy again
+before removing matching local data. Keep the note in place. If only the
+note remains, verify the stored copy against it. Retrying a move cut off
+before its note was written can leave an extra stored copy. Check storage
+before claiming there's only one.
+
+### Restore from storage
+
+Restoring reads storage. Keep the stored copies and permissions unchanged.
+Before running a command, match each requested original to its note and
+copy any destination for a newer version directly from the latest message.
+
+1. **Local moves stay local.** If a newer file occupies an original path,
+   use the owner's exact local destination. Check that it is free, then
+   run `mv -nT -- "$original" "$destination"` with those absolute paths.
+   Verify the destination hash matches the newer file and the original
+   path is clear. Never upload that file or choose another name. Ask if
+   the destination is missing, occupied or ambiguous.
+2. Run `fragment offload --back "$note" --json` for every requested note.
+   Each success verifies the file and removes the note. After a restart,
+   retry the remaining notes. Matching files in place are safe.
+3. Check the whole list, including files without collisions. Confirm each
+   original is back at its path. Start the reply with how many came back
+   and their combined size in bytes. Give the exact path of any newer
+   version. Identify anything still missing.
+
+### If a move fails
+
+A disk with no room for the note needs space first (step 1). A folder
+holding links, a `.env` or a key, or more than 10,000 files, is refused.
+Move eligible subfolders separately within the requested scope. If storage
+is full, use another members-only fragment such as `<your name>-storage-2`
+when the owner allows a different destination.
+
+If this computer lacks `fragment offload`, ask the owner to restart it
+from Settings to get the update.
+
+## Byte counts
+
+Calculate the total across the request by summing the original sizes
+once per file, including completed moves. Exclude retries, notes and
+newer versions. After a move, say how much room it made, where the files
+went and how to get them back. Storage is billed like any app's files,
+a few cents a month per GB.

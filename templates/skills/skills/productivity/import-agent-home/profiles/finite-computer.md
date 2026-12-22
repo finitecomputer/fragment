@@ -622,9 +622,9 @@ Tell your owner, in the report:
     between the old agent stopping and pairing here aren't delivered and
     need to be sent again.
   - **What didn't carry over:** other Telegram users the old bot had
-    approved (only the owner talks to it here), groups, photos, voice
-    and files (Telegram here is text only for now), and routines that
-    delivered to Telegram (routines now go to their home chat).
+    approved (only the owner talks to it here), groups, and routines that
+    delivered to Telegram (routines now go to their home chat). Direct
+    messages carry text, voice messages, photos and files.
 - **Sharing:** sites and brains are shared again with people, by them.
 - **Teammates:** they invite teammates to a brain once those teammates
   have moved.
