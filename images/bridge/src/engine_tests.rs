@@ -28,7 +28,7 @@ fn heard(event: Event) -> Input {
 
 /// A fresh engine whose runtime can take turns.
 fn engine(agents: &[Agent]) -> Engine {
-    let mut e = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]);
+    let mut e = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]).hearing(crate::runtime::DEFAULT);
     e.step(Input::Agents(agents.to_vec()), T0);
     e.recover(T0);
     e.step(heard(Event::Connected(true)), T0);
@@ -1108,7 +1108,7 @@ fn an_approval_answered() {
     let bad = said(&mut e, &a, &v, 3, "npub1paul", json!({ "kind": "prompt_response", "prompt": "ab12.0011", "option": "always" }), T0 + 21);
     assert!(commands(&bad).is_empty(), "not an option of this prompt");
     let yes = said(&mut e, &a, &v, 4, "npub1paul", json!({ "kind": "prompt_response", "prompt": "ab12.0011", "option": "once" }), T0 + 22);
-    assert_eq!(commands(&yes), vec![Command::Answer { turn: turn.clone(), prompt: "ab12.0011".into(), option: Some("once".into()), seq: 4, by: "npub1paul".into(), words: None, attached: None }]);
+    assert_eq!(commands(&yes), vec![Command::Answer { turn: turn.clone(), prompt: "ab12.0011".into(), option: Some("once".into()), seq: 4, by: "npub1paul".into(), words: None, attached: None, files: vec![], voice: false }]);
     assert_eq!(posts(&yes)[0].1, json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "ab12.0011", "outcome": "answered", "option": "once", "by": "npub1paul" }));
     assert_eq!(keepalive(&yes), Some(true), "running again");
     let second = said(&mut e, &a, &v, 5, "npub1paul", json!({ "kind": "prompt_response", "prompt": "ab12.0011", "option": "deny" }), T0 + 23);
@@ -1135,7 +1135,7 @@ fn an_answer_to_another_agents_card_of_the_same_prompt_id_answers_nothing() {
     let other_turn = said(&mut e, &a, &v, 3, "npub1paul", answer(&a.identity, "another-turn"), T0 + 21);
     assert!(commands(&other_turn).is_empty() && posts(&other_turn).is_empty(), "nor is one to another turn of its own");
     let mine = said(&mut e, &a, &v, 4, "npub1paul", answer(&a.identity, &turn), T0 + 22);
-    assert_eq!(commands(&mine), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: Some("once".into()), seq: 4, by: "npub1paul".into(), words: None, attached: None }], "its own card, named, is answered");
+    assert_eq!(commands(&mine), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: Some("once".into()), seq: 4, by: "npub1paul".into(), words: None, attached: None, files: vec![], voice: false }], "its own card, named, is answered");
 }
 
 /// Goal (Paul on p5, 2026-10-09: "'other' type your answer for questions
@@ -1154,7 +1154,7 @@ fn other_answered_in_words_on_its_card() {
     let p = ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "q.1".into(), text: "Which color?".into(), options: options.clone(), ttl_ms: None }, T0 + 10);
     assert_eq!(posts(&p)[0].1["options"][1], json!({ "id": "other", "label": "Other", "words": true }), "the card says which option takes words");
     let other = said(&mut e, &a, &v, 2, "npub1paul", json!({ "kind": "prompt_response", "prompt": "q.1", "option": "other", "text": "purple" }), T0 + 20);
-    assert_eq!(commands(&other), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("other".into()), seq: 2, by: "npub1paul".into(), words: Some("purple".into()), attached: None }]);
+    assert_eq!(commands(&other), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("other".into()), seq: 2, by: "npub1paul".into(), words: Some("purple".into()), attached: None, files: vec![], voice: false }]);
     assert_eq!(posts(&other)[0].1, json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "q.1", "outcome": "answered", "option": "other", "by": "npub1paul", "text": "purple" }));
     // the turn asks nothing after: the next message waits as a turn of its own
     let next = said(&mut e, &a, &v, 3, "npub1paul", json!({ "text": "and now?" }), T0 + 30);
@@ -1164,7 +1164,7 @@ fn other_answered_in_words_on_its_card() {
     let p2 = ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "q.2".into(), text: "Again?".into(), options, ttl_ms: None }, T0 + 40);
     assert_eq!(posts(&p2).len(), 1);
     let red = said(&mut e, &a, &v, 4, "npub1paul", json!({ "kind": "prompt_response", "prompt": "q.2", "option": "c0", "text": "sneaky" }), T0 + 50);
-    assert_eq!(commands(&red), vec![Command::Answer { turn: turn.clone(), prompt: "q.2".into(), option: Some("c0".into()), seq: 4, by: "npub1paul".into(), words: None, attached: None }]);
+    assert_eq!(commands(&red), vec![Command::Answer { turn: turn.clone(), prompt: "q.2".into(), option: Some("c0".into()), seq: 4, by: "npub1paul".into(), words: None, attached: None, files: vec![], voice: false }]);
     assert!(posts(&red)[0].1.get("text").is_none(), "{:?}", posts(&red));
 }
 
@@ -1208,7 +1208,7 @@ fn a_card_answered_on_its_computer_never_in_a_record() {
     let fence = taken.effects.iter().find_map(|x| match x { Effect::Fence { body, .. } => Some(body.clone()), _ => None }).expect("its closure");
     assert_eq!(fence, json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "signin", "outcome": "answered", "option": "code", "by": "npub1paul" }), "answered by its owner, nothing of the code");
     let fenced = e.step(Input::Fenced { turn: turn.clone(), prompt: "signin".into(), answer: ClaimAnswer::Ours { seq: Some(5) } }, T0 + 31);
-    assert_eq!(commands(&fenced), vec![Command::Answer { turn: turn.clone(), prompt: "signin".into(), option: Some("code".into()), seq: (1 << 63) | 1, by: "npub1paul".into(), words: Some("the-code-123".into()), attached: None }]);
+    assert_eq!(commands(&fenced), vec![Command::Answer { turn: turn.clone(), prompt: "signin".into(), option: Some("code".into()), seq: (1 << 63) | 1, by: "npub1paul".into(), words: Some("the-code-123".into()), attached: None, files: vec![], voice: false }]);
 
     // replay: answered once
     assert!(refused(&answer(&mut e, &turn, "code", "the-code-123", 6, T0 + 40), 6, "This was already answered, or it expired."));
@@ -1305,7 +1305,7 @@ fn an_approval_expires() {
     assert!(e.step(Input::Tick, T0 + 29_999).effects.is_empty(), "not yet");
     let t = e.step(Input::Tick, T0 + 30_000);
     assert_eq!(posts(&t)[0].1["outcome"], "expired");
-    assert_eq!(commands(&t), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: None, seq: 0, by: String::new(), words: None, attached: None }]);
+    assert_eq!(commands(&t), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: None, seq: 0, by: String::new(), words: None, attached: None, files: vec![], voice: false }]);
     let late = said(&mut e, &a, &v, 2, "npub1paul", json!({ "kind": "prompt_response", "prompt": "p1", "option": "once" }), T0 + 40_000);
     assert!(commands(&late).is_empty());
     // a prompt no card can show is expired at once
@@ -1334,7 +1334,7 @@ fn an_open_card_releases_its_computer_until_it_expires() {
     assert!(quiet.effects.is_empty() && e.keepalive(), "held to the card's last moment");
     let x = e.step(Input::Tick, T0 + 10 + 60_000);
     assert_eq!(posts(&x), vec![(records::work_id(&turn, "pc:p1"), json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": "p1", "outcome": "expired" }))]);
-    assert_eq!(commands(&x), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: None, seq: 0, by: String::new(), words: None, attached: None }]);
+    assert_eq!(commands(&x), vec![Command::Answer { turn: turn.clone(), prompt: "p1".into(), option: None, seq: 0, by: String::new(), words: None, attached: None, files: vec![], voice: false }]);
     assert_eq!((e.state().turns[&turn].phase, keepalive(&x), e.keepalive()), (Phase::Running, None, true), "running again, as its runtime goes on without the answer");
     // the runtime ends it (Hermes: its approval timed out with the card, the
     // command BLOCKED, then its reply): the message that waited is run
@@ -1800,7 +1800,7 @@ fn a_message_answers_a_card_that_takes_words() {
     let typed = said(&mut e, &a, &v, 3, "npub1paul", json!({ "text": "Tomatoes" }), T0 + 3);
     let closed = |prompt: &str, text: &str| (records::work_id(&turn, &format!("pc:{prompt}")), json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": prompt, "outcome": "answered", "option": "other", "by": "npub1paul", "text": text }));
     assert_eq!(posts(&typed), vec![closed("q.1", "Tomatoes")], "the card closes with their words; no turn of its own");
-    assert_eq!(commands(&typed), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("other".into()), seq: 3, by: "npub1paul".into(), words: Some("Tomatoes".into()), attached: None }]);
+    assert_eq!(commands(&typed), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("other".into()), seq: 3, by: "npub1paul".into(), words: Some("Tomatoes".into()), attached: None, files: vec![], voice: false }]);
     assert!(typed.dirty && !open(&e, "q.1") && e.state().turns[&turn].phase == Phase::Running, "the turn runs on");
     assert_eq!(said(&mut e, &a, &v, 3, "npub1paul", json!({ "text": "Tomatoes" }), T0 + 4), Step::default(), "replay: nothing");
     let more = said(&mut e, &a, &v, 4, "npub1paul", json!({ "text": "and basil" }), T0 + 5);
@@ -1810,11 +1810,11 @@ fn a_message_answers_a_card_that_takes_words() {
     card(&mut e, "q.2", T0 + 6);
     let both = said(&mut e, &a, &v, 5, "npub1paul", json!({ "text": "these", "attachments": [photo("a.png")] }), T0 + 7);
     assert_eq!(posts(&both), vec![closed("q.2", "these")]);
-    assert_eq!(commands(&both), vec![Command::Answer { turn: turn.clone(), prompt: "q.2".into(), option: Some("other".into()), seq: 5, by: "npub1paul".into(), words: Some("these".into()), attached: attached(&a, &["a.png"]) }]);
+    assert_eq!(commands(&both), vec![Command::Answer { turn: turn.clone(), prompt: "q.2".into(), option: Some("other".into()), seq: 5, by: "npub1paul".into(), words: Some("these".into()), attached: attached(&a, &["a.png"]), files: vec![], voice: false }]);
     card(&mut e, "q.3", T0 + 8);
     let only = said(&mut e, &a, &v, 6, "npub1paul", json!({ "attachments": [photo("a.png"), photo("b.png")] }), T0 + 9);
     assert_eq!(posts(&only), vec![closed("q.3", "a.png, b.png")]);
-    assert_eq!(commands(&only), vec![Command::Answer { turn: turn.clone(), prompt: "q.3".into(), option: Some("other".into()), seq: 6, by: "npub1paul".into(), words: Some(String::new()), attached: attached(&a, &["a.png", "b.png"]) }]);
+    assert_eq!(commands(&only), vec![Command::Answer { turn: turn.clone(), prompt: "q.3".into(), option: Some("other".into()), seq: 6, by: "npub1paul".into(), words: Some(String::new()), attached: attached(&a, &["a.png", "b.png"]), files: vec![], voice: false }]);
 
     // a card that takes no words takes a press alone
     let approval = vec![PromptOption { id: "once".into(), label: "Allow".into(), style: None, words: false, computer: false }, PromptOption { id: "deny".into(), label: "Deny".into(), style: None, words: false, computer: false }];
@@ -1825,6 +1825,158 @@ fn a_message_answers_a_card_that_takes_words() {
     // its end: what waited runs, in order, skyler's first
     let end = ev(&mut e, Event::End { turn: turn.clone(), outcome: Outcome::Idle }, T0 + 12);
     assert_eq!(started(&end).map(|t| t.text), Some("tomatoes!".to_string()));
+}
+
+/// Goal (the review of #1936, 2026-12-21: a voice message sent as the
+/// reply to an open card of choices closed it with `voice.ogg` as its
+/// answer, and Hermes never got the recording): a memo alone (no words,
+/// every file audio, within Hermes' media cap) answering a card that takes
+/// words is a voice answer, as it is to a question in words. The card
+/// closes saying a voice message answered it, never a file's name; the
+/// runtime is given that option and the memo to hear; and as one it hears
+/// nothing in leaves its clarify waiting, the turn asks still until it
+/// goes on, so its owner's next message answers it again. Invalid: words
+/// with a memo, a photo with it, or a memo past the cap are the written
+/// answer they were. Replay: the memo again answers nothing.
+#[test]
+fn a_voice_memo_answers_a_card_that_takes_words() {
+    let a = agent("juniper");
+    let v = view(&[&a]);
+    let mut e = engine(std::slice::from_ref(&a));
+    let turn = started(&said(&mut e, &a, &v, 1, "npub1paul", json!({ "text": "what should I plant?" }), T0)).expect("started").turn;
+    let options = || vec![PromptOption { id: "c0".into(), label: "Basil".into(), style: None, words: false, computer: false }, PromptOption { id: "other".into(), label: "Other".into(), style: None, words: true, computer: false }];
+    let card = |e: &mut Engine, prompt: &str, now: u64| ev(e, Event::Prompt { turn: turn.clone(), prompt: prompt.into(), text: "What should I plant?".into(), options: options(), ttl_ms: None }, now);
+    let closed = |prompt: &str, text: &str| (records::work_id(&turn, &format!("pc:{prompt}")), json!({ "kind": "turn.prompt.closed", "turn": turn, "prompt": prompt, "outcome": "answered", "option": "other", "by": "npub1paul", "text": text }));
+    let ogg = || json!({ "sha256": "d".repeat(64), "size": 1, "type": "audio/ogg", "name": "voice.ogg" });
+    let asks = |e: &Engine| (e.state().turns[&turn].asking, e.state().turns[&turn].hearing);
+
+    // valid: the memo answers the card, to be heard
+    card(&mut e, "q.1", T0 + 1);
+    let spoken = said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
+    assert_eq!(posts(&spoken), vec![closed("q.1", "Voice message")], "the card says a voice message answered it, not its file's name");
+    let heard = Some(Attached { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), by_name: "paul".into(), refs: vec![serde_json::from_value(ogg()).expect("a ref")] });
+    assert_eq!(commands(&spoken), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("other".into()), seq: 2, by: "npub1paul".into(), words: Some(String::new()), attached: heard, files: vec![], voice: true }], "Other, and the memo to hear");
+    assert_eq!(asks(&e), (true, true), "its question open while the memo is heard");
+    assert_eq!(said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 3), Step::default(), "replay: nothing");
+    // heard as nothing, the runtime says nothing: its owner tries again, in words
+    let again = said(&mut e, &a, &v, 3, "npub1paul", json!({ "text": "Tomatoes" }), T0 + 4);
+    assert_eq!(commands(&again), vec![Command::Tell { turn: turn.clone(), seq: 3, by: "npub1paul".into(), by_name: "paul".into(), text: "Tomatoes".into(), attached: None, files: vec![], voice: false }], "the retry answers it");
+    assert_eq!(asks(&e), (false, false), "a written answer closes it");
+
+    // a memo heard: the turn goes on, and asks no more
+    card(&mut e, "q.2", T0 + 5);
+    said(&mut e, &a, &v, 4, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 6);
+    assert_eq!(asks(&e), (true, true));
+    let step = ToolStep { tool: "terminal".into(), args: "{}".into(), ok: true, excerpt: String::new(), category: crate::records::Category::Shell, evidence: None };
+    ev(&mut e, Event::Step { turn: turn.clone(), step }, T0 + 7);
+    assert_eq!(asks(&e), (false, false), "heard: the turn went on");
+    let next = said(&mut e, &a, &v, 5, "npub1paul", json!({ "text": "and basil" }), T0 + 8);
+    assert!(commands(&next).is_empty() && started(&next).is_none(), "asked no longer: queued");
+
+    // invalid: words with it, a photo with it, or one past Hermes' media cap
+    card(&mut e, "q.3", T0 + 9);
+    let typed = said(&mut e, &a, &v, 6, "npub1paul", json!({ "text": "Basil", "attachments": [ogg()] }), T0 + 10);
+    assert_eq!(posts(&typed), vec![closed("q.3", "Basil")]);
+    assert!(matches!(&commands(&typed)[..], [Command::Answer { voice: false, words: Some(w), .. }] if w == "Basil"), "{:?}", commands(&typed));
+    assert_eq!(asks(&e), (false, false), "words typed with it: a written answer");
+    card(&mut e, "q.4", T0 + 11);
+    let mixed = said(&mut e, &a, &v, 7, "npub1paul", json!({ "attachments": [ogg(), photo("plant.png")] }), T0 + 12);
+    assert_eq!(posts(&mixed), vec![closed("q.4", "voice.ogg, plant.png")]);
+    assert!(matches!(&commands(&mixed)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&mixed));
+    assert_eq!(asks(&e), (false, false), "a photo with it: a written answer");
+    card(&mut e, "q.5", T0 + 13);
+    let big = json!({ "sha256": "e".repeat(64), "size": limits::HERMES_MEDIA_MAX_BYTES + 1, "type": "audio/wav", "name": "long.wav" });
+    let large = said(&mut e, &a, &v, 8, "npub1paul", json!({ "attachments": [big] }), T0 + 14);
+    assert_eq!(posts(&large), vec![closed("q.5", "long.wav")]);
+    assert!(matches!(&commands(&large)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&large));
+    assert_eq!(asks(&e), (false, false), "too large to hear: its file's line, a written answer");
+}
+
+/// Goal (the review of #1937, 2026-12-21: on a teammate's turn, a memo
+/// heard as nothing left the teammate able to answer the owner's card, and
+/// the owner's retry queued): a card is its owner's to answer, and a voice
+/// answer keeps it theirs while its runtime hears it. The owner's next
+/// message answers it again; the teammate's is queued, as any message is
+/// beside a card. A question the turn asks after it goes on is its asker's,
+/// as always. Replay: the memo again answers nothing.
+#[test]
+fn a_teammates_card_answered_by_voice_is_its_owners_to_answer_again() {
+    let a = agent("juniper");
+    let v = view(&[&a]);
+    let mut e = engine(std::slice::from_ref(&a));
+    let turn = started(&said(&mut e, &a, &v, 1, "npub1skyler", json!({ "text": "what should we plant?" }), T0)).expect("started").turn;
+    let options = vec![PromptOption { id: "c0".into(), label: "Basil".into(), style: None, words: false, computer: false }, PromptOption { id: "other".into(), label: "Other".into(), style: None, words: true, computer: false }];
+    ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "q.1".into(), text: "What should we plant?".into(), options, ttl_ms: None }, T0 + 1);
+    let ogg = || json!({ "sha256": "d".repeat(64), "size": 1, "type": "audio/ogg", "name": "voice.ogg" });
+    let asks = |e: &Engine| (e.state().turns[&turn].asking, e.state().turns[&turn].hearing);
+
+    // its owner answers the card by voice: heard
+    let spoken = said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
+    assert!(matches!(&commands(&spoken)[..], [Command::Answer { voice: true, by, .. }] if by == "npub1paul"), "{:?}", commands(&spoken));
+    assert!(posts(&spoken).iter().any(|(_, b)| b["kind"] == "turn.prompt.closed" && b["text"] == "Voice message"), "{:?}", posts(&spoken));
+    assert_eq!(asks(&e), (true, true), "its question open while it is heard");
+    assert_eq!(said(&mut e, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 3), Step::default(), "replay: nothing");
+
+    // heard as nothing: the teammate's words are no answer to the owner's card
+    let theirs = said(&mut e, &a, &v, 3, "npub1skyler", json!({ "text": "tomatoes" }), T0 + 4);
+    assert!(commands(&theirs).is_empty() && started(&theirs).is_none(), "queued: {:?}", commands(&theirs));
+    assert_eq!(asks(&e), (true, true), "still the owner's to answer");
+    // its owner's retry answers it
+    let retry = said(&mut e, &a, &v, 4, "npub1paul", json!({ "text": "Basil" }), T0 + 5);
+    assert_eq!(commands(&retry), vec![Command::Tell { turn: turn.clone(), seq: 4, by: "npub1paul".into(), by_name: "paul".into(), text: "Basil".into(), attached: None, files: vec![], voice: false }], "the owner's retry answers it");
+    assert_eq!(asks(&e), (false, false), "a written answer closes it");
+
+    // a question in words after it is its asker's, as always
+    ev(&mut e, Event::Asked { turn: turn.clone() }, T0 + 6);
+    let owners = said(&mut e, &a, &v, 5, "npub1paul", json!({ "text": "Mint" }), T0 + 7);
+    assert!(commands(&owners).is_empty(), "the turn's question is its asker's: {:?}", commands(&owners));
+    let askers = said(&mut e, &a, &v, 6, "npub1skyler", json!({ "text": "Mint" }), T0 + 8);
+    assert!(matches!(&commands(&askers)[..], [Command::Tell { by, text, .. }] if by == "npub1skyler" && text == "Mint"), "{:?}", commands(&askers));
+}
+
+/// Goal (Codex on #1937, 2026-12-21): a memo answering a card is a voice
+/// answer only for a runtime that hears it; elsewhere it is the written
+/// answer it was (its file's line), and the turn asks nothing after it.
+/// Invalid: a runtime that hears no audio (Claude's, Codex's: a message to
+/// a question it never asked is dropped); a turn stopped while its
+/// answer's closure is posted (its next message is a turn of its own).
+#[test]
+fn a_cards_voice_memo_is_a_written_answer_where_it_cannot_be_heard() {
+    let a = agent("juniper");
+    let v = view(&[&a]);
+    let options = || vec![PromptOption { id: "c0".into(), label: "Basil".into(), style: None, words: false, computer: false }, PromptOption { id: "other".into(), label: "Other".into(), style: None, words: true, computer: false }];
+    let ogg = || json!({ "sha256": "d".repeat(64), "size": 1, "type": "audio/ogg", "name": "voice.ogg" });
+    let carded = |e: &mut Engine, asker: &str, seq: u64, now: u64| {
+        let turn = started(&said(e, &a, &v, seq, asker, json!({ "text": "what should I plant?" }), now)).expect("started").turn;
+        ev(e, Event::Prompt { turn: turn.clone(), prompt: "q.1".into(), text: "What should I plant?".into(), options: options(), ttl_ms: None }, now + 1);
+        turn
+    };
+    let closed_text = |s: &Step| posts(s).iter().find(|(_, b)| b["kind"] == "turn.prompt.closed").map(|(_, b)| b["text"].clone());
+    let asks = |e: &Engine, turn: &str| (e.state().turns[turn].asking, e.state().turns[turn].hearing);
+
+    // a runtime that hears no audio
+    let mut deaf = Engine::new(State::default(), Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 600_000 }, LIFE).expect("a fresh state").with_runtime(crate::runtime::DEFAULT, &[]);
+    deaf.step(Input::Agents(vec![a.clone()]), T0);
+    deaf.recover(T0);
+    deaf.step(heard(Event::Connected(true)), T0);
+    let turn = carded(&mut deaf, "npub1paul", 1, T0);
+    let memo = said(&mut deaf, &a, &v, 2, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 2);
+    assert_eq!(closed_text(&memo), Some(json!("voice.ogg")));
+    assert!(matches!(&commands(&memo)[..], [Command::Answer { voice: false, .. }]), "{:?}", commands(&memo));
+    assert_eq!(asks(&deaf, &turn), (false, false), "no question kept open for a runtime that hears no audio");
+    ev(&mut deaf, Event::Asked { turn: turn.clone() }, T0 + 3);
+    let told = said(&mut deaf, &a, &v, 3, "npub1paul", json!({ "attachments": [ogg()] }), T0 + 4);
+    assert!(matches!(&commands(&told)[..], [Command::Tell { voice: false, .. }]), "a question in words, too: {:?}", commands(&told));
+    assert_eq!(asks(&deaf, &turn), (false, false));
+
+    // stopped while its answer's closure is posted
+    let mut e = engine(std::slice::from_ref(&a));
+    let turn = carded(&mut e, "npub1paul", 1, T0);
+    let memo = e.step(Input::Record { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: rec(2, "npub1paul", json!({ "attachments": [ogg()] })), view: Some(v.clone()), since: 0 }, T0 + 2);
+    assert!(memo.effects.iter().any(|x| matches!(x, Effect::Fence { .. })), "its closure posted");
+    said(&mut e, &a, &v, 3, "npub1paul", json!({ "kind": "stop", "turn": turn }), T0 + 3);
+    e.step(Input::Fenced { turn: turn.clone(), prompt: "q.1".into(), answer: ClaimAnswer::Ours { seq: None } }, T0 + 4);
+    assert_eq!(asks(&e, &turn), (false, false), "a turn stopping asks nothing");
 }
 
 // ---- commands: the runtime's menu, from the agent's owner ----
@@ -2389,7 +2541,7 @@ fn app_codes_words_carry_no_owners_authority() {
     assert_eq!(e.cursor(&a.fragment, "talk--k3x9", "chat"), 5, "the cursor passes them all");
     // the same answer without the stamp is its owner's, as before
     let yes = said(&mut e, &a, &v, 6, "npub1paul", json!({ "kind": "prompt_response", "prompt": "q.1", "option": "once" }), T0 + 6);
-    assert_eq!(commands(&yes), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("once".into()), seq: 6, by: "npub1paul".into(), words: None, attached: None }]);
+    assert_eq!(commands(&yes), vec![Command::Answer { turn: turn.clone(), prompt: "q.1".into(), option: Some("once".into()), seq: 6, by: "npub1paul".into(), words: None, attached: None, files: vec![], voice: false }]);
     // and a routine app code wrote on its tasks starts nothing; its owner's does
     let routine = json!({ "kind": "routine", "text": "water the plants", "chat": "talk--k3x9" });
     let task = |r: Record| Record { channel: "tasks".into(), ..r };
@@ -5339,14 +5491,14 @@ fn a_live_answer_reaches_the_runtime_only_once_its_closure_is_on_work() {
     assert!(tick.effects.iter().any(|x| matches!(x, Effect::Fence { prompt, .. } if prompt == "p")) && commands(&tick).is_empty(), "posted again at the tick");
     assert!(!e.step(Input::Tick, T0 + 4).effects.iter().any(|x| matches!(x, Effect::Fence { .. })), "once in flight, not again");
     let on_work = e.step(fenced(ClaimAnswer::Ours { seq: Some(9) }), T0 + 5);
-    assert_eq!(commands(&on_work), vec![Command::Answer { turn: turn.clone(), prompt: "p".into(), option: Some("yes".into()), seq: 2, by: a.owner.clone(), words: None, attached: None }]);
+    assert_eq!(commands(&on_work), vec![Command::Answer { turn: turn.clone(), prompt: "p".into(), option: Some("yes".into()), seq: 2, by: a.owner.clone(), words: None, attached: None, files: vec![], voice: false }]);
     assert!(e.step(fenced(ClaimAnswer::Ours { seq: Some(9) }), T0 + 6).effects.is_empty(), "a stale answer: nothing");
 
     // another body under its id: the runtime's wait ends unanswered
     ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "q".into(), text: "Again?".into(), options: options(), ttl_ms: None }, T0 + 7);
     e.step(record(3, "q"), T0 + 8);
     let theirs = e.step(Input::Fenced { turn: turn.clone(), prompt: "q".into(), answer: ClaimAnswer::Theirs }, T0 + 9);
-    assert_eq!(commands(&theirs), vec![Command::Answer { turn: turn.clone(), prompt: "q".into(), option: None, seq: 0, by: String::new(), words: None, attached: None }]);
+    assert_eq!(commands(&theirs), vec![Command::Answer { turn: turn.clone(), prompt: "q".into(), option: None, seq: 0, by: String::new(), words: None, attached: None, files: vec![], voice: false }]);
 
     // a restart while held: the turn ends, its answer never given
     ev(&mut e, Event::Prompt { turn: turn.clone(), prompt: "r".into(), text: "Last?".into(), options: options(), ttl_ms: None }, T0 + 10);
