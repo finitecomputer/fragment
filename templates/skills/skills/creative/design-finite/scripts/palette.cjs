@@ -211,7 +211,8 @@ console.log([
   ':where(input, textarea, select, button) { font: inherit; }',
   ...['accent', 'block', 'good', 'warn', 'bad'].map(key =>
     '[data-fill="' + key + '"] { background: var(--' + key + '); color: var(--on-' + key + '); }'),
-  '::placeholder { color: inherit; opacity: .85; }',
+  // Full opacity keeps a placeholder at its field's text contrast; at .85, --ink-2 on --ground fell below 4.5:1.
+  '::placeholder { color: inherit; opacity: 1; }',
   '[hidden] { display: none !important; }',
   ...controls,
 ].join('\n'));
