@@ -86,15 +86,24 @@ fn unhashed_takes_out_a_hash_of_any_length_the_bundler_names() {
     assert_eq!(unhashed("a.049972419377.js"), "a.049972419377.js", "digits alone: the bundler goes on");
 }
 
+/// Only the build keeps source maps. An unlinked map in the release
+/// would still be accessible by name on a blessed template's origin.
+#[test]
+fn the_release_keeps_source_maps_private() {
+    for file in fragment_templates::release_files() {
+        assert!(!file.path.ends_with(".map"), "source map in Static Assets: {}", file.path);
+    }
+}
+
 /// Goal: a built page (crates/templates/bundle.rs) comes in one wave and
 /// is kept for good, and is otherwise its page as written (the chat's
 /// early socket, the shell's metas). Method: each page build.rs builds,
 /// from its release. Valid: each script and stylesheet of its own it
 /// names is named by its hash (`site::hashed`, kept for good) and held by
 /// its release; it preloads its bundles and the platform's modules they
-/// import, nothing else; each bundle names its map, held too, whose
-/// sources are repo paths; its hashes and preloads taken out, it is its
-/// page as the repo holds it. Invalid: a page naming a source module, or
+/// import, nothing else. Each private map names its sources by repo path.
+/// Removing hashes and preloads restores the original page.
+/// Invalid: a page naming a source module, or
 /// a file its release lacks.
 #[cfg(feature = "embed")]
 #[test]
@@ -131,8 +140,10 @@ fn a_built_page_names_its_hashed_files() {
         for bundle in &bundles {
             let js = std::str::from_utf8(file(bundle).unwrap().bytes).unwrap();
             scripts.push_str(js);
-            let map = js.trim_end().rsplit("//# sourceMappingURL=").next().unwrap();
-            let map: serde_json::Value = serde_json::from_slice(file(map).unwrap_or_else(|| panic!("{at}: {bundle}'s map {map}")).bytes).unwrap();
+            assert!(!js.contains("sourceMappingURL"), "{at}: {bundle} advertises a source map");
+            let bytes = std::fs::read(fragment_templates::source_map(at, bundle)).expect("the bundle's private map");
+            let map: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(map["mappings"].as_str().is_some_and(|m| !m.is_empty()), "{at}: {bundle} has mappings");
             let sources = map["sources"].as_array().unwrap();
             assert!(!sources.is_empty() && sources.iter().all(|s| s.as_str().is_some_and(|s| root.join(s).is_file())), "{at}: {bundle}'s sources: {sources:?}");
         }

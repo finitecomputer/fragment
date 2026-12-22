@@ -477,8 +477,11 @@ pub enum Command {
     /// `words`: what was typed for an option answered in words, on its card
     /// or as a message in its chat (that option's answer). `attached`: the
     /// files sent with such a message, which the driver puts in its words
-    /// and takes off (`Attached`): a runtime never sees them here.
-    Answer { turn: String, prompt: String, option: Option<String>, seq: u64, by: String, words: Option<String>, attached: Option<Attached> },
+    /// and takes off (`Attached`), giving the downloaded files as `files`,
+    /// as `Tell`'s. `voice`: that message is a voice memo alone, which a
+    /// runtime that hears audio answers the option with what it hears (the
+    /// relay's), as `Tell`'s.
+    Answer { turn: String, prompt: String, option: Option<String>, seq: u64, by: String, words: Option<String>, attached: Option<Attached>, files: Vec<LocalFile>, voice: bool },
     /// The bridge ended the turn itself (it went quiet too long, or its
     /// agent left): forget it.
     Forget { turn: String },
@@ -629,6 +632,14 @@ pub trait Runtime: Send + 'static {
     /// The commands it takes from its agents' owners (none by default).
     fn menu(&self) -> &'static [MenuItem] {
         &[]
+    }
+    /// It hears a voice memo given as an answer (`Command::Tell`'s and
+    /// `Command::Answer`'s `voice`): it answers with what it hears in it,
+    /// or, hearing nothing, keeps its question waiting (the relay's: Hermes
+    /// transcribes it). One that does not (by default) takes the memo as
+    /// its file's line, a written answer.
+    fn hears(&self) -> bool {
+        false
     }
     /// Where it keeps an agent's memory of its chats, by the agent's
     /// fragment: the bridge keeps what it last handed it in each chat there

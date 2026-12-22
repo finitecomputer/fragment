@@ -247,7 +247,7 @@ test("its connect asks Telegram for its owner's edits too", async () => {
   };
   assert.deepEqual(await w.connect("https://tg.example"), { connected: true, bot: "maple_bot" });
   const hook = new URL(asked.find((u) => u.includes("/setWebhook")).replace("{{TELEGRAM_WEBHOOK_SECRET}}", "s"));
-  assert.deepEqual(JSON.parse(hook.searchParams.get("allowed_updates")), ["message", "edited_message"]);
+  assert.deepEqual(JSON.parse(hook.searchParams.get("allowed_updates")), ["message", "edited_message", "callback_query"]);
 });
 
 test("an edit reaches its agent as a correction, quoting the message it edits; the same edit sent again is taken once", async () => {

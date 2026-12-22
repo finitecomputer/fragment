@@ -97,7 +97,7 @@ pub async fn fragment_font_asset(req: &Request, env: &Env, name: &str) -> CellRe
 }
 
 /// Content-hashed built assets of blessed templates (`chat.<hash>.js`,
-/// `chat.<hash>.css`, `agent.<hash>.png`, and source maps) served directly
+/// `chat.<hash>.css` and `agent.<hash>.png`) served directly
 /// from the release's Static Assets, bypassing the Fragment and Registry DOs.
 /// Only content-hashed names (`site::hashed`) match, so a fragment's own
 /// unhashed paths are never shadowed and the answer is identical for every host.
