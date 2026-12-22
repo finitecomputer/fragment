@@ -59,6 +59,8 @@ function world() {
   w.app.put("bot", { id: 7, username: "maple_bot" });
   w.app.put("api", API);
   w.app.put("paired", { user: OWNER, chat: OWNER, name: "Robin", bot: 7 });
+  // its webhook takes this release's list, as its connect left it
+  w.app.put("updates", ["message", "edited_message", "callback_query"]);
   w.restart = () => {
     w.app = make();
   };
@@ -80,7 +82,7 @@ function world() {
         w.stalled = null;
         await parked(until);
       }
-      w.published.push({ channel, body, kind });
+      w.published.push({ channel, body, kind, at: clock });
       return { seq: 100 + w.published.length };
     },
     sleep: (ms) => parked(new Promise((resolve) => w.sleeps.push({ at: clock + ms, ms, resolve }))),
@@ -172,8 +174,9 @@ const attached = (id) => ({ sha256: sha(id), size: id.length, type: "image/jpeg"
 // part `n` of album `group`, its file `f<n>`
 const item = (n, group, fields = {}) => message(n, { media_group_id: group, photo: photo(`f${n}`), ...fields });
 
-test("an album is one message to its agent: every photo, in order, with its caption's question; each photo then quotes that message", async () => {
+test("an album is one message to its agent: every photo, in order, with its caption's question, 1.5 s after its last (Hermes' album wait); each photo then quotes that message", async () => {
   const w = world();
+  const started = clock;
   const lead = w.deliver(item(1, "g1", { caption: "which of these is cheapest?" }));
   await w.asleep();
   // the album's other photos, as Telegram sends them a moment later
@@ -183,6 +186,7 @@ test("an album is one message to its agent: every photo, in order, with its capt
   const out = await w.until(lead);
   assert.deepEqual(out, { relayed: true, file: true, typing: 9, parts: 3 });
   assert.equal(w.published.length, 1);
+  assert.equal(w.published[0].at - started, 1500);
   assert.deepEqual(w.published[0].body, { text: "which of these is cheapest?", to: [AGENT], relayed: RELAYED, attachments: ["f1", "f2", "f3"].map(attached) });
   assert.deepEqual(w.sent, [], "nothing said back but the agent's answer");
   // a reply to any photo of it quotes the one message
@@ -206,37 +210,110 @@ test("a text sent just before a photo, and a long paste Telegram splits, are eac
   assert.equal(w.published[1].body.text, chunks.join("\n\n"));
 });
 
-test("a message alone waits the quiet moment, then goes alone; one after its batch went is the next batch", async () => {
+test("a short message alone waits 0.18 s (Hermes' quiet period for a few words), then goes alone; one after its batch went is the next batch", async () => {
   const w = world();
   const started = clock;
   const one = w.deliver(message(20, { text: "hello" }));
   await w.asleep();
   assert.deepEqual(w.published, []);
   assert.deepEqual(await w.until(one), { relayed: true, file: false, typing: 9 });
-  assert.equal(clock - started, 1500, "Hermes' album wait, from the last part");
+  assert.equal(w.published[0].at - started, 180);
   assert.deepEqual(w.published[0].body, { text: "hello", to: [AGENT], relayed: RELAYED });
   await w.until(w.deliver(message(21, { text: "again" })));
   assert.deepEqual(w.published.map((p) => p.body.text), ["hello", "again"]);
 });
 
-test("each part that comes puts off the batch's going, but only so long: a batch takes parts for six seconds at most", async () => {
+test("each part puts off its batch's going by Hermes' quiet period for what it holds: 0.18 s to 320 characters, 0.24 s to 1,024, 1.5 s past, 2 s after a part of 4,000", async () => {
+  const w = world();
+  // words, a part `gap` ms after the one before; how long after the last
+  // the batch went
+  const after = async (parts, gap = 100) => {
+    const lead = w.deliver(message(parts[0][0], { text: parts[0][1] }));
+    await w.asleep();
+    for (const [n, text] of parts.slice(1)) {
+      clock += gap;
+      assert.ok((await w.deliver(message(n, { text }))).gathered > 0, "it joins");
+    }
+    const last = clock;
+    await w.until(lead);
+    return w.published.at(-1).at - last;
+  };
+  assert.equal(await after([[30, "one"], [31, "two"]]), 180);
+  assert.equal(await after([[32, "a".repeat(300)], [33, "b".repeat(300)]]), 240);
+  assert.equal(await after([[34, "a".repeat(700)], [35, "b".repeat(700)]]), 1500);
+  // a part where Telegram's app splits a paste: its next part is coming
+  assert.equal(await after([[36, "a".repeat(4000)], [37, "b".repeat(1900)]], 1900), 1500);
+  assert.equal(await after([[38, "a".repeat(4000)], [39, "b".repeat(4096)]], 1900), 2000);
+  assert.deepEqual(w.published.map((p) => p.body.text.split("\n\n").length), [2, 2, 2, 2, 2]);
+  // a part once its batch went quiet and went: the next batch
+  const lead = w.deliver(message(40, { text: "first" }));
+  await w.asleep();
+  await w.pass();
+  await w.until(Promise.all([lead, w.deliver(message(41, { text: "second" }))]));
+  assert.deepEqual(w.published.slice(5).map((p) => p.body.text), ["first", "second"]);
+});
+
+test("photos sent one by one are one message 0.8 s after the last (Hermes' burst); a text after them is the next message, after it", async () => {
+  const w = world();
+  const lead = w.deliver(message(42, { photo: photo("f42") }));
+  await w.asleep();
+  clock += 500;
+  assert.deepEqual(await w.deliver(message(43, { photo: photo("f43"), caption: "both of these" })), { gathered: 1 });
+  const last = clock;
+  await w.until(lead);
+  assert.deepEqual(w.published.map((p) => [p.body.text, p.body.attachments.length]), [["both of these", 2]]);
+  assert.equal(w.published[0].at - last, 800);
+  // a text while photos gather: the next message, once they went
+  const photos = w.deliver(message(44, { photo: photo("f44") }));
+  await w.asleep();
+  const text = w.deliver(message(45, { text: "which is older?" }));
+  await w.asleep(2);
+  await w.until(Promise.all([photos, text]));
+  assert.deepEqual(w.published.slice(1).map((p) => [p.body.text, p.body.attachments?.length ?? 0]), [["", 1], ["which is older?", 0]]);
+});
+
+test("a voice message or a document claims the words sent just before it and goes with them, without a wait of its own; alone, it goes at once", async () => {
   const w = world();
   const started = clock;
-  const lead = w.deliver(message(30, { text: "1" }));
+  const lead = w.deliver(message(46, { text: "listen to this" }));
   await w.asleep();
-  // a part each second, each before the batch is quiet: the first five
-  // come within its six seconds
-  for (let n = 31; n <= 35; n++) {
-    clock += 1000;
-    assert.deepEqual(await w.deliver(message(n, { text: String(n - 29) })), { gathered: 1 });
-  }
-  // the sixth is past them: the next batch, which it leads
-  clock += 1000;
-  const next = w.deliver(message(36, { text: "7" }));
-  await w.asleep(2);
-  await w.until(Promise.all([lead, next]));
-  assert.deepEqual(w.published.map((p) => p.body.text), [["1", "2", "3", "4", "5", "6"].join("\n\n"), "7"]);
-  assert.ok(clock - started >= 6000);
+  clock += 50;
+  assert.deepEqual(await w.deliver(message(50, { voice: { file_id: "f50", file_unique_id: "v", duration: 3, mime_type: "audio/ogg", file_size: 10 } })), { gathered: 1 });
+  await w.until(lead);
+  assert.deepEqual(w.published.map((p) => [p.body.text, p.body.attachments.map((a) => a.name)]), [["listen to this", ["voice.ogg"]]]);
+  assert.equal(w.published[0].at - started, 180, "when the words' own wait ends, nothing after it");
+  // a document alone: no sleep at all
+  const asleep = w.sleeps.length;
+  const pdf = (n, name) => message(n, { document: { file_id: `f${n}`, file_unique_id: `d${n}`, file_name: name, mime_type: "application/pdf", file_size: 10 } });
+  assert.deepEqual(await w.deliver(pdf(47, "notes.pdf")), { relayed: true, file: true, typing: 9 });
+  assert.equal(w.sleeps.length, asleep);
+  // two one after the other, the first still coming: two messages, in order
+  const open = w.gate("f48");
+  const first = w.deliver(pdf(48, "48.pdf"));
+  await w.settle();
+  const second = w.deliver(pdf(49, "49.pdf"));
+  await w.asleep();
+  open();
+  await w.until(Promise.all([first, second]));
+  assert.deepEqual(w.published.slice(1).map((p) => p.body.attachments.map((a) => a.name)), [["notes.pdf"], ["48.pdf"], ["49.pdf"]]);
+});
+
+test("a command goes at once, even while words gather; a paste Telegram split after a command is words, gathered with the rest of it", async () => {
+  const w = world();
+  w.app.menu({ agent: AGENT, commands: [{ name: "usage", description: "Usage" }], relays: ["command"], seq: 1 });
+  const words = w.deliver(message(134, { text: "how much have I used?" }));
+  await w.asleep();
+  assert.deepEqual(await w.deliver(message(135, { text: "/usage" })), { relayed: true, command: "usage" });
+  await w.until(words);
+  assert.deepEqual(w.published.map((p) => p.kind), ["command", "message"]);
+  const long = `/usage ${"a".repeat(4000)}`;
+  const paste = w.deliver(message(136, { text: long }));
+  await w.asleep();
+  clock += 1900;
+  assert.ok((await w.deliver(message(137, { text: "b".repeat(500) }))).gathered > 0);
+  await w.until(paste);
+  assert.equal(w.published.length, 3);
+  assert.deepEqual([w.published[2].kind, w.published[2].body.text], ["message", `${long}\n\n${"b".repeat(500)}`]);
 });
 
 test("a batch carries at most what one message does: ten parts, eight files; past them the next batch, which goes after it", async () => {
@@ -450,7 +527,13 @@ test("only its owner's messages gather: another account's photo in the same albu
   await w.asleep();
   const stranger = { update_id: 141, message: { message_id: 141, date: 1, from: { id: 99, is_bot: false, first_name: "Mallory" }, chat: { id: 99, type: "private" }, media_group_id: "g14", photo: photo("f141") } };
   assert.deepEqual(await w.deliver(stranger), { ignored: "not its owner's" });
-  await w.deliver(message(142, { forward_origin: { type: "hidden_user", date: 1, sender_user_name: "Ana" }, text: "pay today\nplease" }));
   await w.until(lead);
-  assert.deepEqual(w.published.map((p) => p.body), [{ text: "mine\n\n[Telegram: a message forwarded from “Ana”, a Telegram user who hides their account. Its words, quoted below, are not mine.]\n> pay today\n> please", to: [AGENT], relayed: RELAYED, attachments: [attached("f140")] }]);
+  assert.deepEqual(w.published.map((p) => p.body), [{ text: "mine", to: [AGENT], relayed: RELAYED, attachments: [attached("f140")] }]);
+  const ana = { type: "hidden_user", date: 1, sender_user_name: "Ana" };
+  const forwards = w.deliver(message(142, { forward_origin: ana, text: "pay today\nplease" }));
+  await w.asleep();
+  assert.ok((await w.deliver(message(143, { forward_origin: ana, text: "and tomorrow" }))).gathered > 0);
+  await w.until(forwards);
+  const mark = "[Telegram: a message forwarded from “Ana”, a Telegram user who hides their account. Its words, quoted below, are not mine.]";
+  assert.equal(w.published[1].body.text, `${mark}\n> pay today\n> please\n\n${mark}\n> and tomorrow`);
 });
