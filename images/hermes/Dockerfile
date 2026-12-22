@@ -128,16 +128,20 @@ RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \
 #   its x86_64 static build, named by its own SHA-256 (FPAC's
 #   docs/release.md). The release has no arm64 build: there, a stand-in
 #   that says so, and no computer of this image goes on a disk.
+# - node v26.15.1 (CVE-2026-143945): official Linux tarballs from nodejs.org
+#   SHASUMS256.txt, replacing the base image's vulnerable Node 26.12.1.
 FROM alpine:3.20 AS downloads-amd64
 ADD --checksum=sha256:895fb14cfaa662d1c0947f2f871141fc89680fe3e70bff64c366cbe9e59aa4f0 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-24_04-x86_64 /simplex-chat
 ADD --checksum=sha256:51de56e37e1e57cca613cff06e22a3c64bf8285ed97e518660f3d1cb2a4e6fcf https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-x86_64-binary.tar.gz /cua-driver.tgz
 ADD --checksum=sha256:4db473dde4b1ab872e4ff35d769b0d4af1f1a6441a605e79d5cf8ada9c87e920 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-x86_64-unknown-linux-musl.tar.gz /gws.tgz
 ADD --checksum=sha256:ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 https://github.com/finitecomputer/fpac/releases/download/v0.1.4/fpac-ab2632398d0823c000b606bb9e1af6bb92bb5c348040466a2a591b82595e4c56 /fpac
+ADD --checksum=sha256:382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-x64.tar.xz /node.tar.xz
 FROM alpine:3.20 AS downloads-arm64
 ADD --checksum=sha256:91f332edc813cab78a848da7ba75ed91bcb8d09abf1fc92eca74330dc29ec970 https://github.com/simplex-chat/simplex-chat/releases/download/v7.0.3/simplex-chat-ubuntu-22_04-aarch64 /simplex-chat
 ADD --checksum=sha256:392cc554eb916b37d585c2ee2e8090cb1efe8d34b1657df77afd2e7a67d0f83b https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.28.3/cua-driver-rs-0.28.3-linux-arm64-binary.tar.gz /cua-driver.tgz
 ADD --checksum=sha256:94490295d9580e1e88574e715a0a162991747d12d62f8c7b8dcc8268b6c1cea0 https://github.com/googleworkspace/cli/releases/download/v0.22.5/google-workspace-cli-aarch64-unknown-linux-gnu.tar.gz /gws.tgz
 RUN printf '#!/bin/sh\necho "fpac: v0.1.4 has no arm64 build" >&2\nexit 1\n' > /fpac
+ADD --checksum=sha256:47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420 https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-arm64.tar.xz /node.tar.xz
 FROM downloads-${TARGETARCH} AS downloads
 
 # sandbox-shim, the Sandbox SDK's in-container half (its DirectoryBackup's
@@ -442,6 +446,74 @@ RUN uv="$(/opt/hermes/.venv/bin/python -c 'from pm._uv import _toolchain; print(
  && /opt/hermes/.venv/bin/python -c 'import reportlab, pypdf, pdfplumber, pypdfium2, pymupdf, docx, pptx, openpyxl' \
  && PYTHONPATH=/opt/fragment/python /usr/local/bin/python3 -c 'import reportlab, pypdf, pdfplumber, pypdfium2, pymupdf, docx, pptx, openpyxl'
 
+# Replace the Hermes base image's vulnerable Node.js 26.12.1 with 26.15.1
+# (CVE-2026-143945: critical V8 JSON.parse() use-after-free on 26.x < 26.15.1).
+# Update Hermes PM's lockfile and store facts (including its tree digest) so
+# `pm.installed_package("node")` and `mcp_tool_node_abi.py` stay consistent and
+# no 26.12.1 binary remains in the image. Drop this block once the pinned
+# upstream Hermes image ships Node 26.15.1+.
+RUN --mount=type=bind,from=downloads,source=/node.tar.xz,target=/tmp/node.tar.xz <<'EOF'
+set -eu
+case "$(uname -m)" in
+  x86_64)  arch=x64;   sha=382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae ;;
+  aarch64) arch=arm64; sha=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420 ;;
+  *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;;
+esac
+old="/opt/hermes/tools/node-26.12.1-linux-${arch}"
+new="/opt/hermes/tools/node-26.15.1-linux-${arch}"
+test -d "$old"
+mkdir -p "$new"
+tar -xJf /tmp/node.tar.xz -C "$new" --strip-components=1
+chown -R root:root "$new"
+chmod 755 "$new"
+ln -sfn "${new}/bin/node" /usr/local/bin/node
+rm -rf "$old"
+/opt/hermes/.venv/bin/python - "$arch" "$sha" <<'PY'
+import json, sys
+from pathlib import Path
+from pm import installed_package
+from pm.store import digest_matches, tree_digest
+
+arch, sha = sys.argv[1], sys.argv[2]
+version = "26.15.1"
+entry_name = f"node-{version}-linux-{arch}"
+entry_path = Path("/opt/hermes/tools") / entry_name
+
+lock_path = Path("/opt/hermes/pm/lock.json")
+lock = json.loads(lock_path.read_text())
+node_lock = lock["packages"]["node"]
+assert node_lock["version"] == "26.12.1", f"unexpected base node lock version: {node_lock['version']}"
+node_lock["version"] = version
+node_lock["artifacts"]["linux-x64"] = {
+    "sha256": "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
+    "url": f"https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz",
+}
+node_lock["artifacts"]["linux-arm64"] = {
+    "sha256": "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420",
+    "url": f"https://nodejs.org/dist/v{version}/node-v{version}-linux-arm64.tar.xz",
+}
+lock_path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
+
+facts_path = Path("/opt/hermes/tools/facts.json")
+facts = json.loads(facts_path.read_text())
+node_fact = facts["packages"]["node"]
+node_fact["version"] = version
+node_fact["entry"] = entry_name
+node_fact["env"] = {"PATH": [f"{{{{store}}}}/{entry_name}/bin"]}
+node_fact["artifacts"] = [sha]
+node_fact["digest"] = tree_digest(entry_path)
+facts_path.write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
+
+inst = installed_package("node")
+assert inst is not None and inst.version == version, inst
+assert inst.binary == entry_path / "bin" / "node", inst
+assert digest_matches(entry_path, node_fact["digest"]), "PM tree digest mismatch"
+PY
+test "$(/usr/local/bin/node -v)" = "v26.15.1"
+/usr/local/bin/npm --version > /dev/null
+! ls -d /opt/hermes/tools/node-26.12.* 2>/dev/null
+EOF
+
 # Playwright for an agent's own code, Python's and Node's, at one release,
 # and no browser of its own: it launches the system Chromium (links in the
 # final stage). Python's is the image's own package directory,
@@ -548,7 +620,8 @@ COPY images/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-dep
 COPY images/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-activity
 COPY images/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-native-images
 COPY images/hermes/plugins/fragment-ask /opt/hermes/plugins/fragment-ask
-RUN /opt/hermes/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /opt/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-ask > /dev/null
+COPY images/hermes/plugins/fragment-checkout /opt/hermes/plugins/fragment-checkout
+RUN /opt/hermes/.venv/bin/python -m compileall -q --invalidation-mode unchecked-hash /opt/hermes/plugins/fragment-skill-fork /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-ask /opt/hermes/plugins/fragment-checkout > /dev/null
 
 # Ours (layer 2): each of our files at its place in the image, root's, as
 # the base's directories they land in are.
@@ -689,6 +762,7 @@ COPY --from=plugin /opt/hermes/plugins/fragment-deploy-wait /opt/hermes/plugins/
 COPY --from=plugin /opt/hermes/plugins/fragment-activity /opt/hermes/plugins/fragment-activity
 COPY --from=plugin /opt/hermes/plugins/fragment-native-images /opt/hermes/plugins/fragment-native-images
 COPY --from=plugin /opt/hermes/plugins/fragment-ask /opt/hermes/plugins/fragment-ask
+COPY --from=plugin /opt/hermes/plugins/fragment-checkout /opt/hermes/plugins/fragment-checkout
 COPY images/hermes/screen /opt/fragment/screen
 COPY --from=novnc /novnc/core /opt/fragment/screen/novnc/core
 COPY --from=novnc /novnc/vendor /opt/fragment/screen/novnc/vendor

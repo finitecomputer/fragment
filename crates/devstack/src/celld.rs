@@ -99,16 +99,34 @@ pub fn write_secrets_file(project: &Path, config: &serde_json::Value) -> Result<
     written
 }
 
-/// A self-hosted deployment's connectors (`FRAGMENT_CONNECTORS`): the
-/// cell's default, less Telegram and Slack, whose webhooks need a way in
-/// from the internet, which a box on a tailnet has none of
-/// (docs/self-host.md). With its public inbox (`public_inbox`, the one
-/// route it opens: public_inbox.rs) Slack's events reach its connector's
-/// inbox, so Slack is kept. Telegram stays out: it would work the same
-/// way, but has no proof on a box yet.
-pub fn connectors(public_inbox: bool) -> String {
+/// The messengers a self-hosted deployment lets its people use (its box
+/// config's `messengers`; docs/self-host/operate.md): those `named`, each a
+/// connector of the cell's default policy, named once, in that policy's
+/// order. Unnamed, today's: SimpleX, and Slack with its public inbox
+/// (`public_inbox`, the one route a box opens from the internet:
+/// public_inbox.rs), its events' one way in. Slack named without one is
+/// refused, as Telegram is: its webhook would come in the same way, but it
+/// has no proof on a box yet (FIN-1071).
+pub fn messengers(named: Option<&[String]>, public_inbox: bool) -> Result<Vec<String>> {
     let all = fragment_core::connectors::Policy::default();
-    let rows: Vec<&fragment_core::connectors::Connector> = all.entries().iter().filter(|c| c.id != "telegram" && (public_inbox || c.id != "slack")).collect();
+    let ids: Vec<&str> = all.entries().iter().map(|c| c.id.as_str()).collect();
+    let Some(named) = named else {
+        return Ok(ids.iter().filter(|id| **id == fragment_core::door::SIMPLEX || (public_inbox && **id == "slack")).map(|id| id.to_string()).collect());
+    };
+    for (i, name) in named.iter().enumerate() {
+        anyhow::ensure!(ids.contains(&name.as_str()), "messengers: {name:?} is none of {}", ids.join(", "));
+        anyhow::ensure!(!named[..i].contains(name), "messengers: {name} is named twice");
+        anyhow::ensure!(name != "telegram", "messengers: Telegram doesn't run on a box yet: leave telegram out");
+        anyhow::ensure!(name != "slack" || public_inbox, "messengers: slack needs public_inbox, since its events come in through it: turn the public inbox on, or leave slack out");
+    }
+    Ok(ids.into_iter().filter(|id| named.iter().any(|n| n == id)).map(str::to_string).collect())
+}
+
+/// A self-hosted deployment's connectors (`FRAGMENT_CONNECTORS`): the
+/// cell's default, of `messengers` (as `messengers` checks them) alone.
+pub fn connectors(messengers: &[String]) -> String {
+    let all = fragment_core::connectors::Policy::default();
+    let rows: Vec<&fragment_core::connectors::Connector> = all.entries().iter().filter(|c| messengers.contains(&c.id)).collect();
     serde_json::to_string(&rows).expect("connectors serialize")
 }
 
@@ -321,6 +339,17 @@ fn dev_node_of(canonical: &Path) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(canonical.as_os_str().as_encoded_bytes());
     format!("dev-{}", &format!("{digest:x}")[..12])
+}
+
+/// The name celld's node on `project` gives object `scope`'s container
+/// (the fork's container.rs `container_name`): `container_prefix`, then
+/// the SHA-256 of the node's name and the scope, 30 characters in all.
+/// Leans on celld's naming as `container_prefix` does.
+pub fn container_name(project: &Path, scope: &str) -> Result<String> {
+    use sha2::Digest as _;
+    let node = dev_node(project)?;
+    let digest = sha2::Sha256::digest(format!("{node}\n{scope}").as_bytes());
+    Ok(format!("{}{digest:x}", container_prefix(&node))[..30].to_string())
 }
 
 /// The start of the name of every container of celld's node `node` (the
@@ -629,19 +658,40 @@ mod tests {
         assert!(e.contains(&missing.display().to_string()) && e.contains(Engine::VAR), "{e}");
     }
 
-    /// Goal: a self-hosted stack's connectors are the default's but
-    /// Telegram and Slack, and with a public inbox, Slack as well; the cell
-    /// takes them as it takes a deployment's.
+    /// Goal: a self-hosted stack's messengers, unnamed, are today's: SimpleX,
+    /// and Slack with its public inbox; named, those alone, in the default
+    /// policy's order. Its connectors are the default's of those, which the
+    /// cell takes as it takes a deployment's. Invalid: a name no connector
+    /// has, one named twice, Telegram, and Slack without the public inbox
+    /// are refused, saying what to change. Replay: asked again, the same.
     #[test]
-    fn a_self_hosted_stack_links_slack_only_with_its_public_inbox() {
-        let ids = |public_inbox| -> Vec<String> { fragment_core::connectors::Policy::parse(&connectors(public_inbox)).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
-        assert_eq!(ids(false), ["simplex"]);
-        assert_eq!(ids(true), ["simplex", "slack"]);
-        let policy = fragment_core::connectors::Policy::parse(&connectors(true)).unwrap();
+    fn a_self_hosted_stack_offers_only_the_messengers_it_can() {
+        let named = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ids = |messengers: &[String]| -> Vec<String> { fragment_core::connectors::Policy::parse(&connectors(messengers)).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
+        for _ in 0..2 {
+            assert_eq!(messengers(None, false).unwrap(), ["simplex"], "no public inbox: SimpleX alone");
+            assert_eq!(messengers(None, true).unwrap(), ["simplex", "slack"], "with it, Slack too");
+            assert_eq!(messengers(Some(&named(&["slack", "simplex"])), true).unwrap(), ["simplex", "slack"], "in the policy's order");
+            assert_eq!(messengers(Some(&named(&["slack"])), true).unwrap(), ["slack"], "SimpleX turned off");
+            assert!(messengers(Some(&[]), false).unwrap().is_empty(), "none");
+        }
+        assert_eq!(ids(&messengers(None, false).unwrap()), ["simplex"]);
+        assert_eq!(ids(&messengers(None, true).unwrap()), ["simplex", "slack"]);
+        assert!(ids(&[]).is_empty(), "none: `[]`, no connector allowed");
+        let policy = fragment_core::connectors::Policy::parse(&connectors(&messengers(None, true).unwrap())).unwrap();
         let default = fragment_core::connectors::Policy::default();
         assert_eq!(policy.entries()[0], default.entries()[0], "SimpleX as the default names it");
         assert_eq!(policy.entries()[1], default.entries()[2], "Slack as the default names it");
         assert!(policy.authorize("npub1owner", "agent--k3x9", "telegram", fragment_core::connectors::Action::Link).is_err(), "never Telegram");
+        let refused = |n: &[&str], public_inbox: bool, says: &str| {
+            let e = messengers(Some(&named(n)), public_inbox).unwrap_err().to_string();
+            assert!(e.starts_with("messengers: ") && e.contains(says), "{n:?}: {e}");
+        };
+        refused(&["signal"], true, "\"signal\" is none of simplex, telegram, slack");
+        refused(&["SimpleX"], true, "none of");
+        refused(&["simplex", "simplex"], true, "simplex is named twice");
+        refused(&["telegram"], true, "Telegram doesn't run on a box yet");
+        refused(&["slack"], false, "slack needs public_inbox, since its events come in through it");
     }
 
     /// Goal: celld runs the local configs a wrangler node runs, its secrets
@@ -726,7 +776,7 @@ mod tests {
         }
         let e = celld_config(&dir).unwrap_err().to_string();
         assert!(e.contains("wrangler.local.jsonc"), "{e}");
-        crate::write_local_config(&dir, &[("HOST_SECRET".to_string(), "fragment-host-secret")], &[], &[], true, false, false).unwrap();
+        crate::write_local_config(&dir, &[("HOST_SECRET".to_string(), "fragment-host-secret")], &[], &[], true, false, None, false).unwrap();
         let local = json(&crate::local_config(&dir));
         let admin_local = json(&crate::admin_local_config(&dir));
         let cleaner_local = json(&crate::cleaner_local_config(&dir));

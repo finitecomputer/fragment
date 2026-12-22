@@ -62,6 +62,9 @@ pub const SUFFIX: &str = "fragment.localhost";
 /// The fragments' suffix on a node shaped as fragment.club is since the
 /// move to fragment.boats (`Shape::TwoSites`).
 pub const BOATS: &str = "boats.localhost";
+/// The fragments' suffix on a person's private home started beside the
+/// node (`Suite::start_home`), its own page at `localhost`.
+pub const HOME_SUFFIX: &str = "home.localhost";
 /// Where the next node puts the platform and the fragments, as a browser
 /// tells sites apart: Chrome takes an unknown top-level domain's last label
 /// as its suffix, so every `*.fragment.localhost` is one site.
@@ -106,11 +109,17 @@ enum Shape {
     Disks,
     /// As `Plain`, with a self-hosted box's public inbox
     /// (`PUBLIC_INBOX_ORIGIN`: `FRAGMENT_INBOX_URL`), so on celld its
-    /// connectors keep Slack (`devstack::celld::connectors`).
+    /// connectors keep Slack (`devstack::celld::messengers`).
     PublicInbox,
     /// As `Plain`, priced as a self-hosted box (`FRAGMENT_PRICES=list`,
     /// FIN-1238): its book has no credits fee and no margin.
     AtList,
+    /// As `Plain`, sharing nothing beyond its members, as a private home
+    /// does (`FRAGMENT_SHARING=members`, FIN-1254 gap 6).
+    MembersOnly,
+    /// As `Plain`, restricting browser sign-in to a configured email allowlist
+    /// (`FRAGMENT_ALLOWED_EMAILS=team@e2e.test`).
+    Allowlist,
 }
 
 /// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
@@ -572,6 +581,9 @@ pub struct Suite {
     /// Workers Observability, faked: the operators' glance reads the log
     /// lines a lane plants in it.
     pub observability: Fake<fragment_fakes::observability::Observability>,
+    /// The operator's private home, its door the real one (lanes/
+    /// private_agent.rs): the node lists it. Local alone.
+    pub private_home: Option<lanes::PrivateHome>,
     org_key: String,
     host_secret: String,
     /// The node's test levers' secret (`FRAGMENT_TEST_SECRET`), made per run.
@@ -605,6 +617,10 @@ pub struct Suite {
     /// The identity door a node shaped `Shape::Door` signs people in
     /// through (`start_through_door`).
     door_url: Option<String>,
+    /// The one other site's page that may frame the next node's platform
+    /// (`FRAGMENT_EMBEDDED_BY`: `start_embedded`), as a private home's is
+    /// framed by finite.chat.
+    embedder: Option<String>,
     /// The next node's shape (`start_as_browsers_see_it`).
     shape: Shape,
     /// Where the node's secrets are (`FRAGMENT_E2E_SECRETS`, `secrets_of`):
@@ -1020,6 +1036,16 @@ impl Suite {
         self.node.as_ref().map(|n| std::fs::read_to_string(&n.log).unwrap_or_default())
     }
 
+    /// Starts the node as `start_through_door` does, its platform's pages
+    /// framed by `embedder`'s page (`FRAGMENT_EMBEDDED_BY`), as a private
+    /// home's are by finite.chat's.
+    pub fn start_embedded(&mut self, door_url: &str, embedder: &str) -> Result<Api> {
+        self.embedder = Some(embedder.to_string());
+        let started = self.start_through_door(door_url);
+        self.embedder = None;
+        started
+    }
+
     /// Starts the node signing people in through the identity door at
     /// `door_url` (`Shape::Door`).
     pub fn start_through_door(&mut self, door_url: &str) -> Result<Api> {
@@ -1057,6 +1083,24 @@ impl Suite {
         started
     }
 
+    /// Starts the node sharing nothing beyond its members, as a private
+    /// home (`Shape::MembersOnly`).
+    pub fn start_members_only(&mut self) -> Result<Api> {
+        self.shape = Shape::MembersOnly;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
+    /// Starts the node with `FRAGMENT_ALLOWED_EMAILS=team@e2e.test`
+    /// (`Shape::Allowlist`).
+    pub fn start_allowlist(&mut self) -> Result<Api> {
+        self.shape = Shape::Allowlist;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with one operator key more in its catalog
     /// (`Shape::OneKeyMore`).
     pub fn start_with_a_key_more(&mut self) -> Result<Api> {
@@ -1078,6 +1122,10 @@ impl Suite {
 
     /// Starts the node, fragments on their own hosts.
     pub fn start(&mut self, clean: bool) -> Result<Api> {
+        self.start_release(clean, None)
+    }
+
+    fn start_release(&mut self, clean: bool, deploy_id: Option<String>) -> Result<Api> {
         anyhow::ensure!(self.preview.is_none(), "a hosted run starts no node: a section that does declares Need::Node");
         assert!(self.node.is_none(), "one node at a time");
         let tools = self.tools.as_ref().context("a local run locates its tools")?;
@@ -1085,7 +1133,32 @@ impl Suite {
             // before the fleet seeds the local store in it again
             devstack::clear_state(&self.project)?;
         }
-        let fleet = devstack::Fleet {
+        let fleet = self.fleet(deploy_id)?;
+        fleet.configure(Some(tools), &self.project)?;
+        let opts = devstack::NodeOptions {
+            project: self.project.clone(),
+            listener: self.listener.clone().context("a local run holds the node's port")?,
+            // each boot's log, in this run's scratch: a FAIL comes with the
+            // node's side of it, the logs of a node a lane killed included
+            log_dir: self.scratch.clone(),
+            // a crash kills wrangler and workerd as one
+            own_group: true,
+        };
+        let (node, _) = match &self.celld {
+            None => devstack::Node::start(tools, &opts)?,
+            Some(celld) => devstack::celld::start(celld, &opts)?,
+        };
+        self.node = Some(node);
+        // Stripe's events go to the platform's host, as its endpoint would
+        self.stripe.node().set_endpoint(&format!("{}/api/stripe/webhook", fleet.platform_url), STRIPE_WEBHOOK);
+        Ok(Api::new(self.port, self.suffix(), &self.shared))
+    }
+
+    /// The next node's fleet, in its shape (`self.shape`), on the node's
+    /// port: what `start_release` configures, and a home's cell starts
+    /// from (`start_home`).
+    fn fleet(&self, deploy_id: Option<String>) -> Result<devstack::Fleet> {
+        Ok(devstack::Fleet {
             host_secret: self.host_secret.clone(),
             codestorage_org: ORG.into(),
             codestorage_key_pem: self.org_key.clone(),
@@ -1106,7 +1179,7 @@ impl Suite {
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
                 Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => Some(plain_models().to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
@@ -1136,6 +1209,9 @@ impl Suite {
             // the hosted platform's fee and margin, as a deployment charges,
             // or none, as a self-hosted box charges
             prices: if self.shape == Shape::AtList { fragment_core::price::Prices::List } else { fragment_core::price::Prices::Marked },
+            // as each owner sets it, or nothing beyond its members, as a
+            // private home shares
+            shareable: if self.shape == Shape::MembersOnly { fragment_core::permit::Shareable::MembersOnly } else { fragment_core::permit::Shareable::AsSet },
             delivery_retry_s: Some(1),
             workos: Some(match self.shape {
                 Shape::Door => devstack::WorkOsVars {
@@ -1158,20 +1234,24 @@ impl Suite {
                 script: OBSERVABILITY_SCRIPT.into(),
                 api_url: self.observability.node().url.clone(),
             }),
+            private_homes: self.private_home.as_ref().map(|h| h.vars(&self.operator)),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => format!("http://127.0.0.1:{}", self.port),
             },
             inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
+            embedded_by: self.embedder.clone(),
+            home_of: None,
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
-            deploy_id: None,
+            deploy_id,
             // a CLI release, as production names its own: the install's
             // `/cli/` sends each machine to it (author.rs, `cli`)
             cli_version: Some(CLI_VERSION.into()),
             operators: Some(
                 std::iter::once(&self.operator).chain(self.wiper.as_ref()).map(|k| fragment_core::npub::encode(k.pubkey_hex())).collect::<Vec<_>>().join(","),
             ),
+            allowed_emails: (self.shape == Shape::Allowlist).then(|| "team@e2e.test".into()),
             // the move, its cutoff far off: the move lane moves its object's
             // clock past it. Off on celld, as on any self-hosted deployment
             // (needs.rs `Need::Move`)
@@ -1185,6 +1265,7 @@ impl Suite {
             // seam 2)
             computer_image: (self.runtime_runs_computers() && self.node_computers).then(|| "stub".into()),
             images: vec![],
+            door_image: None,
             computer_snapshots: false,
             // each container class, and its images built at every boot, only
             // for a run whose sections use it (`node_classes`)
@@ -1218,41 +1299,59 @@ impl Suite {
             // (FIN-883), with no Pipes behind its door
             connection_tokens: (self.shape == Shape::Door).then(|| "vault".into()),
             swap_upstream: Some(self.upstream.node().url.clone()),
-            // celld's: a self-hosted deployment links no Telegram, and Slack
-            // only with its public inbox (Slack's one way in)
-            connectors: self.on_celld().then(|| devstack::celld::connectors(self.shape == Shape::PublicInbox)),
+            // celld's: a self-hosted deployment's messengers as a box names
+            // none, so no Telegram, and Slack only with its public inbox
+            // (Slack's one way in)
+            connectors: match self.on_celld() {
+                true => Some(devstack::celld::connectors(&devstack::celld::messengers(None, self.shape == Shape::PublicInbox)?)),
+                false => None,
+            },
             // wrangler's local store, or celld's backend: a file of the
             // values, or OpenBao (`secrets_of`; seam 12)
             secrets: match &self.openbao {
                 Some(bao) => devstack::Secrets::OpenBao(bao.target()),
                 None => self.secrets.clone(),
             },
-        };
-        fleet.configure(Some(tools), &self.project)?;
-        let opts = devstack::NodeOptions {
-            project: self.project.clone(),
-            listener: self.listener.clone().context("a local run holds the node's port")?,
-            // each boot's log, in this run's scratch: a FAIL comes with the
-            // node's side of it, the logs of a node a lane killed included
-            log_dir: self.scratch.clone(),
-            // a crash kills wrangler and workerd as one
-            own_group: true,
-        };
-        let (node, _) = match &self.celld {
-            None => devstack::Node::start(tools, &opts)?,
-            Some(celld) => devstack::celld::start(celld, &opts)?,
-        };
-        self.node = Some(node);
-        // Stripe's events go to the platform's host, as its endpoint would
-        self.stripe.node().set_endpoint(&format!("{}/api/stripe/webhook", fleet.platform_url), STRIPE_WEBHOOK);
-        Ok(Api::new(self.port, self.suffix(), &self.shared))
+        })
+    }
+
+    /// Starts a person's private home beside the node: a cell of its own
+    /// (`FRAGMENT_HOME_OF` = `home_of`; docs/api.md, Places), its project
+    /// staged apart and its state its own, at `http://localhost:<port>` on
+    /// `listener`, its fragments under `HOME_SUFFIX`. The node's vendors'
+    /// fakes, a host secret of its own, and nothing it sells, mails, runs
+    /// computers for or lists as anyone's home. Its process ends as the
+    /// answer drops. A local wrangler run's alone.
+    pub fn start_home(&self, listener: Arc<std::net::TcpListener>, home_of: String) -> Result<devstack::Node> {
+        anyhow::ensure!(self.preview.is_none() && !self.on_celld(), "a home's cell is a local wrangler run's: a section that starts one declares Need::Node and runs on no celld");
+        let tools = self.tools.as_ref().context("a local run locates its tools")?;
+        let port = listener.local_addr()?.port();
+        let mut fleet = self.fleet(None)?;
+        fleet.host_secret = devstack::random_hex(32);
+        fleet.host_suffix = HOME_SUFFIX.into();
+        fleet.host_label_suffix = None;
+        fleet.platform_url = format!("http://localhost:{port}");
+        fleet.home_of = Some(home_of);
+        fleet.private_homes = None;
+        fleet.embedded_by = None;
+        fleet.inbox_url = None;
+        fleet.allowed_emails = None;
+        fleet.operators = None;
+        fleet.migrations = None;
+        fleet.stripe = None;
+        (fleet.mail_url, fleet.mail_from) = (None, None);
+        (fleet.computers, fleet.doors, fleet.computer_image, fleet.computer_disks) = (false, false, None, None);
+        let project = devstack::stage_project(&self.scratch.join("home-cell"))?;
+        fleet.configure(Some(tools), &project)?;
+        let opts = devstack::NodeOptions { project, listener, log_dir: self.scratch.clone(), own_group: true };
+        Ok(devstack::Node::start(tools, &opts)?.0)
     }
 
     /// The fragments' suffix in the next node's shape.
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox | Shape::AtList | Shape::MembersOnly | Shape::Allowlist => SUFFIX,
         }
     }
 
@@ -1271,6 +1370,13 @@ impl Suite {
     pub fn engine_containers(&self) -> Result<Vec<Value>> {
         let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
         celld.engine.containers_of(&self.project)
+    }
+
+    /// The name celld's node gives object `scope`'s container
+    /// (devstack::celld `container_name`).
+    pub fn engine_container_name(&self, scope: &str) -> Result<String> {
+        anyhow::ensure!(self.celld.is_some(), "only celld's node names its containers");
+        devstack::celld::container_name(&self.project, scope)
     }
 
     /// Starts a container by `name`, one of the node's, on celld's krun
@@ -1820,15 +1926,27 @@ fn approve_login(api: &Api, pending: &Value) -> Result<()> {
     let code = pending["code"].as_str().context("a pending login answers its code")?;
     anyhow::ensure!(pending["url"] == format!("{}/cli", api.base), "a pending login names the platform's /cli, plain: {pending}");
     let session = api.sign_in(&cli_email(npub)?)?;
-    let typed = api.type_code(&session, code)?;
+    approve_code(api, &session, code)
+}
+
+fn approve_code(api: &Api, session: &str, code: &str) -> Result<()> {
+    let typed = api.type_code(session, code)?;
     anyhow::ensure!(typed.status == 200, "typing the code: {typed}");
-    let added = api.add_code(&session, code)?;
+    let added = api.add_code(session, code)?;
     anyhow::ensure!(added.status == 200, "adding its key: {added}");
     Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s| s == "scenario") {
+        return hosted::scenario::run(&args[1..]);
+    }
+    if let [op, target, dir, driver] = args.as_slice() {
+        if op == "scenario-once" && matches!(target.as_str(), "box" | "local") {
+            return local(Some(vec![]), vec![], LocalRun { rehearse: None, shard: None, scenario: Some((target, dir, driver)) });
+        }
+    }
     let args = hosted::parse(&args)?;
     match args.hosted {
         // a wrangler node's (xtask builds no image for a run on celld)
@@ -1841,7 +1959,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        None => local(args.only, args.except, LocalRun { rehearse: args.rehearse, shard: args.shard }),
+        None => local(args.only, args.except, LocalRun { rehearse: args.rehearse, shard: args.shard, scenario: None }),
         Some(hosted) => hosted::run(args.only, args.except, hosted),
     }
 }
@@ -1889,7 +2007,8 @@ fn secrets_of(celld: bool, var: Option<&str>) -> Result<(devstack::Secrets, bool
 }
 
 /// A local run's settings beside its sections (hosted.rs `Args`).
-struct LocalRun {
+struct LocalRun<'a> {
+    scenario: Option<(&'a str, &'a str, &'a str)>,
     /// A rehearsal of the hosted lane, lending at most this many paid calls.
     rehearse: Option<u64>,
     shard: Option<u32>,
@@ -1902,14 +2021,14 @@ struct LocalRun {
 /// API, the fakes hidden from the lanes, and each section run or skipped by
 /// what it needs, as on a preview; it ends with the sweep. A shard runs the
 /// sections the table gives it, in the lanes' order.
-fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> Result<()> {
-    let LocalRun { rehearse, shard } = settings;
+fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun<'_>) -> Result<()> {
+    let LocalRun { rehearse, shard, scenario } = settings;
     let root = devstack::repo_root();
     let cli = cli_binary()?;
     let tools = devstack::Tools::locate()?;
     let org_key = fake::generate_org_key_pem();
     let run = run_name();
-    let scratch = root.join("target/e2e").join(&run);
+    let scratch = scenario.map_or_else(|| root.join("target/e2e"), |(_, dir, _)| PathBuf::from(dir)).join(&run);
     make_scratch(&scratch)?;
     // the node's git: the fake in this process, or macrofiche started for
     // the run on its scratch (docs/self-host.md, seam 5)
@@ -1939,7 +2058,11 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     // (devstack::shm): on the home disk, another job's writes stalled every
     // SQLite call of the node until it fenced itself (FIN-728). The run's
     // logs stay in its scratch, on disk.
+    if let Some((target, _, _)) = scenario {
+        anyhow::ensure!((target == "box") == celld.is_some(), "scenario runtime mismatch");
+    }
     let ram = match &celld {
+        Some(_) if scenario.is_some() => None, // the disposable guest owns its own disk
         Some(_) => Some(devstack::shm::RunDir::claim(&devstack::shm::root(), &run, devstack::shm::ROOM_BYTES, RAM_RUNS)?),
         None => None,
     };
@@ -2051,6 +2174,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         mail: Fake::of(hidden, "mail", fragment_fakes::mail::Mailer::start(0, false)?),
         stripe: Fake::of(hidden, "Stripe", fragment_fakes::stripe::Stripe::start(0, STRIPE_KEY)?),
         observability: Fake::of(hidden, "Workers Observability", fragment_fakes::observability::Observability::start(OBSERVABILITY_ACCOUNT, OBSERVABILITY_KEY)?),
+        private_home: None,
         org_key,
         host_secret: devstack::random_hex(32),
         test_secret,
@@ -2066,16 +2190,33 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         ram,
         shape: Shape::Plain,
         door_url: None,
+        embedder: None,
         secrets,
         containers_removed: false,
         node_computers,
         node_doors,
     };
+    if let Some((target, dir, driver)) = scenario {
+        let mark = devstack::built::release(&s.project.join("build"))?;
+        let source = mark.made_from.context("use a commit-pinned release for a disposable node")?;
+        anyhow::ensure!(source.len() == 40 && source.bytes().all(|b| b.is_ascii_hexdigit()) && std::env::var("FRAGMENT_SCENARIO_SOURCE")? == source, "the selected build changed");
+        let release = &source[..12];
+        let api = s.start_release(true, Some(release.into()))?;
+        let result = hosted::scenario::once(&s, &api, target, Path::new(dir), Path::new(driver), &source);
+        s.stop()?;
+        s.remove_containers()?;
+        return result;
+    }
     // the suite holds OpenBao now, and keeps its logs as it ends
     let mut logs = logs;
     logs.armed = false;
     if let Some(k) = s.shard {
         println!("shard {k}/{}: {}", lanes::SHARDS.len(), lanes::SHARDS[k as usize - 1].join(", "));
+    }
+    // the operator's private home, before the node that lists it (not a
+    // rehearsal's: a preview lists none of the suite's)
+    if !hidden {
+        s.private_home = Some(lanes::PrivateHome::start(&s.scratch)?);
     }
     let t0 = Instant::now();
     s.start(true)?;

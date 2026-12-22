@@ -165,6 +165,24 @@ impl Call for ForgetAgent {
     type Answer = AgentForgotten;
 }
 
+/// `POST /agents/of`: a person's agents whose fragments live, the first
+/// made first (at most `AGENTS_PER_OWNER_MAX`): whose own computers are
+/// theirs too (fragment_core::computer::computers_of).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgentsOf {
+    pub person: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Agents {
+    pub agents: Vec<String>,
+}
+
+impl Call for AgentsOf {
+    const PATH: &'static str = "/agents/of";
+    type Answer = Agents;
+}
+
 /// `POST /held`: an agent held below its owner, or let go (`held: None`),
 /// by its owner (decision 36).
 #[derive(Serialize, Deserialize)]
@@ -573,6 +591,7 @@ pub(crate) struct E2ePeople {
 }
 
 /// One e2e person, as the sweep finds them.
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct E2ePerson {
     pub identity: String,
@@ -581,6 +600,7 @@ pub(crate) struct E2ePerson {
 
 /// A page of e2e people (at most `E2E_PEOPLE_PAGE`), and the identity to
 /// ask after for the next (`None`: this was the last).
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct E2ePeopleAnswer {
     pub people: Vec<E2ePerson>,
@@ -588,9 +608,11 @@ pub(crate) struct E2ePeopleAnswer {
 }
 
 /// The e2e people one page lists.
+#[cfg(feature = "registry")]
 pub(crate) const E2E_PEOPLE_PAGE: u32 = 100;
 
 /// The longest `TestHook::Hold`.
+#[cfg(feature = "registry")]
 pub(crate) const TEST_HOLD_MAX_MS: u32 = 10_000;
 
 /// `TestHook::DownFor`: which call (a `Call`'s path), and how many times.
@@ -602,10 +624,12 @@ pub(crate) struct DownFor {
 }
 
 /// The most calls one `TestHook::DownFor` fails (or `SkewFor` refuses).
+#[cfg(feature = "registry")]
 pub(crate) const TEST_DOWN_FOR_MAX: u32 = 100;
 
 /// The release `TestHook::SkewFor` answers its calls as: no deploy's
 /// (`FRAGMENT_DEPLOY_ID` is a commit, or `dev`).
+#[cfg(feature = "registry")]
 pub(crate) const SKEWED: &str = "another-release-a-test-hook";
 
 /// `TestHook::SkewFor`: which call (a `Call`'s path), and how many times.
@@ -631,6 +655,9 @@ pub(crate) enum SigninsHook {
     ExpireSession(String),
     /// Expire just this local test's connection attempt (its nonce).
     ExpireConnection(String),
+    /// This MCP client's token (access or refresh) expires now; its
+    /// connection's others stay (registry/object/oauth.rs).
+    ExpireToken(String),
     /// This local test's connection attempt (its nonce) expires `ms` from
     /// now: a callback taking it before then finds it past its time later.
     ExpireConnectionIn { state: String, ms: i64 },
@@ -647,6 +674,7 @@ pub(crate) enum SigninsHook {
     AsBeforeLives(String),
 }
 
+#[cfg(feature = "registry")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SigninCounts {
     pub logins: u64,
@@ -706,6 +734,7 @@ impl FinishConnection {
     }
 }
 
+#[cfg(feature = "registry")]
 #[derive(Deserialize)]
 pub(in crate::registry) struct FinishConnectionIn {
     pub state: String,
@@ -900,6 +929,7 @@ impl Exchange {
 }
 
 /// `Exchange`'s body as the Registry decodes it.
+#[cfg(feature = "registry")]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::registry) struct ExchangeIn {
@@ -1111,6 +1141,16 @@ pub(crate) struct Redeemed {
     /// The site session's token.
     pub token: String,
     pub return_to: String,
+    /// The session's resolved identity, so a direct-served frame needs no
+    /// second registry lookup.
+    #[serde(default)]
+    pub identity: Option<Identity>,
+    /// Frame embedder origin, when framed.
+    #[serde(default)]
+    pub embedder: Option<String>,
+    /// Bound life (npub) of the newly created site session.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for Redeem {
@@ -1205,4 +1245,132 @@ pub(crate) struct KeyAdded {
 impl Call for ApproveKey {
     const PATH: &'static str = "/cli/add";
     type Answer = KeyAdded;
+}
+
+// ------------------------------------------------------------- MCP clients
+
+/// `POST /oauth/register`: an MCP client registers itself, as
+/// `fragment_core::oauth::registration` read it. Counted by the address it
+/// came from with a CLI's begins (`CliBegin::FROM_MAX_BYTES`): both make a
+/// row for anyone who asks; past the address's or the fleet's this minute,
+/// or past `oauth::CLIENTS_MAX` kept, 429.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OAuthRegister {
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+    pub from: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OAuthRegistered {
+    pub client_id: String,
+    pub created_at: i64,
+}
+
+impl Call for OAuthRegister {
+    const PATH: &'static str = "/oauth/register";
+    type Answer = OAuthRegistered;
+}
+
+/// `POST /oauth/client`: a client as it registered, for its consent page
+/// (404: none, or one swept unused).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OAuthClient {
+    pub client_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OAuthClientAnswer {
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+}
+
+impl Call for OAuthClient {
+    const PATH: &'static str = "/oauth/client";
+    type Answer = OAuthClientAnswer;
+}
+
+/// `POST /oauth/grant`: the person a platform session names (`token`) lets
+/// a client in, read-only or writing: a code for its redirect URI, bound
+/// to its challenge. 401 for a session ended; 400 when they hold the most
+/// keys they may.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OAuthGrant {
+    pub token: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub challenge: String,
+    pub write: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct OAuthCode {
+    pub code: String,
+}
+
+impl Call for OAuthGrant {
+    const PATH: &'static str = "/oauth/grant";
+    type Answer = OAuthCode;
+}
+
+/// `POST /oauth/tokens`: a code spent (its connection's key made, sealed
+/// here, and added to its person), or a refresh token replaced.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct OAuthTokens(pub fragment_core::oauth::TokenAsk);
+
+/// A token request's answer: tokens, or why not (RFC 6749, 5.2).
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "as", rename_all = "camelCase")]
+pub(crate) enum OAuthIssued {
+    Tokens {
+        access: String,
+        refresh: String,
+        /// The key a code's yes added, to mail its person about.
+        added: Option<ConnectionAdded>,
+    },
+    /// The code or refresh token is no good (`invalid_grant`), in words.
+    /// (A struct: an internally tagged enum can't write a newtype of a
+    /// string.)
+    InvalidGrant { why: String },
+    /// No such client (`invalid_client`).
+    InvalidClient { why: String },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ConnectionAdded {
+    /// 64 hex.
+    pub key: String,
+    pub label: String,
+    pub write: bool,
+    pub email: Option<String>,
+}
+
+impl Call for OAuthTokens {
+    const PATH: &'static str = "/oauth/tokens";
+    type Answer = OAuthIssued;
+}
+
+/// `POST /oauth/connected`: the connection an access token reaches `/mcp`
+/// as: whose, its key and the key's secret (opened here, the one place it
+/// is kept), and whether it may change things. 401 for a token unknown or
+/// expired, or a key revoked.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Connected {
+    pub token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Connection {
+    pub identity: String,
+    /// 64 hex.
+    pub key: String,
+    /// The key's secret, 64 hex.
+    pub secret: String,
+    pub write: bool,
+}
+
+impl Call for Connected {
+    const PATH: &'static str = "/oauth/connected";
+    type Answer = Connection;
 }

@@ -1,0 +1,17 @@
+{"args":["acp","--dangerously-skip-permissions"]}
+{"in":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}}
+{"out":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.32"},"authMethods":[]}}}
+{"in":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}}
+{"out":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"composed-late"}}}
+{"in":{"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{}}}
+{"out":{"jsonrpc":"2.0","id":3,"result":{}}}
+{"in":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"composed-late","update":{"sessionUpdate":"tool_call","toolCallId":"call_long","name":"run_command","kind":"execute","title":"sleep 30","status":"in_progress"}}}}
+{"sleep_ms":3000}
+{"in":{"jsonrpc":"2.0","method":"session/cancel","params":{}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"composed-late","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_long","name":"run_command","kind":"execute","title":"sleep 30","status":"failed"}}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"composed-late","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The let-go turn's late words."},"messageId":"step-2"}}}}
+{"out":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}}
+{"in":{"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"composed-late","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The next turn's own words."},"messageId":"step-3"}}}}
+{"out":{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}}

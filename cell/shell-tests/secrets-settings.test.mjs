@@ -73,7 +73,7 @@ const sheetSays = (sheet) => walk(sheet).find((x) => x.className.includes("secre
 
 // `vault`: what `GET /api/vault` answers (the secret as it is now); `vaultApi`,
 // in its place, a Vault of the test's own
-function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }) {
+function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false) {
   globalThis.MutationObserver ??= class {
     observe() {}
     disconnect() {}
@@ -110,9 +110,10 @@ function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { f
       else node.setAttribute(attr, val);
       return node;
     },
-    computer: () => ({ agents }),
+    computerAgents: () => agents,
     asks,
     isOpen: () => true,
+    embedded,
     reopenSettings: async () => {
       reopened++;
       await onReopen?.(ui);
@@ -140,6 +141,22 @@ test("placeLabel and parseHosts format placements and normalize host lists", () 
 });
 
 const github = () => ({ name: "github", hosts: ["api.github.com"], place: {}, agents: ["ada--k3x9"], setAt: 1700000000000, revision: "rev1" });
+
+// In another site's page (embedded.js), which could lay controls of its
+// own over these and steer a press: the list reads, and adding a secret or
+// changing what may use one is a link to the home's own tab.
+test("in a frame, Secrets reads, with nothing to press: no sheet, no switch, no Add, and a link to the home's own tab", () => {
+  const { secretsSection, calls } = setup({ secrets: [github()] }, undefined, null, null, undefined, true);
+  const s = secretsSection({ secrets: [github()] });
+  const card = walk(s).find((n) => n.dataset?.secret === "github");
+  assert.ok(card, "the secret is listed");
+  assert.ok(walk(card).some((n) => n.className === "provider-name" && n.textContent === "github"), "its name");
+  const pressable = walk(s).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "input" || n.className === "provider-switch");
+  assert.deepEqual(pressable.map((n) => `${n.tag}.${n.className}`), [], "nothing to press in the frame");
+  const tab = walk(s).find((n) => n.tag === "a");
+  assert.deepEqual([tab?.href, tab?.target, tab?.rel], ["/settings", "_blank", "noopener"]);
+  assert.equal(calls.length, 0);
+});
 
 test("toggling per-agent access sends PUT without value and refuses removing the last agent", async () => {
   const { secretsSection, calls, reopened } = setup({ secrets: [github()] });

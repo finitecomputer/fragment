@@ -289,13 +289,25 @@ impl FragmentCell {
             )?;
         }
         // an agent fragment's agent, whose key was this life's alone: it
-        // ran on its host, its owner's one computer (decision 13) or the
-        // platform, named while it is assigned. Unassigned since, that
+        // ran on its host, its owner's computer (decision 13), its own, or
+        // the platform, named while it is assigned. Unassigned since, that
         // computer is asked all the same (a no-op): nothing else reaches
         // its row once this life is gone. A wipe empties its computer and
         // the registry's names itself, never what the platform kept
         let platform = host.as_deref() == Some(fragment_core::host::PLATFORM);
-        if let (true, Some(identity)) = (matches!(by, End::Delete) || platform, identity) {
+        // Its own computer, named its host from its making (runs_on.rs
+        // `own`), ends with it on a delete and a wipe alike (Paul,
+        // 2026-11-23: a delete deletes its computer and its files at once),
+        // though its making stopped short of the assign that named its agent
+        // (whose identity is its key's): a wipe's computer step knows only
+        // the agents the registry names
+        let own = host.as_deref() == Some(fragment_core::computer::default_computer_of(&npub).as_str());
+        let identity = match by {
+            End::Delete => identity.or_else(|| own.then(|| npub.clone())),
+            End::Wipe if own => Some(npub.clone()),
+            End::Wipe => identity.filter(|_| platform),
+        };
+        if let Some(identity) = identity {
             let host = host.unwrap_or_else(|| fragment_core::computer::default_computer_of(&owner));
             self.exec(
                 "INSERT INTO ended_agents (incarnation, identity, host, next_at) VALUES (?, ?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
@@ -642,6 +654,16 @@ impl FragmentCell {
             if let Err(e) = left {
                 rules::agent_left(e.code, &format!("its host {host}: {}", e.message))?;
             }
+            // its own computer ends with it: its container, its saves and
+            // its storage, as a wipe ends one, a call's pages at a time, the
+            // rest the next pass's
+            if *host == fragment_core::computer::default_computer_of(&a.identity) {
+                match crate::computer::call(&self.env, host, &crate::computer::calls::Wipe {}).await {
+                    Ok(w) if w.more => return Err(Failure::Transient(format!("its computer {host}'s saves hold more: the next pass deletes on"))),
+                    Ok(_) => {}
+                    Err(e) => rules::agent_left(e.code, &format!("its computer {host}'s end: {}", e.message))?,
+                }
+            }
             self.exec("UPDATE ended_agents SET host = NULL WHERE incarnation = ?", vec![SqlStorageValue::Integer(a.incarnation)]).map_err(here)?;
         }
         let forget = calls::ForgetAgent { identity: a.identity.clone(), fragment: a.name.clone() };
@@ -789,7 +811,7 @@ impl FragmentCell {
         let [created_at, owner, name] = self.metas([MetaKey::CreatedAt, MetaKey::Owner, MetaKey::Name])?;
         let ended_now = match (created_at, owner) {
             (None, _) => None,
-            (Some(_), Some(owner)) if owner == b.owner => Some((self.end_life_wiped()?, owner)),
+            (Some(_), Some(owner)) if fragment_core::permit::owner_is(&b.owner, &owner) => Some((self.end_life_wiped()?, owner)),
             (Some(_), Some(_)) => return Err(CellError::new(ErrorCode::Forbidden, format!("{} is someone else's: a wipe ends only its person's", name.unwrap_or_default()))),
             (Some(_), None) => return Err(missing(MetaKey::Owner)),
         };

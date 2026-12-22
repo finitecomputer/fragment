@@ -1,6 +1,6 @@
 import { KIND } from "./frame-messages.js";
 
-export function createSessionRefresh({ held, getFrames, personId, viewerKeys, validFragment, openApp, originOf, endAlerts, dropAlerts }) {
+export function createSessionRefresh({ held, getFrames, personId, viewerKeys, validFragment, openApp, originOf, endAlerts, dropAlerts, onSignOut = () => {} }) {
   // ---- a new release: the page reloads itself at a safe moment ----
   // A page outlives a deploy: a home screen's app or a tab left open runs the
   // shell, and its chats' pages, of the release it loaded with while the
@@ -103,10 +103,11 @@ export function createSessionRefresh({ held, getFrames, personId, viewerKeys, va
   }
 
   // The chats' frames whose page said hello (`agents?`, which the chat's
-  // page sends as it starts), and those of them that say they are busy with
-  // what no storage keeps. A hello is a new page, busy with nothing yet; a
-  // frame sent elsewhere (a sign-in it could not make, tried again) is
-  // neither. A page in a frame that says so wrongly only holds a reload back.
+  // page sends as it is first shown), and those of them that say they are
+  // busy with what no storage keeps. A hello is a new page, busy with what
+  // it says it holds then (its `busy`) and nothing before; a frame sent
+  // elsewhere (a sign-in it could not make, tried again) is neither. A page
+  // in a frame that says so wrongly only holds a reload back.
   const greeted = new WeakSet();
   const busyFrames = new WeakSet();
   const chatsBusy = () => [...getFrames()].some((f) => f.isConnected && busyFrames.has(f));
@@ -172,6 +173,7 @@ export function createSessionRefresh({ held, getFrames, personId, viewerKeys, va
     const form = e.target;
     if (!(form instanceof HTMLFormElement) || !/^\/auth\/(logout|switch)(\?|$)/.test(form.getAttribute("action") ?? "")) return;
     tab.drop(WINDOWS_KEY);
+    onSignOut();
     const frames = [...getFrames()].filter((f) => f.isConnected && greeted.has(f));
     e.preventDefault();
     endAlerts();
@@ -218,10 +220,11 @@ export function createSessionRefresh({ held, getFrames, personId, viewerKeys, va
   addEventListener("pagehide", () => reloadWhenSafe("hidden"));
   addEventListener("pageshow", (e) => { if (e.persisted) lookForRelease(); });
   addEventListener("online", () => lookForRelease());
+  const busy = (frame, on) => { if (on) { busyFrames.add(frame); if (release.reloading) stopReload(); } else busyFrames.delete(frame); };
   return { heard, navigated, reopenWindows, release, DEPLOYED,
     isBusy: (frame) => busyFrames.has(frame),
     resetFrame: (frame) => { greeted.delete(frame); busyFrames.delete(frame); },
-    greet: (frame) => { greeted.add(frame); busyFrames.delete(frame); },
-    busy: (frame, on) => { if (on) { busyFrames.add(frame); if (release.reloading) stopReload(); } else busyFrames.delete(frame); },
+    greet: (frame, holds) => { greeted.add(frame); busy(frame, holds); },
+    busy,
   };
 }

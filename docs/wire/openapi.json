@@ -868,6 +868,11 @@
             "default": null,
             "description": "Why its link and public stay shut, if they do (`LinkShut`): the\nreason its visibility refuses them with, which its share sheet\nshows. Left out while they may open it."
           },
+          "membersOnlyHere": {
+            "default": false,
+            "description": "This deployment shares nothing beyond its members\n(`FRAGMENT_SHARING=members`: a private home, FIN-1254): its\n`visibility` is `members` whatever its owner set before, and link\nand public are refused (`Reason::MembersOnlyHere`), so a client\noffers neither. Add-only: left out when false.",
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -1468,7 +1473,7 @@
         "description": "A frame the fragment sends.\n\nOpen (`x-fragment-open`, docs/wire): a reader skips a frame it does not\nknow (the CLI's `channel --follow`, cell/client.mjs, the iOS app).",
         "oneOf": [
           {
-            "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the platform's origin (the one\npage that frames it with its person's session, whose messages a\nframed page may take: docs/api.md, The shell), and everyone on the\npage who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not the\nplatform's (a self-hosted box's public inbox; add-only, and absent\nwhere senders use the platform's).",
+            "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the origin of the one page that\nframes it with its person's session, whose messages a framed page\nmay take (`platform`: the platform's, or a private home's for a\nframe session made for that home; docs/api.md, The shell), and\neveryone on the page who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not `platform`\n(a self-hosted box's public inbox, or the platform's own when\n`platform` names a private home; add-only, and absent where senders\nuse `platform`).",
             "properties": {
               "id": {
                 "type": "string"
@@ -2469,6 +2474,11 @@
             "description": "A post that sends its notice's field (`Notice::field`): what the\nperson typed, as `value` beside `body`'s own fields. Empty, the\nclient posts nothing and says so.",
             "type": "boolean"
           },
+          "grants": {
+            "default": false,
+            "description": "It grants access: a post that shares something or lets a secret go\nto an agent, or the page where that is pressed. A client in another\nsite's page, which could lay controls of its own over it and steer\nthe press (the platform embedded: docs/api.md, \"Embedded\"), takes\nit only in the platform's own tab.",
+            "type": "boolean"
+          },
           "label": {
             "type": "string"
           },
@@ -2813,6 +2823,20 @@
         "type": "object",
         "x-fragment-direction": "out"
       },
+      "PairPlace": {
+        "additionalProperties": false,
+        "description": "`POST /api/places/pair`'s body (docs/api.md, \"Places\"): the ticket\nthis deployment sent the place's page, redeemed signed by the key it\nnames.",
+        "properties": {
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
       "Phase": {
         "description": "Which phase a stage is of: one the person asked for (`p1`), or one we\nmade at the cutoff for someone who never answered (`p2`).",
         "enum": [
@@ -2909,6 +2933,90 @@
         },
         "type": "object",
         "x-fragment-direction": "both"
+      },
+      "PlaceKey": {
+        "description": "`GET /api/places/key`'s answer, at a private home, to its owner's\nsession alone (docs/api.md, \"Places\"): the platform the home is theirs\nat (`platform`, its origin), where its fragments are (`fragments`, an\norigin with `{name}`), whose the home is (`email`, as that platform's\naccount names them), and the key the home keeps for them there, sealed\n(`key`, its npub), and whether that platform took it (`paired`).",
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "fragments": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "paired": {
+            "type": "boolean"
+          },
+          "platform": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform",
+          "fragments",
+          "email",
+          "key",
+          "paired"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "PlacePaired": {
+        "description": "`POST /api/places/pair`'s answer: whose the key is now, as which\nplace's.",
+        "properties": {
+          "identity": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identity",
+          "origin"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
+      "PlaceSign": {
+        "additionalProperties": false,
+        "description": "`POST /api/places/sign`'s body: one call of the shell's to the home's\nplatform, to sign with the home's key: its method, its URL in full (on\nthat platform), and its body's SHA-256 (64 hex), when it sends one.",
+        "properties": {
+          "method": {
+            "type": "string"
+          },
+          "payload": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url"
+        ],
+        "type": "object",
+        "x-fragment-direction": "in"
+      },
+      "PlaceSigned": {
+        "description": "`POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98\nsignature by the home's key, good for a minute.",
+        "properties": {
+          "authorization": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorization"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
       },
       "PostRecord": {
         "additionalProperties": false,
@@ -3100,7 +3208,7 @@
         "x-fragment-direction": "in"
       },
       "Reason": {
-        "description": "A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.",
+        "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
         "enum": [
           "trial_unknown",
           "trial_ended",
@@ -3130,7 +3238,8 @@
           "private_while_reaching",
           "unshare_first",
           "trial_seat_of_one",
-          "prepaid_seats_taken"
+          "prepaid_seats_taken",
+          "members_only_here"
         ],
         "type": "string",
         "x-fragment-direction": "out",
@@ -4192,6 +4301,24 @@
         ],
         "type": "string",
         "x-fragment-direction": "out"
+      },
+      "WatchTicket": {
+        "description": "`POST /api/fragments/watch/ticket`'s answer: a one-use ticket that\nopens the signer's live list (`GET /api/fragments/watch?ticket=`)\nfrom their place's page, which a browser's socket cannot sign.",
+        "properties": {
+          "expiresAt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expiresAt"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
       }
     },
     "securitySchemes": {
@@ -4222,6 +4349,12 @@
         "description": "A fragment's own page's session, on its origin (docs/api.md, Sign-in); `fragment_site` over plain http.",
         "in": "cookie",
         "name": "__Host-fragment_site",
+        "type": "apiKey"
+      },
+      "ticket": {
+        "description": "A one-use ticket a person's place's key asked for (docs/api.md, Places), spent from that place's page alone.",
+        "in": "query",
+        "name": "ticket",
         "type": "apiKey"
       }
     }
@@ -6365,6 +6498,17 @@
     "/api/fragments/watch": {
       "get": {
         "operationId": "fragments.watch",
+        "parameters": [
+          {
+            "description": "A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).",
+            "in": "query",
+            "name": "ticket",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "101": {
             "description": "Switching Protocols: a WebSocket of JSON text frames (`x-fragment-socket`)."
@@ -6441,6 +6585,9 @@
           },
           {
             "session": []
+          },
+          {
+            "ticket": []
           }
         ],
         "summary": "A socket that says when the signer's list, or what they are told, changes.",
@@ -6453,6 +6600,85 @@
           },
           "sends": null
         }
+      }
+    },
+    "/api/fragments/watch/ticket": {
+      "post": {
+        "operationId": "fragments.watchTicket",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WatchTicket"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          }
+        ],
+        "summary": "A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.",
+        "tags": [
+          "fragments"
+        ]
       }
     },
     "/api/fragments/{name}/archived": {
@@ -9463,6 +9689,557 @@
         ]
       }
     },
+    "/api/places/key": {
+      "delete": {
+        "operationId": "places.keyForget",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaceKey"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "At a private home, to its owner alone: forgets its key for its platform, as one the platform revoked, and answers the next, not yet paired.",
+        "tags": [
+          "places"
+        ]
+      },
+      "get": {
+        "operationId": "places.key",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaceKey"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "At a private home, to its owner alone: the platform it is theirs at, and the key it keeps for them there (made the first time), sealed.",
+        "tags": [
+          "places"
+        ]
+      },
+      "post": {
+        "operationId": "places.keyPair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairPlace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaceKey"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`upstream_failed`",
+            "x-fragment-codes": [
+              "upstream_failed"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "At a private home, to its owner alone: the home redeems the ticket its platform sent its page, signed by its key, and keeps that the key is paired.",
+        "tags": [
+          "places"
+        ]
+      }
+    },
+    "/api/places/pair": {
+      "post": {
+        "operationId": "places.pair",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PairPlace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlacePaired"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          }
+        ],
+        "summary": "A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.",
+        "tags": [
+          "places"
+        ]
+      }
+    },
+    "/api/places/sign": {
+      "post": {
+        "operationId": "places.sign",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaceSign"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaceSigned"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`not_found`",
+            "x-fragment-codes": [
+              "not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "At a private home, to its owner alone: one call of their shell's to the home's platform, signed by the home's paired key, which never leaves it.",
+        "tags": [
+          "places"
+        ]
+      }
+    },
     "/api/search": {
       "get": {
         "operationId": "search.find",
@@ -10655,6 +11432,10 @@
     {
       "description": "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered.",
       "name": "vault"
+    },
+    {
+      "description": "A person's other places (their private home): its key paired with them, signed by that key.",
+      "name": "places"
     }
   ]
 }

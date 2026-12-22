@@ -313,7 +313,7 @@ mod tests {
             MeterRow { computer: Some("cmp-1".into()), usage: Usage::Awake { instance: "standard-1".into(), ms: 60_000 }, fragment: None, ..step_row("awake:1", APP, T0) },
             MeterRow { fragment: None, ..step_row("step:x", APP, T0) },
         ];
-        let answer = l.meter(&mut s, &Meter { batch: "frag:1".into(), rows }, T0, &book).unwrap();
+        let answer = l.meter(&mut s, &Payer::Org(ORG.into()), &Meter { batch: "frag:1".into(), rows }, T0, &book).unwrap();
         assert_eq!((answer.charged, answer.refused.iter().map(|r| r.why).collect::<Vec<_>>()), (0, vec![Refused::PersonsOnly; 3]));
         let (mut person, mut ps) = (Ledger::new(T0), Memory::default());
         assert_eq!(person.set_budget(&mut ps, &budget("b", USD), T0), Err(Refused::OrgsOnly));
@@ -394,12 +394,12 @@ mod tests {
         l.set_budget(&mut s, &budget("b1", 10 * USD), T0).unwrap();
         let book = PriceBook::defaults();
         let rows = vec![step_row("step:a", APP, T0)];
-        l.meter(&mut s, &Meter { batch: "frag:1".into(), rows: rows.clone() }, T0, &book).unwrap();
+        l.meter(&mut s, &Payer::Org(ORG.into()), &Meter { batch: "frag:1".into(), rows: rows.clone() }, T0, &book).unwrap();
         let (mut l, mut s) = restarted(&l, &s);
         assert!(l.is_org());
         l.grant(&mut s, &pack("cs_1"), T0 + 2 * DAY_MS).unwrap();
         l.grant(&mut s, &pack("cs_2"), T0 + 2 * DAY_MS).unwrap();
-        let replayed = l.meter(&mut s, &Meter { batch: "frag:1".into(), rows }, T0 + 2 * DAY_MS, &book).unwrap();
+        let replayed = l.meter(&mut s, &Payer::Org(ORG.into()), &Meter { batch: "frag:1".into(), rows }, T0 + 2 * DAY_MS, &book).unwrap();
         assert_eq!(replayed.rows_before + replayed.rows_new, 1, "the batch answers as it did");
         let status = l.org_status(ORG, &s, T0 + 2 * DAY_MS, &book).unwrap();
         assert_eq!((status.budget_micros, status.balance_micros + status.spent_micros), (10 * USD, 50 * USD));

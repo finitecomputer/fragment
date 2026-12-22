@@ -759,7 +759,7 @@ pub fn reach(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(visibility(&connector, "link")?.status == 200, "the connector opened by its link");
     let r = api.signed(&owner, "POST", &at(&connector, "door"), Some(&json!({ "act": "link", "agent": s.named(api, &owner, "anyagent")? })))?;
     if s.on_celld() {
-        // a self-hosted stack's connectors are SimpleX alone (Telegram's
+        // a self-hosted stack's messengers never name Telegram (Telegram's
         // webhook needs the platform reachable from the internet): its
         // policy refuses Telegram's door first, saying so
         s.ok(

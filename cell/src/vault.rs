@@ -319,7 +319,7 @@ pub(crate) async fn ended(env: &Env, person: &str, name: &str, life: &str) -> Ce
 
 /// `person`'s Vault binds each grant it keeps from before lives were kept
 /// to the life holding its name now (`VaultCell::bind_all`): what the
-/// registry asks of every person's Vault once (registry/vaults.rs). How
+/// registry asks of every person's Vault once (registry/object/vaults.rs). How
 /// many secrets it bound.
 pub(crate) async fn bind_all(env: &Env, person: &str) -> CellResult<u64> {
     crate::routed::ask_object(env, "VAULT", person, "vault/bind", &()).await
@@ -457,11 +457,12 @@ async fn asker(env: &Env, signed: &Signed, named: bool) -> CellResult<(String, S
 }
 
 /// What `person`'s agents may use changed (a secret set, removed, lent or
-/// granted): their open pages are told (`tell`), and their computer's
-/// guest, whose view lists each agent's secrets (`computer::view_changed`).
+/// granted): their open pages are told (`tell`), and each of their
+/// computers' guests, whose view lists each agent's secrets
+/// (`computer::each_view_changed`).
 async fn changed(env: &Env, person: &str) {
     tell(env, person).await;
-    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "vault").await;
+    crate::computer::each_view_changed(env, person, "vault").await;
 }
 
 /// Tells `person`'s open pages that what they are told changed (an ask

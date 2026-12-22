@@ -1,6 +1,6 @@
 ---
 name: design-finite
-description: Design, critique and refine apps, sites, charts and games.
+description: Design apps, sites, charts and games. Review UI contrast.
 metadata:
   hermes:
     tags: [Design, UI, Typography, Data Visualization]
@@ -10,8 +10,11 @@ metadata:
 # Design for Fragment
 
 Follow the person's brief and existing brand. For a focused edit, keep what
-works. For a critique, name the biggest obstacle to the task and show how to
-fix it. Follow `apps-finite` for state, the first reveal and sharing.
+works. For critique only, start with the element the person named, or else
+the biggest obstacle to the task. Report the problem it creates for the user
+and a concrete improvement. Use supplied colors or measurements directly.
+Build or edit only when asked. Follow `apps-finite` for state, the first
+reveal and sharing.
 
 ## Compose the working screen
 
@@ -59,15 +62,29 @@ least 12px. Give each control its own 44 × 44px tap area, including toggles
 and small icons. Keep bars in normal flow. Preserve keyboard focus, unsaved
 input and reduced motion.
 
+## Measure text contrast
+
+Measure text contrast against every background the text role can appear on,
+including interactive states and each shipped color mode. Normal text needs
+at least 4.5:1, including muted labels, captions and placeholders. Use 3:1 only
+for large text (at least 18 pt regular or 14 pt bold). A muted role still has to be
+readable; reserve lower-contrast treatment for genuinely disabled controls or
+pure decoration. Verify the actual foreground/background pairs, accounting for
+opacity, rather than assuming a token name or lightness difference guarantees
+contrast. For a contrast review, report each style’s ratio, its AA minimum
+and whether it passes. Compare the unrounded ratio against the minimum.
+Verify any suggested replacement on the same background.
+See [WCAG text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html).
+
 ## Check the result once
 
 Use the browser pass in `apps-finite`. Keep the first reveal quick. When
 checking the finished app, cover these together.
 
 - **Layout.** Inspect desktop (1280px) and phone (390px) in both themes. Check
-  real text contrast (4.5:1 including muted labels), wrapping without clipped or
-  overflowing text, and reachable controls while scrolling. Look for errors
-  rendered on the page as well as in the console.
+  real text contrast as above, wrapping without clipped or overflowing text,
+  and reachable controls while scrolling. Look for errors rendered on the page
+  as well as in the console.
 - **Behavior.** Perform the main action and verify its visible result. For
   saved data, reload and find the same values in the list or history. Use
   disposable entries and clean up. On failure, keep the input and explain how to recover.

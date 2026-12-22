@@ -1,4 +1,4 @@
-//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
+//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> --door-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
 //! self-hosted box's release (crates/box, release.rs), made from this
 //! checkout: the directory `<out>/<version>/` and its tarball,
 //! `<out>/fragment-box-<version>-linux-<arch>.tar.gz`, with its SHA-256
@@ -11,8 +11,10 @@
 //!   github.com/finitecomputer/celld's default branch (`selfhost`) for
 //!   this machine's architecture, whose `--version` it records, and which
 //!   must open a box's own services beside public-only egress
-//!   (`CELLD_EGRESS_SERVICES`) and keep its computers across restarts
-//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on);
+//!   (`CELLD_EGRESS_SERVICES`), keep its computers across restarts
+//!   (`CELLD_KEEP_CONTAINERS`: `selfhost` 7effe7121 on), and hold each
+//!   awake computer through a restart of the placer in front of its
+//!   engines (finitecomputer/celld#58 on);
 //! - `bin/esbuild`, the one devstack's celld bundles with here
 //!   (`devstack::celld::esbuild`), and `bin/openbao`, the pinned one;
 //! - `cell/`: the release's build of the cell (`cargo xtask build`, its
@@ -22,8 +24,9 @@
 //! - `deploy/providers/`: the connection rows a box's config may name
 //!   (`connections`; devstack::rows), as this checkout tested them;
 //! - `release.json`: its manifest (version, commit, architecture, schema,
-//!   celld, the agents' computer image and its id, the CLI release its
-//!   people install, and every file's SHA-256).
+//!   celld, the agents' computer image and the SimpleX doors' image and
+//!   their ids, the CLI release its people install, and every file's
+//!   SHA-256).
 //!
 //! That CLI release is `--cli`, else the one finite.chat names as it is
 //! packed (`x-fragment-cli`: production's, which CI published and
@@ -34,17 +37,18 @@
 //! The agents' image is not built here, nor on the box: `--computer-image`
 //! names it, as CI built and published it for every architecture, by its
 //! registry reference pinned to the digest of its multi-architecture index.
-//! The box's engine pulls it once, at its first start, and builds its
-//! root disk on its own host when the release names the image's id
-//! (`Manifest::trusted_images`, which `fragment-box activate` writes for
-//! the engine). That id, the config digest of the image for this
+//! `--door-image` names the SimpleX doors' image the same way (images.yml's
+//! `publish (door)`, its `door-image.json`). The box's engine pulls each
+//! once, at its first start, and builds its root disk on its own host when
+//! the release names the image's id (`Manifest::trusted_images`, which
+//! `fragment-box activate` writes for the engine). That id, the config digest of the image for this
 //! architecture, is read from the registry here, each document by its
 //! digest and checked against it (`registry`): never copied by hand, and
 //! another whenever the pinned image is.
 //!
 //! The version is the commit's (12 hex digits), `-dirty` after it when
 //! the tree has changes, then 8 hex digits of what the release holds (its
-//! files' SHA-256s, and the image it names), unless `--version` names one:
+//! files' SHA-256s, and the images it names), unless `--version` names one:
 //! two packs of one commit with another celld, or another image, are two
 //! releases, never one directory unpacked over the other on a box.
 //!
@@ -66,6 +70,7 @@ use fragment_devstack as devstack;
 struct Args {
     celld: PathBuf,
     computer_image: String,
+    door_image: String,
     /// The CLI release its people install: `--cli`, else finite.chat's.
     cli: Option<String>,
     out: PathBuf,
@@ -73,15 +78,16 @@ struct Args {
 }
 
 fn args(args: &[String]) -> Result<Args> {
-    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]";
+    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> --door-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]";
     let Some(("pack", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) else { bail!("{usage}") };
-    let (mut celld, mut image, mut cli, mut out, mut version) = (None, None, None, None, None);
+    let (mut celld, mut image, mut door, mut cli, mut out, mut version) = (None, None, None, None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().context(usage);
         match a.as_str() {
             "--celld" => celld = Some(PathBuf::from(value()?)),
             "--computer-image" => image = Some(value()?),
+            "--door-image" => door = Some(value()?),
             "--cli" => cli = Some(value()?),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--version" => version = Some(value()?),
@@ -93,10 +99,17 @@ fn args(args: &[String]) -> Result<Args> {
         fragment_box::config::pinned_reference(&computer_image),
         "--computer-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the box's engine holds (`celld-image:<64 hex>`), not {computer_image:?}: a box builds no image"
     );
+    // every release runs SimpleX doors (FIN-1289): one packed without would
+    // take that way in away from a box that upgraded to it
+    let door_image = door.context(usage)?;
+    anyhow::ensure!(
+        fragment_box::config::pinned_reference(&door_image),
+        "--door-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`: images.yml's door-image.json), or an image the box's engine holds (`celld-image:<64 hex>`), not {door_image:?}: a box builds no image"
+    );
     if let Some(v) = cli.as_deref() {
         anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "--cli is a published CLI release, major.minor.patch, not {v:?}");
     }
-    Ok(Args { celld: celld.context(usage)?, computer_image, cli, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
+    Ok(Args { celld: celld.context(usage)?, computer_image, door_image, cli, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
 }
 
 pub fn run(argv: &[String]) -> Result<()> {
@@ -148,10 +161,11 @@ pub fn run(argv: &[String]) -> Result<()> {
     release::walk(&dir, &dir, &mut files)?;
     let version = match a.version {
         Some(v) => v,
-        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image, &cli)[..8]),
+        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &[&a.computer_image, &a.door_image], &cli)[..8]),
     };
-    let trusted_images = trusted_images(&a.computer_image, arch)?;
-    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, cli: Some(cli), files };
+    let mut trusted = trusted_images(&a.computer_image, arch)?;
+    trusted.extend(trusted_images(&a.door_image, arch)?);
+    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), door_image: Some(a.door_image), trusted_images: trusted, cli: Some(cli), files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
     // named for its version: a pack of the same contents again replaces
     // its own copy here, under --out, and nothing else
@@ -168,8 +182,9 @@ pub fn run(argv: &[String]) -> Result<()> {
     let name = tarball.file_name().and_then(|n| n.to_str()).context("the tarball's name")?;
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
     println!("box release {version} ({arch}, schema {}, {}): {} files; computers on {}", manifest.schema, manifest.celld, manifest.files.len(), manifest.computer_image.as_deref().unwrap_or_default());
+    println!("  doors:     {}", manifest.door_image.as_deref().unwrap_or_default());
     println!("  cli:       {}", manifest.cli.as_deref().unwrap_or_default());
-    println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the image)".to_string() } else { manifest.trusted_images.join(", ") });
+    println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the images)".to_string() } else { manifest.trusted_images.join(", ") });
     println!("  directory: {}", dir.display());
     println!("  cell:      {}", dir.join("cell").display());
     println!("  tarball:   {} (sha256 {sum})", tarball.display());
@@ -333,14 +348,16 @@ mod registry {
 
 /// The SHA-256 of a release's files as its manifest lists them (each path
 /// and its SHA-256, in order): what it holds, in hex.
-fn contents_key(files: &BTreeMap<String, String>, computer_image: &str, cli: &str) -> String {
+fn contents_key(files: &BTreeMap<String, String>, images: &[&str], cli: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
-    // the image and CLI release it names, which no file holds: one commit
-    // packed again with another is another release, never one unpacked
-    // over it
-    hasher.update(computer_image.as_bytes());
-    hasher.update(b"\n");
+    // the images (the agents', the doors') and CLI release it names, which
+    // no file holds: one commit packed again with another is another
+    // release, never one unpacked over it
+    for image in images {
+        hasher.update(image.as_bytes());
+        hasher.update(b"\n");
+    }
     hasher.update(cli.as_bytes());
     hasher.update(b"\n");
     for (path, sum) in files {
@@ -377,8 +394,9 @@ fn install(from: &Path, to: &Path) -> Result<()> {
 
 /// The cell, staged at `to` as the e2e stages it (its release build, its
 /// configs less `build`, its shim), less what the box names itself: the
-/// computers' images (the release's pinned one, `Manifest::computer_image`) and
-/// the SimpleX doors' class, which a box runs none of. Beside it, the npm
+/// computers' images and the SimpleX doors' (the release's pinned ones,
+/// `Manifest::computer_image` and `door_image`), each container class kept
+/// with none, which the box fills (fragment_box::stack::plan), or drops. Beside it, the npm
 /// packages its entry imports (`npm_closure`), which celld's esbuild finds
 /// above the entry.
 fn stage_cell(root: &Path, to: &Path) -> Result<PathBuf> {
@@ -386,38 +404,62 @@ fn stage_cell(root: &Path, to: &Path) -> Result<PathBuf> {
     let path = cell.join("wrangler.jsonc");
     let mut config: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
     let containers = config["containers"].as_array_mut().context("the cell's config names its containers")?;
-    containers.retain(|c| c["class_name"] != devstack::DOOR_CLASS);
-    let computer = containers.iter_mut().find(|c| c["class_name"] == devstack::COMPUTER_CLASS).context("the cell's config has the computers' class")?;
-    computer["images"] = serde_json::json!({});
+    for class in [devstack::COMPUTER_CLASS, devstack::DOOR_CLASS] {
+        let container = containers.iter_mut().find(|c| c["class_name"] == class).with_context(|| format!("the cell's config has the {class} class"))?;
+        container["images"] = serde_json::json!({});
+    }
     fs::write(&path, serde_json::to_string_pretty(&config)?)?;
-    for package in npm_closure(root)? {
-        copy_dir(&root.join("node_modules").join(&package), &cell.join("node_modules").join(&package))?;
+    for (package, dir) in npm_closure(root)? {
+        copy_dir(&dir, &cell.join("node_modules").join(&package))?;
     }
     Ok(cell)
 }
 
-/// The npm packages the cell's entry imports, and theirs: package.json's
-/// `dependencies` (its devDependencies build, and stay out), each read
-/// from node_modules (the pinned Node's `npm ci`), and each of theirs.
-fn npm_closure(root: &Path) -> Result<Vec<String>> {
+/// The npm packages the cell's entry imports, and theirs, each by its name
+/// and the directory it is installed in: package.json's `dependencies`
+/// (its devDependencies build, and stay out), and each of theirs, found as
+/// Node finds them (`resolve`). The release holds them flat, under their
+/// names, so one name in two places is refused.
+fn npm_closure(root: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let deps = |dir: &Path| -> Result<Vec<String>> {
         let path = dir.join("package.json");
-        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).with_context(|| format!("read {} (the pinned Node's npm ci installs it: cargo xtask check)", path.display()))?)?;
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?)?;
         Ok(v["dependencies"].as_object().map(|d| d.keys().cloned().collect()).unwrap_or_default())
     };
-    let mut found: Vec<String> = vec![];
-    let mut next = deps(root)?;
+    let root = fs::canonicalize(root).with_context(|| format!("resolve {}", root.display()))?;
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut next: Vec<(String, PathBuf)> = deps(&root)?.into_iter().map(|p| (p, root.clone())).collect();
     // bounded: each package is taken once, and node_modules is finite
-    while let Some(p) = next.pop() {
-        if found.contains(&p) {
-            continue;
-        }
+    while let Some((p, from)) = next.pop() {
         anyhow::ensure!(!p.contains("..") && !p.starts_with('/'), "an npm package's name: {p:?}");
-        next.extend(deps(&root.join("node_modules").join(&p))?);
-        found.push(p);
+        let dir = resolve(&root, &from, &p)?;
+        match found.get(&p) {
+            Some(had) if *had == dir => continue,
+            Some(had) => bail!("{p} is installed twice, at {} and {}, and a release holds one", had.display(), dir.display()),
+            None => {}
+        }
+        next.extend(deps(&dir)?.into_iter().map(|d| (d, dir.clone())));
+        found.insert(p, dir);
     }
-    found.sort();
     Ok(found)
+}
+
+/// Where `package` is installed for the package in `from`, as Node finds
+/// it: the nearest `node_modules/<package>` in `from` or above it, by its
+/// real path, within `root`. npm's flat node_modules has it at the top;
+/// pnpm's has a package's dependencies beside it, in node_modules/.pnpm,
+/// and only package.json's own at the top.
+fn resolve(root: &Path, from: &Path, package: &str) -> Result<PathBuf> {
+    // bounded: `from`'s ancestors, up to the root
+    for at in from.ancestors().take_while(|at| at.starts_with(root)) {
+        let candidate = at.join("node_modules").join(package);
+        if candidate.join("package.json").is_file() {
+            let dir = fs::canonicalize(&candidate).with_context(|| format!("resolve {}", candidate.display()))?;
+            anyhow::ensure!(dir.starts_with(root), "{} leads out of {}, to {}", candidate.display(), root.display(), dir.display());
+            return Ok(dir);
+        }
+    }
+    bail!("no {package} for {} in node_modules (the pinned pnpm installs it: cargo xtask check)", from.display())
 }
 
 /// A directory copied whole; a link in it is refused (a release holds
@@ -472,11 +514,15 @@ fn write_tarball(dir: &Path, version: &str, to: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// Goal: a release names its agents' image pinned by its digest, or is
-    /// not packed: a box builds nothing and trusts no moving tag.
+    /// Goal: a release names its agents' image and its doors' image, each
+    /// pinned by its digest, or is not packed: a box builds nothing and
+    /// trusts no moving tag.
     #[test]
     fn a_release_names_a_pinned_image() {
-        let argv = |image: &str| -> Vec<String> { ["pack", "--celld", "/x/celld", "--computer-image", image].iter().map(|s| s.to_string()).collect() };
+        let argv = |image: &str| -> Vec<String> {
+            let door = format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "b".repeat(64));
+            ["pack", "--celld", "/x/celld", "--computer-image", image, "--door-image", &door].iter().map(|s| s.to_string()).collect()
+        };
         let pinned = format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64));
         assert_eq!(args(&argv(&pinned)).unwrap().computer_image, pinned);
         for bad in ["ghcr.io/finitecomputer/fragment-hermes:latest", "ghcr.io/finitecomputer/fragment-hermes@sha256:abc", ""] {
@@ -484,6 +530,15 @@ mod tests {
         }
         let without: Vec<String> = ["pack", "--celld", "/x/celld"].iter().map(|s| s.to_string()).collect();
         assert!(args(&without).err().expect("refused").to_string().contains("--computer-image"));
+        // and the doors' image, as pinned, or none is packed
+        let door = format!("ghcr.io/finitecomputer/fragment-door@sha256:{}", "b".repeat(64));
+        assert_eq!(args(&argv(&pinned)).unwrap().door_image, door);
+        let doorless: Vec<String> = argv(&pinned).into_iter().take(5).collect();
+        assert!(args(&doorless).err().expect("refused").to_string().contains("--door-image"));
+        for bad in ["ghcr.io/finitecomputer/fragment-door:latest", "images/simplex-door/Dockerfile", ""] {
+            let a: Vec<String> = [doorless.clone(), vec!["--door-image".into(), bad.into()]].concat();
+            assert!(args(&a).err().unwrap_or_else(|| panic!("taken: {bad:?}")).to_string().contains("--door-image"), "{bad:?}");
+        }
         // the CLI release: finite.chat's unless named, and named only exactly
         assert_eq!(args(&argv(&pinned)).unwrap().cli, None);
         let with_cli = |v: &str| args(&[argv(&pinned), vec!["--cli".into(), v.into()]].concat());
@@ -501,25 +556,118 @@ mod tests {
         let mut other = files.clone();
         other.insert("bin/celld".into(), "c".repeat(64));
         let image = format!("ghcr.io/o/hermes@sha256:{}", "d".repeat(64));
-        let key = |files: &BTreeMap<String, String>, image: &str| contents_key(files, image, "0.15.26");
+        let door = format!("ghcr.io/o/door@sha256:{}", "f".repeat(64));
+        let key = |files: &BTreeMap<String, String>, image: &str| contents_key(files, &[image, &door], "0.15.26");
         assert_eq!(key(&files, &image), key(&files.clone(), &image));
         assert_ne!(key(&files, &image), key(&other, &image));
-        // the same files naming another image, or another CLI release: another release
+        // the same files naming another image, another doors' image, or
+        // another CLI release: another release
         assert_ne!(key(&files, &image), key(&files, &image.replace('d', "e")));
-        assert_ne!(key(&files, &image), contents_key(&files, &image, "0.15.27"));
+        assert_ne!(key(&files, &image), contents_key(&files, &[&image, &door.replace('f', "e")], "0.15.26"));
+        assert_ne!(key(&files, &image), contents_key(&files, &[&image, &door], "0.15.27"));
         assert_eq!(key(&files, &image).len(), 64);
     }
 
     /// Goal: the npm packages a release carries are the cell's
     /// dependencies and theirs, never its devDependencies (wrangler,
-    /// esbuild).
+    /// esbuild), each from where the repo's node_modules has it. Method:
+    /// the repo's own node_modules, as the pinned pnpm installed it; the
+    /// Sandbox SDK's own dependencies are below it, not at the top.
     #[test]
     fn the_cell_carries_its_dependencies_alone() {
         let root = devstack::repo_root();
-        assert!(root.join("node_modules/@cloudflare/sandbox").is_dir(), "no node_modules: the pinned Node's npm ci installs it (cargo xtask check)");
+        assert!(root.join("node_modules/@cloudflare/sandbox").is_dir(), "no node_modules: the pinned pnpm installs it (cargo xtask check)");
         let found = npm_closure(&root).unwrap();
-        assert!(found.contains(&"@cloudflare/sandbox".to_string()), "{found:?}");
-        assert!(!found.iter().any(|p| p == "wrangler" || p == "esbuild"), "{found:?}");
+        let sandbox = found.get("@cloudflare/sandbox").unwrap_or_else(|| panic!("{found:?}"));
+        let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(sandbox.join("package.json")).unwrap()).unwrap();
+        let theirs = manifest["dependencies"].as_object().expect("the Sandbox SDK has dependencies");
+        assert!(!theirs.is_empty() && theirs.keys().all(|d| found.contains_key(d)), "its dependencies {theirs:?} in {found:?}");
+        assert!(!found.contains_key("wrangler") && !found.contains_key("esbuild"), "{found:?}");
+        for (name, dir) in &found {
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+            assert_eq!(manifest["name"], serde_json::json!(name), "{}", dir.display());
+            // what stage_cell copies of it: files and directories alone,
+            // as copy_dir takes them (pnpm's links are beside a package)
+            let to = std::env::temp_dir().join(format!("xtask-box-pack-copy-{}", devstack::random_hex(6)));
+            copy_dir(dir, &to).unwrap_or_else(|e| panic!("{name} copies: {e:#}"));
+            fs::remove_dir_all(&to).unwrap();
+        }
+    }
+
+    /// A node_modules of `layout`'s shape under a fresh directory: the
+    /// root's package.json depends on `a`, `a` on `b`; `c` is a
+    /// devDependency. `pnpm`: each package's directory in .pnpm, `a` linked
+    /// at the top and `b` beside `a` alone. `npm`: every package at the top.
+    fn modules(layout: &str) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("xtask-box-pack-{layout}-{}", devstack::random_hex(6)));
+        let package = |dir: &Path, name: &str, deps: &[&str]| {
+            fs::create_dir_all(dir).unwrap();
+            let deps: serde_json::Map<String, serde_json::Value> = deps.iter().map(|d| (d.to_string(), "1.0.0".into())).collect();
+            fs::write(dir.join("package.json"), serde_json::json!({ "name": name, "dependencies": deps }).to_string()).unwrap();
+        };
+        package(&root, "repo", &["a"]);
+        fs::write(root.join("package.json"), r#"{"dependencies":{"a":"1.0.0"},"devDependencies":{"c":"1.0.0"}}"#).unwrap();
+        let top = root.join("node_modules");
+        match layout {
+            "pnpm" => {
+                let store = top.join(".pnpm");
+                package(&store.join("a@1.0.0/node_modules/a"), "a", &["b"]);
+                package(&store.join("b@1.0.0/node_modules/b"), "b", &[]);
+                package(&store.join("c@1.0.0/node_modules/c"), "c", &[]);
+                symlink("../../b@1.0.0/node_modules/b", store.join("a@1.0.0/node_modules/b")).unwrap();
+                symlink(".pnpm/a@1.0.0/node_modules/a", top.join("a")).unwrap();
+                symlink(".pnpm/c@1.0.0/node_modules/c", top.join("c")).unwrap();
+            }
+            _ => {
+                package(&top.join("a"), "a", &["b"]);
+                package(&top.join("b"), "b", &[]);
+                package(&top.join("c"), "c", &[]);
+            }
+        }
+        root
+    }
+
+    /// Valid: in pnpm's node_modules and in npm's, the closure is the
+    /// dependencies and theirs, each from its own directory; the
+    /// devDependency stays out. Invalid: a dependency nowhere installed,
+    /// one name installed in two places, a link out of the root.
+    #[test]
+    fn the_closure_finds_each_dependency_where_node_would() {
+        for layout in ["pnpm", "npm"] {
+            let root = modules(layout);
+            let real = fs::canonicalize(&root).unwrap();
+            let found = npm_closure(&root).unwrap();
+            let want = |a: &str, b: &str| BTreeMap::from([("a".to_string(), real.join(a)), ("b".to_string(), real.join(b))]);
+            match layout {
+                "pnpm" => assert_eq!(found, want("node_modules/.pnpm/a@1.0.0/node_modules/a", "node_modules/.pnpm/b@1.0.0/node_modules/b")),
+                _ => assert_eq!(found, want("node_modules/a", "node_modules/b")),
+            }
+            fs::remove_dir_all(&root).unwrap();
+        }
+
+        let root = modules("npm");
+        fs::remove_dir_all(root.join("node_modules/b")).unwrap();
+        assert!(format!("{:#}", npm_closure(&root).unwrap_err()).contains("no b for"));
+        fs::remove_dir_all(&root).unwrap();
+
+        let root = modules("npm");
+        let nested = root.join("node_modules/a/node_modules/b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("package.json"), r#"{"name":"b"}"#).unwrap();
+        fs::write(root.join("package.json"), r#"{"dependencies":{"a":"1.0.0","b":"1.0.0"}}"#).unwrap();
+        assert!(format!("{:#}", npm_closure(&root).unwrap_err()).contains("installed twice"));
+        fs::remove_dir_all(&root).unwrap();
+
+        let root = modules("npm");
+        let outside = std::env::temp_dir().join(format!("xtask-box-pack-outside-{}", devstack::random_hex(6)));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("package.json"), r#"{"name":"b"}"#).unwrap();
+        fs::remove_dir_all(root.join("node_modules/b")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("node_modules/b")).unwrap();
+        assert!(format!("{:#}", npm_closure(&root).unwrap_err()).contains("leads out of"));
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 
     /// A registry over plain HTTP on loopback serving `docs` (its path,

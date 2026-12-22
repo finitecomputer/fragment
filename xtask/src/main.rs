@@ -31,11 +31,12 @@
 //!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
 //!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
 //!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
+//!       --door-image <ref@sha256:…|celld-image:…>
 //!       [--cli <version>] [--out <dir>] [--version <id>]
 //!                    a self-hosted box's release from this checkout: its
 //!                    directory and tarball under target/box (the release
 //!                    cell, fragment-box, the celld named, esbuild and
-//!                    OpenBao, the agents' image by its pinned name, and
+//!                    OpenBao, the agents' and the doors' images by their pinned names, and
 //!                    the CLI release its people install, finite.chat's
 //!                    unless named),
 //!                    which a box runs with no cargo or checkout
@@ -44,6 +45,8 @@
 //!                    on the running dev stack: a fragment from a template
 //!                    (todo, inbox, notes), scaffolded under target/devstack/try
 //!                    so nothing lands in the repo; prints what to open and paste
+//!   preview         deploy or reuse a branch preview (preview --help)
+//!   scenario        run a Calendar scenario (scenario --help)
 //!   e2e [args...]    build, then run crates/e2e (args pass through: --only <section>[,...],
 //!                    --except <section>[,...], or --shard <k>/<n> (the table's, as CI
 //!                    splits it); --rehearse keeps the hosted lane's rules on the
@@ -69,9 +72,10 @@
 //!                    crates/proto makes and its lock breaks nothing
 //!                    master's holds (xtask/src/wire/), then host tests and
 //!                    clippy, warnings denied
-//!   audit            every Cargo.lock and package-lock.json against the
-//!                    advisory databases: cargo-deny (RustSec) with each
-//!                    workspace's deny.toml, npm audit on the pinned Node,
+//!   audit            every Cargo.lock, package-lock.json and pnpm-lock.yaml
+//!                    against the advisory databases: cargo-deny (RustSec)
+//!                    with each workspace's deny.toml, npm audit on the
+//!                    pinned Node and pnpm audit on the pinned pnpm,
 //!                    each ignore with its reason (xtask/src/audit.rs,
 //!                    docs/security/dependency-scanning.md); CI's audit.yml
 //!                    runs it, never `check`
@@ -279,17 +283,19 @@ fn dev_models() -> Result<String> {
 
 /// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
 /// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam
-/// 1); `--codestore` (seam 5).
+/// 1); `--codestore` (seam 5); `--sharing members`, a private home's
+/// (`FRAGMENT_SHARING`).
 struct DevArgs {
     clean: bool,
     real_agent: bool,
     models: Option<std::path::PathBuf>,
     celld: bool,
     codestore: devstack::codestore::Kind,
+    shareable: fragment_core::permit::Shareable,
 }
 
 fn dev_args(args: &[String]) -> Result<DevArgs> {
-    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake };
+    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake, shareable: fragment_core::permit::Shareable::AsSet };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -304,7 +310,13 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
                 }
             }
             "--codestore" => out.codestore = devstack::codestore::Kind::parse(it.next().map(String::as_str).unwrap_or_default())?,
-            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld> and --codestore <fake|macrofiche|external>, not {other:?}"),
+            "--sharing" => {
+                out.shareable = match it.next() {
+                    Some(v) if !v.trim().is_empty() => fragment_core::permit::Shareable::parse(Some(v)).map_err(|e| anyhow::anyhow!("--sharing: {e}"))?,
+                    _ => bail!("--sharing names how far its fragments are shared: members"),
+                }
+            }
+            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld>, --codestore <fake|macrofiche|external> and --sharing members, not {other:?}"),
         }
     }
     if out.models.is_some() && !out.real_agent {
@@ -443,6 +455,9 @@ fn dev(args: &[String]) -> Result<()> {
         default_plan: Some("seat".into()),
         // the hosted platform's fee and margin, as a deployment charges
         prices: fragment_core::price::Prices::Marked,
+        // as each owner sets it, or (`--sharing members`) nothing beyond
+        // its members, as a private home shares
+        shareable: args.shareable,
         delivery_retry_s: None,
         workos: Some(workos),
         stripe: Some(devstack::StripeVars {
@@ -454,15 +469,19 @@ fn dev(args: &[String]) -> Result<()> {
         }),
         // dev's glance reads no logs: it says they are not configured
         observability: None,
+        private_homes: None,
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
         inbox_url: None,
+        embedded_by: None,
+        home_of: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         // the CLI release finite.chat names, for its `/cli/` install; none
         // offline, and that install answers 404
         cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
+        allowed_emails: None,
         // dev runs no move (docs/migrations.md)
         migrations: None,
         signins_pending_max: None,
@@ -476,6 +495,7 @@ fn dev(args: &[String]) -> Result<()> {
             Some(_) => vec![(dev_agent::RealAgent::IMAGE.into(), devstack::hermes_image())],
             None => vec![],
         },
+        door_image: None,
         computer_snapshots: false,
         computers: true,
         // a door's image is built only for a stack that runs them (the e2e's door lane)
@@ -494,8 +514,12 @@ fn dev(args: &[String]) -> Result<()> {
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
         connection_tokens: None,
         swap_upstream: None,
-        // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-        connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
+        // celld's: a self-hosted deployment's messengers as a box names
+        // none, so no Telegram (no inbound webhooks)
+        connectors: match &celld {
+            Some(_) => Some(devstack::celld::connectors(&devstack::celld::messengers(None, false)?)),
+            None => None,
+        },
         // wrangler's local store under cell/.wrangler/state; on celld, its
         // node's backend: a file of their values, or OpenBao (seam 12)
         secrets: match (&celld, &openbao) {
@@ -525,6 +549,9 @@ fn dev(args: &[String]) -> Result<()> {
         Some(c) => println!("  runtime:      celld dev ({}): no computers, no cards, no icons drawn (docs/self-host.md)", c.celld.display()),
     }
     println!("  node log:     {}", node.log.display());
+    if args.shareable == fragment_core::permit::Shareable::MembersOnly {
+        println!("  sharing:      nothing beyond members, as a private home's (FRAGMENT_SHARING=members)");
+    }
     println!("  fragments:    http://<name>.fragment.localhost:{DEV_PORT}/");
     println!("  code.storage: {}", store.said);
     match &real {
@@ -997,6 +1024,22 @@ fn javascript_tests(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
+/// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
+/// and the node_modules the pinned pnpm installs. esbuild only strips
+/// types as it bundles (crates/templates/bundle.rs): this is where they
+/// are held.
+fn typescript_checks(root: &Path) -> Result<()> {
+    let tools = root.join(devstack::TOOLS_DIR);
+    let cache = root.join(devstack::CACHE_DIR);
+    let node = devstack::node::locate(&tools)?;
+    devstack::pnpm::ensure_modules(&node, root, &tools, &cache)?;
+    let started = std::time::Instant::now();
+    run(node.script(&root.join("node_modules/typescript/bin/tsc"), &cache)?.args(["--project", "cell/shell"]).current_dir(root))?;
+    println!("TypeScript: cell/shell type-checks (tsc, {:.1?})", started.elapsed());
+    Ok(())
+}
+
 /// No first-party JavaScript turns a string into markup
 /// (xtask/src/html_sinks.rs): text becomes DOM only by the DOM's own
 /// constructors, so no file or message can script a fragment's origin.
@@ -1053,6 +1096,7 @@ fn check() -> Result<()> {
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
+    typescript_checks(&root)?;
     run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
@@ -1063,7 +1107,7 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&engine))?;
     run(devstack::outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(&engine))?;
     // the cell's build, then the admin Worker's, SearchIndex's module's, the
-    // Computer's, FiniteAgent's and the disks' cleaner Worker's
+    // Computer's, the Registry's, FiniteAgent's and the disks' cleaner Worker's
     // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
     // the object's code linted in its own build
     for features in [
@@ -1071,6 +1115,7 @@ fn check() -> Result<()> {
         &["--no-default-features", "--features", "admin"],
         &["--no-default-features", "--features", "search_index"],
         &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "registry"],
         &["--no-default-features", "--features", "finite_agent"],
         &["--no-default-features", "--features", "cleaner"],
     ] {
@@ -1165,6 +1210,8 @@ fn main() -> Result<()> {
         Some("build") => build_cmd(&args[1..]),
         Some("dev") => dev(&args[1..]),
         Some("try") => try_template(&args[1..]),
+        Some("preview") => deploy::preview::run(&args[1..]),
+        Some("scenario") => deploy::preview::scenario::run(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
         Some("check") => check(),
         Some("box") => box_pack::run(&args[1..]),
@@ -1178,7 +1225,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> --door-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
@@ -1192,9 +1239,11 @@ mod tests {
         let args = |a: &[&str]| super::dev_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let none = args(&[]).unwrap();
         assert!(!none.clean && !none.real_agent && none.models.is_none());
+        assert_eq!(none.shareable, fragment_core::permit::Shareable::AsSet, "shared as each owner sets it, unless asked");
         let all = args(&["--real-agent", "--clean", "--models", "preview.jsonc"]).unwrap();
         assert!(all.clean && all.real_agent && all.models.as_deref() == Some(std::path::Path::new("preview.jsonc")));
-        for bad in [&["--hermes"][..], &["--real-agent", "--models"], &["--models", "preview.jsonc"]] {
+        assert_eq!(args(&["--sharing", "members"]).unwrap().shareable, fragment_core::permit::Shareable::MembersOnly);
+        for bad in [&["--hermes"][..], &["--real-agent", "--models"], &["--models", "preview.jsonc"], &["--sharing"], &["--sharing", "public"], &["--sharing", ""]] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
     }

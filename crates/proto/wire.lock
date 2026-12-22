@@ -40,6 +40,7 @@ bound FragmentStatus.blobMinBytes default null
 bound FragmentStatus.blobMinBytes range u64
 bound FragmentStatus.kind default "app"
 bound FragmentStatus.linkShut default null
+bound FragmentStatus.membersOnlyHere default false
 bound FragmentStatus.page default null
 bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
@@ -116,6 +117,7 @@ bound Notice.until default null
 bound NoticeAction.body default null
 bound NoticeAction.done default null
 bound NoticeAction.field default false
+bound NoticeAction.grants default false
 bound NoticeAction.open default null
 bound NoticeAction.post default null
 bound NoticeList.changelog default null
@@ -135,6 +137,7 @@ bound Place.format default null
 bound Place.header default null
 bound Place.query default null
 bound Place.sign default null
+bound PlaceSign.payload default null
 bound PutDraft.text default null
 bound PutSecret.apps default []
 bound PutSecret.held default null
@@ -203,6 +206,7 @@ bound UploadLimits.storePartBytes range u64
 bound UploadLimits.uploadMaxBytes range u64
 bound Urls.inbox default null
 bound Urls.platform default ""
+bound WatchTicket.expiresAt range i64
 bound channels.read.query.after range i64
 bound channels.read.query.before range i64
 bound channels.read.query.limit range u64
@@ -289,6 +293,7 @@ field FragmentStatus.counts required Counts
 field FragmentStatus.inboxToken required string|null
 field FragmentStatus.kind required FragmentKind
 field FragmentStatus.linkShut optional LinkShut|null
+field FragmentStatus.membersOnlyHere optional boolean
 field FragmentStatus.name required string
 field FragmentStatus.npub required string
 field FragmentStatus.owner required string
@@ -479,6 +484,7 @@ field Notice.until optional Until|null
 field NoticeAction.body optional any
 field NoticeAction.done optional string|null
 field NoticeAction.field optional boolean
+field NoticeAction.grants optional boolean
 field NoticeAction.label required string
 field NoticeAction.open optional string|null
 field NoticeAction.post optional string|null
@@ -512,6 +518,7 @@ field PageReport.at required integer
 field PageReport.dropped required integer
 field PageReport.errors required array<PageError>
 field PageReport.live required string
+field PairPlace.ticket required string
 field Pinned.name required string
 field Pinned.pinned required boolean
 field Pins.live required string|null
@@ -521,6 +528,17 @@ field Place.format optional string|null
 field Place.header optional string|null
 field Place.query optional string|null
 field Place.sign optional string|null
+field PlaceKey.email required string
+field PlaceKey.fragments required string
+field PlaceKey.key required string
+field PlaceKey.paired required boolean
+field PlaceKey.platform required string
+field PlacePaired.identity required string
+field PlacePaired.origin required string
+field PlaceSign.method required string
+field PlaceSign.payload optional string|null
+field PlaceSign.url required string
+field PlaceSigned.authorization required string
 field PostRecord.body required any
 field PostRecord.id required string
 field Posted.record required ChannelRecord
@@ -659,6 +677,8 @@ field UploadLimits.uploadMaxBytes required integer
 field Urls.canonical required string
 field Urls.inbox optional string|null
 field Urls.platform required string
+field WatchTicket.expiresAt required integer
+field WatchTicket.ticket required string
 field channels.draft.path.channel required string
 field channels.draft.path.name required string
 field channels.held.path.channel required string
@@ -684,6 +704,7 @@ field fragments.status.path.name required string
 field fragments.ungrant.path.name required string
 field fragments.ungrant.path.op required string
 field fragments.ungrant.path.target required string
+field fragments.watch.query.ticket optional string
 field live.open.path.name required string
 field members.lend.path.agent required string
 field members.lend.path.name required string
@@ -825,9 +846,15 @@ route fragments.ungrant response CallGrantRemoved
 route fragments.watch GET /api/fragments/watch
 route fragments.watch accepts nip98
 route fragments.watch accepts session
+route fragments.watch accepts ticket
 route fragments.watch path fragments.watch.path
 route fragments.watch query fragments.watch.query
 route fragments.watch receives ListWatchFrame
+route fragments.watchTicket POST /api/fragments/watch/ticket
+route fragments.watchTicket accepts nip98
+route fragments.watchTicket path fragments.watchTicket.path
+route fragments.watchTicket query fragments.watchTicket.query
+route fragments.watchTicket response WatchTicket
 route live.open GET /f/{name}/__live
 route live.open accepts frame
 route live.open accepts link
@@ -969,6 +996,34 @@ route notices.read path notices.read.path
 route notices.read query notices.read.query
 route notices.read request MarkNoticesRead
 route notices.read response Done
+route places.key GET /api/places/key
+route places.key accepts session
+route places.key path places.key.path
+route places.key query places.key.query
+route places.key response PlaceKey
+route places.keyForget DELETE /api/places/key
+route places.keyForget accepts session
+route places.keyForget path places.keyForget.path
+route places.keyForget query places.keyForget.query
+route places.keyForget response PlaceKey
+route places.keyPair POST /api/places/key
+route places.keyPair accepts session
+route places.keyPair path places.keyPair.path
+route places.keyPair query places.keyPair.query
+route places.keyPair request PairPlace
+route places.keyPair response PlaceKey
+route places.pair POST /api/places/pair
+route places.pair accepts nip98
+route places.pair path places.pair.path
+route places.pair query places.pair.query
+route places.pair request PairPlace
+route places.pair response PlacePaired
+route places.sign POST /api/places/sign
+route places.sign accepts session
+route places.sign path places.sign.path
+route places.sign query places.sign.query
+route places.sign request PlaceSign
+route places.sign response PlaceSigned
 route schedules.add POST /api/f/{name}/schedules
 route schedules.add accepts nip98
 route schedules.add accepts session
@@ -1166,10 +1221,15 @@ type OpKind out enum
 type PageError out object
 type PageErrorKind out enum
 type PageReport out object
+type PairPlace in object closed
 type Phase both enum
 type Pinned out object
 type Pins out object
 type Place both object closed
+type PlaceKey out object
+type PlacePaired out object
+type PlaceSign in object closed
+type PlaceSigned out object
 type PostRecord in object closed
 type Posted out object
 type PostsHeld out object
@@ -1218,6 +1278,7 @@ type Until out object
 type UploadLimits out object
 type Urls out object
 type Visibility out enum
+type WatchTicket out object
 type channels.draft.path in object
 type channels.draft.query in object
 type channels.held.path in object
@@ -1250,6 +1311,8 @@ type fragments.ungrant.path in object
 type fragments.ungrant.query in object
 type fragments.watch.path in object
 type fragments.watch.query in object
+type fragments.watchTicket.path in object
+type fragments.watchTicket.query in object
 type live.open.path in object
 type live.open.query in object
 type members.lend.path in object
@@ -1296,6 +1359,16 @@ type notices.list.path in object
 type notices.list.query in object
 type notices.read.path in object
 type notices.read.query in object
+type places.key.path in object
+type places.key.query in object
+type places.keyForget.path in object
+type places.keyForget.query in object
+type places.keyPair.path in object
+type places.keyPair.query in object
+type places.pair.path in object
+type places.pair.query in object
+type places.sign.path in object
+type places.sign.query in object
 type schedules.add.path in object
 type schedules.add.query in object
 type schedules.fire.path in object
@@ -1457,6 +1530,7 @@ value Reason gone
 value Reason holds_seat
 value Reason last_admin
 value Reason last_paid_seat
+value Reason members_only_here
 value Reason no_seat
 value Reason not_admin
 value Reason not_an_email

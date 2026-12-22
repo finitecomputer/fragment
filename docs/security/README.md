@@ -6,7 +6,6 @@ understanding, to confirm with Google and TAC Security: an unverified
 app is capped at 100 users, verification of restricted scopes needs a
 CASA letter, and TAC Security assesses against OWASP ASVS. Each page states what the code and the
 deployment do today, with file references, and lists what is not done.
-Policy pages are drafts until Paul approves them.
 
 Security owner for the assessment: Alex Lewin (Linear FIN-570).
 
@@ -29,22 +28,27 @@ stops short: Google's answers come back unredacted.
 
 ## Pages
 
-| Page | Covers | Linear | State |
-|---|---|---|---|
-| [README.md](README.md) | what Finite is, scope map, Google data flow | FIN-572 | this PR |
-| [logging.md](logging.md) | what is logged, where, for how long; what is kept out | FIN-586 | this PR |
-| [prompt-injection.md](prompt-injection.md) | how an agent reading untrusted content is constrained | FIN-589 | this PR |
-| [secrets-and-encryption.md](secrets-and-encryption.md) | secret custody, encryption in transit and at rest, rotation | FIN-590 | this PR |
-| [incident-response.md](incident-response.md) | detecting, containing and telling people about an incident | FIN-591 | draft, needs Paul |
-| [vulnerability-management.md](vulnerability-management.md) | finding and fixing vulnerabilities, by severity | FIN-592 | draft, needs Paul |
-| [production-access.md](production-access.md) | who can reach production and user data | FIN-593 | draft, needs Paul |
-| [secure-development.md](secure-development.md) | how code ships: PR, proof, review, CI, preview, production | FIN-594 | this PR |
-| http-headers.md | security headers and HSTS | FIN-582, FIN-575 | in progress (another PR) |
-| dependency-scanning.md | scanning dependencies for known vulnerabilities | FIN-576 | in progress (another PR) |
-| google-oauth.md | the Google OAuth flow | FIN-580 | in progress (another PR) |
-| sessions.md | session handling | FIN-581 | in progress (another PR) |
-| access-control.md | people can't reach each other's data | FIN-584 | in progress (another PR) |
-| uploads.md | untrusted uploaded files | FIN-583 | in progress (another PR) |
+| Page | Covers | Linear |
+|---|---|---|
+| [README.md](README.md) | what Finite is, scope map, Google data flow | FIN-572 |
+| [logging.md](logging.md) | what is logged, where, for how long; what is kept out | FIN-586 |
+| [prompt-injection.md](prompt-injection.md) | how an agent reading untrusted content is constrained | FIN-589 |
+| [secrets-and-encryption.md](secrets-and-encryption.md) | secret custody, encryption in transit and at rest, how keys are rotated | FIN-590 |
+| [secure-development.md](secure-development.md) | how code ships: PR, proof, review, CI, preview, production | FIN-594 |
+| [http-headers.md](http-headers.md) | security headers and HSTS | FIN-582, FIN-575 |
+| [dependency-scanning.md](dependency-scanning.md) | scanning dependencies for known vulnerabilities | FIN-576 |
+| [google-oauth.md](google-oauth.md) | the Google OAuth flow | FIN-580 |
+| [sessions.md](sessions.md) | session handling | FIN-581 |
+| [access-control.md](access-control.md) | people can't reach each other's data | FIN-584 |
+| [uploads.md](uploads.md) | untrusted uploaded files | FIN-583 |
+| [error-responses.md](error-responses.md) | what an error answer says, and what it keeps back | FIN-587 |
+
+Finite's policies are kept in its private compliance repo, not here,
+and so is the decision on what the assessment covers (FIN-572).
+Three pages only point there:
+[incident-response.md](incident-response.md) (FIN-591),
+[vulnerability-management.md](vulnerability-management.md) (FIN-592) and
+[production-access.md](production-access.md) (FIN-593).
 
 Background contracts, already in the repo: docs/MODEL.md (where each
 fact lives), docs/secrets.md (secret custody), docs/computers.md
@@ -91,7 +95,7 @@ here.
 ### Processors (outside services)
 
 The public privacy policy (https://finite.chat/privacy, last updated
-2026-10-22) names these. The column on the right says how the code uses
+2026-12-01) names these. The column on the right says how the code uses
 each.
 
 | Service | Its part | In the code |
@@ -113,6 +117,15 @@ effective config uses is to confirm:
   runs on the computer, signed in with the person's own Anthropic
   account, and calls Anthropic itself (docs/computers.md, "Claude Code
   in our Hermes image"; `images/bridge/src/runtime/claude.rs`).
+- **OpenAI**, for an agent on the Codex runtime, the same way: Codex runs
+  on the computer, signed in with the person's own ChatGPT account, and
+  calls OpenAI itself (docs/computers.md, "Codex in our Hermes image";
+  `images/bridge/src/runtime/codex.rs`).
+- **Google**, for an agent on the Antigravity runtime, the same way:
+  Antigravity runs on the computer, signed in with the person's own
+  Google account, and calls Google itself (docs/computers.md,
+  "Antigravity in our Hermes image";
+  `images/bridge/src/runtime/antigravity.rs`).
 - **The embeddings provider**, for searchable content: Workers AI by
   default, or an OpenAI-compatible API the config names
   (`cell/src/searchable.rs`, `cell/src/models.rs`, `embedded`).
@@ -145,7 +158,7 @@ Google is a `connection` row of the deployment's catalog
    `oauth2.googleapis.com` with the confidential client.
 4. The Registry receives and parses Google's token response, and
    submits the tokens to WorkOS Pipes' import with the scopes Google
-   says it granted (`cell/src/registry/connection_signin.rs`,
+   says it granted (`cell/src/registry/object/connection_signin.rs`,
    `finish_taken`). The tokens are not written to any Registry row and
    are never sent to the browser (docs/pipes-browser-binding.md,
    "Tokens").
@@ -190,7 +203,7 @@ where the agent puts it while doing what the person asked:
 |---|---|---|
 | The computer's memory and `/data` | the runtime's context, transcripts and working files | docs/computers.md, "Durability" |
 | The computer's saves in R2 | the newest three saves of `/data`, plus a fourth when the running computer came up from an older one, and saves set aside for 30 days | docs/computers.md, "Saves and what a wake restores"; `crates/core/src/computer/saves.rs` (`saved`) |
-| A model provider, in transit | the agent's prompt, when it carries Google content: Workers AI through AI Gateway (`collectLog: false` on each call), OpenRouter (the example config asks for zero-data-retention endpoints on its OpenRouter slots; production's config and OpenRouter's retention to confirm), the person's own OpenRouter account, Anthropic on the Claude Code runtime, the embeddings provider for searchable content, or another API a model slot names (list above) | decision 23; docs/computers.md, "Models"; `deploy/example.jsonc` |
+| A model provider, in transit | the agent's prompt, when it carries Google content: Workers AI through AI Gateway (`collectLog: false` on each call), OpenRouter (the example config asks for zero-data-retention endpoints on its OpenRouter slots; production's config and OpenRouter's retention to confirm), the person's own OpenRouter account, Anthropic on the Claude Code runtime, OpenAI on the Codex runtime, Google on the Antigravity runtime, the embeddings provider for searchable content, or another API a model slot names (list above) | decision 23; docs/computers.md, "Models"; `deploy/example.jsonc` |
 | Chat records | what the agent writes in a chat, in the chat fragment's Durable Object | docs/chat-records.md |
 | The agent's repo | memories the agent writes, in code.storage git | docs/MODEL.md ("An agent's self") |
 | Any fragment the agent writes to | an app's SQLite, git files, R2 blobs, search index | docs/MODEL.md |
@@ -215,16 +228,10 @@ every later swap of it, and answers whether Google confirmed the revoke
 whose swaps then refuse the provider at once; if that call fails, the
 disconnect answers an error and the person is asked to disconnect again
 (`disconnect`, `revoke_grant`, `disconnected_told`). Deleting Google
-data an agent already saved is FIN-588.
+data an agent already saved is FIN-646.
 
 ## To confirm
 
-- Alex: whether the lab's scope includes preview deployments, or
-  production alone.
-- Alex: whether the old finite.computer service, still used for the
-  migration (docs/migrations.md) and the support address, is in scope.
-- Alex: whether any API host other than `finite.chat` serves the
-  platform (the FIN-572 ticket names "the API").
 - Paul: the privacy policy says Finite uses one cookie; the platform
   sets several (session, share view, connection sign-in; docs/api.md).
   The wording may need an update before the lab reads it.

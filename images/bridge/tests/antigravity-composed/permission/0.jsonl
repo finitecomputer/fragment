@@ -1,0 +1,14 @@
+{"args":["acp","--dangerously-skip-permissions"]}
+{"in":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}}
+{"out":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.32"},"authMethods":[]}}}
+{"in":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{}}}
+{"out":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"composed-permission"}}}
+{"in":{"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{}}}
+{"out":{"jsonrpc":"2.0","id":3,"result":{}}}
+{"in":{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{}}}
+{"out":{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"composed-permission","toolCall":{"toolCallId":"call_rm","title":"rm -rf build","kind":"execute"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}}
+{"in":{"jsonrpc":"2.0","id":"perm-1","result":{}}}
+{"out":{"jsonrpc":"2.0","id":"fs-1","method":"fs/read_text_file","params":{"sessionId":"composed-permission","path":"/etc/hostname"}}}
+{"in":{"jsonrpc":"2.0","id":"fs-1","error":{}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"composed-permission","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Deleted."},"messageId":"step-1"}}}}
+{"out":{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}}

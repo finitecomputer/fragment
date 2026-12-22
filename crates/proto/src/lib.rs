@@ -303,6 +303,20 @@ pub mod limits {
     /// reads, and a small alarm pass. What their fires start is its
     /// owner's ledger's to bound.
     pub const RECORD_SCHEDULES_MAX: usize = 32;
+    /// A fragment's comments (docs/api.md, Comments), first comments and
+    /// replies together: its list is answered whole, so at most this many,
+    /// each held to the bounds below (some 3,400 characters with its
+    /// target), keep that answer bounded.
+    pub const COMMENTS_MAX: usize = 500;
+    /// A comment's words, in characters.
+    pub const COMMENT_TEXT_MAX_CHARS: usize = 2000;
+    /// What a comment's target keeps of its element: its selector, its
+    /// visible text and its HTML, each cut to these, in characters, and
+    /// its page's path.
+    pub const COMMENT_SELECTOR_MAX_CHARS: usize = 300;
+    pub const COMMENT_ELEMENT_TEXT_MAX_CHARS: usize = 200;
+    pub const COMMENT_ELEMENT_HTML_MAX_CHARS: usize = 600;
+    pub const COMMENT_PATH_MAX_CHARS: usize = 300;
     /// The closest two fires of one scheduled record may be, in minutes:
     /// every 15 at most often. A record is what wakes a computer that
     /// follows its channel (an agent's `tasks`: a turn of model calls, and
@@ -348,9 +362,22 @@ pub mod limits {
     /// Unspent single-use redemptions (a fragment origin's way in) one
     /// platform session holds: past this, the oldest go first.
     pub const REDEMPTIONS_PER_SESSION_MAX: u64 = 16;
-    /// Keys one identity has held (active and revoked), and agents one
-    /// person owns.
-    pub const KEYS_PER_IDENTITY_MAX: u64 = 64;
+    /// Live keys one identity holds at once (a person's machines, phones,
+    /// homes and connected apps): past this, adding one is refused until
+    /// one is revoked. Revoked keys don't count (Paul, 2026-12-16: "we can
+    /// up the limit to 128, and revoked keys shouldn't count against the
+    /// cap").
+    pub const KEYS_PER_IDENTITY_MAX: u64 = 128;
+    /// Keys one identity keeps in all, live and revoked, and so the most
+    /// its view lists. A revoked key is kept so that it stays revoked. To
+    /// add one past this, the registry lets go of the identity's oldest
+    /// revoked key, of any kind (Paul, 2026-12-16: "sure, delete oldest
+    /// revoked key that's fine"), but never the key the identity is named
+    /// by; there is always one, as fewer are live. A key let go of comes
+    /// back only as a new one does, added by its person again.
+    pub const KEYS_KEPT_PER_IDENTITY_MAX: u64 = 512;
+    const _: () = assert!(KEYS_PER_IDENTITY_MAX < KEYS_KEPT_PER_IDENTITY_MAX, "every live key is kept, with room for revoked ones");
+    /// Agents one person owns.
     pub const AGENTS_PER_OWNER_MAX: u64 = 100;
     /// A file an app reads (a larger one is served from the site).
     pub const FILE_READ_MAX_BYTES: usize = 1024 * 1024;
@@ -870,10 +897,14 @@ pub enum Reason {
     /// The org pays by invoice, and its prepaid seats are all held or
     /// offered: an operator raises them.
     PrepaidSeatsTaken,
+    /// The deployment shares nothing beyond its members (a private home,
+    /// `FRAGMENT_SHARING=members`; FragmentStatus `membersOnlyHere`): no
+    /// fragment here is given its link or made public.
+    MembersOnlyHere,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 29] = [
+    pub const ALL: [Reason; 30] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -903,6 +934,7 @@ impl Reason {
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
         Reason::PrepaidSeatsTaken,
+        Reason::MembersOnlyHere,
     ];
 
     /// Its name on the wire.
@@ -937,6 +969,7 @@ impl Reason {
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
             Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
+            Reason::MembersOnlyHere => "members_only_here",
         }
     }
 
@@ -962,7 +995,7 @@ impl schemars::JsonSchema for Reason {
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         schemars::json_schema!({
-            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.",
+            "description": "A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.",
             "type": "string",
             "enum": Reason::ALL.map(Reason::as_str),
             "x-fragment-open": true,
@@ -1264,6 +1297,14 @@ pub struct FragmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub link_shut: Option<LinkShut>,
+    /// This deployment shares nothing beyond its members
+    /// (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its
+    /// `visibility` is `members` whatever its owner set before, and link
+    /// and public are refused (`Reason::MembersOnlyHere`), so a client
+    /// offers neither. Add-only: left out when false.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub members_only_here: bool,
     /// Editors and up see the inbox token.
     pub inbox_token: Option<String>,
     pub urls: Urls,
@@ -1936,6 +1977,19 @@ pub struct KeyView {
     pub added_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<i64>,
+    /// The place whose key it is (docs/api.md, "Places"), by its origin:
+    /// a private home of its person's, paired with no page between. A
+    /// CLI's, an app's or an agent's names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// What its holder is called, where the platform knows: an MCP
+    /// client's connection, by the client's name and the host it sends
+    /// its person back to (docs/api.md, "Connecting an MCP client").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A live connection's: whether its person let it change things.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<bool>,
 }
 
 /// An identity as it, or its owner, sees it.
@@ -1969,6 +2023,126 @@ pub struct IdentityView {
     /// the deployment's operators, while it runs agents there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_agents: Option<bool>,
+    /// On a person's own `GET /api/identities/me`, their private home,
+    /// when the deployment lists one for them (docs/api.md, "A private
+    /// agent"): where the shell frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_home: Option<PrivateHome>,
+    /// On a person's own `GET /api/identities/me`, their other places
+    /// (docs/api.md, "Places"): each private home the deployment lists for
+    /// them, and whether its key is paired. None listed, none named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<PlaceView>,
+    /// On a person's own `GET /api/identities/me`, the messengers they may
+    /// set up for their agents here (docs/api.md, "An agent's doors"): each
+    /// a connector template's id (`simplex`, `telegram`, `slack`) that the
+    /// deployment's connectors allow and it runs
+    /// (`fragment_core::connectors::Policy::offered`); `[]` when none.
+    /// Absent from a release before it, whose Settings offered all three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messengers: Option<Vec<String>>,
+}
+
+/// One of a person's other places, as their own view names it: its
+/// origin, and the key it acts here with once paired (an npub: revoking
+/// it unpairs the place), none until then.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceView {
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket
+/// this deployment sent the place's page, redeemed signed by the key it
+/// names.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairPlace {
+    pub ticket: String,
+}
+
+/// `POST /api/places/pair`'s answer: whose the key is now, as which
+/// place's.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacePaired {
+    pub identity: String,
+    pub origin: String,
+}
+
+/// `GET /api/places/key`'s answer, at a private home, to its owner's
+/// session alone (docs/api.md, "Places"): the platform the home is theirs
+/// at (`platform`, its origin), where its fragments are (`fragments`, an
+/// origin with `{name}`), whose the home is (`email`, as that platform's
+/// account names them), and the key the home keeps for them there, sealed
+/// (`key`, its npub), and whether that platform took it (`paired`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceKey {
+    pub platform: String,
+    pub fragments: String,
+    pub email: String,
+    pub key: String,
+    pub paired: bool,
+}
+
+/// `POST /api/places/sign`'s body: one call of the shell's to the home's
+/// platform, to sign with the home's key: its method, its URL in full (on
+/// that platform), and its body's SHA-256 (64 hex), when it sends one.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PlaceSign {
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub payload: Option<String>,
+}
+
+/// `POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98
+/// signature by the home's key, good for a minute.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceSigned {
+    pub authorization: String,
+}
+
+/// `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that
+/// opens the signer's live list (`GET /api/fragments/watch?ticket=`)
+/// from their place's page, which a browser's socket cannot sign.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchTicket {
+    pub ticket: String,
+    pub expires_at: i64,
+}
+
+/// A person's private home, as their own view names it: its origin, which
+/// the shell frames (and its page lets frame it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateHome {
+    pub origin: String,
+}
+
+/// `POST /api/admin/private-agent`'s answer (docs/api.md, "A private
+/// agent"): where the browser goes, the person's own invite at their home
+/// (`invited`), or, for an email with an account there, the home itself,
+/// to sign in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateAgent {
+    pub url: String,
+    pub invited: bool,
 }
 
 /// `PUT /api/f/<name>/members/<npub>` (owner)
@@ -2915,6 +3089,120 @@ pub struct ScheduleFired {
     pub schedule: Schedule,
 }
 
+/// What a comment points at on a fragment's page (docs/api.md, Comments):
+/// the element its author picked, as the page's own picker described it
+/// (cell/comments.mjs). For agents: the shell shows the note and its pin,
+/// not these. The page's code can say anything here, so it is a hint for
+/// whoever acts on the comment, never a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommentTarget {
+    /// The page's path, from its root (`/`, `/settings.html`).
+    pub path: String,
+    /// A CSS selector that found the element as it was picked.
+    pub selector: String,
+    /// Its tag, lower case (`button`); none from an agent naming it by
+    /// selector alone (`fragment comment add --on`).
+    #[serde(default)]
+    pub tag: String,
+    /// The start of its visible text.
+    #[serde(default)]
+    pub text: String,
+    /// The start of its HTML.
+    #[serde(default)]
+    pub html: String,
+    /// Its size on screen, in CSS pixels.
+    /// None (0) from an agent naming it by selector alone.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// How wide the page was when it was picked; none (0) from an agent.
+    #[serde(default)]
+    pub viewport: u32,
+    /// Where in the element it was clicked, in thousandths of its width and
+    /// height from its top left (`0..=1000`): its pin is drawn there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_x: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_y: Option<u16>,
+    /// An area drawn on the page (a drag, not a click): its size in
+    /// thousandths of the element's, from `at_x`, `at_y` (its top left).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_w: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_h: Option<u16>,
+}
+
+/// `POST /api/f/<name>/comments` (a member, signed in): a comment on an
+/// element (`target`), or a reply to a thread (`replyTo`, its first
+/// comment's id), never both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddComment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CommentTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<i64>,
+}
+
+/// `PUT /api/f/<name>/comments/<id>` (editor): a thread resolved, or
+/// reopened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetComment {
+    pub resolved: bool,
+}
+
+/// A comment, as a fragment's members read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment {
+    pub id: i64,
+    /// Its thread's first comment; none on a first comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<i64>,
+    /// Who wrote it (an npub).
+    pub author: String,
+    pub text: String,
+    /// What a first comment points at; none on a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CommentTarget>,
+    /// The live deploy its page showed when it was written, when one had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    pub created_at: i64,
+    /// When its thread was resolved, and by whom; on a first comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+}
+
+/// Someone a comment names, as its readers see them: a person's email
+/// (to a member, of a member: decision 48), an agent's title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentAuthor {
+    pub kind: IdentityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+}
+
+/// `GET /api/f/<name>/comments` (a member, signed in): every comment,
+/// oldest first, and the people they name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentList {
+    pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub authors: std::collections::BTreeMap<String, CommentAuthor>,
+}
+
 /// `POST /api/f/<name>/replay` (editor): runs a held or blocked run again
 /// with its original input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3578,6 +3866,7 @@ mod tests {
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
             (PrepaidSeatsTaken, "prepaid_seats_taken"),
+            (MembersOnlyHere, "members_only_here"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

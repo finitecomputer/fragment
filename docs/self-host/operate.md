@@ -73,20 +73,31 @@ Fragment does, and starts again from its last save.
 Stopping the engine or the VM does stop the computers: see [After a
 Mac restarts](#after-a-mac-restarts).
 
-**The placer** stays up while Fragment restarts. Restart it only with
-Fragment stopped: Fragment holds a call open to the placer for each
-awake computer, and a restart that cuts those calls reads to Fragment as
-each computer's end. Each awake computer then won't start until its
-owner restarts it
-([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)).
-Stopped first, Fragment takes each computer back, still running, when
-it starts:
+**The placer** stays up while Fragment restarts, and you can restart it
+with Fragment running. Every awake computer keeps running through it.
+Fragment holds a call open to the placer for each awake computer. When a
+restart cuts those calls, Fragment asks the placer each second whether
+each computer still runs, and holds on to it once the placer answers.
+Awake agents pause for the few seconds the restart takes. A computer
+that was starting at that moment can fail to start, and show "Won't
+start"
+([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)),
+so restart the placer in a quiet hour. Check its settings first, so it
+comes back:
 
 ```sh
-sudo systemctl stop fragment-box
-sudo systemctl restart sandcastle-placer
-sudo systemctl start fragment-box
+sudo jq -e . /etc/sandcastle-placer/placer.json >/dev/null && sudo systemctl restart sandcastle-placer
 ```
+
+Fragment waits up to 10 minutes for the placer to answer. If the placer
+doesn't come back
+([troubleshoot.md](troubleshoot.md#fragment-wont-start-and-its-log-names-runsandcastle-placerenginesock)),
+stop Fragment (`sudo systemctl stop fragment-box`) before those 10
+minutes pass, and start it once the placer answers: Fragment then takes
+each computer back, still running. Left running longer, Fragment counts
+each awake computer as ended, and it won't start until its owner
+restarts it
+([troubleshoot.md](troubleshoot.md#every-agent-that-was-awake-shows-its-computer-wont-start)).
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -131,7 +142,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Those at work or always on start again by themselves, the rest when next used, each from its last save |
-| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. An agent whose computer ran there waits up to 2 minutes, then its computer starts again on another Mac, from its last save |
+| A Mac you added for computers | Yes, as Studio A does: Tailscale, pf, its VM, then its engine and node. Its computers end with its VM. After up to 2 minutes, those that were at work or always on start again on another Mac, the rest when next used, each from its last save. A computer that had been asleep for more than a few seconds when the Mac went away starts on another Mac without waiting, the next time its agent is used |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
@@ -388,6 +399,41 @@ again. Step 3 below shows the release and commit the backup names.
    must run those ([Steps 4](install.md#step-4-the-sandcastle-engine) and
    [6](install.md#step-6-fragment)): `/opt/fragment-box/current/bin/fragment-box
    version` names the release that is current.
+
+   On the box you upgraded, all three are still there. Put back each one
+   `versions` names that differs from what the box runs:
+
+   - **The release:** make it current again with its own `activate`:
+     `/opt/fragment-box/releases/<the release>/bin/fragment-box activate`.
+   - **The engine,** if `versions` names another sandcastle commit than
+     `~/src/sandcastle` has checked out: put back the programs and
+     libraries that [Upgrades](#upgrades) step 4 kept, and check that
+     commit out again, so later backups name it. `<commit>` is its first
+     9 characters. On each Mac you added, put back its own the same way,
+     in its VM. Step 5 restarts the engines on them. The engine is still
+     running here, so `--remove-destination` replaces each program
+     instead of writing into it (a running program can't be written:
+     "Text file busy"); the restart picks up the old ones.
+
+     ```sh
+     cp -a --remove-destination /opt/sandcastle/previous-<commit>/bin/. /opt/sandcastle/bin/
+     cp -a --remove-destination /opt/sandcastle/previous-<commit>/lib/. /opt/sandcastle/lib/
+     sudo -u fragment git -C /home/fragment.guest/src/sandcastle checkout <commit>
+     ```
+
+   - **macrofiche,** if `versions` names another binary than
+     `~/fragment-box/bin/macrofiche` points at. The backup leaves out
+     macrofiche's binaries and its git, so a restore doesn't put them
+     back. Point the link at that binary, and build its git again at its
+     commit, as `fragment`. Step 7 starts it:
+
+     ```sh
+     sudo -iu fragment
+     ln -sfn macrofiche-<its commit> ~/fragment-box/bin/macrofiche
+     . ~/.cargo/env && cd ~/src/macrofiche && git checkout <its commit>
+     cargo xtask engine --prefix "$HOME/fragment-box/macrofiche/git-2.55.0"
+     exit
+     ```
 4. **Move aside the data that's there**, so nothing of it mixes with
    the restored data:
 
@@ -607,10 +653,22 @@ named `box-` and its date: its file and its checksum
 the engine or macrofiche changed with it, and name the commits to build.
 To be emailed each new release, choose **Watch → Custom → Releases** on
 github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
-write the release's agents' system image to
+write the release's system images, the agents' and the SimpleX doors', to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
-1. Take a backup. Then, if `/etc/systemd/system/fragment-box.service`
+1. Take a backup ([by hand](#backups)), and note its snapshot's ID
+   (`restic snapshots`): when the new release changes how data is
+   stored, this snapshot is your way back, for about a week. The tidy
+   keeps only the last snapshot of each day, on both copies, by the
+   box's own date (`date` in the box), whatever time zone the timer
+   names. So a later backup the same day drops this one, the nightly
+   one too. Before you take it, `systemctl list-timers
+   fragment-box-backup.timer` shows when the nightly runs next, in the
+   box's time. If that is still today, wait until it has run, or stop
+   the timer (`sudo systemctl stop fragment-box-backup.timer`) and start
+   it again tomorrow, not where steps 2 and 3 start it. Take no other
+   backup by hand until tomorrow. Then, if
+   `/etc/systemd/system/fragment-box.service`
    still has an `ExecStop=` line, from an earlier install, apply
    [its fix](troubleshoot.md#each-stop-of-fragment-ends-failed-with-usage-fragment-box-run)
    now, before anything stops Fragment for this upgrade.
@@ -620,13 +678,21 @@ write the release's agents' system image to
 
    ```sh
    cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
-     && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+     && { [ /opt/fragment-box/current -ef /opt/fragment-box/releases/<version> ] \
+          || sudo tar -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases; } \
      && /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
      && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```
 
+   If this release is there already, from an upgrade you went back from
+   ([Rolling back](#rolling-back), [Restore](#restore)) or a step 2 that
+   was cut short, `tar` writes the archive you just checked over it, so
+   its programs are the ones the checksum covers. The current release is
+   never unpacked over. `activate` then checks each of the release's
+   files against its own list, and refuses one it didn't ship.
+
    `check` warns that `/etc/sandcastle/release-images.json` does not
-   name this release's image. That is expected before `activate`, which
+   name this release's images. That is expected before `activate`, which
    writes it. It also warns if your box has no placer yet: step 4 adds
    it. Fix any other warning first. `activate` says whether you
    can roll back to the release before. When the new release changes how
@@ -650,12 +716,31 @@ write the release's agents' system image to
    link names the one in use. Then `sudo systemctl start macrofiche
    fragment-box-backup.timer`.
 4. If the engine changed, replace its programs and keep its settings.
-   Stop Fragment (`sudo systemctl stop fragment-box`). Restarting the
-   engine ends the agents' computers, each back from its last save, as
-   [a reboot](#after-a-mac-restarts) does. From sandcastle's `docs/mac.md`, run step 5 only: in
-   `~/src/sandcastle`, `git fetch && git checkout <the sandcastle commit
-   its notes name>`, then its two `cargo build` lines; rebuild libkrun or
-   libkrunfw only if its notes say their versions changed; then its `sudo install` lines.
+   From sandcastle's `docs/mac.md`, run step 5 only. Build first, with
+   Fragment running, so it is down only for the install and the
+   engine's restart: the engine runs the programs installed in
+   `/opt/sandcastle`, not this build. Step 1's backup recorded the commit
+   checked out in `~/src/sandcastle` as the engine's, so check out the
+   new one only now. Note the one before it:
+
+   ```sh
+   cd ~/src/sandcastle && OLD=$(git rev-parse --short=9 HEAD) && echo $OLD
+   git fetch && git checkout <the sandcastle commit its notes name>
+   ```
+
+   Then run its two `cargo build` lines. Rebuild libkrun or libkrunfw
+   only if its notes say their versions changed. Then stop Fragment
+   (`sudo systemctl stop fragment-box`), keep the engine's programs and
+   libraries for the way back ([Restore](#restore) step 3), and run its
+   `sudo install` lines:
+
+   ```sh
+   [ -d /opt/sandcastle/previous-$OLD ] || { sudo mkdir /opt/sandcastle/previous-$OLD \
+     && sudo cp -a /opt/sandcastle/bin /opt/sandcastle/lib /opt/sandcastle/previous-$OLD/; }
+   ```
+
+   Restarting the engine ends the agents' computers, each back from its
+   last save, as [a reboot](#after-a-mac-restarts) does.
    Don't run its step 6: it writes a new `/etc/sandcastle/engine.json`
    without your box's own settings
    ([install.md Step 4](install.md#step-4-the-sandcastle-engine)), and
@@ -726,28 +811,41 @@ two releases in `/opt/fragment-box/releases/`, and delete older ones.
 
 ## Rolling back
 
-In the box:
+`rollback` makes the release before current again, and its agents'
+system image the engine's. It refuses when the two releases store data
+differently, because the newer one may already have changed your data.
+Then restore the backup taken before the upgrade instead
+([Restore](#restore)). Every release before the placer stores data
+differently from the releases with it, so a rollback never goes back
+past the placer.
+
+If only Fragment's release changed with the upgrade, in the box:
 
 ```sh
 sudo /opt/fragment-box/current/bin/fragment-box rollback
 sudo systemctl restart fragment-box
 ```
 
-`rollback` makes the release before current again, and its agents'
-system image the engine's. The older release then stops and starts as it
-did: if it predates keeping computers across restarts, a computer still
-running at the restart starts again from its last save. It refuses when the
-two releases store data differently, because the newer one may already
-have changed your data. Then restore the backup taken before the upgrade
-instead ([Restore](#restore)).
+If macrofiche or the engine changed too, stop Fragment first, and start
+it once, last:
 
-If macrofiche changed with the upgrade, stop it, point the `macrofiche`
-link back at the previous `macrofiche-<commit>` binary, build its git
-again at the previous macrofiche commit (Step 6's `cargo xtask engine`
-line), then start macrofiche.
+1. `sudo systemctl stop fragment-box`, then `sudo
+   /opt/fragment-box/current/bin/fragment-box rollback`.
+2. If macrofiche changed: `sudo systemctl stop macrofiche`, put back
+   the macrofiche from before the upgrade as [Restore](#restore) step 3
+   does, then `sudo systemctl start macrofiche`.
+3. If the engine changed: as root (`sudo -i`), put back the programs
+   and libraries [Upgrades](#upgrades) step 4 kept, as
+   [Restore](#restore) step 3 does, then `systemctl restart
+   sandcastle-engine sandcastle-placer`. On each Mac you added, the same
+   in its VM, then `sudo systemctl restart sandcastle-engine
+   sandcastle-node`. This ends the agents' computers, each back from its
+   last save.
+4. `sudo systemctl start fragment-box`.
 
-Keep the engine's previous binaries too, to put them back the same way
-sandcastle's `docs/mac.md` installs them.
+The older release then stops and starts as it did: if it predates
+keeping computers across restarts, a computer still running at the
+restart starts again from its last save.
 
 ## Operator tasks
 
@@ -767,6 +865,47 @@ everything since that backup.
 
 Operators also have the operators' page, at
 `https://chat.example.net/admin`, for people's plans and credit.
+
+## Messengers
+
+People can message their agents from a chat app as well as from
+Fragment: SimpleX Chat, Slack or Telegram. You choose which of these
+your box offers, in `/etc/fragment-box/box.jsonc`:
+
+```jsonc
+  "messengers": ["simplex", "slack"]
+```
+
+- **Left out,** your box offers SimpleX, and Slack when the public inbox
+  is on ([webhooks.md](webhooks.md)). An upgrade keeps that.
+- **`[]`** offers none.
+- `check` refuses a name it doesn't know, a name given twice, `slack`
+  without the public inbox (Slack's events come in through it), and
+  `telegram`: Telegram doesn't run on a box yet.
+
+Check it, and restart Fragment:
+
+```sh
+/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc | grep messengers
+sudo systemctl restart fragment-box
+```
+
+`check` prints what your box offers and what it leaves off, such as
+`messengers: SimpleX, Slack; off: Telegram`. A release from before
+SimpleX ran on a box can't run it, so while `messengers` names it the
+line ends `SimpleX: not on this release, so Settings doesn't offer it`.
+Upgrading offers it with no change to your config.
+
+People see only what your box offers in Settings. When you turn one off:
+
+- Settings no longer offers to set it up.
+- A person who set it up before keeps a row for it, saying **Off on this
+  platform**, with **Open** for its chat and **Remove**. The chat and
+  everything said in it are kept until they remove it. Remove deletes
+  that chat, and with it the account it paired and its token.
+- Nothing passes between the app and the agent while it's off: messages
+  sent from the app are dropped.
+- Turned back on, it works again as before. Nobody sets it up again.
 
 ## A public copy of an app
 

@@ -50,7 +50,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
   const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
-  const { getComputer, getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
+  const { getComputer, getComputers = () => [], getAgents, faceControls, agentSettings, addAgentForm, firstAgentOffer = () => [], firstAgentOffered = () => false, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
   // The CLI's one-line install, for macOS and Linux, from the exact release
@@ -250,9 +250,15 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       read("/api/connections"),
       read("/api/ledger/uses"),
       read("/api/vault"),
+      // its keys as they are now: an app connected in another tab since (Connected apps)
+      read("/api/identities/me"),
     ]), readConnectors()]);
     if (lost()) return;
-    const [ledger, mySeat, linked, uses, vault] = reads.map((r) => r.value ?? null);
+    const [ledger, mySeat, linked, uses, vault, me] = reads.map((r) => r.value ?? null);
+    // who they are now: a place paired or disconnected, or an app connected,
+    // in another tab, a picture changed there (the page's own copy, its
+    // sidebar's, follows)
+    if (me) setPerson(me);
     // what failed on its way is read again by itself once these render
     const settle = () => readAgain(ticket, reads.filter((r) => r.error));
     if (mySeat) setGuest(mySeat.guest);
@@ -328,6 +334,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     // their sign-ins, when they linked several before linking went (off
     // until WorkOS offers an account picker: docs/api.md, Sign-in)
     if (emails.length > 1) account.append(line("Sign-ins", emails.join(", ")));
+    account.append(...placeLines());
     // their old finite.computer agents, when they have any: the move's page
     // (FIN-463), where one said Never to is asked again (none, or no move
     // on this deployment: no line)
@@ -354,7 +361,11 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       return tell();
     }
     const c = getComputer();
-    const computer = computerSection(c);
+    // their own computer's section (until one is made, where it will be,
+    // unless only agents' own are theirs), then each agent's own computer's
+    // (docs/computers.md, "What a computer is")
+    const alone = getComputers().filter((x) => x.agentsOwn);
+    const computers = [...(c || !alone.length ? [computerSection(c)] : []), ...alone.map((x) => computerSection(x))];
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
@@ -363,7 +374,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };
     returnSaid(back);
-    renderSettingsPage(page, [account, ...billing, computer, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
+    renderSettingsPage(page, [account, ...billing, ...computers, agents, skills, connections, ...(secrets ? [secrets] : []), simplexSection(), telegramSection(), slackSection(), buildSection(), appsSection(), dataSection({ api, el, section, line, actionLine, isOpen: () => isOpen() }), ...releaseLine(c)]);
     renderAgentFaces();
     // a home read that answered while these were built shown now they are in
     paintHomes();
@@ -375,7 +386,8 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   // roster that changes while settings are shown is drawn again in place
   // (`agentsChanged`)
   let drawnAgents = null;
-  const rosterOf = () => [...getAgents().values()].map((a) => a.fragment).join(" ");
+  // and whether the first agent is offered (`firstAgentOffer`), drawn under "None yet."
+  const rosterOf = () => [...[...getAgents().values()].map((a) => a.fragment), firstAgentOffered() ? "+first" : ""].join(" ");
   // An agent's card in Settings' Agents (its summary a box of one size:
   // agent-settings.js `SETTINGS_READ_MS`), and the line its picture and
   // name say what came of a change on: [card, said].
@@ -413,7 +425,8 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const cards = cardsFor(mine, kept, (a) => cardOf(a, modeled));
     const out = [];
     if (mine.length && modeled.length) out.push(say("Each agent runs on the platform's own model, included in your credit, unless you pick one of a provider you connected, which your account there pays for."));
-    out.push(...(mine.length ? mine.flatMap((a) => cards.get(a.fragment)) : [el("p", "muted", "None yet.")]), ...(mine.length ? addAgentForm() : []));
+    // none yet: their first is the first run's (`firstAgentOffer`), not New agent's
+    out.push(...(mine.length ? mine.flatMap((a) => cards.get(a.fragment)) : [el("p", "muted", "None yet."), ...firstAgentOffer("quiet agent-add-open")]), ...addAgentForm());
     return { out, cards };
   }
   // The roster changed (shell.js `load`): settings shown draw their Agents
@@ -437,6 +450,34 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     renderAgentFaces();
     paintHomes();
   }
+  // Their other places (docs/api.md, Places): each private home of theirs,
+  // and whether its key is paired here. A home pairs itself when it is
+  // opened, with no page between; Disconnect revokes its key, and the home
+  // pairs a new one the next time it is opened.
+  function placeLines() {
+    return (person().places ?? []).map((p) => {
+      const host = new URL(p.origin).host;
+      if (!p.key) return line("Private home", `${host} · connects when you open it`);
+      const off = el("button", "quiet", "Disconnect");
+      off.type = "button";
+      off.onclick = async () => {
+        if (!confirm(`Disconnect ${host}? It stops seeing your apps here until you open it again.`)) return;
+        off.disabled = true;
+        let refused = null;
+        try {
+          await api("DELETE", `/api/identities/me/keys/${encodeURIComponent(p.key)}`);
+          // its key is gone whatever the read below finds: the page's copy says so
+          setPerson({ ...person(), places: (person().places ?? []).map((x) => (x.origin === p.origin ? { origin: x.origin } : x)) });
+        } catch (e) {
+          refused = e;
+        }
+        // settings read who they are again as they open (`me`)
+        await reopenSettings(refused ? [`${host} is still connected`, refused.message] : null);
+      };
+      return line("Private home", `${host} · Connected`, off);
+    });
+  }
+
   // An action's reload of settings, only while they are shown: an answer that
   // comes once the person has gone to a chat leaves them there, and says
   // nothing there (#439). `failed`: openSettings'.
@@ -543,6 +584,45 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const about = say("Paste this into your coding agent and finish the sentence: it sets up the `fragment` command line itself, and you approve it here once.");
     about.classList.add("muted");
     return section("Build with Claude Code or Codex", about, field, said, yourself);
+  }
+
+  // Connected apps: claude.ai, ChatGPT or any MCP client the person said yes
+  // to at /oauth/authorize (docs/api.md, "Connecting an MCP client"), each
+  // a key of theirs named by its client (`label`) and whether it may change
+  // things (`writes`); revoking the key cuts it off. Their own key, and a
+  // CLI's, carry no label, and are not listed here.
+  function appsSection() {
+    const url = `${location.origin}/mcp`;
+    const about = say(`Add \`${url}\` as a custom connector in claude.ai, ChatGPT or any MCP client, and sign in when it asks: it uses your fragments as you. You choose there whether it may change them.`);
+    about.classList.add("muted");
+    const apps = (person().keys ?? []).filter((k) => k.label && !k.revokedAt);
+    if (!apps.length) return section("Connected apps", about, el("p", "muted", "Nothing is connected yet."));
+    const rows = apps.map((k) => {
+      const said = el("span", "muted provider-detail");
+      said.setAttribute("role", "status");
+      const off = el("button", "quiet", "Revoke");
+      off.type = "button";
+      off.dataset.action = "revoke-app";
+      off.onclick = async () => {
+        off.disabled = true;
+        said.textContent = "";
+        try {
+          await api("DELETE", `/api/identities/me/keys/${encodeURIComponent(k.npub)}`);
+        } catch (e) {
+          said.textContent = e.message || "It was not revoked: try again";
+          off.disabled = false;
+          return;
+        }
+        // settings read its keys again as they reload
+        await reopenSettings().catch(() => {});
+      };
+      const since = new Date(k.addedAt).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+      const row = line(k.label, `${k.writes ? "Reads and changes" : "Reads"} your fragments · since ${since}`, off);
+      // a revoke that failed says why, beside what it can do
+      row.querySelector(".settings-value").append(" ", said);
+      return row;
+    });
+    return section("Connected apps", about, ...rows);
   }
 
   // ---- skills (decision 17): the managed set, the person's skills fragment's

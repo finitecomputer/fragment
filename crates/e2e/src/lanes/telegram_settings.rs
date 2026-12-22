@@ -14,13 +14,22 @@
 //!   is its chat, just a chat; and where the frame can't sign in (a browser
 //!   that keeps no third-party cookie, as Safari 18.5–26.1), the dialog
 //!   opens that setup page in a tab.
+//! - `says_so` (FIN-1294, B2), after it: its bot's token revoked, its
+//!   agent's reply refused ends its run, which succeeds saying so, never
+//!   held, and keeps it as its door's trouble; its triggers paused anyway
+//!   (as an outage's held runs pause them), Settings says both under its
+//!   agent's name, with Resume, light and dark; Resume resumes it; a
+//!   connect with its token again mends its trouble, and it relays again.
 //! - `from_settings`: an agent with no Telegram chat, Set up makes one,
 //!   bound as its door, and its setup in the dialog, step by step: the bot
 //!   its owner's Vault holds for it (moved from finite.computer, FIN-463
 //!   F11) offered and lent to it, the Vault keeping it (FIN-615, PR 12),
-//!   connected, the pairing link, the account that answered it
-//!   confirmed, done; its row then Open; its owner's message from Telegram
-//!   reaches the agent.
+//!   connected, the pairing's link and code shown at once, its code (sent
+//!   from a phone) answered, then No, then its link answered, the account
+//!   that answered it confirmed, done; its row then Open; its owner's
+//!   message from Telegram reaches the agent.
+//! - `none_offered_on_a_box`: on a self-hosted stack, Settings shows no
+//!   messenger the deployment doesn't allow or can't run (FIN-1289).
 //! - `set_up_offered`: the chat lane's Claude Code agent, its row and its
 //!   Set up alone (`chat::claude_install`): a door is any runtime's, and a
 //!   relayed record is its owner's message before the bridge picks the
@@ -296,6 +305,81 @@ pub(super) fn after_a_release(s: &mut Suite, api: &Api, c: &Connector<'_>, name:
     );
     shoot(&mut b, &page, &shots, "a6-dialog-cannot-sign-in", None)?;
     b.close(page)?;
+    says_so(s, api, c, name, hook, &mut b, &shots)
+}
+
+/// What Settings says under `agent`'s Telegram row: its door's health.
+fn health(agent: &str) -> String {
+    format!("(() => {{ const line = document.querySelector('#settings-telegram [data-telegram-for={agent:?}]')?.closest('.settings-line'); return line ? [...line.querySelectorAll('.connector-health')].map((x) => x.textContent) : null; }})()")
+}
+
+/// A door that stops working says so: see the module's.
+fn says_so(s: &mut Suite, api: &Api, c: &Connector<'_>, name: &str, hook: &str, b: &mut Browser, shots: &Path) -> Result<()> {
+    const REFUSED: &str = "Telegram refused your bot's token: set it up again.";
+    const PAUSED: &str = "Paused: nothing is relayed until you resume it.";
+    let token = |value: &str| api.signed(c.owner, "PUT", &format!("/api/f/{name}/secrets/TELEGRAM_BOT_TOKEN"), Some(&json!({ "value": value, "hosts": ["127.0.0.1"] })));
+    let mirrors = || api.signed(c.owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).map(|r| r.body.clone()).unwrap_or_default();
+    let held = |runs: &Value| runs["counts"]["held"].as_u64().unwrap_or(0);
+    let listed = mirrors();
+    let (before, since) = (held(&listed), listed["runs"][0]["id"].as_i64().unwrap_or(0));
+    // BotFather's new token, say: the fake refuses any but its bot's (401)
+    anyhow::ensure!(token("7001000:revoked-in-botfather")?.status == 200, "its token replaced");
+    let text = "after its token was revoked";
+    let run = ran(api, c, name, &deliver(api, name, Telegram::message(190, PAUL, "Paul", text), hook)?);
+    let mut refused = Value::Null;
+    s.eventually(c.wake, || {
+        refused = super::jobs::first_after(api, c.owner, name, "mirror", since, |r| r["output"]["refused"] == REFUSED);
+        !refused.is_null()
+    });
+    let after = mirrors();
+    let trouble = state(api, c, name)["refused"].clone();
+    s.ok(
+        "its bot's token revoked, its agent's reply that Telegram refuses (401) ends its run, which succeeds saying so, never held (five held would pause its triggers), and keeps it as its door's trouble",
+        run["output"]["relayed"] == true && refused["status"] == "succeeded" && refused["output"] == json!({ "sent": 0, "why": "refused", "refused": REFUSED }) && held(&after) == before && trouble == REFUSED,
+        json!({ "intake": run, "mirror": refused, "held": [before, held(&after)], "refused": trouble }),
+    );
+
+    // its triggers paused anyway, as five held runs of an outage pause them
+    let paused = api.signed(c.owner, "POST", &format!("/api/f/{name}/pause"), Some(&json!({ "op": "intake", "paused": true })))?;
+    anyhow::ensure!(paused.status == 200, "intake paused: {paused}");
+    let (page, seen) = settings(s, b, api, c.agent, &["Resume", "Open", "Set up"])?;
+    let said = b.eval(&page, &health(c.agent))?;
+    s.ok(
+        "Settings says its door's trouble and its pause under its agent's name, in plain words, with Resume",
+        seen["buttons"] == json!(["Resume", "Open", "Set up"]) && said == json!([REFUSED, PAUSED]),
+        json!({ "row": seen, "said": said }),
+    );
+    shoot(b, &page, shots, "a7-door-says-so", Some("#settings-telegram"))?;
+    b.color_scheme(&page, "dark")?;
+    std::thread::sleep(Duration::from_millis(500));
+    shoot(b, &page, shots, "a8-door-says-so-dark", Some("#settings-telegram"))?;
+    b.color_scheme(&page, "light")?;
+
+    // Resume: its triggers start runs again, its trouble still said
+    b.eval(&page, &format!("(document.querySelector('#settings-telegram [data-telegram-resume={name:?}]')?.click(), true)"))?;
+    let mut now = Value::Null;
+    let resumed = s.eventually(WAIT, || {
+        now = json!({ "row": b.eval(&page, &row(c.agent)).unwrap_or_default()["buttons"], "said": b.eval(&page, &health(c.agent)).unwrap_or_default() });
+        now == json!({ "row": ["Open", "Set up"], "said": [REFUSED] })
+    });
+    let triggers = api.signed(c.owner, "GET", &format!("/api/f/{name}/triggers"), None)?;
+    s.ok("its Resume resumes it: nothing of its paused, its trouble still said", resumed && triggers.body["paused"] == json!([]), json!({ "now": now, "paused": triggers.body["paused"] }));
+    shoot(b, &page, shots, "a9-resumed", Some("#settings-telegram"))?;
+    b.close(page)?;
+
+    // its token again, and a connect: its trouble mended, relaying again
+    anyhow::ensure!(token(c.token)?.status == 200, "its token put back");
+    let r = api.op(c.owner, name, "connect", "connect-after-revoke", json!({ "platform": api.base, "api": c.tg.url }))?;
+    let mended = s.eventually(c.wake, || state(api, c, name)["refused"].is_null());
+    let (page, seen) = settings(s, b, api, c.agent, &["Open", "Set up"])?;
+    let said = b.eval(&page, &health(c.agent))?;
+    b.close(page)?;
+    let relayed = relays(s, api, c, name, 191, "after its token was put right", hook)?;
+    s.ok(
+        "a connect with its token again mends its door's trouble: Settings says nothing more of it, and its owner's message from Telegram reaches its agent, the reply going back",
+        r.status == 200 && mended && seen["buttons"] == json!(["Open", "Set up"]) && said == json!([]) && relayed["ok"] == true,
+        json!({ "connect": r.body, "row": seen, "said": said, "relayed": relayed }),
+    );
     Ok(())
 }
 
@@ -346,9 +430,9 @@ fn first_set_up(s: &mut Suite, b: &mut Browser, api: &Api, owner: &Keys, agent: 
 /// is the same for every runtime: `from_settings`, for the stub agent.
 pub(super) fn set_up_offered(s: &mut Suite, api: &Api, owner: &Keys, agent: &str) -> Result<()> {
     if s.on_celld() {
-        // the shell offers Telegram by an agent's runtime, not by the
-        // deployment's policy: its row shows, and its door is refused
-        s.skip("a Claude Code agent's Telegram set up from Settings (its chat made, bound as its door, its setup page asking for the bot)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet: its door is refused, though Settings still offers the row (docs/self-host.md)");
+        // Settings offers what the deployment allows and runs (FIN-1289),
+        // which on a self-hosted stack is no Telegram (`none_offered_on_a_box`)
+        s.skip("a Claude Code agent's Telegram set up from Settings (its chat made, bound as its door, its setup page asking for the bot)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet: Settings doesn't offer it, and its door is refused (docs/self-host.md)");
         return Ok(());
     }
     let Some(mut b) = s.browser()? else {
@@ -356,6 +440,55 @@ pub(super) fn set_up_offered(s: &mut Suite, api: &Api, owner: &Keys, agent: &str
         return Ok(());
     };
     let (page, _) = first_set_up(s, &mut b, api, owner, agent, "a Claude Code agent", None, TOKEN_LINE)?;
+    b.close(page)?;
+    Ok(())
+}
+
+/// On a self-hosted stack (celld), Settings offers only the messengers the
+/// deployment allows and runs (FIN-1289). A box that names none in its
+/// config allows SimpleX (and Slack with a public inbox, which this stack
+/// has not), and a box runs no doors, so SimpleX can't run either: its
+/// owner's own view names no messenger, and Settings draws no SimpleX,
+/// Telegram or Slack section for their agent, nor a nav link or Set up,
+/// though the agent's runtime takes doors. A run that runs doors (with the
+/// simplex-door section) offers SimpleX, and Telegram and Slack still not.
+/// Its screenshot goes in `telegram-settings/`.
+pub(super) fn none_offered_on_a_box(s: &mut Suite, api: &Api, owner: &Keys, agent: &str) -> Result<()> {
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' messengers (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let shots = s.dir("telegram-settings");
+    let session = api.sign_in(&Api::email_of(owner))?;
+    let me = super::shell::shell(api, &session, "GET", "/api/identities/me", None, &[])?;
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = b.open(&format!("{}/settings", api.base))?;
+    b.viewport(&page, 1280, 900, false)?;
+    // Settings drawn whole: its messengers' sections there (drawn once their
+    // doors are read), and the agent's card in Agents (its computer read)
+    let card = serde_json::to_string(&format!(".agent-setting[data-agent={}]", serde_json::to_string(agent)?))?;
+    let drawn = b.until(&page, &format!("['settings-simplex', 'settings-telegram', 'settings-slack'].every((id) => document.getElementById(id)) && !!document.querySelector({card})"), WAIT);
+    std::thread::sleep(Duration::from_millis(1500));
+    let seen = b.eval(
+        &page,
+        "Object.fromEntries(['simplex', 'telegram', 'slack'].map((m) => { const s = document.getElementById(`settings-${m}`); const nav = document.querySelector(`.settings-nav-link[data-section=\"settings-${m}\"]`); return [m, { shown: !!s && !s.hidden, nav: !!nav && !nav.hidden, setUp: !!s?.querySelector(`[data-${m}-for]`) }]; }))",
+    )?;
+    let none = json!({ "shown": false, "nav": false, "setUp": false });
+    let doors = s.runs_doors();
+    let (offered, simplex) = if doors { (json!(["simplex"]), json!({ "shown": true, "nav": true, "setUp": true })) } else { (json!([]), none.clone()) };
+    s.ok(
+        if doors {
+            "a self-hosted stack's Settings offers only the messengers it allows and runs (FIN-1289): its owner's view names SimpleX alone (no Telegram or Slack in its policy), and Settings shows SimpleX's Set up for their agent, and no Telegram or Slack section or nav link"
+        } else {
+            "a self-hosted stack's Settings offers no messenger it can't run (FIN-1289): its owner's view names none (no Telegram or Slack in its policy, and no doors to run SimpleX), and Settings shows no SimpleX, Telegram or Slack section, nav link or Set up for their agent"
+        },
+        me.status == 200 && me.body["messengers"] == offered && drawn && seen == json!({ "simplex": simplex, "telegram": none, "slack": none }),
+        json!({ "messengers": me.body.get("messengers"), "doors": doors, "drawn": drawn, "seen": seen }),
+    );
+    shoot(&mut b, &page, &shots, "c1-box-settings", None)?;
+    b.color_scheme(&page, "dark")?;
+    shoot(&mut b, &page, &shots, "c1-box-settings-dark", None)?;
+    b.color_scheme(&page, "light")?;
     b.close(page)?;
     Ok(())
 }
@@ -443,11 +576,50 @@ pub(super) fn from_settings(s: &mut Suite, api: &Api, c: &Connector<'_>, dir: &s
     );
     shoot(&mut b, &page, &shots, "b3-connected", None)?;
 
-    // pairing: its link, answered in Telegram, confirmed
-    let linked = press(&mut b, "Pair your Telegram") && until_line(s, &mut b, &format!("Open @{BOT_USERNAME} in Telegram and tap Start."));
-    let link = framed(&mut b, "document.querySelector('#setup .setup-row a')?.href ?? ''").as_str().unwrap_or("").to_string();
-    s.ok("Pair shows its link, which opens the bot in Telegram", linked && link.starts_with(&format!("https://t.me/{BOT_USERNAME}?start=")), &link);
+    // pairing (FIN-1286): both ways to answer it at once, its link for a
+    // phone and its code for a computer
+    let pairing_line = format!("Open @{BOT_USERNAME} in Telegram, or send it this code:");
+    let link_of = |b: &mut Browser| framed(b, "document.querySelector('#setup .setup-row a')?.href ?? ''").as_str().unwrap_or("").to_string();
+    let linked = press(&mut b, "Pair your Telegram") && until_line(s, &mut b, &pairing_line);
+    let link = link_of(&mut b);
+    let shown = framed(&mut b, "document.querySelector('#setup .setup-row .setup-code')?.textContent ?? ''").as_str().unwrap_or("").to_string();
+    let code = state(api, c, &name)["pairing"]["code"].as_str().unwrap_or("").to_string();
+    s.ok(
+        "Pair shows both ways to answer it: its link, which opens the bot in Telegram, and its six-digit code, in two groups of three",
+        linked && link.starts_with(&format!("https://t.me/{BOT_USERNAME}?start=")) && code.len() == 6 && shown == format!("{} {}", code.get(..3).unwrap_or(""), code.get(3..).unwrap_or("")),
+        json!({ "link": link, "shown": shown, "said": framed(&mut b, SAID) }),
+    );
     shoot(&mut b, &page, &shots, "b4-pair-link", None)?;
+    b.color_scheme(&page, "dark")?;
+    shoot(&mut b, &page, &shots, "b4-pair-link-dark", None)?;
+    b.color_scheme(&page, "light")?;
+
+    // on a computer, its Telegram on its owner's phone: a mistyped code is
+    // told so there, then its code, typed as the page shows it, is answered
+    // here with the same question; No leaves nothing paired
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let missed = ran(api, c, &name, &deliver(api, &name, Telegram::message(57, PAUL, "Paul", wrong), &secret)?);
+    let told_wrong = c.tg.sent().iter().any(|m| m["chat_id"] == PAUL && m["text"] == "That code didn't match. Check it on the page where you started, and send it again.");
+    let coded = ran(api, c, &name, &deliver(api, &name, Telegram::message(58, PAUL, "Paul", &shown), &secret)?);
+    let asked = until_line(s, &mut b, "Is Paul your Telegram?");
+    s.ok(
+        "a mistyped code is told so in Telegram; the account that sends its code is shown there for its owner to confirm",
+        missed["output"]["why"] == "wrong" && told_wrong && coded["output"]["proposed"] == true && asked && framed(&mut b, SAID)["buttons"] == json!(["Yes, it's me", "No"]),
+        json!({ "missed": missed, "coded": coded, "sent": c.tg.sent() }),
+    );
+    shoot(&mut b, &page, &shots, "b5-code-confirm", None)?;
+    let refused = press(&mut b, "No") && until_line(s, &mut b, &format!("Connected as @{BOT_USERNAME}."));
+    let after = state(api, c, &name);
+    s.ok(
+        "No leaves nothing paired, and Pair your Telegram is offered again",
+        refused && after["paired"].is_null() && after["pairing"].is_null() && framed(&mut b, SAID)["buttons"] == json!(["Pair your Telegram", "New token"]),
+        json!({ "state": after, "said": framed(&mut b, SAID) }),
+    );
+
+    // on a phone: its link, answered with Start, confirmed
+    let linked = press(&mut b, "Pair your Telegram") && until_line(s, &mut b, &pairing_line);
+    let link = link_of(&mut b);
+    s.ok("Pair again makes a new link", linked && link.starts_with(&format!("https://t.me/{BOT_USERNAME}?start=")), &link);
     let nonce = link.rsplit("start=").next().unwrap_or("").to_string();
     let answered = ran(api, c, &name, &deliver(api, &name, Telegram::message(60, PAUL, "Paul", &format!("/start {nonce}")), &secret)?);
     let asked = until_line(s, &mut b, "Is Paul your Telegram?");

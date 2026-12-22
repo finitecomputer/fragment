@@ -10,6 +10,7 @@
 // and sees only that. Every value reaches the page as text, never as
 // markup.
 
+import { allowlistModeText, allowlistRows } from "./admin-allowlist.js";
 import { ago, troubleWhat } from "./admin-glance.js";
 
 const $ = (id) => document.getElementById(id);
@@ -109,6 +110,8 @@ async function openPerson(npub) {
   fact("standing", v.ledger.standing?.why ? `${v.ledger.standing.standing}: ${v.ledger.standing.why}` : v.ledger.standing?.standing);
   fact("balance", `$${(v.ledger.balanceMicros / 1e6).toFixed(2)}`);
   fact("computer", v.computer ? `${v.computer.phase}${v.computer.alwaysOn ? ", always on" : ""}` : "none");
+  // each agent's own computer, by its agent's npub (the computer routes take it in place of the person's)
+  for (const a of v.agentComputers ?? []) fact(`${a.computer.agents?.[0]?.fragment ?? a.agent}'s computer`, `${a.computer.phase} · ${a.agent}`);
   box.append(facts);
   if (v.person.seat?.comped) {
     const end = el("button", "End this comp");
@@ -591,8 +594,37 @@ function updateNotifyPreview() {
   inbox.replaceChildren(dot, body);
 }
 
+// ---- access (sign-in allowlist)
+async function access() {
+  const v = await api("GET", "/api/admin/allowlist");
+  $("access-mode").textContent = allowlistModeText(v);
+  const rows = $("access-rows");
+  rows.replaceChildren();
+  for (const item of allowlistRows(v)) {
+    let action = "";
+    if (item.removable) {
+      const rm = el("button", "Remove");
+      rm.addEventListener("click", guard(async () => {
+        if (!confirm(`Remove ${item.email} from this preview's allowlist? Any active sessions for this email will be signed out.`)) return;
+        const res = await api("DELETE", `/api/admin/allowlist?email=${encodeURIComponent(item.email)}`);
+        await access();
+        say(res.sessionsRevoked > 0 ? `removed ${res.email} (signed out ${res.sessionsRevoked} session${res.sessionsRevoked === 1 ? "" : "s"})` : `removed ${res.email}`);
+      }));
+      action = rm;
+    }
+    rows.append(row([
+      item.email,
+      item.source === "operator" ? "Operator guest" : "Deploy config",
+      item.note,
+      item.addedAt ? when(item.addedAt) : "",
+      action,
+    ]));
+  }
+  say(`${rows.children.length} allowlist ${rows.children.length === 1 ? "entry" : "entries"}`);
+}
+
 // ---- tabs
-const load = { glance, people: () => people(), orgs: () => orgs(), trials, notifications, health, log: () => log() };
+const load = { glance, people: () => people(), orgs: () => orgs(), trials, notifications, access, health, log: () => log() };
 
 function show(tab) {
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
@@ -675,6 +707,16 @@ document.addEventListener("DOMContentLoaded", guard(async () => {
     updateNotifyPreview();
     await notifications();
     say(`published ${a.id}`);
+  }));
+  $("access-add").addEventListener("submit", guard(async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const body = { email: f.email.value.trim() };
+    if (f.note.value.trim()) body.note = f.note.value.trim();
+    const added = await api("POST", "/api/admin/allowlist", body);
+    e.target.reset();
+    await access();
+    say(`allowed ${added.email}`);
   }));
   $("people-more").addEventListener("click", guard(() => people(true)));
   $("orgs-more").addEventListener("click", guard(() => orgs(true)));

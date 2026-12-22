@@ -9,6 +9,12 @@ use super::*;
 
 pub(super) const T: i64 = 1_800_000_000_000;
 
+/// Whose ledger a computer's test meters its rows into: its owner's, as
+/// the Computer DO sends them (`ledger::Ledger::meter`).
+pub(super) fn owners() -> crate::ledger::org::Payer {
+    crate::ledger::org::Payer::Person("npub1owner".into())
+}
+
 /// The phase, asleep without its due start (a test that says when that
 /// start is due says it by the alarm beside it).
 pub(super) fn bare(p: &Phase) -> Phase {

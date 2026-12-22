@@ -4,6 +4,7 @@
 // saved, and when its sheet closes.
 import { icon } from "./icons.js";
 import { closeOnOutsidePress } from "./dialog.js";
+import { EMBEDDED } from "./embedded.js";
 
 // A Vault secret's placement in plain words.
 export function placeLabel(place) {
@@ -44,7 +45,7 @@ function formatDate(ms) {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
-export function createSecrets({ api, el, section, named, computer, asks, isOpen, reopenSettings }) {
+export function createSecrets({ api, el, section, named, computerAgents, asks, isOpen, reopenSettings, embedded = EMBEDDED }) {
   // Keep the open detail sheet across reloads in the same settings visit
   // (leaving Settings closes it: connections.js closes every provider-sheet).
   let openSheet = null;
@@ -104,9 +105,9 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
   }
 
   // The section as last drawn, the Vault it was drawn from, and the
-  // identities it drew the computer's agents as (`livesOf`)
+  // identities it drew their computers' agents as (`livesOf`)
   let drawn = null;
-  const livesOf = () => (computer()?.agents ?? []).map((a) => `${a.fragment} ${a.identity}`).join(" ");
+  const livesOf = () => computerAgents().map((a) => `${a.fragment} ${a.identity}`).join(" ");
 
   function secretsSection(vault) {
     const s = section("Secrets");
@@ -121,13 +122,22 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     s.append(el("p", "muted", "Secrets your agents can send to specific hosts without ever seeing the values."));
     const list = vault.secrets ?? [];
     s.append(lines);
-    const agents = computer()?.agents ?? [];
+    const agents = computerAgents();
+    // In another site's page, which could lay controls of its own over
+    // these and steer a press, a secret is added, and what may use it and
+    // where it goes are changed, in this home's own tab alone (embedded.js):
+    // here the list reads, with a link there.
+    if (embedded) s.append(ownTab());
     if (list.length) {
       const grid = el("div", "provider-grid");
-      grid.append(...list.map((sec) => secretCard(sec, agents)));
+      grid.append(...list.map((sec) => secretCard(sec, agents, embedded)));
       s.append(grid);
     } else {
-      s.append(el("p", "muted", "No secrets saved yet. Add one here, or let an agent ask when it needs one."));
+      s.append(el("p", "muted", embedded ? "No secrets saved yet." : "No secrets saved yet. Add one here, or let an agent ask when it needs one."));
+    }
+    if (embedded) {
+      tell();
+      return s;
     }
     const add = addSecretControl(agents, new Set(list.map((sec) => sec.name)));
     s.append(add.button, add.dialog);
@@ -135,7 +145,17 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     return s;
   }
 
-  function secretCard(sec, agents) {
+  function ownTab() {
+    const said = el("p", "muted secret-own-tab", "Adding a secret, and changing what may use one, works in this home's own tab. ");
+    const tab = el("a", "", "Open it in a tab");
+    Object.assign(tab, { href: `${globalThis.location?.origin ?? ""}/settings`, target: "_blank", rel: "noopener" });
+    said.append(tab);
+    return said;
+  }
+
+  // A secret's card; in a frame (`readOnly`) what it says alone, with no
+  // sheet to open and nothing to press
+  function secretCard(sec, agents, readOnly = false) {
     const card = el("article", "provider secret-card");
     card.dataset.secret = sec.name;
     const active = (sec.hosts?.length ?? 0) > 0;
@@ -412,7 +432,9 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
       show();
       tell();
     };
-    card.append(tile(false), body, light(), foot, open, sheet);
+    card.append(tile(false), body, light(), foot);
+    if (readOnly) return card;
+    card.append(open, sheet);
 
     if (reopen) {
       queueMicrotask(() => {

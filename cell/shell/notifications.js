@@ -228,7 +228,7 @@ export function createNotifications({
           link.dataset.focusRole = `action:${i}`;
           link.onclick = (e) => {
             if (!n.read) markRead([n.id]);
-            if (openLink(a.open)) {
+            if (!a.ownTab && openLink(a.open)) {
               e.preventDefault();
               close();
             }
@@ -242,6 +242,9 @@ export function createNotifications({
               external = false;
             }
           }
+          // in another site's page, a page where a grant is pressed opens in
+          // this home's own tab (embedded.js `framedNotice`)
+          if (a.ownTab) external = true;
           if (external) {
             link.target = "_blank";
             link.rel = "noopener";

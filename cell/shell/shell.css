@@ -176,14 +176,16 @@ body.resizing-row, body.resizing-row * { cursor: row-resize !important; }
 .menu svg { width: var(--icon-size); height: var(--icon-size); color: var(--text-secondary); }
 .row.settings { color: var(--text-secondary); text-decoration: none; }
 .row.settings svg { width: var(--icon-size); height: var(--icon-size); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-/* the share sheet's dialog: the sheet's own surface (platform-pages.css
-   --surface, which the sheet is drawn on), the frame its whole width and
-   as tall as it says (shell.js `share`) */
-.sheet { padding: 0; border: 0; border-radius: 14px; width: min(32rem, calc(100vw - 32px)); background: var(--surface); box-shadow: 0 12px 48px rgba(0,0,0,.45); overflow: hidden; }
+/* the share sheet's dialog: a card of the shell's, as its other dialogs
+   are, the sheet transparent on it (platform-pages.css `:root.share`), the
+   frame its whole width and the dialog exactly as tall as it says (shell.js
+   `share`), so its edge is a ring, not a border */
+.sheet { padding: 0; border: 0; border-radius: 14px; width: min(32rem, calc(100vw - 32px)); background: var(--bg-card); box-shadow: 0 0 0 1px var(--border-strong), 0 12px 48px rgba(0,0,0,.45); overflow: hidden; }
 .sheet::backdrop { background: rgba(0,0,0,.55); }
 .sheet { max-height: calc(var(--vh) - 32px - env(safe-area-inset-top, 0px)); overflow-y: auto; overscroll-behavior: contain; }
 .sheet iframe { display: block; width: 100%; height: 26rem; max-height: none; border: 0; }
 .empty-row { font-size: 13px; color: var(--text-tertiary); padding: 6px 8px; }
+.empty-row > .first-agent-offer { display: flex; width: fit-content; margin-top: 10px; }
 /* the Session Archive (session-archive.js): a quiet heading that folds its rows */
 .spacer { flex: 1; }
 
@@ -350,13 +352,75 @@ body.reordering iframe { pointer-events: none; }
 .pane-icon svg { width: var(--icon-size); height: var(--icon-size); }
 .pane-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .pane-sub { color: var(--text-tertiary); font-family: var(--font-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 9; }
-/* an app pane's sharing, after its title (shell.js `openApp`); a narrow pane drops it, keeping its title */
+/* an app pane's sharing, after its title (shell.js `openApp`): whole, the title giving way
+   (it ellipsizes); a narrow pane drops it, keeping its title */
 .pane { container: pane / inline-size; }
-.pane-sharing { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 4; font-size: 12px; color: var(--text-tertiary); white-space: nowrap; }
+.pane-sharing { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 12px; color: var(--text-tertiary); white-space: nowrap; }
 @container pane (max-width: 340px) { .pane-sharing { display: none; } }
 .pane-action { width: 32px; height: 32px; border-radius: 7px; }
 .pane-action svg { width: var(--icon-size); height: var(--icon-size); }
-.pane-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; scrollbar-width: thin; }
+.pane-body { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: auto; scrollbar-width: thin; }
+/* an app window's comment mode (comments.js): its toolbar button lit in
+   the comments' amber while on; a box where the page
+   was clicked, or beside a pin; a chip at its foot */
+.pane-action.commenting { background: #f59e0b; color: #1a1a1a; box-shadow: 0 0 0 3px rgba(245, 158, 11, .35); }
+.pane-action.commenting:hover { background: #fbbf24; color: #1a1a1a; }
+.comment-box { position: absolute; z-index: 4; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; max-height: calc(100% - 16px); overflow-y: auto; padding: 14px 14px 12px; border: 1px solid var(--border); border-radius: 22px; background: var(--bg-window); color: var(--text-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, .22); font-size: 13px; scrollbar-width: thin; }
+.comment-on { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.comment-peek { gap: 4px; padding: 10px 12px; border-radius: 16px; pointer-events: none; }
+.comment-peek .comment-text { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+.comment-line + .comment-line { padding-left: 10px; border-left: 2px solid var(--border); }
+.comment-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.comment-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.comment-n { display: grid; place-items: center; flex: none; width: 20px; height: 20px; border-radius: 50%; background: #f59e0b; color: #1a1a1a; font-size: 11px; font-weight: 600; }
+.comment-when { flex: none; color: var(--text-tertiary); }
+.comment-text { margin: 4px 0 0; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.comment-actions { display: flex; flex-wrap: wrap; gap: 2px; margin-left: -6px; }
+.comment-actions .text, .comment-chip .text { height: 26px; padding: 0 6px; border: 0; border-radius: 6px; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.comment-actions .text:hover, .comment-chip .text:hover { background: var(--bg-hover); color: var(--text-primary); }
+.comment-actions .text.away { color: var(--danger-text); }
+.comment-compose { display: flex; flex-direction: column; gap: 8px; }
+.comment-compose textarea { width: 100%; box-sizing: border-box; min-height: 48px; padding: 2px 0; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; font-size: 14px; line-height: 1.45; resize: none; }
+.comment-compose textarea:focus, .comment-compose textarea:focus-visible { outline: none; box-shadow: none; }
+.comment-compose-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.comment-send-to { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; min-width: 0; color: var(--text-primary); font-size: 13px; cursor: pointer; }
+.comment-send-to span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comment-compose .comment-send { width: 28px; height: 28px; margin: 0 -2px -2px 0; }
+.comment-compose .comment-send svg { width: 15px; height: 15px; }
+.comment-compose .comment-send .bead::before { top: 1.3px; width: 19px; height: 9.5px; }
+.comment-chip { position: absolute; left: 50%; bottom: 12px; z-index: 4; display: flex; align-items: center; gap: 6px; max-width: calc(100% - 24px); padding: 4px 6px 4px 12px; translate: -50% 0; border-radius: 999px; background: #f59e0b; color: #1a1a1a; box-shadow: 0 6px 18px rgba(0, 0, 0, .2); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.comment-chip svg { width: 14px; height: 14px; flex: none; }
+.comment-chip .text { color: #1a1a1a; font-weight: 600; }
+.comment-chip .text:hover { background: rgba(0, 0, 0, .1); color: #1a1a1a; }
+.comment-chip-missing { opacity: .75; font-weight: 500; }
+/* a comment deleted: its box shrinks and blurs away under a few soft puffs */
+.comment-box.vanishing { pointer-events: none; animation: comment-vanish 320ms ease-in forwards; }
+@keyframes comment-vanish { to { transform: scale(.85); opacity: 0; filter: blur(6px); } }
+.comment-smoke { position: absolute; z-index: 5; width: 0; height: 0; pointer-events: none; }
+.comment-smoke span { position: absolute; left: -16px; top: -16px; width: 32px; height: 32px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--text-secondary) 55%, transparent), transparent 70%); animation: comment-smoke 700ms ease-out forwards; }
+@keyframes comment-smoke { from { transform: translate(0, 0) scale(.5); opacity: .9; } to { transform: translate(var(--dx), var(--dy)) scale(var(--s)); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .comment-box.vanishing, .comment-smoke span { animation: none; } }
+/* the toolbar button's hover menu: comment mode's switch, then the page's comments */
+.comment-menu { position: fixed; z-index: 40; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-window); color: var(--text-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, .22); font-size: 13px; scrollbar-width: thin; }
+.comment-menu-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.comment-menu-title { font-size: 14px; font-weight: 600; }
+.comment-switch { display: inline-flex; align-items: center; gap: 8px; padding: 2px; border: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.comment-switch-track { position: relative; width: 34px; height: 20px; border-radius: 999px; background: var(--bg-active); transition: background 120ms ease; }
+.comment-switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); transition: translate 120ms ease; }
+.comment-switch[aria-checked="true"] { color: #b45309; }
+.comment-switch[aria-checked="true"] .comment-switch-track { background: #f59e0b; }
+.comment-switch[aria-checked="true"] .comment-switch-track::after { translate: 14px 0; }
+@media (prefers-reduced-motion: reduce) { .comment-switch-track, .comment-switch-track::after { transition: none; } }
+.comment-menu-list { display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; }
+.comment-menu-row { display: flex; flex-direction: column; gap: 2px; padding: 8px 6px; border: 0; border-radius: 8px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.comment-menu-row:hover, .comment-menu-row:focus-visible { background: var(--bg-hover); }
+.comment-menu-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.comment-menu-row-top strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.comment-menu-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.4; }
+.comment-menu-empty { margin: 4px 6px; color: var(--text-secondary); }
+.comment-menu-more { align-self: flex-start; height: 26px; padding: 0 6px; margin-left: -6px; border: 0; border-radius: 6px; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.comment-menu-more:hover { background: var(--bg-hover); color: var(--text-primary); }
+.comment-n.resolved { background: var(--bg-active); color: var(--text-secondary); }
 .pane-body > iframe { flex: 1; width: 100%; border: 0; background: var(--bg-window); }
 /* asking for an app, a window on the desktop (shell.js showPrompts): each
    a way to ask, pressed into the chat's composer */
@@ -403,8 +467,6 @@ body.reordering iframe { pointer-events: none; }
      wallpaper re-placed against the whole screen once it stopped
      (Paul, 2026-11-02: the background shifted as a fragment opened) */
   .layout.narrow .viewer { will-change: transform; }
-  /* the sheet is the whole viewer: no pane needs maximizing in it, and its title keeps the room */
-  .layout.narrow .pane-max { display: none; }
   .layout.narrow .gutter-col { display: none; }
   .layout.narrow.left-open .when-left-closed { display: inline-grid; }
   .scrim.on { display: block; position: fixed; inset: 0; z-index: 9; background: rgba(0,0,0,.42); }
@@ -661,6 +723,7 @@ button:focus-visible, .rename-agent input:focus-visible { outline: 2px solid var
 iframe[data-blocked] { display: none; }
 .frame-note { flex: 1; overflow: auto; background: var(--bg-window); color: var(--text-primary); }
 .frames > .frame-note { position: absolute; inset: 0; }
+.frames > .frame-note:has(+ iframe[hidden]) { display: none; }
 .frame-note .notice span { display: block; }
 .page-title { font-weight: 700; margin: 0 auto; }
 /* first run (sign in, the welcome, a seat's step): the platform pages'
@@ -765,6 +828,9 @@ iframe[data-blocked] { display: none; }
 /* a connector's tags hug its one line (spacing by proximity, Paul,
    2026-11-04), which sits nearer its agents' rows than they sit apart */
 .settings-section > .connector-tags + p { padding: 6px 2px 4px; }
+/* a door's health under its agent's name (connections.js `healthOf`): its trouble, a pause */
+.connector-who { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.connector-health { font: var(--type-body-sm); color: var(--danger-text); overflow-wrap: anywhere; }
 .settings-section .settings-line { font: var(--type-body); display: flex; align-items: center; gap: 18px; width: 100%; padding: 15px 2px; margin: 0; border-bottom: 1px solid var(--border-strong); }
 .settings-line:last-child { border-bottom: 0; }
 /* a row: its label above its content, its actions (when it has any) anchored on the right */
@@ -1000,6 +1066,8 @@ label.settings-line { cursor: pointer; }
 .provider-details { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 0 2px; }
 .provider-detail { font: var(--type-body-sm); }
 .provider-said:empty { display: none; }
+.provider-said a { color: inherit; }
+.secret-own-tab a, .app-sharing-own-tab a { color: inherit; }
 .provider-manage { font: var(--type-body-sm); color: var(--text-secondary); }
 .provider-key { display: flex; gap: 8px; flex-wrap: wrap; }
 .provider-key input { font: var(--type-field); height: 32px; min-width: 0; width: 220px; max-width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
@@ -1134,6 +1202,12 @@ label.settings-line { cursor: pointer; }
 .agent-dialog .agent-fields { grid-template-columns: 1fr; gap: 16px; margin-top: 20px; }
 .agent-dialog .quiet { font: var(--type-control); min-height: 36px; padding: 0 15px; background: var(--bg-active); }
 .agent-dialog .quiet:hover { background: var(--bg-hover); }
+/* New agent's private one, under the form's fields, a line between */
+.agent-dialog .agent-add-private { display: grid; gap: 8px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.agent-dialog .agent-fields[hidden] + .agent-add-private { border-top: 0; padding-top: 0; }
+.agent-dialog .agent-add-private p { margin: 0; }
+.agent-add-private-open { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.agent-add-private-open svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; }
 /* a picture's chooser is a label (its file input inside): a button like the
    dialog's others, not `.rename-agent label`'s field label, beside its avatar */
 .agent-dialog label.quiet { display: inline-flex; align-items: center; justify-content: center; margin: 0; cursor: pointer; }
@@ -1687,6 +1761,7 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 
 /* ---- Add to phone (phone.js): an iPhone's intro, and Finite's own steps */
 .settings-action-line .phone-said { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
+.settings-action-line .settings-off { color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
 .phone-sheet { box-sizing: border-box; width: min(420px, 100vw); max-width: none; margin: auto auto 0; padding: 24px 24px max(24px, env(safe-area-inset-bottom)); border: 1px solid var(--border-strong); border-bottom: 0; border-radius: 22px 22px 0 0; background: var(--bg-card); color: var(--text-primary); text-align: center; outline: none; }
 .phone-sheet::backdrop { background: rgba(0,0,0,.5); }
 .phone-sheet h2 { margin: 18px 0 6px; font-size: 22px; line-height: 1.2; text-wrap: balance; overflow-wrap: anywhere; }

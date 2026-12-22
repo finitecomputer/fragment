@@ -445,19 +445,23 @@ The next stop takes the new unit, even with Fragment running.
 Restarting the engine stops every awake computer.
 
 **Fix:** none needed. Each computer starts again from its last save the
-next time it's used. To change the engine or the placer on purpose, stop
-Fragment first ([operate.md](operate.md#start-stop-and-restart)).
+next time it's used. To restart the engine on purpose, stop Fragment
+first ([operate.md](operate.md#start-stop-and-restart)). Restarting the
+placer doesn't stop an awake computer.
 
 ### Every agent that was awake shows its computer "Won't start"
 
-**Cause:** the placer restarted, or stopped, while Fragment ran.
-Fragment read that as the end of each awake computer and started each
-again, but the old copies still run, so each new start is refused.
+**Cause:** the placer was down for more than 10 minutes while Fragment
+ran. Fragment counted each awake computer as ended, but the old copies
+still run, so each new start is refused: at once for those at work or
+always on, and for the rest when next used. A single computer can show it too, if the
+placer restarted while that computer was starting.
 
-**Fix:** each person whose computer shows it opens Settings, Computer,
-and presses **Restart computer**. Their computer starts again within
-seconds, from its last save. Restarting Fragment doesn't do it. Before
-you restart the placer yourself, stop Fragment
+**Fix:** once the placer answers again, each person whose computer
+shows it opens Settings, Computer, and presses **Restart computer**.
+Their computer starts again within seconds, from its last save.
+Restarting Fragment doesn't do it. While the placer is down, stop
+Fragment before 10 minutes pass
 ([operate.md](operate.md#start-stop-and-restart)).
 
 ### Fragment won't start, and its log names `/run/sandcastle-placer/engine.sock`
@@ -471,7 +475,7 @@ can't be read, fix `/etc/sandcastle-placer/placer.json`: `sudo jq -e .
 /etc/sandcastle-placer/placer.json` names the place JSON breaks, and the
 log names a setting it refuses. Then `sudo systemctl restart
 sandcastle-placer`, and Fragment starts within a minute. If the placer
-stopped while Fragment ran, see also
+was down for more than 10 minutes while Fragment ran, see also
 [Every agent that was awake shows its computer "Won't start"](#every-agent-that-was-awake-shows-its-computer-wont-start).
 
 If the log names `/var/lib/sandcastle-placer/state.json`, the placer's
@@ -496,9 +500,11 @@ from their last saves. Send the moved file to Finite.
 ### A Mac you added doesn't answer
 
 `fragment-box check` warns `machine studio-b (over the tailnet) doesn't
-answer`. No computer starts there while it doesn't. Its computers' agents
-wait up to 2 minutes, then their computers start again on another Mac,
-each from its last save.
+answer`. No computer starts there while it doesn't. After up to 2
+minutes, the computers that were at work there or always on start again
+on another Mac, the rest when next used, each from its last save. A
+computer that had been asleep for more than a few seconds when the Mac
+stopped answering starts on another Mac without waiting.
 
 **Cause and fix:** look, in this order:
 
@@ -631,6 +637,42 @@ second.
 themselves and free their memory. If this happens at your busiest times,
 the box needs more memory ([prepare.md](prepare.md#hardware)).
 
+### SimpleX's setup says "Couldn't reach SimpleX"
+
+**Cause:** each person who sets up SimpleX gets a small VM that stays on:
+256 MB of the computers' budget and one of the engine's `vms_max`. Its
+first start sets up its databases, which takes about a minute on a Mac.
+When the budget or `vms_max` is full, it can't start at all.
+
+**Fix:** press **Try again** once, since a first link on a busy box can
+outlast the first try. If it fails again, check in the box that
+`/etc/sandcastle/engine.json` leaves room for it: `memory_mib_max` and
+`vms_max` as [install.md](install.md) sizes them for your people.
+
+Change nothing if they already do. Restarting the engine ends every
+awake agent's computer, each back from its last save, so if you raise
+them, do it at a quiet hour. Check that the file still reads as JSON
+before you stop anything:
+
+```sh
+sudo jq -e . /etc/sandcastle/engine.json >/dev/null && echo valid
+```
+
+Once it prints `valid`, stop Fragment and restart the engine:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep 'serving on'
+```
+
+Once the last line prints `serving on`, start Fragment again. If it
+prints nothing, run it again a few seconds later.
+
+```sh
+sudo systemctl start fragment-box
+```
+
 ### Agents can't reach a service on your network
 
 **Cause:** by default, agents' apps and jobs reach only public internet
@@ -758,10 +800,14 @@ desktop, needs its memory beside the VM and macOS's 16 GB.
 
 **Cause:** the computers' budget takes nearly all of the box's memory.
 Chats, pages and apps then have no room once computers are busy, and the
-box answers them "the server is busy right now".
+box answers them "the server is busy right now". It happens to a large
+box whose budget was worked out from the memory the VM was given in
+`box.yaml`: Linux in the box has about 2% less, several GB on a large
+VM.
 
 **Fix:** set `memory_mib_max` in `/etc/sandcastle/engine.json` to at most
-the number `check` gives ([Step 4](install.md#step-4-the-sandcastle-engine)).
+the number `check` gives. The budget
+[Step 4](install.md#step-4-the-sandcastle-engine) prints is below it.
 Then stop Fragment, restart the engine, and start Fragment again, so chats
 and pages get their share:
 
@@ -821,3 +867,18 @@ app instead of to `tailscaled`.
 **Cause:** the VM's files are under one of those folders.
 
 **Fix:** keep everything under `~/fragment-box`.
+
+## Copying files to a Mac
+
+### `rsync` on a Mac says ``unrecognized option `--append-verify'``
+
+**Cause:** macOS's own `rsync` is openrsync. It has `--partial` and
+`--append`, which pick up a copy that was cut short, but not
+`--append-verify`, which also checks the part already copied. Run on a
+Mac, it refuses that option. When another machine's `rsync` sends to a
+Mac, don't count on that check either.
+
+**Fix:** copy with `--partial --append`. Once the copy is done, compare
+the file's checksum at both ends: `shasum -a 256 <file>` on the Mac,
+and `sha256sum <file>` (or `shasum -a 256`) where it came from. If they
+differ, delete the copy and send it again.

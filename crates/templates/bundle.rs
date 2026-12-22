@@ -1,11 +1,7 @@
-// The pages the release builds rather than serves as written (build.rs
-// `PAGES`): the shell's (cell/shell/index.html), and the blessed chat's and
-// the two that run the chat's modules, the Telegram connector's and the
-// Session Archive's (templates/{chat,telegram,sessions}/site/index.html).
-// Nothing here is any one page's: each script a page names of its own is
-// bundled by esbuild into one minified module with its source map beside
-// it, and each script and stylesheet it names is named by its
-// bytes' hash (`chat.3f9a2c1b4d5e.js`), so a browser keeps it for good and
+// The shell and the blessed pages listed in build.rs (PAGES).
+// esbuild bundles each entry script into one minified module. Its source
+// map stays in the build directory. The build names scripts and stylesheets
+// by their content hash (`chat.3f9a2c1b4d5e.js`), so a browser keeps them and
 // never asks again: a hashed name is immutable (crates/core/src/site.rs
 // `cache_control`, cell/src/shell.rs `asset`). The page is rewritten to
 // name them, and preloads its bundles and the platform's own modules they
@@ -19,10 +15,10 @@
 // asks the network 23 times, not 70 (the bench in the pull request that
 // made this, 2026-11-04). It replaced a hand-kept preload list.
 //
-// esbuild is the one package.json pins, installed by the pinned npm
-// (docs/pinned-node.md): this build fetches the pinned Node and runs its
-// `npm ci` when node_modules is missing or stale, as xtask does
-// (fragment_devstack::node), so a fresh clone builds with no step first.
+// esbuild is the one package.json pins, installed by the pinned pnpm
+// (docs/pinned-node.md): this build fetches the pinned Node and pnpm and
+// installs node_modules when it is missing or stale, as xtask does
+// (fragment_devstack::pnpm), so a fresh clone builds with no step first.
 // Its native binary runs directly, its version checked against the pin.
 
 use std::collections::BTreeSet;
@@ -53,7 +49,7 @@ pub struct Built {
 
 /// What a page's build made.
 pub struct Made {
-    /// Its page, bundles and maps, and its stylesheets' hashed names.
+    /// Its public files only. Source maps stay outside the release index.
     pub files: Vec<Built>,
     /// Each script it names, and its bundle's name.
     bundles: Vec<(String, String)>,
@@ -61,7 +57,7 @@ pub struct Made {
     pub inputs: BTreeSet<PathBuf>,
 }
 
-/// esbuild, as the pinned npm installed it from package.json's pin.
+/// esbuild, as the pinned pnpm installed it from package.json's pin.
 pub struct Esbuild {
     bin: PathBuf,
 }
@@ -72,16 +68,16 @@ pub struct Esbuild {
 const PAGE_BUNDLES_MAX_BYTES: usize = 512 * 1024;
 
 impl Esbuild {
-    /// The pinned Node (fetched on first use), node_modules (its `npm ci`
-    /// when missing or stale), and esbuild's native binary for the machine
-    /// this build runs on, its version package.json's.
+    /// The pinned Node (fetched on first use), node_modules (the pinned
+    /// pnpm's install when missing or stale), and esbuild's native binary
+    /// for the machine this build runs on, its version package.json's.
     pub fn installed(repo: &Path) -> Esbuild {
-        for f in ["package.json", "package-lock.json"] {
+        for f in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
             println!("cargo:rerun-if-changed={}", repo.join(f).display());
         }
         let tools = repo.join(fragment_devstack::TOOLS_DIR);
-        let node = fragment_devstack::node::locate(&tools).unwrap_or_else(|e| panic!("the pinned Node, whose npm installs esbuild: {e}"));
-        fragment_devstack::node::ensure_modules(&node, repo, &tools, &repo.join(fragment_devstack::CACHE_DIR))
+        let node = fragment_devstack::node::locate(&tools).unwrap_or_else(|e| panic!("the pinned Node, which runs esbuild's install: {e}"));
+        fragment_devstack::pnpm::ensure_modules(&node, repo, &tools, &repo.join(fragment_devstack::CACHE_DIR))
             .unwrap_or_else(|e| panic!("node_modules, which holds esbuild: {e}"));
         let platform = match (env::consts::OS, env::consts::ARCH) {
             ("linux", "x86_64") => "linux-x64",
@@ -90,7 +86,10 @@ impl Esbuild {
             ("macos", "x86_64") => "darwin-x64",
             (os, arch) => panic!("no esbuild for {os}/{arch}: the platform's pages are built with it"),
         };
-        let bin = repo.join("node_modules/@esbuild").join(platform).join("bin/esbuild");
+        // beside esbuild's package where pnpm keeps it (node_modules/.pnpm),
+        // not at the top: only package.json's own packages are there
+        let esbuild = fs::canonicalize(repo.join("node_modules/esbuild")).unwrap_or_else(|e| panic!("node_modules/esbuild: {e}"));
+        let bin = esbuild.parent().expect("a package is in a directory").join("@esbuild").join(platform).join("bin/esbuild");
         println!("cargo:rerun-if-changed={}", bin.display());
         let package = fs::read_to_string(repo.join("package.json")).expect("package.json");
         let pin = package.split("\"esbuild\": \"").nth(1).and_then(|r| r.split('"').next()).expect("package.json pins esbuild");
@@ -121,9 +120,7 @@ fn real(repo: &Path, path: &str) -> PathBuf {
 }
 
 /// A source map's sources named by their path in the repo
-/// (`cell/shell/shell.js`), not from wherever the build wrote it: the same
-/// bytes from every build directory (the cell's index and xtask's assets
-/// are two builds, which must name one file).
+/// (`cell/shell/shell.js`), independent of the build directory.
 fn repo_sources(map: &[u8], at: &Path, repo: &Path) -> Vec<u8> {
     let mut map: serde_json::Value = serde_json::from_slice(map).expect("esbuild's source map is JSON");
     let sources = map["sources"].as_array_mut().expect("a source map names its sources");
@@ -135,22 +132,29 @@ fn repo_sources(map: &[u8], at: &Path, repo: &Path) -> Vec<u8> {
     serde_json::to_vec(&map).expect("a source map serializes")
 }
 
+/// A file beside the page, excluding the platform's own names.
+fn local_name(name: &str) -> bool {
+    !name.starts_with("__") && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 /// The files of its own `page` names, each once, in the order it first
-/// names them: `"{link}<name>"`, a name of no folder ending in `.js` or
-/// `.css`, not the platform's (`__*`).
-fn own_files(text: &str, link: &str) -> (Vec<String>, Vec<String>) {
+/// names them: `"{link}<name>"`, a name of no folder ending in `.js`,
+/// `.css` or `.png`, not the platform's (`__*`).
+fn own_files(text: &str, link: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let open = format!("\"{link}");
-    let (mut scripts, mut styles) = (Vec::new(), Vec::new());
+    let (mut scripts, mut styles, mut images) = (Vec::new(), Vec::new(), Vec::new());
     for (at, _) in text.match_indices(&open) {
         let rest = &text[at + open.len()..];
         let Some(name) = rest.find('"').map(|end| &rest[..end]) else { continue };
-        if name.starts_with("__") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+        if !local_name(name) {
             continue;
         }
         let list = if name.ends_with(".js") {
             &mut scripts
         } else if name.ends_with(".css") {
             &mut styles
+        } else if name.ends_with(".png") && link == "./" {
+            &mut images
         } else {
             continue;
         };
@@ -158,17 +162,37 @@ fn own_files(text: &str, link: &str) -> (Vec<String>, Vec<String>) {
             list.push(name.to_string());
         }
     }
-    (scripts, styles)
+    (scripts, styles, images)
+}
+
+/// Stamps `./__fonts/<font>` references in a built blessed page or stylesheet
+/// with `?v=<sha256[..20]>` so `fragment_font_asset` serves them immutable.
+fn version_fonts(mut text: String, shell_dir: &Path) -> String {
+    let prefix = "\"./__fonts/";
+    let mut names = BTreeSet::new();
+    for (at, _) in text.match_indices(prefix) {
+        let rest = &text[at + prefix.len()..];
+        let Some(name) = rest.find('"').map(|end| &rest[..end]) else { continue };
+        if (name.ends_with(".ttf") || name.ends_with(".woff2")) && !name.contains('/') && !name.contains('?') {
+            names.insert(name.to_string());
+        }
+    }
+    for name in names {
+        let bytes = fs::read(shell_dir.join(&name)).unwrap_or_else(|e| panic!("font {name}: {e}"));
+        let ver = &hex::encode(Sha256::digest(&bytes))[..20];
+        text = text.replace(&format!("{prefix}{name}\""), &format!("{prefix}{name}?v={ver}\""));
+    }
+    text
 }
 
 /// Builds `page` into `out`: a bundle and its map for each script it
-/// names, its stylesheets by their hashed names (their bytes as written),
-/// and its page naming them.
+/// names, its stylesheets and images by their hashed names, and its page
+/// naming them.
 pub fn build(esbuild: &Esbuild, page: &Page, repo: &Path, out: &Path) -> Made {
     let html = page.dir.join("index.html");
     let what = html.display().to_string();
     let mut text = fs::read_to_string(&html).unwrap_or_else(|e| panic!("{what}: {e}"));
-    let (entries, styles) = own_files(&text, page.link);
+    let (entries, styles, mut images) = own_files(&text, page.link);
     assert!(!entries.is_empty(), "{what} names no script of its own to bundle");
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out).expect("the build's directory");
@@ -205,31 +229,61 @@ pub fn build(esbuild: &Esbuild, page: &Page, repo: &Path, out: &Path) -> Made {
             externals.insert(import["path"].as_str().expect("an import names its path").to_string());
         }
         let map = repo_sources(&fs::read(out.join("raw").join(format!("{stem}.js.map"))).expect("esbuild's map"), &out.join("raw"), repo);
-        let map_name = hashed_name(&format!("{entry}.map"), &map);
-        let mut js = fs::read_to_string(&raw).expect("esbuild's bundle");
-        js.push_str(&format!("//# sourceMappingURL={map_name}\n"));
+        let js = fs::read(&raw).expect("esbuild's bundle");
         weight += js.len();
-        let js_name = hashed_name(entry, js.as_bytes());
-        for (name, bytes) in [(&map_name, map), (&js_name, js.into_bytes())] {
-            let path = out.join(name);
-            fs::write(&path, bytes).expect("write a built file");
-            made.files.push(Built { rel: name.clone(), path });
-        }
+        let js_name = hashed_name(entry, &js);
+        // --sourcemap=external emits no link. Keep the map keyed by its
+        // exact bundle for debugging, outside the files served by the cell.
+        fs::write(out.join(format!("{js_name}.map")), map).expect("write the private source map");
+        let path = out.join(&js_name);
+        fs::write(&path, js).expect("write the bundle");
+        made.files.push(Built { rel: js_name.clone(), path });
         made.bundles.push((entry.to_string(), js_name));
     }
     let _ = fs::remove_dir_all(out.join("raw"));
     assert!(weight <= PAGE_BUNDLES_MAX_BYTES, "{what}'s bundles are {weight} bytes, past {PAGE_BUNDLES_MAX_BYTES}");
     assert!(externals.iter().all(|e| e.starts_with("./__") && !e[2..].contains('/')), "a bundle imports nothing of its own outside it: {externals:?}");
+    let shell_dir = repo.join("cell/shell");
     let mut renamed: Vec<(String, String)> = made.bundles.clone();
-    for style in &styles {
-        let source = page.dir.join(style);
-        let name = hashed_name(style, &fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display())));
+    // A template's stylesheet can be the only place an image is named.
+    // Discover those URLs before hashing the images and then the sheets.
+    let mut sheets = Vec::new();
+    for style in styles {
+        let source = page.dir.join(&style);
+        let raw = fs::read_to_string(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
+        if page.link == "./" {
+            for url in raw.split("url(\"").skip(1) {
+                let Some((name, _)) = url.split_once("\")") else { continue };
+                if name.ends_with(".png") && local_name(name) && !images.iter().any(|n| n == name) {
+                    images.push(name.to_string());
+                }
+            }
+        }
+        sheets.push((style, raw));
+    }
+    let mut hashed_images: Vec<(String, String)> = Vec::new();
+    for image in &images {
+        let source = page.dir.join(image);
+        let name = hashed_name(image, &fs::read(&source).unwrap_or_else(|e| panic!("{}: {e}", source.display())));
         made.files.push(Built { rel: name.clone(), path: source });
-        renamed.push((style.clone(), name));
+        hashed_images.push((image.clone(), name.clone()));
+        renamed.push((image.clone(), name));
+    }
+    for (style, raw) in sheets {
+        let mut rewritten = version_fonts(raw, &shell_dir);
+        for (from, to) in &hashed_images {
+            rewritten = rewritten.replace(&format!("url(\"{from}\")"), &format!("url(\"{to}\")"));
+        }
+        let name = hashed_name(&style, rewritten.as_bytes());
+        let path = out.join(&name);
+        fs::write(&path, rewritten).expect("write a built stylesheet");
+        made.files.push(Built { rel: name.clone(), path });
+        renamed.push((style, name));
     }
     for (from, to) in &renamed {
         text = text.replace(&format!("\"{}{from}\"", page.link), &format!("\"{}{to}\"", page.link));
     }
+    text = version_fonts(text, &shell_dir);
     // its bundles first, then the platform's modules they import, all asked at once
     let preloads: String = made
         .bundles

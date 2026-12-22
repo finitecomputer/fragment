@@ -112,6 +112,12 @@ computers) returns once this product works.
     calls (computer/calls.rs). Its class keeps its containers: the
     JavaScript class entry.mjs exports is the one wrangler binds them
     to.
+    The Registry followed (FIN-983, master 6283e97a4): the cell's Wasm
+    went 7,444,814 → 6,458,083 bytes (−986,731), and its module is
+    1,797,578. The module reads `config::Registry`, and `Config`'s
+    build takes the settings the two share from its build, so each is
+    parsed by one code. Its operators' handlers left with it, not for
+    the admin Worker.
 
 ### What a person sees
 
@@ -220,9 +226,12 @@ computers) returns once this product works.
     on a hot path.
 25. **Plans.** A guest is free, uses what is shared, has no agents and
     creates nothing. `seat` ($100) includes $50 of credit a month and a
-    computer that sleeps; `seat_always_on` ($200) includes $100, an
-    always-on computer and SimpleX. Only the $200 seat and the $25 pack
-    are sold; `seat` stays for comps and a deployment's `default_plan`.
+    computer that sleeps; `seat_always_on` ($200) includes $100, SimpleX
+    and one always-on computer, the person's own, whose awake time is not
+    metered. Every other computer of theirs meters its awake time to
+    them, an agent's own included (Paul, 2026-12-16: "$200 seat cover one
+    always on computer"). Only the $200 seat and the $25 pack are sold;
+    `seat` stays for comps and a deployment's `default_plan`.
 26. **A fragment's costs bill its owner**, under a monthly cap per
     fragment (`ledger::CAP_DEFAULT`); past it, AI steps and agent turns
     stop for everyone but the owner.
@@ -362,8 +371,13 @@ computers) returns once this product works.
 60. **A person may connect their own OpenRouter account from Settings**
     (its PKCE exchange: nothing pasted) and pick a model per agent
     (`agent.json` `model`). Their computer keeps the key sealed, and their
-    credit pays: no platform fee. ChatGPT and Claude subscriptions are not
-    offered: their terms do not allow a hosted app to use them.
+    credit pays: no platform fee. An agent on Claude Code, Codex or
+    Antigravity runs the CLI its person installs on its computer, signed
+    in there with their own Claude, ChatGPT or Google plan, which pays
+    (Paul, 2026-12-16: "their own plan pays. sign-in, just like with
+    claude"): no key or token of
+    theirs passes the platform, and the platform pays for none of it. The
+    platform itself never calls a model on a subscription.
 61. **Where each model runs is the deployment's config** (`models`): a
     Workers AI model, or one on an OpenAI-compatible API with the
     deployment's key. A call sends only the agent's chat fields

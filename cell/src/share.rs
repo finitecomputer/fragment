@@ -86,9 +86,13 @@ pub(crate) const FACES_MAX: usize = 64;
 /// is shown), copies a link, asks a second click of a button that takes
 /// access away (`data-confirm`; an icon's asks in its card's note), keeps
 /// one role menu open at a time (a click elsewhere or Escape closes it;
-/// one with no room below opens upward), and closes the sheet (its X;
-/// framed, Escape too). Framed, it tells the page around it, the
-/// platform's own, its height as it changes and when it is done.
+/// one with no room below opens upward), shows the change it sent as
+/// sending (its button `aria-busy`, a switch's form) and sends no other
+/// button's until the sheet comes back (or ten seconds pass: a send the
+/// browser stopped), and closes the sheet (its X; framed,
+/// Escape too). Framed, it tells the page around it, the platform's own,
+/// its height as it changes and when it is done, and takes its light or
+/// dark (the shell's theme messages; `FRAMED` took it as it loaded).
 const SCRIPT: &str = r#"<script>(() => {
   const acting = () => document.querySelectorAll("[data-arm]");
   let timer = 0;
@@ -98,7 +102,29 @@ const SCRIPT: &str = r#"<script>(() => {
     timer = setTimeout(() => { for (const b of acting()) b.disabled = false; }, DELAY_MS);
   };
   arm();
-  addEventListener("pageshow", arm);
+  // the sheet's changes as they are sent: a button's shows it is on its
+  // way, and another button's waits for the sheet it comes back to; a
+  // switch's card sends all its switches, so the last one sent wins. A
+  // send the browser stopped leaves this page as it was: after a while
+  // the next one goes (and at once on the page kept in the browser's
+  // history, shown again)
+  const busy = new Set();
+  let sent = null, lapse = 0;
+  const free = () => { for (const b of busy) b.removeAttribute("aria-busy"); busy.clear(); sent = null; };
+  document.addEventListener("submit", (e) => {
+    if (e.defaultPrevented || !document.documentElement.classList.contains("share")) return;
+    if (e.submitter && sent) return e.preventDefault();
+    const by = e.submitter ?? e.target;
+    if (e.submitter) sent = by;
+    by.setAttribute("aria-busy", "true");
+    busy.add(by);
+    clearTimeout(lapse);
+    lapse = setTimeout(free, 10000);
+  });
+  addEventListener("pageshow", (e) => {
+    if (e.persisted) free();
+    arm();
+  });
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") arm(); });
   // a button's words are its [data-label], so its icon stays
   const label = (b) => b.querySelector("[data-label]") ?? b;
@@ -135,13 +161,21 @@ const SCRIPT: &str = r#"<script>(() => {
   // one menu open at a time, and a click elsewhere closes it
   const menus = [...document.querySelectorAll("details.menu")];
   const shut = (except) => { for (const m of menus) if (m !== except) m.open = false; };
-  for (const m of menus) m.addEventListener("toggle", () => {
-    if (!m.open) return;
-    shut(m);
-    // the frame is only as tall as the sheet: a menu with no room below opens upward
-    m.classList.remove("up");
-    m.classList.toggle("up", m.querySelector(".menu-panel").getBoundingClientRect().bottom > innerHeight);
-  });
+  for (const m of menus) {
+    m.addEventListener("toggle", () => { if (m.open) shut(m); });
+    // the frame is only as tall as the sheet: a menu with no room below
+    // opens upward, its side chosen as it opens, before it is drawn (so
+    // it never shows below first)
+    m.querySelector("summary").addEventListener("click", (e) => {
+      if (m.open) return;
+      e.preventDefault();
+      m.classList.remove("up");
+      m.open = true;
+      const box = m.getBoundingClientRect(), tall = m.querySelector(".menu-panel").getBoundingClientRect().height + 4;
+      const below = innerHeight - box.bottom;
+      m.classList.toggle("up", tall > below && box.top > below);
+    });
+  }
   document.addEventListener("click", (e) => { if (!e.target.closest("details.menu")) shut(); });
   // a switch sends its card at once
   for (const s of document.querySelectorAll("input[data-send]")) s.addEventListener("change", () => s.form.requestSubmit());
@@ -157,6 +191,11 @@ const SCRIPT: &str = r#"<script>(() => {
   const tell = (share) => parent.postMessage({ share, height: document.body.offsetHeight }, location.origin);
   if (framed) {
     tell("shown");
+    // the shell's light or dark, as it changes (shell.js `theme`)
+    addEventListener("message", (e) => {
+      if (e.source !== parent || e.origin !== location.origin || e.data?.fragment !== "theme") return;
+      if (e.data.mode === "light" || e.data.mode === "dark") document.documentElement.dataset.theme = e.data.mode;
+    });
     new ResizeObserver(() => tell("resized")).observe(document.body);
     addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
@@ -232,8 +271,12 @@ pub(crate) fn sheet_html(sheet: &str, title: &str, body: &str) -> String {
 
 /// Framed (the shell's dialog), a page is drawn as the dialog's from its
 /// first frame (platform-pages.css `.framed`: no landscape, logo or glass),
-/// before its stylesheet is read: the landscape is never fetched.
-const FRAMED: &str = "<script>if(parent!==window)document.documentElement.classList.add(\"framed\")</script>";
+/// before its stylesheet is read: the landscape is never fetched. The
+/// sheet (`.share`) takes the shell's light or dark from the shell's root
+/// (theme.js: its `data-theme`, the platform's own page, so this
+/// origin's), as the shell's frames do from its messages; the other
+/// pages keep the system's (platform-pages.css).
+const FRAMED: &str = "<script>if(parent!==window){const r=document.documentElement;r.classList.add(\"framed\");if(r.classList.contains(\"share\"))try{const t=parent.document.documentElement.dataset.theme;if(t===\"light\"||t===\"dark\")r.dataset.theme=t}catch{}}</script>";
 
 /// A page on the platform's origin, in the onboarding's look: the base
 /// sheet and platform-pages.css over it, in the platform's type
@@ -260,10 +303,13 @@ pub(crate) fn platform_html(title: &str, body: &str) -> String {
 /// `share`). `'self'` is the platform's origin alone; every fragment is on
 /// another (docs/api.md, Sign-in).
 fn sheet_framable(status: u16, title: &str, body: &str) -> CellResult<Response> {
-    // `share`: the sheet's own compact look (platform-pages.css `main.share`)
-    let mut resp = page(status, platform_html(title, body).replacen("<main>", "<main class=\"share\">", 1), true)?;
+    // `share`: the sheet's own compact look, in the shell's palette
+    // (platform-pages.css `:root.share`, `main.share`)
+    let html = platform_html(title, body).replacen(" class=\"platform-page\"", " class=\"platform-page share\"", 1).replacen("<main>", "<main class=\"share\">", 1);
+    let mut resp = page(status, html, true)?;
     let h = resp.headers_mut();
-    h.set("content-security-policy", &policy(true, "'self'"))?;
+    // and its owner's suggestions read the shell's API (share-people.js)
+    h.set("content-security-policy", &format!("{}; connect-src 'self'", policy(true, "'self'")))?;
     h.set("x-frame-options", "SAMEORIGIN")?;
     Ok(resp)
 }
@@ -350,6 +396,8 @@ struct SheetStatus {
     view_token: Option<String>,
     reach: Option<bool>,
     link_shut: Option<LinkShut>,
+    #[serde(default)]
+    members_only_here: bool,
 }
 
 /// Emails and pictures for identities, asked of the registry
@@ -447,7 +495,7 @@ fn person(m: &Member, sheet: &Sheet) -> String {
     }
     if agent {
         under.push(match m.owner.as_deref() {
-            Some(o) if o == sheet.me => "Your agent".to_string(),
+            Some(o) if fragment_core::permit::owner_is(&sheet.me, o) => "Your agent".to_string(),
             Some(o) => format!("{}'s agent: they read what it reads", esc(&name_of(o, sheet.profiles.get(o)))),
             None => "An agent".to_string(),
         });
@@ -491,6 +539,10 @@ struct Sheet {
     /// saying why, and its Copy link is its address, never the share link.
     /// An agent's own (`Alone`) also adds no one.
     shut: Option<LinkShut>,
+    /// Nothing here is shared beyond its members (a private home's: its
+    /// status's `membersOnlyHere`): the sheet offers no link and no public,
+    /// and says so.
+    members_only_here: bool,
     profiles: BTreeMap<String, Profile>,
     /// The page's form token.
     form: String,
@@ -544,7 +596,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     // the list says a lend to its owner alone, of their own agents; one
     // matters in a chat, the one place an agent hears (no agent hears an
     // app's records)
-    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref() == Some(who.id.as_str())).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
+    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref().is_some_and(|o| fragment_core::permit::owner_is(&who.id, o))).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
     let named = named_ids(&members).into_iter().chain(lends.iter().map(|(a, _)| a.clone())).collect();
     // an agent by its title and picture, as the shell shows it, read
     // beside the owner's invites (the sheet waits on both, not one by one)
@@ -570,6 +622,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         canonical,
         reach: status.reach == Some(true),
         shut: status.link_shut,
+        members_only_here: status.members_only_here,
         profiles,
         form: form::issue(session, &purpose("share", name), js::now_ms()),
     })
@@ -625,34 +678,50 @@ fn general(v: Visibility) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-/// The owner's menu for a member: their role (the one they hold ticked,
-/// the other a change) and Remove, which asks a second click. A
-/// `<details>`, never a `<select>`: an arrow key over a closed one sends
-/// nothing.
-fn role_menu(sheet: &Sheet, m: &Member, who: &str) -> String {
-    let item = |r: Role| match m.role == r {
-        true => format!("<button type=\"button\" role=\"menuitem\">{}{}</button>", role_name(r), svg("tick on", TICK)),
-        false => format!("<button role=\"menuitem\" name=\"role\" value=\"{}\" data-arm disabled>{}{}</button>", r.as_str(), role_name(r), svg("tick", TICK)),
+/// Someone on the owner's list as their menu names them: a member, by
+/// their id (`member`), or an invite waiting, by its email (`email`).
+enum Listed<'a> {
+    Member(&'a Member),
+    Invite(&'a Invite),
+}
+
+/// The owner's menu for someone on the list: their role (the one they
+/// hold ticked, the other a change) and what takes them off it, which asks
+/// a second click. A member's role changes in place (`role`); an invite's
+/// is the invite sent again at the other role (`invite`: inviting an email
+/// again renews it, mailed anew, so the mail they hold says what they
+/// would get), and Revoke takes it back (`uninvite`). Its summary's name
+/// says the role held, as its items do (`menuitemradio`), for a screen
+/// reader. A `<details>`, never a `<select>`: an arrow key over a closed
+/// one sends nothing.
+fn role_menu(sheet: &Sheet, listed: Listed, who: &str) -> String {
+    let (held, key, change, off) = match listed {
+        Listed::Member(m) => (m.role, hidden("member", &m.principal), "role", ("remove", "Remove", "Remove?", format!("Remove {}", esc(who)))),
+        Listed::Invite(i) => (i.role, hidden("email", &i.email), "invite", ("uninvite", "Revoke", "Revoke?", format!("Revoke the invite to {}", esc(who)))),
     };
-    let member = hidden("member", &m.principal);
-    let role = action_form(sheet, "role", &format!("{member}{}{}", item(Role::Viewer), item(Role::Editor)), "");
-    let remove = action_form(
-        sheet,
-        "remove",
-        &format!("{member}<button role=\"menuitem\" class=\"danger\" data-confirm=\"Remove?\" aria-label=\"Remove {w}\" data-arm disabled>Remove</button>", w = esc(who)),
-        "",
-    );
+    let item = |r: Role| match held == r {
+        true => format!("<button type=\"button\" role=\"menuitemradio\" aria-checked=\"true\">{}{}</button>", role_name(r), svg("tick on", TICK)),
+        false => format!("<button role=\"menuitemradio\" aria-checked=\"false\" name=\"role\" value=\"{}\" data-arm disabled>{}{}</button>", r.as_str(), role_name(r), svg("tick", TICK)),
+    };
+    let role = action_form(sheet, change, &format!("{key}{}{}", item(Role::Viewer), item(Role::Editor)), "");
+    let (action, words, sure, label) = off;
+    let off = action_form(sheet, action, &format!("{key}<button role=\"menuitem\" class=\"danger\" data-confirm=\"{sure}\" aria-label=\"{label}\" data-arm disabled>{words}</button>"), "");
     format!(
-        "<details class=\"menu\"><summary aria-label=\"{w}'s role\">{}{}</summary><div class=\"menu-panel\" role=\"menu\">{role}<hr>{remove}</div></details>",
-        role_name(m.role),
+        "<details class=\"menu\"><summary aria-label=\"{w}'s role: {r}\">{r}{}</summary><div class=\"menu-panel\" role=\"menu\">{role}<hr>{off}</div></details>",
         svg("i", CHEVRON),
         w = esc(who),
+        r = role_name(held),
     )
 }
 
 /// Why a fragment with reach has no share link and is not public
 /// (reach.rs): the access switch's note, and a refused change's flash.
 const REACH_LINE: &str = "Apps that can reach your accounts can't be shared by link or made public for now.";
+
+/// Why the sheet offers no link and no public where nothing is shared
+/// beyond its members (a private home's): the access line's note, and a
+/// refused change's flash.
+const HOME_LINE: &str = "Only the people here can open it. Nothing here is shared by link or made public.";
 
 /// What its owner is told once, under the invite form, of a fragment with
 /// reach (Paul, 2026-11-11: "allow it and say so once").
@@ -705,7 +774,9 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     let alone_now = alone && sheet.visibility == Visibility::Members;
     let locked = |v: Visibility| sheet.shut.is_some() && v != Visibility::Members;
     let why = if alone { crate::alone::AGENT } else { REACH_LINE };
-    if sheet.owner() && !alone_now {
+    // where nothing is shared beyond its members, there is no switch: no
+    // link and no public to offer (reach.rs `beyond_members`)
+    if sheet.owner() && !alone_now && !sheet.members_only_here {
         let option = |v: Visibility| {
             let (path, named, _) = general(v);
             let face = format!("{}{named}", svg("i", path));
@@ -720,7 +791,13 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     } else {
         out += &format!("<div class=\"access-now\">{}<span>{named}</span></div>", svg("i", path));
     }
-    let note = if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) { why } else { means };
+    let note = if sheet.members_only_here {
+        HOME_LINE
+    } else if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) {
+        why
+    } else {
+        means
+    };
     out += &format!("<p class=\"hint\" data-link-note>{note}</p>");
     // the share link: its owner's, while it is what opens it. With reach,
     // Copy link never gives it, though one from before the rule still
@@ -750,6 +827,8 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // the people: the owner's invite form, then everyone in and invited
     out += "<section><h2>People with access</h2>";
     if sheet.owner() && !alone {
+        // who is on it already, by email, whom share-people.js never offers
+        let here: Vec<&str> = sheet.members.iter().filter_map(|m| sheet.profiles.get(&m.principal)?.email.as_deref()).chain(sheet.invites.iter().map(|i| i.email.as_str())).collect();
         let radio = |value: &str, name: &str, checked: bool| {
             format!(
                 "<label class=\"menu-radio\"><input type=\"radio\" name=\"role\" value=\"{value}\"{}><span>{name}</span>{}</label>",
@@ -761,15 +840,19 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             sheet,
             "invite",
             &format!(
-                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\">\
+                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\" data-me=\"{}\" data-here=\"{}\">\
                  <details class=\"menu\" data-invite-role><summary><span data-label>Viewer</span>{}</summary><div class=\"menu-panel\" role=\"group\" aria-label=\"their role\">{}{}</div></details></div>\
                  <button data-arm disabled>Invite</button>",
+                esc(&sheet.me),
+                esc(&here.join(" ")),
                 svg("i", CHEVRON),
                 radio("viewer", "Viewer", true),
                 radio("editor", "Editor", false)
             ),
             "add",
         );
+        // the people they share with, offered as they type (share-people.js)
+        out += &format!("<script type=\"module\" src=\"{}\"></script>", crate::shell::versioned("share-people.js"));
         if sheet.reach {
             out += &format!("<p class=\"hint keys\">{KEYS_LINE}</p>");
         }
@@ -779,7 +862,7 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
         out += "<li>";
         out += &person(m, sheet);
         if sheet.owner() && m.role != Role::Owner && sheet.chat_agent.as_deref() != Some(m.principal.as_str()) {
-            out += &role_menu(sheet, m, &name_of(&m.principal, sheet.profiles.get(&m.principal)));
+            out += &role_menu(sheet, Listed::Member(m), &name_of(&m.principal, sheet.profiles.get(&m.principal)));
         } else {
             out += &format!("<span class=\"role\">{}</span>", role_name(m.role));
         }
@@ -793,17 +876,13 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             1 => "a day left".to_string(),
             _ => "less than a day left".to_string(),
         };
+        // its role is a menu, as a member's (FIN-1269: no Revoke and
+        // invite again to change it)
         out += &format!(
-            "<li><span class=\"av\" aria-hidden=\"true\">{mail}</span><span class=\"who\">{e}<small>Invited as {r} · {until}</small></span>{revoke}</li>",
+            "<li><span class=\"av\" aria-hidden=\"true\">{mail}</span><span class=\"who\">{e}<small>Invited · {until}</small></span>{menu}</li>",
             mail = svg("i", MAIL),
             e = esc(&i.email),
-            r = role_phrase(i.role),
-            revoke = action_form(
-                sheet,
-                "uninvite",
-                &format!("{}<button class=\"text\" aria-label=\"Revoke the invite to {e}\" data-arm disabled>Revoke</button>", hidden("email", &i.email), e = esc(&i.email)),
-                ""
-            ),
+            menu = role_menu(sheet, Listed::Invite(i), &i.email),
         );
     }
     out += "</ul></section>";
@@ -981,6 +1060,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             // sharing refused while it has reach says so in the sheet's words
             let why = match e.reason {
                 Some(fragment_proto::Reason::PrivateWhileReaching) => REACH_LINE.to_string(),
+                Some(fragment_proto::Reason::MembersOnlyHere) => HOME_LINE.to_string(),
                 _ => e.message,
             };
             shown(env, cfg, url, name, &who, &session, Some(Flash::Refused(why)), status).await

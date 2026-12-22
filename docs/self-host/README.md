@@ -80,7 +80,8 @@ today, and what to do instead or what's coming.
   outside your tailnet can reach your box until you turn on the public
   inbox ([webhooks.md](webhooks.md)), which takes signed webhooks to your
   apps and nothing else. Agents in Slack work through it. Telegram is
-  coming, through the same inbox.
+  coming, through the same inbox. You choose which chat apps people may
+  use with their agents ([operate.md](operate.md#messengers)).
 - **Built-in AI images, video, drawn icons and decisions.** These use
   models that only Finite's hosted service runs. On your box, the
   built-in steps that make images and video, and the built-in decisions

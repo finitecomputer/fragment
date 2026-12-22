@@ -252,7 +252,7 @@ class JobResponse {
     this.ok = v.status >= 200 && v.status < 300;
     this.headers = new Headers(v.headers || {});
     this.body = v.body ?? "";
-    // a fetch that kept its door's file: the blob it is now, {sha256, size, type}
+    // a fetch that kept a file: the blob it is now, {sha256, size, type}
     this.blob = v.blob ?? null;
   }
   text() {
@@ -281,6 +281,8 @@ class Job {
     this.fragment = meta.fragment;
     // a connector's door, while it is one: {relayed, to} (docs/api.md, "An agent's doors")
     this.door = meta.door ?? null;
+    // where outside senders reach its inbox (a webhook's URL), as the platform says
+    this.inbox = meta.inbox ?? null;
     this.#channels = new Set(meta.channels || []);
     this.#results = results;
     this.#onStep = onStep;
@@ -313,10 +315,29 @@ class Job {
     }
     const args = { url, method: init.method || "GET", headers };
     if (body != null) args.body = body;
-    // a SimpleX connector's, to its own door alone: one of its blobs as
-    // the body, or the door's file kept as one of its blobs
+    // a connector's file, to or from its own door, or an open connector's
+    // with its vendor (docs/api.md, job.fetch): one of its blobs sent, as
+    // the body or as a form's one file (`{blob, name, type}`, beside its
+    // text fields); or its answer kept as one of its blobs, served as `type`
     if (init.blob != null) args.blob = String(init.blob);
+    if (init.form != null) {
+      if (body != null || init.blob != null) throw new TypeError("job.fetch(url, init): a body, a blob or a form, one of them");
+      const fields = {};
+      let file = null;
+      for (const [k, v] of Object.entries(init.form)) {
+        if (v === null || typeof v !== "object") {
+          fields[k] = String(v);
+          continue;
+        }
+        if (file) throw new TypeError("job.fetch(url, init): a form carries one file");
+        file = { field: k, name: String(v.name ?? "file"), ...(typeof v.type === "string" ? { type: v.type } : {}) };
+        args.blob = String(v.blob);
+      }
+      if (!file) throw new TypeError("job.fetch(url, init): a form's file is one of its blobs ({blob, name, type}); text alone goes as its body");
+      args.form = { fields, file };
+    }
     if (init.keep === true) args.keep = true;
+    if (init.keep === true && typeof init.type === "string") args.type = init.type;
     return this.#step("fetch", args).then((v) => new JobResponse(v));
   }
 

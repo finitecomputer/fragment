@@ -142,6 +142,13 @@ export class App extends DurableObject {
     return { status: r.status, text: r.text() };
   }
 
+  // A fetch with its init as asked (one of its blobs as its body or a
+  // form's file, or its answer kept): an app's own reach for its files.
+  async carry({ url, init }, job) {
+    const r = await job.fetch(url, init);
+    return { status: r.status };
+  }
+
   // Starts another job and answers its run.
   async parent(_input, job) {
     return await job.call("nap", { ms: 10 });

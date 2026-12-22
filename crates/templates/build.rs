@@ -97,6 +97,7 @@ fn main() {
         ("ADD_JS", "add.mjs"),
         ("ADD_CSS", "add.css"),
         ("SW_JS", "sw.js"),
+        ("COMMENTS_JS", "comments.mjs"),
     ];
     let names_file = Path::new(&manifest).join("src/blessed_names.rs");
     let watched = [&tdir, &names_file].into_iter().chain(platform.then_some(&shell));
@@ -184,7 +185,7 @@ fn main() {
                 entry(file, &bytes, statics.id(path), embed)
             ));
         }
-        src.push_str("pub static BROWSER: &[&File] = &[&CLIENT_JS, &CLIENT_CSS, &FILES_JS, &FILES_CSS, &MARKDOWN_JS, &ADD_JS, &ADD_CSS, &SW_JS];\n");
+        src.push_str("pub static BROWSER: &[&File] = &[&CLIENT_JS, &CLIENT_CSS, &FILES_JS, &FILES_CSS, &MARKDOWN_JS, &ADD_JS, &ADD_CSS, &SW_JS, &COMMENTS_JS];\n");
         let mut files = Vec::new();
         assert!(shell.is_dir(), "cell/shell/: the platform's files hold the shell's");
         collect(&shell, &shell, &mut files);
@@ -208,6 +209,17 @@ fn main() {
                 files.push((b.rel, b.path));
             }
         }
+        // its TypeScript is source alone, as its config is (`cargo xtask
+        // check` type-checks it: xtask typescript_checks): what the bundle
+        // holds is above, and what is types alone (wire.ts, read with
+        // `import type`) is no file of the release either
+        files.retain(|(rel, _)| {
+            let source = rel.ends_with(".ts") || rel == "tsconfig.json";
+            if source {
+                shell_bundled.push(rel.clone());
+            }
+            !source
+        });
         files.sort();
         src.push_str("pub static SHELL: &[File] = &[\n");
         for (rel, path) in files {
@@ -226,7 +238,7 @@ fn main() {
         src.push_str(&format!("    ({at:?}, {rel:?}),\n"));
     }
     src.push_str("];\n");
-    src.push_str("/// The files of cell/shell/ its page's bundle holds, which the release does not.\n");
+    src.push_str("/// The files of cell/shell/ the release does not hold: those its page's bundle holds, and its TypeScript's types and config.\n");
     src.push_str("pub static SHELL_BUNDLED: &[&str] = &[\n");
     for rel in &shell_bundled {
         src.push_str(&format!("    {rel:?},\n"));

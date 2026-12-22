@@ -1,6 +1,6 @@
 // The passkey door's page (passkeys.rs): sign in, enroll from an invite,
-// add a passkey or save new backup words, or recover a lost passkey by the
-// backup key. Served by the door itself from its own origin; it loads
+// add a passkey, save new backup words or (the home's owner) invite, list
+// and remove the home's people, or recover a lost passkey by the backup key. Served by the door itself from its own origin; it loads
 // nothing else. The browser's WebAuthn does the ceremony; the door checks
 // it. The backup key (backup.rs) is made here, by WebCrypto, from words
 // that never leave this page: the door gets its public key and its
@@ -222,5 +222,73 @@ add?.addEventListener("submit", (ev) => {
   });
 });
 
+// the home's owner's acts, each approved by one of the owner's passkeys
+// (the door says no to anyone else once theirs has answered)
+async function approved(begin, step) {
+  const begun = await post(begin, step);
+  return post("/passkeys/owner/finish", { flow: begun.flow, credential: await get(begun.options) });
+}
+
+// an invite: its link shown, for the owner to send; someone removed is
+// brought back instead, to sign in with their own passkey or words
+const invite = document.getElementById("invite");
+invite?.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const link = document.getElementById("link");
+  link.hidden = true;
+  run(invite, async () => {
+    const made = await approved("/passkeys/invite/begin", { email: invite.email.value, invitee: invite.invitee.value });
+    if (made.back) {
+      say(`${made.back} is back in this home. They sign in with their own passkey, or their backup words.`);
+      return;
+    }
+    link.value = made.invite;
+    link.hidden = false;
+    link.select();
+    say("Send them this link. It makes their account, once, within a day.");
+  });
+});
+
+// the home's people, the owner first; each other one removed by another
+// approval
+const people = document.getElementById("people");
+people?.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const listed = document.getElementById("listed");
+  listed.hidden = true;
+  run(people, async () => {
+    const owner = people.email.value;
+    const shown = await approved("/passkeys/people/begin", { email: owner });
+    listed.replaceChildren(...shown.people.map((p) => {
+      const li = document.createElement("li");
+      li.dataset.email = p.email;
+      li.dataset.id = p.id;
+      li.append(Object.assign(document.createElement("span"), { textContent: p.owner ? `${p.email} (you, the owner)` : p.email }));
+      if (!p.owner) {
+        const remove = Object.assign(document.createElement("button"), { type: "button", textContent: "Remove" });
+        remove.addEventListener("click", () => run(listed, async () => {
+          const done = await approved("/passkeys/remove/begin", { email: owner, person: p.id });
+          li.remove();
+          say(`${done.removed} is removed: they can no longer sign in here. Invite them again to bring them back.`);
+        }));
+        li.append(remove);
+      }
+      return li;
+    }));
+    listed.hidden = false;
+    say(shown.people.length === 1 ? "Only you are here." : `${shown.people.length} people are here, you first.`);
+  });
+});
+
 // the page answers now (a test waits for this before it presses a button)
+// in an embedder's frame (PasskeysConfig::embedded_by) only the sign-in
+// shows: the door's other pages refuse every frame, so its links open them
+// in a tab of their own
+if (window.top !== window) {
+  for (const a of main.querySelectorAll("a[href]")) {
+    a.target = "_blank";
+    a.rel = "noopener";
+  }
+}
+
 main.dataset.ready = "1";

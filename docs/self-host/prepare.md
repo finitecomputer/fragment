@@ -11,10 +11,12 @@ that are yours to make, with a fifth you can leave for later.
 Fragment runs on one Mac, Studio A: the platform, all its data, and
 agents' computers. **Each Mac you add runs more agents' computers,** so
 more agents can be awake at once ([Hardware](#hardware) says how many).
-Studio A starts each computer on the Mac with the most room for it. A
-computer on a Mac that goes away starts again on another Mac, from its
-last save. An added Mac keeps no data of its own: only the computers
-running on it.
+Studio A starts each computer on a Mac with room for it: the one it ran
+on last, while that one has room, and otherwise the one with the most
+room. A computer on a Mac that goes away starts again on another Mac,
+from its last save. An added Mac keeps no data of its own: only the computers
+running on it. Give it to Fragment alone, with nobody using it as a
+desktop ([Hardware](#hardware) says why).
 
 You can add a Mac at any time after the install
 ([install.md](install.md#another-mac-for-agents-computers)), and take
@@ -121,13 +123,17 @@ and how.
   - an awake agent really uses about 0.7 GB, and about 2 GB while its
     browser is open;
   - plan for one person in three having an agent awake at the busiest
-    time.
+    time;
+  - each person who sets up SimpleX for their agent gets a SimpleX door:
+    a small VM that holds their SimpleX connection, always on, whether or
+    not their agent is awake. The engine counts each as 256 MB against the
+    same budget.
 
-  For example, a Mac Studio with 128 GB leaves the box 112 GB. The budget
-  is then 104 GB, room for 17 agents awake at once. But the engine's
-  settings from [Step 4](install.md#step-4-the-sandcastle-engine) let it
-  run at most 16 computers at a time (`vms_max`), so 16: enough for about
-  50 people.
+  For example, a Mac Studio with 128 GB leaves the box 112 GB. Linux in
+  the box sees about 2% less, so the budget is about 102 GB, room for 16
+  agents awake at once: enough for about 50 people. If all 50 set up
+  SimpleX, their doors take 12.5 GB of the budget, which leaves room for
+  14 agents awake at once.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
 
@@ -135,7 +141,15 @@ and how.
   its computers' budget is that VM's memory less 4 GB, since nothing else
   runs there. It runs at most 16 computers too. So a second Mac Studio
   with 128 GB adds 16 agents awake at once: enough for about 100 people
-  in all.
+  in all: Studio A counts each added Mac's budget as room for
+  computers.
+
+  Keep each Mac you add for Fragment alone: nobody signed in at its
+  desktop, and no other apps. Its macOS needs the 16 GB the VM leaves
+  it, so don't give the VM more. On a test Mac whose macOS ran short of
+  memory, with a desktop session open, pages in agents' browsers there
+  loaded 10 to 25 times slower than on a Mac with memory to spare. A
+  Mac with 32 GB adds room for two computers; one with less adds none.
 - **Disk.** The box needs 64 GB for agents' system images (a few GB for
   each release it has run), plus
   about 20 GB per person, and should stay under 70% full. So give it 64
@@ -234,7 +248,8 @@ allow-list of hosts, isn't supported. The box reaches:
 
 - GitHub, Debian's package mirrors, and Rust's servers
   (`static.rust-lang.org`, `crates.io`), to install and upgrade;
-- the registry Finite publishes the agents' system image to (`ghcr.io`),
+- the registry Finite publishes the system images to (`ghcr.io`): the
+  agents' and the SimpleX doors',
   at the first start and after an upgrade;
 - Let's Encrypt and your DNS host's API, for the certificate;
 - your off-site backups' storage service;
@@ -400,9 +415,31 @@ that session:
 
 - **Tailnet access:** invite Finite's admins to your tailnet, or share
   the two Macs with Finite's tailnet (Tailscale's device sharing). Sharing
-  reaches those two Macs and nothing else of yours.
-- **SSH:** turn on Remote Login for the `fragment` user, and add the
-  public key Finite sends to its `~/.ssh/authorized_keys`.
+  reaches those two Macs and nothing else of yours. If you share them:
+  - The admins' rule in [Tailscale](#tailscale) doesn't cover the people
+    you share with. Add a rule that names each email address you shared
+    the Macs with, for the time Finite helps, and remove it after:
+
+    ```hujson
+    { "src": ["<each address you shared with>"], "dst": ["studio-a", "studio-b"], "ip": ["tcp:22"] },
+    ```
+
+    Name the addresses, not `autogroup:shared`: that covers everyone
+    who accepted any share into your tailnet. Add `tcp:5900` to it if
+    Finite will use Screen Sharing over the tailnet.
+  - Finite reaches a shared Mac only by its full name, such as
+    `studio-a.<your tailnet>.ts.net`, not by its short name. Send Finite
+    both Macs' full names: the admin console's Machines page shows them.
+- **SSH:** turn on Remote Login, and add the public key Finite sends to
+  the `~/.ssh/authorized_keys` of the macOS user Finite signs in as. That
+  is `fragment`, unless you give Finite an admin user of its own. Then:
+  - add that user to Remote Login's allowed users (System Settings >
+    General > Sharing), where
+    [Step 0](install.md#step-0-macos-each-mac) allows only `fragment`,
+    and take it out again after. Check it as Step 0 checks `fragment`:
+    `ssh <that user>@<the Mac's LAN address> true`;
+  - Finite runs the box's commands as `fragment` with `sudo`, which asks
+    for that user's password: send it as you send the secrets below.
 - **Screen Sharing** on, for the macOS approvals that SSH can't do.
 - **A person at the Macs for the first hour.** Some macOS approvals
   ignore clicks made over Screen Sharing.

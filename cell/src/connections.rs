@@ -69,7 +69,7 @@ pub async fn workos_user(env: &Env, cfg: &Config, who: &str) -> CellResult<Optio
 }
 
 /// What a WorkOS user's account stands fenced at by their disconnects
-/// (registry/connection_signin.rs `fence_connection`): providers whole,
+/// (registry/object/connection_signin.rs `fence_connection`): providers whole,
 /// and single accounts of several, by identifier. Pipes' word is not
 /// taken for them until a connect of theirs is known to import again.
 async fn fenced_at(env: &Env, cfg: &impl Connecting, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
@@ -232,23 +232,19 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
     let cfg = Config::from_env(env);
     let offered = || cfg.providers.providers().iter().map(|p| p.name.clone()).collect::<Vec<_>>();
     let provider_of = |name: &str| cfg.providers.get(name).ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no provider {name:?} here (this deployment offers {:?})", offered())));
-    let computer = fragment_core::computer::default_computer_of(who);
     match (method.clone(), rest) {
         (Method::Get, []) => {
             let mut listed = ListedAccounts::default();
             let states = connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
-            // the person's computer keeps them, for its guest's next read; one
-            // not made yet has nothing to tell
+            // each of the person's computers keeps them, for its guest's
+            // next read (their own, and each agent's own); one not made yet
+            // has nothing to tell
             let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
-            // their own keys are their Vault's, read once the computer has
+            // their own keys are their Vault's, read once each computer has
             // handed over any it kept (its answer: those it still owes), so
             // one handed meanwhile by another touch is read too (Codex,
             // #1345); with the hand-over gone, the two may be asked at once
-            let mut own: Vec<String> = match crate::computer::call(env, &computer, &told).await {
-                Ok(owed) => owed.providers,
-                Err(e) if e.code == ErrorCode::NotFound => vec![],
-                Err(e) => return Err(e),
-            };
+            let mut own = told_computers(env, who, &told).await?;
             let states = told.connections.unwrap_or_default();
             own.extend(crate::vault::names(env, who, &[]).await?.1);
             let providers = cfg
@@ -355,9 +351,15 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             }
             let begun = crate::ask_registry(env, &crate::registry::calls::BeginConnection { session, provider: provider.to_string(), intent, access }).await?;
             if !roundtrip::valid_state(&begun.state) || !own_signin::valid_token(&begun.challenge) { return Err(CellError::host("invalid connection challenge")); }
-            let to = fragment_core::connection_signin::authorize_url(o, grant, &callback_url(cfg, provider), &begun.challenge, &begun.state);
+            let callback = cfg.connection_callback(provider);
+            let state = if callback.shared {
+                return_ticket(env, &callback.uri, &begun.state).await?
+            } else {
+                begun.state.clone()
+            };
+            let to = fragment_core::connection_signin::authorize_url(o, grant, &callback.uri, &begun.challenge, &state);
             let mut resp = json_response(&json!({ "provider": provider, "url": to }))?;
-            resp.headers_mut().append("set-cookie", &crate::auth::trip_begun(Trip::Connection, &begun.state, url))?;
+            resp.headers_mut().append("set-cookie", &crate::auth::Jar::Own.begun(Trip::Connection, &begun.state, url))?;
             Ok(resp)
         }
         (Method::Delete, [provider]) => {
@@ -404,7 +406,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                 (Some(u), Some(Going::Held(..)) | None) => disconnect(env, cfg, provider, p.connection_oauth.as_ref(), crate::custody::Whose { person: who, user: u }, id.as_deref()).await?,
                 _ => false,
             };
-            let states = disconnected_told(env, cfg, who, &computer, provider, user).await?;
+            let states = disconnected_told(env, cfg, who, provider, user).await?;
             let state = states.get(*provider).copied().unwrap_or(ProviderState::NotConnected);
             json_response(&json!({ "provider": provider, "account": id, "state": state, "revoked": revoked }))
         }
@@ -439,7 +441,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             };
             crate::ask_registry(env, &set).await?;
             // tell the person's computer immediately so guests learn of the new nickname/default
-            let _ = disconnected_told(env, cfg, who, &computer, provider, Some(user)).await;
+            let _ = disconnected_told(env, cfg, who, provider, Some(user)).await;
             json_response(&json!({ "provider": provider, "account": account, "ok": true }))
         }
         (Method::Put | Method::Delete, [provider, "key"]) => {
@@ -481,6 +483,20 @@ fn missing(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Vec<St
     let (o, granted) = o.zip(account.scopes.as_deref())?;
     let grant = access(Some(o), account).and_then(|a| o.access.of(a)).or(o.access.write.as_ref()).or(o.access.read.as_ref())?;
     Some(fragment_core::connection_signin::missing(&grant.scopes, granted))
+}
+
+/// The named service binding fixes this preview's identity independently
+/// of the browser. A failed registration never falls back to another URI.
+async fn return_ticket(env: &Env, uri: &str, state: &str) -> CellResult<String> {
+    let failed = || CellError::host("could not register the preview connection callback");
+    let relay = env.service("PREVIEW_CALLBACKS").map_err(|_| failed())?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(state.into()));
+    let mut response = relay.fetch_request(Request::new_with_init(uri, &init)?).await.map_err(|_| failed())?;
+    if response.status_code() != 200 { return Err(failed()); }
+    let ticket = response.text().await.map_err(|_| failed())?;
+    if !roundtrip::valid_state(&ticket) || ticket == state { return Err(failed()); }
+    Ok(ticket)
 }
 
 /// Where the provider sends the person's browser back.
@@ -659,20 +675,19 @@ async fn revoke_grant(env: &Env, cfg: &Config, api: &str, provider: &str, user: 
     crate::keys::connection_revoke(env, provider, revoke, &fragment_core::connection_signin::revoke_form(token)).await
 }
 
-/// The person's computer told their connections' states after a
+/// Each of the person's computers told their connections' states after a
 /// disconnect, so its guest is given that one no more at its next read and
 /// its swaps refuse it at once (they go by these states: computer.rs
 /// `connection_token`), rather than once its states age out. A computer
 /// not made yet has no guest. One not told is the disconnect's failure,
 /// which the person asks again (each step of it may be asked twice).
 /// Answers the states it told.
-async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
+async fn disconnected_told(env: &Env, cfg: &Config, person: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
     let mut listed = ListedAccounts::default();
     let states = connection_states(env, cfg, person, std::future::ready(Ok(user)), Some(&mut listed)).await?;
     let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
-    match crate::computer::tell(env, computer, &told).await {
+    match told_computers(env, person, &told).await {
         Ok(_) => Ok(told.connections.unwrap_or_default()),
-        Err(e) if e.code == ErrorCode::NotFound => Ok(told.connections.unwrap_or_default()),
         Err(e) => {
             console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.code }));
             Err(CellError::new(e.code, format!("{provider} is disconnected, but your computer could not be told yet: disconnect again ({})", e.message)))
@@ -680,7 +695,25 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
     }
 }
 
-/// The person's computer told their connections changed after a sign-in
+/// Tells each of `who`'s computers their connections' states (`told`, as
+/// `computer/own-keys` takes them), all at once: one not made has nothing
+/// to tell. Answers the own keys any kept from before the move (M16) and
+/// could not hand to their Vault, still owed (their own computer's alone).
+async fn told_computers(env: &Env, who: &str, told: &OwnKeys) -> CellResult<Vec<String>> {
+    let computers = crate::computer::theirs(env, who).await?;
+    let asked = futures_util::future::join_all(computers.iter().map(|c| crate::computer::call(env, c, told))).await;
+    let mut owed = Vec::new();
+    for answer in asked {
+        match answer {
+            Ok(keys) => owed.extend(keys.providers),
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(owed)
+}
+
+/// Each of the person's computers told their connections changed after a sign-in
 /// connected one (`computer::connections_changed`): it forgets the states
 /// it kept, and its guest reads its view again, those states read from
 /// where they are kept (a read of them that fails makes the view partial,
@@ -689,7 +722,7 @@ async fn disconnected_told(env: &Env, cfg: &Config, person: &str, computer: &str
 /// Logged, never failed: the connection is made.
 async fn connected_told(req: &Request, env: &Env, url: &Url) {
     match crate::auth::platform_session(req, env, url).await {
-        Ok(Some((_, live))) => crate::computer::connections_changed(env, &fragment_core::computer::default_computer_of(&live.identity.id)).await,
+        Ok(Some((_, live))) => crate::computer::each_connections_changed(env, &live.identity.id).await,
         Ok(None) => {}
         Err(e) => console_error!("{}", json!({ "connection-sign-in": "connected", "computer-not-told": e.code })),
     }
@@ -702,12 +735,12 @@ async fn own_changed(env: &Env, person: &str) {
     if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
         console_error!("{}", json!({ "own-key": "changed", "told": "owner", "error": e.code }));
     }
-    crate::computer::view_changed(env, &fragment_core::computer::default_computer_of(person), "own-key").await;
+    crate::computer::each_view_changed(env, person, "own-key").await;
 }
 
 /// A sign-in to `provider`'s own key, begun: the person's Vault keeps
 /// its nonce and verifier, and the nonce, the round trip's state, is bound
-/// to their browser (`auth::trip_begun`); answers the provider's page.
+/// to their browser (`auth::Jar::begun`); answers the provider's page.
 async fn sign_in(env: &Env, cfg: &Config, url: &Url, person: &str, provider: &str, o: &KeyOAuth) -> CellResult<Response> {
     reachable(cfg, &o.authorize)?;
     let crate::vault::Begun(nonce, challenge) = crate::vault::sign_in(env, person, provider).await?;
@@ -716,7 +749,7 @@ async fn sign_in(env: &Env, cfg: &Config, url: &Url, person: &str, provider: &st
     }
     let to = own_signin::authorize_url(o, &callback_url(cfg, provider), &challenge, &nonce);
     let mut resp = json_response(&json!({ "provider": provider, "url": to }))?;
-    resp.headers_mut().append("set-cookie", &crate::auth::trip_begun(Trip::OwnKey, &nonce, url))?;
+    resp.headers_mut().append("set-cookie", &crate::auth::Jar::Own.begun(Trip::OwnKey, &nonce, url))?;
     Ok(resp)
 }
 
@@ -844,7 +877,7 @@ pub(crate) async fn callback(req: &Request, env: &Env, url: &Url, provider: &str
         return page(400, "Not connected", &why);
     }
     let finished = if trip == Trip::Connection { finish_connection(req, env, url, provider).await? } else { finish(req, env, cfg, url, provider, p.oauth.as_ref().expect("checked above")).await? };
-    let spent = (finished != Err(Unfinished::NotBegunHere)).then(|| crate::auth::trip_spent(trip, url));
+    let spent = (finished != Err(Unfinished::NotBegunHere)).then(|| crate::auth::Jar::Own.spent(trip, url));
     let mut resp = match finished {
         Ok(()) => page(200, "Connected", &format!("{provider} is connected: your agents can use it now. You can close this window."))?,
         Err(why) => {

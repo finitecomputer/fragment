@@ -65,9 +65,12 @@ file it loads are the chat template's, linked, so no copy drifts).
   the message's id); one kept by none is said so in its words.
   Unbound, it tells their app so; a message with nothing to carry, that
   only text and files are carried. `mirror` sends each reply its bound
-  agent posts here (not its interim words), and each question it asks
-  its owner (a card on `work`, worded by `applib/question.mjs` as the
-  computer's own SimpleX words one), through the door, by its record,
+  agent posts here (not its interim words), and what of its turns on
+  `work` its owner hears, as `applib/turn-status.mjs` (every
+  connector's) takes and words it: each question it asks them (worded by
+  `applib/question.mjs` as the computer's own SimpleX words one), a turn
+  that failed ("Your agent could not finish: …"), and the platform's own
+  card asking them, which says to answer it in Finite, through the door, by its record,
   asking again until the door's runner says it is sent, its link ended,
   or there is none. Their next message answers a question that takes
   words; one that needs a button says so. A reply's files (which the

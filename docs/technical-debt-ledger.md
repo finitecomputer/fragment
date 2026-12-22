@@ -90,8 +90,8 @@ we have not scheduled, and a move still under way carry no date.
 
 ## The root lock's ws is newer than miniflare asks for
 
-- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
-  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Shortcut:** `pnpm-workspace.yaml`'s `overrides` holds `ws` at 8.23.0
+  under wrangler's miniflare, which pins it to exactly 8.21.0.
 - **Why:** 8.21.0 has a memory-exhaustion denial of service through
   automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
   and miniflare's newest release still pins 8.21.0, so no wrangler bump
@@ -201,7 +201,7 @@ we have not scheduled, and a move still under way carry no date.
   each such grant to its name as the ended life's (fragment.rs
   `forget_grants`, `vault/ended`), so the name made again binds none. The
   registry asks every person's Vault, once, to bind them all to the life
-  holding each name (registry/vaults.rs, Registry step 21's
+  holding each name (registry/object/vaults.rs, Registry step 21's
   `vault_binds`; vault.rs `bind_all`).
 - **Why:** no agent or app lost a grant at the deploy that began naming
   lives.
@@ -507,6 +507,41 @@ we have not scheduled, and a move still under way carry no date.
   `legacy-visibility` lever.
 - **Retire by:** 2027-01-31: the operators narrow the ones `fragment
   operator reach` lists.
+
+## Agents made before their own computers
+
+- **Shortcut:** an agent whose runtime runs alone (every one but Hermes
+  and the platform's: agent-runtimes.js `ownComputer`) made before
+  FIN-1223 runs on its person's own computer. A page of its person's,
+  once it has read its runtime, moves it to a computer of its own at a
+  load when none of its chats says it works or waits and their
+  computer's view read its grants (agent-runtimes.js `moveAlone`,
+  shell.js `toOwn`): made, assigned there, taken off
+  theirs, then woken once, so its bridge follows its chats and a
+  subscription that names their computer names it ("Wake subscriptions
+  that name a computer"). The cell's one-way move onto an agent's own
+  computer (runs_on.rs `for_life`) is the rule and stays.
+- **Why:** Paul (2026-12-16) wanted every existing Claude agent on a
+  computer of its own; its key, chats, skills, memories and grants are
+  its fragment's, so they go with it.
+- **Risk:** what its runtime kept in their computer's `/data` (Claude
+  Code's install, its sign-in, its sessions' transcripts, its working
+  files) stays there: the agent asks to install and sign in again on its
+  own computer, as a new one does. One whose person opens no page stays
+  on their computer, working as before. A move cut short after its assign
+  is gone on with at the next load; an agent deleted before then stays a
+  row on their computer (its fragment gone: in their agents and its
+  cap, its guest running it, unable to act). A turn begun in the seconds
+  before its chats say so is dropped as it leaves. A chat whose wake
+  subscription still names their computer wakes its own only once that
+  has started and followed it: the move wakes it once, and a refused
+  wake leaves it to its next start (its chat opened, another chat's
+  record).
+- **Delete when:** no agent of a runtime that runs alone is on its
+  person's own computer, in preview and production (the bridge's
+  `agent.runtime` lines from a person's own computer name none for a
+  week). Then drop `moveAlone`, `createRuntimes`' `read` and their tests.
+- **Retire by:** 2027-02-28.
 
 ## An app facet's subrequests are the account's, for the facet's life
 
@@ -1206,8 +1241,9 @@ we have not scheduled, and a move still under way carry no date.
   should every fragment need all this machinery"), and the move's code
   is removed (FIN-463's debt entry). An object leaves as a Wasm module
   of its own in the cell's Worker (decision 72): SearchIndex first
-  (FIN-993), then the Computer (FIN-986), its egress staying the cell's;
-  next the Migrations object and the export's archive builder.
+  (FIN-993), then the Computer (FIN-986), its egress staying the cell's,
+  then the Registry (FIN-983); next the Migrations object and the
+  export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 
@@ -1875,3 +1911,49 @@ we have not scheduled, and a move still under way carry no date.
   fragment's platform runs, that reports back), and always on is gone
   with it. Then `fragment awake`, its route and the lifecycle's holds go
   together.
+
+## The shell is JavaScript beside its first TypeScript
+
+- **Shortcut:** cell/shell's modules are JavaScript, unchecked, beside
+  the TypeScript that `cargo xtask check` type-checks (place.ts, and the
+  wire's types, wire.ts). A new module is TypeScript; an old one
+  becomes TypeScript on its own, with a change to it big enough to
+  carry it (FIN-1266), not in one rewrite.
+- **Why:** the shell is about 50 modules and 880 KB written over a year;
+  a rewrite at once would hold every other shell change for weeks, and
+  leave finite.chat frozen while it lands. esbuild bundles both alike, so
+  each module can move on its own (crates/templates/bundle.rs).
+- **Risk:** a call from JavaScript into a typed module is not checked: a
+  wrong argument fails as it always did, at run time, in the e2e or for
+  a person.
+- **Delete when:** no `.js` module of cell/shell is left but the service
+  worker (`alerts-sw.js`, a classic script) and `vendor/`, and
+  `checkJs` has nothing to check.
+- **Retire by:** 2027-06-30.
+
+## A chat page tells a shell twice what it held at its hello
+
+- **Shortcut:** a chat page whose hello (`agents?`) says it holds
+  something (`busy`) tells `busy` again right after it
+  (templates/chat/site/chat.js, the hello).
+- **Why:** a shell of an older release takes every hello as a page that
+  holds nothing, and would reload over a file chosen before the page's
+  first frame; a shell open across a deploy can frame a newer page.
+- **Risk:** none past one more message per hello that holds something.
+- **Delete when:** production has served a hello's `busy` for a week:
+  every shell open then has reloaded into a release that reads it.
+- **Retire by:** 2027-01-31.
+
+## Telegram's connect takes a `platform` it does not read
+
+- **Shortcut:** the Telegram connector's `connect` keeps `platform` in
+  its input's schema (templates/telegram/fragment.json) and never reads
+  it: its webhook goes to the inbox the platform says (`job.inbox`,
+  FIN-1294).
+- **Why:** a setup page loaded before that release still sends it, and
+  an input with a property its schema lacks is refused (400), so its
+  Connect would fail.
+- **Risk:** none: an unread string of at most 200 characters.
+- **Delete when:** production has served the page that sends none for a
+  week: every page open then has reloaded.
+- **Retire by:** 2027-01-31.

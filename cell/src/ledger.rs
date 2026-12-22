@@ -1065,7 +1065,10 @@ impl LedgerCell {
                     row.at_ms = row.at_ms.saturating_add(offset);
                 }
                 let book = &self.cfg.book;
-                reply(self.mutate(move |l, s, now| l.meter(s, &m, now, book)).await?)
+                // whose rows they are: a $200 seat's own computer is the one
+                // its awake time is covered on (`core::covers`)
+                let payer = Payer::parse(&payer).expect("the payer header parsed above");
+                reply(self.mutate(move |l, s, now| l.meter(s, &payer, &m, now, book)).await?)
             }
             MaySpend::PATH => {
                 let q: MaySpend = decode(&body)?;

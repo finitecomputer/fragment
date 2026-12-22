@@ -23,7 +23,10 @@ use fragment_bridge::driver::{self, Config};
 use fragment_bridge::engine::Settings;
 use fragment_bridge::runtime::relay::{Relay, RelayConfig};
 use fragment_bridge::runtime::script::{Script, ScriptConfig};
-use fragment_bridge::runtime::claude::{Claude, ClaudeConfig};
+use fragment_bridge::runtime::antigravity::{self, Antigravity};
+use fragment_bridge::runtime::claude::{self, Claude};
+use fragment_bridge::runtime::cli::{self, CliConfig};
+use fragment_bridge::runtime::codex::{self, Codex};
 use fragment_bridge::runtime::{Runtime, Runtimes};
 use fragment_bridge::{ev, limits, screen};
 
@@ -47,34 +50,50 @@ fn parse_ms(name: &str, default: u64) -> u64 {
     }
 }
 
-/// The runtimes the bridge runs: the default (`runtime()`), and Claude Code
-/// for agents whose `agent.json` names `claude`, only where the image sets
-/// `BRIDGE_CLAUDE_BIN` (docs/bridge.md, "The Claude runtime").
+/// The runtimes the bridge runs: the default (`runtime()`), and each coding
+/// agent's CLI (Claude Code, Codex, Antigravity) for agents whose
+/// `agent.json` names it, only where the image sets its `BRIDGE_<NAME>_BIN`
+/// (docs/bridge.md, "The coding agents' runtimes").
 fn runtimes() -> Runtimes {
-    let r = Runtimes::from(runtime());
-    let Some(bin) = env("BRIDGE_CLAUDE_BIN") else { return r };
-    let run_as = env("BRIDGE_CLAUDE_USER").map(|u| {
-        let (uid, gid) = u.split_once(':').unwrap_or_else(|| fail("BRIDGE_CLAUDE_USER is uid:gid"));
-        (uid.parse().unwrap_or_else(|_| fail("BRIDGE_CLAUDE_USER's uid is a number")), gid.parse().unwrap_or_else(|_| fail("BRIDGE_CLAUDE_USER's gid is a number")))
+    let mut r = Runtimes::from(runtime());
+    if let Some(config) = cli_config("CLAUDE", claude::config_dir, claude::INSTALLER) {
+        r = r.with(claude::NAME, Box::new(Claude { config }));
+    }
+    if let Some(config) = cli_config("CODEX", codex::config_dir, codex::INSTALLER) {
+        r = r.with(codex::NAME, Box::new(Codex { config }));
+    }
+    if let Some(config) = cli_config("ANTIGRAVITY", antigravity::config_dir, antigravity::INSTALLER) {
+        r = r.with(antigravity::NAME, Box::new(Antigravity { config }));
+    }
+    r
+}
+
+/// A coding agent's CLI runtime, from its `BRIDGE_<NAME>_*` settings: none
+/// unless the image sets its `BIN`. Its `HOME` is the person's, where they
+/// installed it and signed in (its own folder, `config_dir`, in it): the
+/// agent runs that same CLI. Its person installs it from a turn's card
+/// (Paul, FIN-233), with its maker's installer, or the stand-in a test
+/// image names.
+fn cli_config(name: &str, config_dir: fn(&std::path::Path) -> PathBuf, installer: &str) -> Option<CliConfig> {
+    let var = |k: &str| format!("BRIDGE_{name}_{k}");
+    let bin = env(&var("BIN"))?;
+    let run_as = env(&var("USER")).map(|u| {
+        let (uid, gid) = u.split_once(':').unwrap_or_else(|| fail(&format!("{} is uid:gid", var("USER"))));
+        (uid.parse().unwrap_or_else(|_| fail(&format!("{}'s uid is a number", var("USER")))), gid.parse().unwrap_or_else(|_| fail(&format!("{}'s gid is a number", var("USER")))))
     });
-    // the person's home, where they installed it and signed in (its
-    // `.claude`): the agent runs that same Claude Code
-    let home = PathBuf::from(env_or("BRIDGE_CLAUDE_HOME", "/data/claude"));
-    let config = ClaudeConfig {
+    let home = PathBuf::from(env_or(&var("HOME"), &format!("/data/{}", name.to_lowercase())));
+    Some(CliConfig {
         bin: PathBuf::from(bin),
-        config_dir: fragment_bridge::runtime::claude::config_dir(&home),
+        config_dir: config_dir(&home),
         home,
-        work_dir: PathBuf::from(env_or("BRIDGE_CLAUDE_WORK_DIR", "/data/work")),
-        state_dir: PathBuf::from(env_or("BRIDGE_CLAUDE_STATE_DIR", "/data/bridge/claude")),
-        model: env("BRIDGE_CLAUDE_MODEL"),
-        idle: Duration::from_millis(parse_ms("BRIDGE_CLAUDE_IDLE_MS", 300_000)),
-        drain: Duration::from_millis(fragment_bridge::runtime::claude::DRAIN_MS_DEFAULT),
+        work_dir: PathBuf::from(env_or(&var("WORK_DIR"), "/data/work")),
+        state_dir: PathBuf::from(env_or(&var("STATE_DIR"), &format!("/data/bridge/{}", name.to_lowercase()))),
+        model: env(&var("MODEL")),
+        idle: Duration::from_millis(parse_ms(&var("IDLE_MS"), 300_000)),
+        drain: Duration::from_millis(cli::DRAIN_MS_DEFAULT),
         run_as,
-        // its person installs it from a turn's card (Paul, FIN-233), with
-        // Anthropic's installer, or the stand-in a test image names
-        installer: Some(env_or("BRIDGE_CLAUDE_INSTALLER", fragment_bridge::runtime::claude::INSTALLER)),
-    };
-    r.with(fragment_bridge::runtime::claude::NAME, Box::new(Claude { config }))
+        installer: Some(env_or(&var("INSTALLER"), installer)),
+    })
 }
 
 /// The runtime agents that name none run (`runtime::DEFAULT`): Hermes'
