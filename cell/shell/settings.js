@@ -262,7 +262,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     // what failed on its way is read again by itself once these render
     const settle = () => readAgain(ticket, reads.filter((r) => r.error));
     if (mySeat) setGuest(mySeat.guest);
-    setSeat(mySeat?.seat ?? null);
+    setSeat(mySeat?.seat ?? null, mySeat?.org);
     const emails = (person().subjects ?? []).map((x) => x.email).filter(Boolean);
     // who is signed in: their picture, changed from the picture itself (a
     // pencil over it on hover or focus, as an agent's: agent-settings.js),

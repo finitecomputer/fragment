@@ -943,24 +943,7 @@ fragment rotate my-thing --view                            # a new share link
 fragment access                                            # who can open each fragment you own, by email
 fragment invites                                           # invites waiting for your yes: name, role, title, from whom
 fragment invites accept their-thing--k3x9                  # yes: shared with you now (decline: no)
-fragment owner show my-thing                               # who owns it: you, or your org
-fragment owner move my-thing --org                         # yours into your org (its admins own it, it pays)
-fragment owner move team-thing --to bea@example.com        # your org's to a person, once they accept
-fragment owner withdraw my-thing                           # take back the move waiting
-fragment moves                                             # moves waiting for your yes, or your org's
-fragment moves accept team-thing--k3x9                     # yes: it is yours (or your org's) now (decline: no)
 ```
-
-An app (or a brain) is owned by a person or by their org. An org's
-admins are its apps' owner: each manages it as its owner does, and the
-org pays for it (its own credit: an org with none refuses to take one).
-A move is offered by the owner and accepted by the new owner: your app
-into your org (`owner move --org`), accepted by one of its admins, or
-your org's app to a person by email (`owner move --to`), accepted by
-them; it moves at once when you speak for both (an admin moving an app
-of theirs in). Whoever offered it stays in as an editor. A person's
-agents, chats and skills never move; nor does a connector. Moves are a
-person's own, in person: an agent's are refused.
 
 Anything with an `@` is an email. The platform mails it an invite, and
 whoever signs in as it accepts or declines it on the platform's page (or
@@ -980,6 +963,22 @@ A private home shares nothing beyond its members (`fragment status`
 says `membersOnlyHere`): every fragment there is `members`, a new one
 too, whatever was set before, and `link` and `public` are refused (403
 `members_only_here`). Add people by name.
+
+## App ownership
+
+Move an app or brain to your org, or give one of your org’s apps to
+someone by email. The new owner accepts unless you can act for both
+sides. You keep edit access.
+
+```
+fragment owner show my-thing
+fragment owner move my-thing --org
+fragment owner move team-thing --to user@example.com
+fragment owner withdraw my-thing
+fragment moves                           # offers for you or your org
+fragment moves accept team-thing--k3x9
+fragment moves decline team-thing--k3x9
+```
 
 ## Your ledger
 
@@ -1484,10 +1483,9 @@ fragment comment resolve|reopen|rm <app> <id>
 fragment access                          # who can open what you own
 fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them
-fragment owner show|withdraw <name>      # who owns it; take back its move
-fragment owner move <name> --org | --to <email>   # in person: into your org, or your org's to a person
-fragment moves                           # the moves waiting for your yes, or your org's
-fragment moves accept|decline <name>     # in person
+fragment owner show|withdraw <name>
+fragment owner move <name> --org | --to <email>
+fragment moves [accept|decline <name>]
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment verify <brain> --page <path> [--from FILE | --dir D]

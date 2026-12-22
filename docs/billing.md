@@ -253,8 +253,8 @@ The wipe stays a signed CLI call. It is a row of SPECIAL-CASE-INVENTORY.md.
 - **Billing**, in Settings: a guest sees the seat's offer; a seat holder
   their seat, credit ("left", or "owed" below zero) and the pack; anyone
   offered something, each offer to accept or decline; an org's admin its
-  seats and the apps it owns (each opening its sharing, where it moves
-  back to a person); who pays, the portal; a lapsed person, how to pay
+  seats and the apps it owns, each with Sharing and Ownership controls.
+  Whoever pays sees the portal; a lapsed person, how to pay
   again.
 - `GET /api/seat` alone says who is a guest and what things cost
   (`offer`), so the welcome, home and Billing never disagree.

@@ -23,6 +23,8 @@
 // its seats offered and removed as any paying org's, with no price, card or
 // portal. Every value is text, never markup.
 
+import { ownership } from "./app-ownership.js";
+import { EMBEDDED } from "./embedded.js";
 import { icon } from "./icons.js";
 
 const KIND = { seat: "Seat whose computer sleeps when idle", seat_always_on: "Always-on seat" };
@@ -501,11 +503,11 @@ export async function billingSections(helpers, ledger, mine, back) {
   // a trial is for a seat of one (docs/billing.md, "Trials"): no seat is added while it runs
   const trial = !!seat?.trialEnds;
   // the apps their org owns (FIN-222), to its admins, alone in it or not
-  const apps = mine.admin && org && !org.error ? [orgAppsSection(org)] : [];
+  const apps = mine.admin && org && !org.error ? [orgAppsSection()] : [];
   if (!alone) return org ? [billing, orgSection(org, offer, mine.pays, trial), ...apps] : [billing];
   // an admin alone adds seats for others: where something is sold, or by invoice
   const invoiced = !!org?.invoiced || mine.invoiced;
-  if (!offer && !invoiced) return [billing];
+  if (!offer && !invoiced) return [billing, ...apps];
   const more = el("div", "settings-actions");
   const others = el("button", "quiet", "Add seats for others");
   others.type = "button";
@@ -521,37 +523,23 @@ export async function billingSections(helpers, ledger, mine, back) {
   return [billing, ...apps];
 }
 
-/**
- * The apps an admin's org owns (`GET /api/org/apps`, FIN-222): each by its
- * title, with its sharing (the share sheet, in a tab of its own), where
- * its owner section moves it to a person. Its admins own each one; a
- * person's own app moves into the org from its sharing. Filled as the
- * list arrives, so Settings never waits on it.
- */
-function orgAppsSection(org) {
-  const { el, section, actionLine } = h;
-  const box = section(org.name ? `${org.name}'s apps` : "Org apps");
+function orgAppsSection() {
+  const { el, section, actionLine, api, reopen } = h;
+  const box = section("Org apps");
   box.id = "settings-org-apps";
-  const said = el("p", "muted", "Reading your org's apps…");
-  box.append(said);
-  h.api("GET", "/api/org/apps").then(
-    (v) => {
-      said.remove();
-      const apps = v.apps ?? [];
-      if (!apps.length) {
-        box.append(el("p", "muted", `${org.name || "Your org"} owns no apps yet. Move one of yours here from its sharing.`));
-        return;
-      }
+  api("GET", "/api/org/apps").then(
+    ({ apps }) => {
+      if (!apps.length) box.append(el("p", "muted", "No apps yet."));
       for (const app of apps) {
-        const open = el("a", "quiet", "Sharing");
-        Object.assign(open, { href: `/share/${encodeURIComponent(app.name)}`, target: "_blank", rel: "noopener" });
-        box.append(actionLine(app.title || app.name, open));
+        const share = el("a", "quiet", "Sharing");
+        Object.assign(share, { href: `/share/${encodeURIComponent(app.name)}`, target: "_blank", rel: "noopener" });
+        const actions = el("div", "settings-actions");
+        actions.append(share);
+        if (!EMBEDDED) actions.append(ownership({ el, api }, app, reopen));
+        box.append(actionLine(app.title || app.name, actions));
       }
-      box.append(el("p", "muted", "Its admins own your org's apps, and it pays for them."));
     },
-    (e) => {
-      said.textContent = plainly(e, { not_admin: "Only your org's admins see its apps." }, "Your org's apps couldn't be read. Open Settings again to try again.");
-    },
+    () => box.append(el("p", "muted", "Couldn’t load your org’s apps.")),
   );
   return box;
 }

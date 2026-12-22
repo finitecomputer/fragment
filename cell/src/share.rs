@@ -8,8 +8,6 @@
 //!   GET  /share/<name>         the sheet: who is in (emails and pictures) and their roles;
 //!                              for the owner, adding people by email, the invites waiting,
 //!                              roles, removing, who may open it, and its share link (copy, a new one);
-//!                              who owns it, and to its owner (its org's admins, for an
-//!                              org's app) moving it to their org or to a person (moves.rs);
 //!                              for a member, leaving
 //!   POST /share/<name>         one change (`action`), then back to the sheet
 //!   GET  /api/access           the fragments a person owns, and who may open each (`access`)
@@ -74,7 +72,6 @@ use crate::registry::calls::{self, Profile};
 use crate::registry::invites::{AnswerInvite, InvitesFor};
 use crate::routed::{Routed, Signed};
 use fragment_core::gather::Gathered;
-use fragment_proto::owner::{AppOwner, MoveTo, OwnerRef};
 
 /// A form of a few short fields (the longest: an email).
 const FORM_MAX_BYTES: usize = 4 * 1024;
@@ -551,9 +548,6 @@ struct Sheet {
     /// and says so.
     members_only_here: bool,
     profiles: BTreeMap<String, Profile>,
-    /// Who owns it, and, to its owner, the move waiting and the org it
-    /// could move into (moves.rs): its members'.
-    owned: Option<AppOwner>,
     /// The page's form token.
     form: String,
 }
@@ -579,8 +573,6 @@ enum Flash {
     Already { who: String, role: Role },
     /// A change the sheet shows no other way.
     Done(&'static str),
-    /// One whose words name someone (a move's).
-    Said(String),
     Refused(String),
 }
 
@@ -621,15 +613,8 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
             _ => Ok(vec![]),
         }
     };
-    // who owns it (an org's app's members see its name), read beside them
-    let owned = async {
-        match role {
-            Some(_) => ask::<AppOwner>(env, url, name, who, Method::Get, "/api/owner", None).await.map(Some),
-            None => Ok(None),
-        }
-    };
-    let ((invites, profiles), owned) = join(join(invites, profiles(env, named)), owned).await;
-    let (invites, owned) = (invites?, owned?);
+    let (invites, profiles) = join(invites, profiles(env, named)).await;
+    let invites = invites?;
     Ok(Sheet {
         me: who.id.clone(),
         role,
@@ -646,7 +631,6 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         shut: status.link_shut,
         members_only_here: status.members_only_here,
         profiles,
-        owned,
         form: form::issue(session, &purpose("share", name), js::now_ms()),
     })
 }
@@ -756,54 +740,6 @@ fn shown_url(url: &str) -> &str {
     bare.strip_suffix('/').unwrap_or(bare)
 }
 
-/// Who owns it (FIN-222; moves.rs): an org's app names its org, to its
-/// members; and to its owner, a move: a person's app into their org, an
-/// org's to a person by email, or the move waiting, taken back. Each asks
-/// a second click; a person's own app in no org says nothing here.
-fn owner_section(sheet: &Sheet) -> String {
-    let Some(owned) = &sheet.owned else { return String::new() };
-    let org_name = |o: &OwnerRef| esc(o.shown());
-    let mut body = match &owned.owner {
-        OwnerRef::Org { .. } => format!(
-            "<p class=\"owner-line\"><b>{o}</b> owns it. Its admins manage it, and {o} pays for it.</p>",
-            o = org_name(&owned.owner)
-        ),
-        OwnerRef::Person { .. } if sheet.owner() && owned.your_org.is_some() => "<p class=\"owner-line\">You own it, and you pay for it.</p>".to_string(),
-        OwnerRef::Person { .. } => return String::new(),
-    };
-    match (&owned.moving, &owned.owner, &owned.your_org) {
-        _ if !sheet.owner() => {}
-        (Some(moving), _, _) => {
-            body += &format!("<p class=\"hint\">Waiting for <b>{}</b> to accept it.</p>", esc(moving.to.shown()));
-            body += &action_form(sheet, "move-withdraw", "<button class=\"quiet\" data-confirm=\"Take it back?\" data-arm disabled>Take back</button>", "move");
-        }
-        (None, OwnerRef::Person { .. }, Some(org)) => {
-            body += &format!(
-                "<p class=\"hint\">Move it to {n}, and {n} owns it and pays for it, its admins manage it, and you stay in as an editor.</p>",
-                n = esc(&org.name)
-            );
-            body += &action_form(
-                sheet,
-                "move-org",
-                &format!("{}<button data-confirm=\"Move it to {n}?\" data-arm disabled>Move to {n}</button>", hidden("org", &org.id), n = esc(&org.name)),
-                "move",
-            );
-        }
-        (None, OwnerRef::Org { .. }, _) => {
-            body += "<p class=\"hint\">Give it to a person, and once they accept, they own it and pay for it, and you stay in as an editor.</p>";
-            body += &action_form(
-                sheet,
-                "move-person",
-                "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Their email\" autocomplete=\"off\" aria-label=\"their email\"></div>\
-                 <button data-confirm=\"Give it to them?\" data-arm disabled>Give</button>",
-                "add move",
-            );
-        }
-        _ => {}
-    }
-    format!("<section><h2>Owner</h2>{body}</section>")
-}
-
 fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     let mut out = format!("<button type=\"button\" class=\"close\" aria-label=\"Close\" data-done>{}</button>", svg("i", CLOSE));
     match flash {
@@ -830,12 +766,9 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             role_phrase(role)
         ),
         Some(Flash::Done(what)) => out += &format!("<div class=\"flash\"><p>{what}</p></div>"),
-        Some(Flash::Said(what)) => out += &format!("<div class=\"flash\"><p>{}</p></div>", esc(&what)),
         Some(Flash::Refused(why)) => out += &format!("<div class=\"flash error\"><p>{}</p></div>", esc(&why)),
         None => {}
     }
-
-    out += &owner_section(sheet);
 
     // the link: who can open it (its owner's switch, else what it is), what
     // that means, then its address and Copy
@@ -1105,26 +1038,6 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             Some(v) => ask(env, url, name, &who, Method::Put, "/api/visibility", body(&SetVisibility { visibility: v })).await,
             None => Err(CellError::invalid("choose who can open it")),
         },
-        // its owner: a move, offered or taken back (moves.rs)
-        "move-org" | "move-person" | "move-withdraw" => {
-            let moved = match field("action") {
-                "move-org" => ask::<AppOwner>(env, url, name, &who, Method::Post, "/api/owner", body(&MoveTo::Org { id: field("org").to_string() })).await,
-                "move-person" => ask::<AppOwner>(env, url, name, &who, Method::Post, "/api/owner", body(&MoveTo::Person { email: field("email").to_string() })).await,
-                _ => ask::<AppOwner>(env, url, name, &who, Method::Delete, "/api/owner/move", None).await,
-            };
-            match moved {
-                Ok(owned) => {
-                    let said = match (&owned.moving, &owned.owner) {
-                        (Some(m), _) => format!("Offered to {}: it moves once they accept.", m.to.shown()),
-                        (None, OwnerRef::Org { .. }) => format!("{} owns it now.", owned.owner.shown()),
-                        (None, OwnerRef::Person { .. }) if field("action") == "move-withdraw" => "Taken back: it stays where it is.".to_string(),
-                        (None, OwnerRef::Person { .. }) => format!("{} owns it now.", owned.owner.shown()),
-                    };
-                    return shown(env, cfg, url, name, &who, &session, Some(Flash::Said(said)), 200).await;
-                }
-                Err(e) => Err(e),
-            }
-        }
         // the share link only: the inbox's token is an integration's,
         // rotated with the CLI
         "rotate" => match ask::<IgnoredAny>(env, url, name, &who, Method::Post, "/api/rotate", Some(r#"{"scopes":["view"]}"#.to_string())).await {
@@ -1149,7 +1062,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
     };
     match done {
         Ok(_) => Ok(auth::redirect(&format!("/share/{name}"), &[])?.with_status(303)),
-        Err(e) if matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::NotFound | ErrorCode::AlreadyExists | ErrorCode::Forbidden | ErrorCode::RateLimited | ErrorCode::Conflict | ErrorCode::BudgetUsedUp) => {
+        Err(e) if matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::NotFound | ErrorCode::AlreadyExists | ErrorCode::Forbidden | ErrorCode::RateLimited) => {
             let status = e.code.status();
             // sharing refused while it has reach says so in the sheet's words
             let why = match e.reason {

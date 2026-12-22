@@ -1199,9 +1199,8 @@ and answers no move, for anyone.
 
 Each move waiting is also a notice of theirs (Notices, `move:<fragment>`),
 with Accept and Decline, and their pages are told when one changes, as
-for an invite. A `for` or a mandate on `/api/moves` is 400. The share
-sheet shows the owner and offers the move; Settings lists an org's apps
-to its admins (`GET /api/org/apps`, Seats and orgs); `fragment owner` and
+for an invite. A `for` or a mandate on `/api/moves` is 400. An app’s
+settings let its owner move it. Settings lists an org’s apps for its admins (`GET /api/org/apps`, Seats and orgs); `fragment owner` and
 `fragment moves` are the CLI's.
 
 ### Who has access to what

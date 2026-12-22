@@ -67,25 +67,21 @@ pub fn access_asked(fragment: &str, requester: &str, from: &str, title: &str) ->
     }
 }
 
-/// A move of `fragment` (titled `title` as it was offered) waiting on
-/// their yes (FIN-222): offered by `by` (their email, if anyone signs in
-/// as them now) to them, or to `org` (its name), whose apps they
-/// administer. A yes makes it the new owner's, billed to them; a no
-/// leaves it where it is.
+/// Keep the whole offer visible even in a collapsed notice.
 pub fn move_offered(fragment: &str, title: &str, by: Option<&str>, org: Option<&str>) -> Notice {
     let at = |verb: &str| format!("/api/moves/{fragment}/{verb}");
     let empty = || Value::Object(Map::new());
     let by = by.unwrap_or("Someone");
-    let text = match org {
-        Some(org) => format!("{by} offered it to {org}. Once it moves, {org} owns it and pays for it, and its admins manage it."),
-        None => format!("{by} offered it to you. Once it moves, you own it and pay for it."),
+    let offer = match org {
+        Some(org) => format!("{by} wants to move “{title}” to {org}."),
+        None => format!("{by} wants to give you “{title}”."),
     };
     Notice {
         id: format!("move:{fragment}"),
         kind: "move".into(),
         level: NoticeLevel::Info,
-        title: title.to_string(),
-        text: Some(text),
+        title: offer,
+        text: None,
         detail: None,
         until: None,
         actions: vec![NoticeAction::post("Accept", at("accept"), empty()).done("Moved"), NoticeAction::post("Decline", at("decline"), empty()).done("Declined")],
@@ -183,17 +179,16 @@ mod tests {
         assert_eq!(invite("notes--a2b4", false, "notes--a2b4", None).text.as_deref(), Some("Someone invited you to view it."));
     }
 
-    /// Goal: a move says who offered it to whom, and what a yes means (who
-    /// owns and pays for it), with its two answers' routes, so a client
-    /// draws it with no code of its own.
+    /// A single line names the app and recipient, with both answers.
     #[test]
     fn a_move_in_words_with_its_answers() {
         let n = move_offered("garden--k3x9", "Garden plans", Some("mover@example.com"), Some("The Team"));
-        assert_eq!((n.id.as_str(), n.kind.as_str(), n.level, n.title.as_str()), ("move:garden--k3x9", "move", NoticeLevel::Info, "Garden plans"));
-        assert_eq!(n.text.as_deref(), Some("mover@example.com offered it to The Team. Once it moves, The Team owns it and pays for it, and its admins manage it."));
+        assert_eq!((n.id.as_str(), n.kind.as_str(), n.level), ("move:garden--k3x9", "move", NoticeLevel::Info));
+        assert_eq!(n.title, "mover@example.com wants to move “Garden plans” to The Team.");
+        assert_eq!(n.text, None);
         let routes: Vec<(&str, &str, Value)> = n.actions.iter().map(|a| (a.label.as_str(), a.post.as_deref().unwrap_or(""), a.body.clone().unwrap_or_default())).collect();
         assert_eq!(routes, vec![("Accept", "/api/moves/garden--k3x9/accept", json!({})), ("Decline", "/api/moves/garden--k3x9/decline", json!({}))]);
-        assert_eq!(move_offered("notes--a2b4", "notes--a2b4", None, None).text.as_deref(), Some("Someone offered it to you. Once it moves, you own it and pay for it."));
+        assert_eq!(move_offered("notes--a2b4", "Notes", None, None).title, "Someone wants to give you “Notes”.");
     }
 
     /// Goal: a request for access is told its owner by the requester's

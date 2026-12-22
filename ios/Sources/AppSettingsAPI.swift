@@ -46,17 +46,13 @@ struct AppMember: Decodable, Identifiable, Sendable {
 struct AppOwner: Decodable, Sendable {
     struct Ref: Decodable, Sendable {
         let kind: String
-        let id: String
         var email: String?
         var name: String?
         var isOrg: Bool { kind == "org" }
-        /// How it is named: an org's name, a person's email, else its id.
-        var shown: String { name ?? email ?? id }
+        var shown: String { name ?? email ?? (isOrg ? "your org" : "the recipient") }
     }
     struct Moving: Decodable, Sendable {
         let to: Ref
-        let by: String
-        let at: Int64
     }
     struct Org: Decodable, Sendable {
         let id: String
@@ -65,6 +61,11 @@ struct AppOwner: Decodable, Sendable {
     let owner: Ref
     var moving: Moving?
     var yourOrg: Org?
+}
+
+struct OrgApps: Decodable, Sendable {
+    let org: AppOwner.Org
+    let apps: [FragmentSummary]
 }
 
 struct AppInvite: Decodable, Identifiable, Sendable {

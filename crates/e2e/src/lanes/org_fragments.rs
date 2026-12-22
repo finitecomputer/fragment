@@ -57,17 +57,20 @@ fn listed(api: &Api, who: &Keys, path: &str, key: &str, name: &str) -> Option<St
     r.body[key].as_array()?.iter().find(|f| f["name"] == name)?["role"].as_str().map(str::to_string)
 }
 
-/// The owner section of a share sheet, brought into view.
-const OWNER_SECTION: &str = "[...document.querySelectorAll('h2')].find((h) => h.textContent === 'Owner')?.scrollIntoView({ block: 'center' })";
+const SHARE: &str = "document.readyState === 'complete' && !!document.querySelector('main.share form.add input[role=combobox]') && !document.querySelector('main.share .move, main.share [name=action][value^=move], main.share .owner-line, main.share [data-ownership]') && !document.querySelector('[data-arm]:disabled')";
 
 /// A platform page as the person signed in as `session` sees it, at 1280
 /// and 390 px, light and dark, into the section's evidence `dir` (none
 /// without Chrome): each file, and whether `ready` held before it was taken.
 #[allow(clippy::too_many_arguments)]
-fn look(dir: &Path, api: &Api, chrome: &mut Option<Lease>, session: &str, path: &str, base: &str, ready: &str, scroll: &str) -> Result<Vec<(String, bool)>> {
+fn look(dir: &Path, api: &Api, chrome: &mut Option<Lease>, session: &str, path: &str, base: &str, ready: &str, open: &str) -> Result<Vec<(String, bool)>> {
     let Some(b) = chrome.as_mut() else { return Ok(vec![]) };
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
     let page = b.open(&format!("{}{path}", api.base))?;
+    if !open.is_empty() {
+        anyhow::ensure!(b.until(&page, &format!("!!document.querySelector({open:?})"), WAIT), "no {open} on {path}");
+        b.click(&page, open)?;
+    }
     let mut taken = vec![];
     for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
         b.viewport(&page, width, height, mobile)?;
@@ -76,9 +79,7 @@ fn look(dir: &Path, api: &Api, chrome: &mut Option<Lease>, session: &str, path: 
             let shown = b.until(&page, ready, Duration::from_secs(20));
             // the shell's colors ease over 150 ms: let them land
             std::thread::sleep(Duration::from_millis(400));
-            if !scroll.is_empty() {
-                let _ = b.eval(&page, &format!("({scroll}, true)"));
-            }
+            b.eval(&page, "document.getElementById('settings-org-apps')?.scrollIntoView({ block: 'center' }); true")?;
             let file = dir.join(format!("{base}-{width}-{scheme}.png"));
             b.screenshot(&page, &file)?;
             taken.push((file.display().to_string(), shown));
@@ -138,7 +139,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     // only: an owner lends nothing to an app its link opens)
     let made = api.create_with(&admin, json!({ "label": s.name("orgapp"), "template": "calories", "visibility": "members" }))?;
     let name = made.body["name"].as_str().context("the admin's app")?.to_string();
-    let other = api.create_with(&admin, json!({ "label": s.name("orgother"), "template": "calories", "visibility": "members" }))?;
+    let other = api.create_with(&admin, json!({ "label": s.name("orgother"), "title": "Lunch log", "template": "calories", "visibility": "members" }))?;
     let other_name = other.body["name"].as_str().context("the admin's other app")?.to_string();
     let before = owner(api, &admin, &name);
     s.ok(
@@ -149,7 +150,10 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
             && before.get("moving").is_none(),
         &before,
     );
-    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "sheet-yours", "document.body.innerText.includes('Move to')", OWNER_SECTION)?);
+    let settings = format!("[data-ownership='{name}']");
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "share", SHARE, "")?);
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/apps", "apps", &format!("!!document.querySelector({settings:?})"), "")?);
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/apps", "move", "document.querySelector('#ownership-title')?.textContent.startsWith('Move “')", &settings)?);
     // what its owner lent it (a call grant), and their agent in it, an editor
     let lent = api.signed(&admin, "PUT", &format!("/api/f/{name}/grants"), Some(&json!({ "target": other_name, "op": "today" })))?;
     let (agent, agent_id) = api.own_agent(&admin)?;
@@ -185,7 +189,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
             && grants.body["grants"] == json!([]),
         json!({ "moved": moved.body, "role": status.body["role"], "members": members.body, "grants": grants.body }),
     );
-    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "sheet-orgs", "document.body.innerText.includes('Give it to a person')", OWNER_SECTION)?);
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "share-org", SHARE, "")?);
     let regrant = api.signed(&admin, "PUT", &format!("/api/f/{name}/grants"), Some(&json!({ "target": other_name, "op": "today" })))?;
     s.ok(
         "an org's app is lent nothing: its admin grants it no call of theirs (403), saying why",
@@ -212,6 +216,8 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
         listed_org && listed_own && org_apps.body["org"] == json!({ "id": org, "name": org_name }) && not_admin.status == 403,
         json!({ "org apps": org_apps.body, "member": not_admin.status }),
     );
+
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/settings", "give", "!!document.querySelector('dialog[open] input[type=email]')", &settings)?);
 
     // ---- the org pays its AI steps, whoever starts them
     let r = api.op(&admin, &name, "summarize", "s1", json!({}))?;
@@ -317,20 +323,39 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     );
 
     // ---- a member's offer into their org waits for an admin's yes
-    let made = api.create_with(&member, json!({ "label": s.name("orgmember"), "template": "calories", "visibility": "members" }))?;
+    let made = api.create_with(&member, json!({ "label": s.name("orgmember"), "title": "Meal planner", "template": "calories", "visibility": "members" }))?;
     let mine = made.body["name"].as_str().context("the member's app")?.to_string();
     // two ask for access to it: someone, and an admin of the org it goes to
     let (outsider_id, _) = ask_of(&api.person()?, &mine)?;
     let (second_id, _) = ask_of(&second, &mine)?;
     let on_member_before = asked_on(&member, &mine, &outsider_id).len() + asked_on(&member, &mine, &second_id).len();
+    // Let the member make and withdraw an offer from their app's settings.
+    if let Some(b) = &mut chrome {
+        b.set_cookie(&format!("{}/", api.base), "fragment_session", &api.sign_in(&Api::email_of(&member))?)?;
+        let page = b.open(&format!("{}/apps", api.base))?;
+        let button = format!("[data-ownership='{mine}']");
+        let submit = "dialog[open] button[type=submit]";
+        for label in ["Move", "Withdraw"] {
+            anyhow::ensure!(b.until(&page, &format!("!!document.querySelector({button:?})"), WAIT), "no ownership button");
+            b.click(&page, &button)?;
+            anyhow::ensure!(b.until(&page, &format!("document.querySelector({submit:?})?.textContent === {label:?}"), WAIT), "no {label}");
+            b.click(&page, submit)?;
+            if label == "Move" {
+                anyhow::ensure!(b.until(&page, "document.querySelector('dialog[open] p')?.textContent.startsWith('Waiting for')", WAIT), "no pending offer");
+                b.click(&page, "dialog[open] button[type=button]")?;
+            }
+            s.ok(label, b.until(&page, "!document.querySelector('#ownership-title')", WAIT) && owner(api, &member, &mine)["moving"].is_object() == (label == "Move"), &mine);
+        }
+        b.close(page)?;
+    }
     let offered = api.signed(&member, "POST", &format!("/api/f/{mine}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
     let on_admins = moves(api, &admin);
     let on_second = moves(api, &second);
     let notice = api.signed(&admin, "GET", "/api/notices", None)?.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == format!("move:{mine}").as_str()).cloned().unwrap_or(Value::Null);
     // an admin's Settings: the move's notice over it, and the org's apps
-    let notice_of = |f: &str| format!("document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-id=\"move:{f}\"]')");
-    let ready = format!("!!{} && !!document.querySelector('#settings-org-apps a[href=\"/share/{name}\"]')", notice_of(&mine));
-    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/settings", "settings-admin", &ready, "document.getElementById('settings-org-apps')?.scrollIntoView({ block: 'center' })")?);
+    let notice_of = |f: &str| format!("document.querySelector('#computer-notices:not([hidden]) .computer-notice[data-id=\"move:{f}\"]')?.innerText.match(/Accept\\s*Decline/) != null");
+    let ready = format!("{} && !!document.querySelector({settings:?})", notice_of(&mine));
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/settings", "settings-admin", &ready, "")?);
     let yes = api.signed(&second, "POST", &format!("/api/moves/{mine}/accept"), Some(&json!({})))?;
     let late = api.signed(&admin, "POST", &format!("/api/moves/{mine}/accept"), Some(&json!({})))?;
     let mine_status = api.status(&member, &mine)?;
@@ -340,7 +365,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
             && offered.body["moving"]["to"] == org_ref
             && on_admins.iter().any(|m| m["fragment"] == mine.as_str() && m["from"]["id"] == member_id.as_str())
             && on_second.iter().any(|m| m["fragment"] == mine.as_str())
-            && notice["text"].as_str().is_some_and(|t| t.contains(&org_name))
+            && notice["title"].as_str().is_some_and(|t| t.contains(&org_name)) && notice["text"].is_null()
             && yes.status == 200
             && yes.body["owner"] == org_ref
             && late.status == 404
@@ -368,17 +393,17 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let notice = notices.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == format!("move:{name}").as_str()).cloned().unwrap_or(Value::Null);
     let admins_view = owner(api, &admin, &name);
     let taker_session = api.sign_in(&Api::email_of(&taker))?;
-    shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "sheet-waiting", "document.body.innerText.includes('Take back')", OWNER_SECTION)?);
-    shots.extend(look(&evidence, api, &mut chrome, &taker_session, "/settings", "notice-offered", &format!("!!{}", notice_of(&name)), "")?);
+    shots.extend(look(&evidence, api, &mut chrome, &admin_session, "/settings", "waiting", "document.querySelector('dialog[open] button[type=submit]')?.textContent === 'Withdraw'", &settings)?);
+    shots.extend(look(&evidence, api, &mut chrome, &taker_session, "/settings", "notice-offered", &notice_of(&name), "")?);
     s.ok(
-        "an admin offers it to a person by email: it waits on their yes, which their moves and notices say (who offered it, and that they would own and pay for it); one offer waits at a time (409)",
+        "an admin offers it to a person by email: the notice names the sender and the app; one offer waits at a time (409)",
         offered.status == 200
             && offered.body["moving"]["to"]["email"] == Api::email_of(&taker).as_str()
             && admins_view["moving"]["to"]["id"] == taker_id.as_str()
             && again.status == 409
             && waiting.iter().any(|m| m["fragment"] == name.as_str() && m["from"] == org_ref && m["byEmail"] == Api::email_of(&second).as_str())
             && notice["kind"] == "move"
-            && notice["text"].as_str().is_some_and(|t| t.contains("you own it and pay for it")),
+            && notice["title"].as_str().is_some_and(|t| t.contains(&Api::email_of(&second)) && t.contains("wants to give you")) && notice["text"].is_null(),
         json!({ "offered": offered.body, "again": again.status, "moves": waiting, "notice": notice }),
     );
     let not_theirs = api.signed(&member, "POST", &format!("/api/moves/{name}/accept"), Some(&json!({})))?;
@@ -414,8 +439,8 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
 
     if chrome.is_some() {
         s.ok(
-            "what a person sees, at 1280 and 390 px, light and dark: their app's sheet offers their org; an org's app's sheet names it, gives it to a person and shows a move waiting; an admin's Settings lists the org's apps under a move's notice; the person offered one is told",
-            shots.len() == 20 && shots.iter().all(|(file, shown)| *shown && Path::new(file).is_file()),
+            "Share has no transfer controls. App settings offer Move, Give and Withdraw. Both recipients can Accept or Decline, at 1280 and 390 px in light and dark",
+            shots.len() == 32 && shots.iter().all(|(file, shown)| *shown && Path::new(file).is_file()),
             json!(shots),
         );
     }

@@ -105,10 +105,8 @@ Who can open a fragment is the person's to decide: before you make one
 public or share it with someone new, ask them in plain words, unless
 they asked for exactly that, and then say what you did.
 
-Who owns an app, them or their org, is theirs alone to change: moving
-it into their org, or their org's to a person, is their own act, in
-person (`fragment owner move`, or its sharing), never yours. An org's
-app is its org's: it pays for it, and lends it nothing of theirs.
+Only people can transfer apps or answer offers. Point them to the
+app’s settings or `fragment owner` and `fragment moves`.
 
 ## Design
 

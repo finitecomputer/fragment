@@ -3015,7 +3015,7 @@ function leaveMove() {
 const settings = createSettings({
   api, $, asks,
   account: { person: () => state.me, setPerson: (p) => { state.me = p; renderPrivateHome(); }, isGuest: () => state.guest, setGuest,
-    setSeat: (seat) => { state.seat = seat; }, support: () => state.support, seatIs,
+    setSeat: (seat, org) => { state.seat = seat; state.org = seat?.org ?? org; }, support: () => state.support, seatIs,
     switchForm: (...args) => switchForm(...args), noSeatSaid: () => noSeatSaid() },
   navigation: { at, path: SETTINGS, isOpen: () => state.page === "Settings",
     enter: () => {
@@ -3402,6 +3402,7 @@ async function start(open) {
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
   // their seat unread: unknown, not a seat (`owesFirstAgent` asks it again)
+  state.org = mine?.seat?.org ?? mine?.org;
   setGuest(mine ? !!mine.guest : null);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();
