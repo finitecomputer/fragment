@@ -52,10 +52,39 @@ After editing, read back the changed slides and inspect their rendering
 with `presentations.pages.getThumbnail` or the browser before delivering
 the presentation link.
 
+## One slide at a time
+
+When asked for only the command, return one shell code block and stop.
+Apply corrections silently. Leave out account notes, previous values
+and explanations.
+
+For a dry run, show the requested command without contacting Google.
+If the user has not named a Google account, start with `gws` as below.
+Omit the account prefix entirely, including placeholders. Deck and page
+IDs go in `--params`. Once the user names an account, prefix each command
+with the exact selector, for example `GOOGLE_ACCOUNT="Editorial"`.
+Keep it across turns until changed. Keep the deck ID when only the page
+or account changes.
+
+To replace text on one slide, put its object ID in `pageObjectIds` inside
+`replaceAllText`. Omitting the list applies the edit across the deck.
+Use a text selector with `matchCase` for an exact, case-sensitive match.
+
+```bash
+gws slides presentations batchUpdate --params '{"presentationId":"deck_90"}' --json '{"requests":[{"replaceAllText":{"containsText":{"text":"Draft","matchCase":true},"replaceText":"Final","pageObjectIds":["cover_2"]}}]}' --dry-run
+```
+
+For a thumbnail, use singular `pageObjectId` and the literal dotted query
+key `thumbnailProperties.mimeType` in `--params`.
+
+```bash
+gws slides presentations pages getThumbnail --params '{"presentationId":"deck_90","pageObjectId":"cover_2","thumbnailProperties.mimeType":"PNG"}' --dry-run
+```
+
 ## Source
 
 Adapted from Google Workspace CLI's [gws-slides v0.22.5](https://github.com/googleworkspace/cli/blob/705fb0ecac6f4249679958f6325b809b63fdde17/skills/gws-slides/SKILL.md), matching the image's pinned CLI. Apache-2.0; see [LICENSE](LICENSE).
 Fragment changes: authentication points to `google-workspace-finite`, schema
-discovery is reused, and batching, readback, license metadata and this
-source notice are added.
+discovery is reused, and batching, readback, single-slide examples, license
+metadata and this source notice are added.
 

@@ -60,7 +60,7 @@ Ten are Fragment platform contracts:
 | brain-finite | The brain template's files, search and wiki contract |
 | google-workspace-finite | Connected Google access through per-agent placeholders; gws, no local OAuth |
 | image-generation-finite | Metered Workers AI images through a fragment job |
-| model-council-finite | Fragment model tiers through the computer's model intercept |
+| model-council-finite | Independent reviews using the agent's platform routes and connected model providers |
 | chat-attachments-finite | A file sent in a Fragment chat as an attachment (`MEDIA:` in a reply), not by email or a path |
 | slides-finite | The slides template: a deck's build, its notes and presenting live |
 | disk-space-finite | Room on a computer's 20 GB disk: caches cleared, big files moved to storage (`fragment offload`) and back |
@@ -129,8 +129,9 @@ and token files, so the image omits it in favor of the managed connected
 account skill. `GOOGLE_OAUTH_ACCESS_TOKEN` is the connection's placeholder;
 the image's `gws` wrapper maps it to `GOOGLE_WORKSPACE_CLI_TOKEN`.
 
-The retained model-council helper uses `FRAGMENT_MODEL` and
-`FRAGMENT_AS_AGENT`, never a provider key. The image skill uses the
+The model-council helper groups routes by model ID. It uses the current
+agent's platform access and the computer's placeholders for connected
+model providers. The image skill uses the
 platform's `job.ai.image`, not Hermes' FAL tool (FAL is not offered by the
 default catalog). Perplexity research uses Hermes' native web tools with
 `PERPLEXITY_API_KEY`; the retained vendor/wallet integrations have narrow triggers and explicit prerequisites.

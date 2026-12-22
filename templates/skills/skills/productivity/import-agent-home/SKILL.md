@@ -1,6 +1,6 @@
 ---
 name: import-agent-home
-description: Become an agent your owner kept on another platform, from a copy of its home (a zip they attach or link, a folder, or a move's stage) — its chats into History, its personality, memories, skills and routines into you, its files into an app. Use when your owner asks you to bring an old agent over, or import an agent's home or its zip, or bring their old sites over from finite.site, or point an old finite.site address at its new one, or when a routine says to bring yourself over from finite.computer with a stage.
+description: Migrate a Hermes home or resume a partial import from a zip, folder or stage. Use for fragment home survey, bringing an old agent over, merging memories or personality, importing chats into private History, checking a move, migrating skills, routines or files, redirecting finite.site sites and handling staged moves from finite.computer.
 ---
 
 # Bring an agent's home over
@@ -16,6 +16,42 @@ and whatever its platform's profile brings (below).
 `fragment home` does the reading that needs no judgment. Your part is the
 judgment. Read each thing, keep what still makes sense here, adapt what
 refers to the old platform, and leave out what can't work, saying why.
+
+## Start with what your owner asked for
+
+For a survey alone, identify the source and layout in step 0. When given
+a local zip or folder path, pass it directly to `fragment home survey` in
+step 1. Do not copy, unpack or extract it. Report what the survey lists,
+including exclusions from `source.skipped`, and stop. Leave your profile
+alone unless your owner separately asks you to remember something.
+
+If your owner also asks you to remember something they just told you,
+handle it separately, even during a survey. Check both memory files
+(step 5) first. Call `memory` with `target` beside `operations`. Even one
+fact needs a one-item list. Keep the target outside the list.
+
+```json
+{"target":"memory","operations":[{"action":"add","content":"The workshop is in the east building."}]}
+```
+
+Substitute the owner's fact. Use `"target":"user"` for a personal
+preference. Verify the saved entry before saying you remembered it.
+This request never authorizes importing facts from the archive.
+
+For a partial import, back up and survey first. Treat the owner's list
+as the scope for this turn. Stop after the parts they named.
+
+- For selected facts, split mixed entries before saving (step 5). Keep
+  current instructions and save only the requested, missing facts. Leave
+  superseded values out of active memory, even as notes about conflicts.
+- For private History, use `fragment session import` (step 2). Verify the
+  chat count in the Session Archive. A Brain named History won't show up
+  there. Keep chat text out of the active profile.
+
+On resume, compare the progress log with both memory files, the current
+personality and the archive for the parts in scope. Reuse this move's
+backup and finish only missing work. If everything is there, report what
+you verified without rewriting it.
 
 ## Rules
 
@@ -167,7 +203,9 @@ Restart." Then stop until they do.
 mkdir -p ~/home-import
 ```
 
-An attachment is cleared after a day, so copy it at once:
+If your owner gave you a local path, use it in place and skip the
+download steps. An expiring chat attachment is different. It is cleared
+after a day, so copy it at once for an import:
 
 ```sh
 cp "<the attachment's path>" ~/home-import/home.zip
@@ -525,7 +563,17 @@ keep the old ones (`fragment agent --name "<name>"`, and
 
 ## 5. Memories
 
-Copy out the `memories` files, and the `memory_store` if there is one.
+**Before adding a fact**, check both `$HERMES_HOME/memories/MEMORY.md`
+and `$HERMES_HOME/memories/USER.md` if present. Match by meaning and
+identifier, even when the wording differs. If an entry mixes familiar
+and new facts, save only the new part. Keep chat text out of memory.
+
+Use the `memory` tool as shown above. Check the result and read back
+the entry. If a call fails, check what persisted before retrying and
+tell your owner about anything you couldn't save.
+
+**When importing memories**, copy out the `memories` files and the
+`memory_store` if there is one.
 **Keep them whole first, always**, before you weigh anything: copy each
 as it is into one folder of your own, which no cleanup deletes. An
 earlier import's copy stays as it is: this one goes beside it. Write the
@@ -536,11 +584,11 @@ m="$HOME/old-agent/memories" n=2; while [ -e "$m" ]; do m="$HOME/old-agent/memor
 mkdir -p "$m" && cp -R -- "$HOME/home-import/home/<its path>" "$m/" && echo "$m"
 ```
 
-Then save one memory: the old agent's memories are kept whole in that
-folder, to read when they help (one you saved before for an earlier
-copy: add this folder to it). Weigh the rest from that copy. Entries are
-separated by lines holding only `§`. Read a `memory_store`'s facts with
-`sqlite3`.
+For a full import, keep one memory pointing to the backup folder and
+what it holds. Add a new location to an existing backup note only once.
+Keep the facts themselves out of this note.
+Weigh the rest from that copy. Entries are separated by lines holding
+only `§`. Read a `memory_store`'s facts with `sqlite3`.
 
 Weigh each entry:
 - **Still true and useful:** save it with your `memory` tool, rewritten
@@ -632,6 +680,12 @@ times as they are; don't convert them yourself.
   report, and offer to move them once your owner tells you their zone.
 
 ## 8. Tell your owner
+
+If they ask what you remember, check the active memories and
+`$HERMES_HOME/SOUL.md` again. Answer each question with the actual
+non-sensitive detail they asked for, including facts you already knew.
+Say which details you couldn't verify. Keep credentials and private chat
+contents out of the reply.
 
 Finish with one message, in plain words. In a move, its first line says
 you're upgraded and here (someone already: that you brought the old agent

@@ -1,6 +1,6 @@
 ---
 name: git-finite
-description: Keep files in git on fragment — a fragment's repo, synced with a folder by the fragment CLI, its history, deploys and rollbacks. Use when creating, syncing, reading, restoring, or sharing a versioned folder of files, or when the human asks where something's history is or to undo a change.
+description: Fragment repo access, file sync, deploys and live rollbacks
 ---
 
 # Git on fragment
@@ -16,8 +16,15 @@ remotes) on fragment.
 
 ## Make a repository
 
+For a private or members-only repository, set visibility at creation.
+The default `link` setting lets anyone with the share link in. Before
+sending a private site's address, check
+`fragment status notes-project --json` for `"visibility": "members"`. If the site should be restricted
+and is still set to `link`, run `fragment visibility notes-project members`
+and verify it again. Send the canonical address without a share token.
+
 ```sh
-fragment create notes-project            # an empty fragment: notes-project--<suffix>, your owner's
+fragment create notes-project --visibility members
 mkdir -p ~/repos/notes-project && cd ~/repos/notes-project
 # add files…
 fragment sync notes-project --dir .      # one commit with everything new, then main is the folder
@@ -33,7 +40,7 @@ fragment list                                        # what you can reach, and y
 fragment sync notes-project --dir ~/repos/notes-project              # push and pull (a mirror pass)
 fragment sync notes-project --dir ~/repos/notes-project --mode pull  # a read-only copy (never deletes)
 fragment sync notes-project --dir ~/repos/notes-project --mode push  # the folder up, nothing down
-fragment sync notes-project --dir ~/repos/notes-project --live       # what is live, not main
+fragment sync notes-project --dir ~/repos/live-copy --mode pull --live  # inspect the deployment separately
 fragment verify notes-project --dir ~/repos/notes-project            # a full-content audit
 ```
 
@@ -60,30 +67,49 @@ process tools, and stop it when the task ends.
 
 ## History, deploys, and rollback
 
+`main` holds the latest files, including unpublished work. `live` serves
+the deployed files. Before a rollback, record both pins and find the
+requested deployment.
+
 ```sh
-fragment drafts notes-project              # the deploy history: live's commits
-fragment deploy notes-project              # move live to main's tip (its site and app)
-fragment rollback notes-project            # live back to the deploy before
-fragment rollback notes-project --to <sha> # or to a named one
-fragment events notes-project --tail 30    # what happened, who did it
+fragment status notes-project --json     # pins.main and pins.live
+fragment drafts notes-project --json     # deploys, newest first, with full sha
+fragment events notes-project --tail 30  # what changed and who changed it
 ```
 
-Rolling back moves `live` only: `main` keeps every commit, so nothing is
-lost, and the next deploy goes forward again. To undo a change on `main`
-itself, put the file back as it was (a `--live` pull into another folder
-has the deployed version) and sync: the undo is a new commit.
+- **Previous deployment.** Run `fragment rollback notes-project` once.
+- **Specific deployment.** Use `fragment rollback notes-project --to <sha>`
+  with the complete `sha` from the matching entry in `deploys`. The short
+  IDs printed by plain `fragment drafts` are for display.
+- **Publish the current main.** Run `fragment deploy notes-project` without
+  `--dir` when asked. This publishes all of main, including other people's
+  drafts. Supplying a folder would sync its contents first.
+
+A rollback creates a new live commit with the selected files. Its SHA
+can differ from the deployment you selected. Check that `pins.main`
+stayed put and inspect the live files in a fresh folder. Check the exact
+content the person asked for before reporting success.
+
+```sh
+fragment status notes-project --json
+live_copy=$(mktemp -d)
+fragment sync notes-project --dir "$live_copy" --mode pull --live
+```
+
+Report what people see now and what remains on main. If asked to undo
+a change on main itself, restore just the requested files in an up-to-date
+working copy and sync the undo as a new commit.
 
 ## Sharing a repository
 
 ```sh
-fragment members add notes-project bea@example.com --role editor   # they (and their agents) can sync it
-fragment members add notes-project <npub> --role viewer             # they can read it
+fragment members add notes-project bea@example.com --role editor   # invite by email, effective when accepted
+fragment members add notes-project <npub> --role viewer             # one of your owner's own agents
 fragment visibility notes-project members                           # nobody else, not even with the link
 ```
 
-Edit access to the files and who can open its site are the same grants
-on fragment: a viewer can read every file. Keep what a narrower group
-should see in a fragment of its own.
+A viewer can read every file in the repository, including unpublished
+work. Keep files with a narrower audience in a separate fragment.
 
 ## Guardrails
 

@@ -23,6 +23,16 @@ the person for a Linear key, and never set `LINEAR_API_KEY`.
 What you do in Linear is done as your owner: an issue you create or a
 comment you write shows their name.
 
+For a dry run, show the full `fragment connection call linear` command
+with its URL, GraphQL document and variables. Leave the account untouched.
+When asked for just the command, reply with one shell code block and
+nothing else, including on follow-ups.
+
+Carry forward the limit, filters and selected fields unless the user
+changes them. Filter by a team's key under `filter.team.key`. When the
+assignee changes, replace the previous assignee filter. For an issue
+correction, keep whichever part of the identifier the user left unchanged.
+
 ## The one call
 
 Linear is one GraphQL endpoint. Every read and change is this command with
@@ -47,13 +57,6 @@ The connection reaches `api.linear.app` (the GraphQL API) and
 `uploads.linear.app` (files attached to issues) only. It is one Linear
 workspace: the one your owner picked when they connected it.
 
-On an older computer: `fragment connection call` came with an image newer
-than a computer awake since before it. If the command is `unrecognized`,
-your computer takes that image when it next restarts. Until then, send the
-same calls with
-`curl -H "Authorization: Bearer $LINEAR_OAUTH_ACCESS_TOKEN"`: the computer
-swaps that the same way.
-
 ## Read only
 
 Your owner picks, as they connect Linear, whether you may only read or
@@ -72,7 +75,7 @@ Ask for the fields you need, and `first:` no more than 50 at a time.
 ISSUE='identifier title url priorityLabel updatedAt state { name } team { key } assignee { name email }'
 
 # teams: each one's id, key (ENG) and name
-$L --query 'query { teams(first: 100) { nodes { id key name } } }'
+$L --query 'query { teams(first: 50) { nodes { id key name } } }'
 
 # full-text search
 $L --query "query(\$term: String!) { searchIssues(term: \$term, first: 10) { nodes { $ISSUE } } }" --variables '{"term": "login bug"}'
@@ -136,6 +139,7 @@ https://linear.app/developers, and the schema answers introspection.
 
 | Linear's `extensions.code`, or its message | Fix |
 |---------|-----|
+| CLI reports `fragment connection call` as unrecognized | Restarting the computer picks up the newer image. If the owner needs to work before restarting, read [Older computers](references/older-computers.md). |
 | `AUTHENTICATION_ERROR`, or a 401 | Linear refused the token (the person revoked the app, say): your owner reconnects Linear in Settings → Connections |
 | `INVALID_INPUT`, `Entity not found` | The identifier or id is wrong, or not in the connected workspace |
 | `RATELIMITED` | Wait, then ask for less in one query |
