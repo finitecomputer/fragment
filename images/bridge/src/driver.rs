@@ -1472,12 +1472,11 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
     };
     // A routine's or an answer's turn runs in the chat it names, as that
     // chat's members say now (its door: the platform the runtime is told,
-    // `ChatView::door`), read here: that chat's own reader may have read
-    // none this life (a computer its routine woke). A read that failed in a
-    // way asking again may pass ends the follow, which reads the task again
-    // from the cursor, so a blip never runs it in the wrong conversation:
-    // only for a task the engine takes (`records::task_refused`), so one it
-    // ignores holds up none behind it.
+    // `ChatView::door`), read here, for a task the engine takes
+    // (`records::task_refused`): that chat's own reader may have read none
+    // this life (a computer its routine woke). A read that fails holds
+    // nothing, as a routine is never held for a look (its home's door,
+    // `home_of`): it runs with the view the engine has of that chat, if any.
     let task = records::task(&record.body);
     let taken = tasks && !code_task && record.at >= since && records::task_refused(&record, &agent.owner, &agent.identity).is_none();
     let input_view = match task.chat().filter(|c| taken && *c != agent.fragment) {
@@ -1485,7 +1484,6 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
             let mut of = ViewCache::new();
             match of.read(api, agent, chat, None).await {
                 Ok(()) => Some(of.view),
-                Err(e) if e.retryable() => return Some(Ended::Again(format!("the chat a task names did not read (seq {}): {e}", record.seq))),
                 Err(e) => {
                     crate::ev!("view.unread", { "fragment": chat, "error": e.to_string() });
                     None
