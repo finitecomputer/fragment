@@ -100,6 +100,12 @@ until a reply of that turn replaces it.
 
 - `text`: at most 32 KiB (more is cut). `kind` is absent or `"message"`.
   A body that is a bare string is a message with that text.
+- A person posting through the platform API to a release chat may add
+  `"fragmentSubject": {"name": "…", "npub": "…"}` to a message. The target
+  checks viewer access and its current life at send time. A stale or
+  unreadable link is refused. Readers of the message see the link. It
+  grants no access. A title, a pasted ID and the source chat alone
+  establish no association.
 - `reply_to`, optional: the `chat` seq of the message it quotes, a
   positive integer (anything else makes the body no message). The
   runtime is handed the quoted text, and whether it is the agent's own.
@@ -212,6 +218,12 @@ message is:
   agent keeps a conversation (its runtime's session) per room of a chat:
   one room's talk never sits in another's. Its owner's own words in a
   room are a relayed message with a `room`.
+- `ownerDm: true` on a door-stamped relay for this agent and owner says
+  the reply goes to the paired owner's private DM. It supplies an audience
+  note without changing the chat's session. If the member list does not
+  show just this agent and its owner, the turn gets a warning about other
+  readers instead. A record with any `room`
+  never gets this note. An absent marker makes no claim about privacy.
 - `context`: what was said in the room just before, oldest first, each
   `{name, text, at?}`. The bridge reads the newest 20, each text cut to
   640 bytes, and tells them before the message.

@@ -899,8 +899,8 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
 
 /// `GET /signin/known`'s answer (fragment.rs): the life that knows them.
 #[derive(serde::Deserialize)]
-struct Known {
-    life: String,
+pub(crate) struct Known {
+    pub(crate) life: String,
 }
 
 /// `GET /auth/frame?name=&return=`: a frame of the platform's own page (a

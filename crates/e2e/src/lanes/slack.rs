@@ -14,7 +14,9 @@
 //!   owner's same ask does, and its model call goes;
 //! - a teammate's DM is a room of its own;
 //! - a delivery not signed by its secret is refused, and one Slack sends
-//!   again is taken once.
+//!   again is taken once;
+//! - turned off after it was paired (FIN-1289), its owner's delete (Settings'
+//!   Remove) leaves nothing paired.
 //!
 //! A self-hosted stack without its public inbox allows no Slack (its
 //! platform is not on the internet): its door is refused, and the rest
@@ -202,16 +204,24 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let maples = said_to(&theirs);
     let owners_ask = whoami("owner-private");
     ran(&deliver(&Slack::dm(PAUL, &owners_ask, "1790000007.000100"), SIGNING.as_bytes())?);
-    let owners = said_to(&owners_ask);
+    // The stub appends the bridge's audience note after the fetched JSON.
+    // Check both parts so a missing private marker cannot pass unnoticed.
+    let owner_reply = said_to(&owners_ask);
+    let (owners, note) = owner_reply.split_once("\n\n(told: ").unwrap_or((&owner_reply, ""));
     // and its model call, which its owner's account pays (their own key too)
     let decide = "decide kale chips";
     ran(&deliver(&Slack::mention(DEPLOYS, MAPLE, decide, "1790000008.000100"), SIGNING.as_bytes())?);
     let decided = said_to(decide);
+    s.ok(
+        "only the paired DM gets the private Slack audience note",
+        note.starts_with("This turn is a private Slack DM with your paired owner.") && maples.contains("a room others share") && !maples.contains("a private Slack DM"),
+        &owner_reply,
+    );
     let (in_app, in_chat) = maples.split_once(" then ").unwrap_or((maples.as_str(), ""));
     let whose = |said: &str| serde_json::from_str::<Value>(said.strip_prefix("fetched 200: ").unwrap_or("")).map(|v| v["result"].clone()).unwrap_or(Value::Null);
     s.ok(
         "on a teammate's ask the agent acts for its owner, as if they had asked: its call to its owner's private app (the agent an editor there) goes as its owner's same ask does, its call in the chat goes, and its model call goes",
-        in_app.starts_with("fetched 200") && whose(in_app) == whose(&owners) && whose(&owners)["role"] == "editor" && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
+        in_app.starts_with("fetched 200") && whose(in_app) == whose(owners) && whose(owners)["role"] == "editor" && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
         json!({ "maple": maples, "owner": owners, "decided": decided }),
     );
 
@@ -255,6 +265,23 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
         "its token revoked, its agent's reply that Slack refuses ends its run, which succeeds saying so, never held, and keeps it as its door's trouble; a connect with its token again mends it, and its owner's DM is answered again",
         run["output"]["relayed"] == true && refused["status"] == "succeeded" && refused["output"] == json!({ "sent": 0, "why": "refused", "refused": REFUSED }) && after == before && trouble == REFUSED && r.status == 200 && mended && answered,
         json!({ "intake": run, "mirror": refused, "held": [before, after], "refused": trouble, "connect": r.body, "sent": slack.sent() }),
+    );
+
+    // its admin turns Slack off after its owner paired it (the lever, on
+    // this connector alone, stands in for the deployment's `messengers`,
+    // FIN-1289): its way out is Settings' Remove, the platform's delete,
+    // which needs no egress (#1932's review); its pairing, secrets and
+    // binding go with it
+    let lever = |p: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "connectors", "policy": p })));
+    anyhow::ensure!(lever(json!([{ "id": "simplex" }]))?.status == 200, "the connectors lever");
+    let before = state();
+    let gone = api.signed(c.owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let door = api.signed(c.owner, "GET", &format!("/api/f/{name}/door"), None)?;
+    let after = api.op(c.owner, &name, "state", "state-removed", json!({}))?;
+    s.ok(
+        "Slack turned off after its owner paired it: its owner's delete (Settings' Remove) goes, and leaves nothing paired: no connector, binding or state left to read",
+        before["paired"]["name"] == "Paul" && gone.status == 200 && door.status == 404 && after.status == 404,
+        json!({ "before": before, "delete": gone.body, "door": door.status, "state": [after.status, after.body] }),
     );
     Ok(())
 }

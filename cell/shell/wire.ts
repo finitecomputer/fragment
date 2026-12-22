@@ -265,6 +265,17 @@ export type Command = {
  */
 export type CommandKind = "stop_and_stage" | "retire" | "restart" | (string & {});
 
+/**
+ * A connected account of its person's (`GET /api/connections`) lent to apps
+ * through their Vault (`PutSecret::connection`, `Secret::connection`), with
+ * no token kept here. Single-account providers omit `account`; multi-account
+ * providers (`accounts_max`) name the chosen connected account id.
+ */
+export type ConnectionRef = {
+  account?: string | null;
+  provider: string;
+};
+
 export type Counts = {
   /** Records of its `events` channel. */
   events: number;
@@ -907,6 +918,8 @@ export type MessageHit = {
   at: number;
   channel: string;
   fragment: string;
+  /** A received copy with no current membership. Show the snippet without a link. */
+  retained?: boolean;
   /** The record's place in its channel. */
   seq: number;
   snippet: string;
@@ -1423,13 +1436,21 @@ export type PutSecret = {
   /**
    * The agents that may use it, each by its fragment's name (Paul,
    * 2026-11-09: per agent). With `apps`, at least one between them.
+   * Omitted for a connected account (`connection`), which lends to apps.
    */
-  agents: string[];
+  agents?: string[];
   /**
    * The apps that may use it, each under the name its code fills
    * (FIN-615, PR 12: per app, as per agent).
    */
   apps?: AppUse[];
+  /**
+   * A connected account of its person's (`GET /api/connections`) lent to
+   * apps through their Vault, with no token kept here (FIN-1101). Its
+   * provider's catalog row sets the allowed hosts and placements; `value`,
+   * `hosts`, `agents` and custom `place` are refused with it.
+   */
+  connection?: ConnectionRef | null;
   /**
    * The secret as its writer last read it (`Secret::revision`), or
    * `none` for a name not kept: one that changed since is refused (409)
@@ -1438,17 +1459,18 @@ export type PutSecret = {
   held?: string | null;
   /**
    * The only hosts it is ever sent to (exact DNS names); none, it is
-   * parked and fills nothing.
+   * parked and fills nothing. Omitted for a connected account (`connection`),
+   * whose provider's catalog row sets its hosts.
    */
-  hosts: string[];
+  hosts?: string[];
   /** Where it goes on a request; none, `Authorization: Bearer {}`. */
   place?: Place;
   /**
-   * With `held`, agents of `agents` it grants as they are now though it
-   * names them already: an agent made again since, which its person
-   * turns on again (Settings). Every other agent and app it grants
-   * already keeps the life it was granted, and each it adds is granted
-   * the life it holds now (docs/secrets.md, "A person's Vault").
+   * With `held`, agents of `agents` or apps of `apps` it grants as they
+   * are now though it names them already: a fragment made again since,
+   * which its person turns on again (Settings). Every other agent and app
+   * it grants already keeps the life it was granted, and each it adds is
+   * granted the life it holds now (docs/secrets.md, "A person's Vault").
    */
   renew?: string[];
   /**
@@ -1656,7 +1678,7 @@ export type ScheduleWhen = {
 /**
  * `GET /api/search?q=` (any signer): the signer's fragments whose title
  * or name match every word of the query, then the messages that do,
- * newest first, from the fragments they hold a role on now.
+ * newest first, including chat messages kept after leaving.
  */
 export type SearchAnswer = {
   fragments: ListedFragment[];
@@ -1667,6 +1689,11 @@ export type SearchAnswer = {
 export type Secret = {
   agents: string[];
   apps?: AppUse[];
+  /**
+   * The connected account this entry lends to its `apps` (no token is
+   * stored here); none for a pasted or signing secret.
+   */
+  connection?: ConnectionRef | null;
   hosts: string[];
   /**
    * The life each agent and app it names was granted in (FIN-678); none

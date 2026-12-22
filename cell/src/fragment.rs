@@ -1465,7 +1465,7 @@ impl FragmentCell {
             }
             (Method::Get, ["api", "file"]) => self.file(&caller, &query("path").unwrap_or_default()).await,
             (Method::Get, ["api", "events"]) => self.events(&caller, query("since").and_then(|s| s.parse().ok()).unwrap_or(0), query("tail")),
-            (Method::Get, ["api", "channels"]) => self.channels(&caller),
+            (Method::Get, ["api", "channels"]) => self.channels(&caller, query("joined").as_deref()),
             (Method::Get, ["api", "channels", channel]) => {
                 let (after, before, limit) = crate::channels::page_query(&caller.url)?;
                 self.channel(&caller, channel, after, before, limit).await

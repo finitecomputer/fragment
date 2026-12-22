@@ -598,6 +598,148 @@ impl Plan {
     }
 }
 
+/// Scans `Authorization: Basic ...` headers for `{{NAME}}` placeholders inside
+/// the decoded `user:password` payload so job fetches can fill lent connection
+/// credentials placed in Basic auth halves.
+pub fn basic_placeholders(headers: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = vec![];
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let Some((user, pass)) = basic_of(v) else { continue };
+        for half in [user, pass] {
+            for name in crate::secrets::placeholders(&half) {
+                if !out.iter().any(|existing| existing == name) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A job fetch's lent-connection placeholders, planned through `Plan::of` so
+/// app fetches and computer swaps share one placement checker and canonical
+/// renderer (FIN-1101 / FIN-1277): headers, Basic auth halves, query
+/// parameters, path refusal, host matching, and Basic base64 redaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPlan {
+    plan: Plan,
+    headers: Vec<(String, String)>,
+    query: Option<String>,
+    by_key: BTreeMap<String, Placeholder>,
+}
+
+impl AppPlan {
+    /// Plans `connections` (app placeholder key → catalog connection provider)
+    /// against `method`, lower-case `headers`, raw `query`, `path`, and `host`
+    /// using `Plan::of`.
+    pub fn of(
+        method: &str,
+        headers: &[(String, String)],
+        query: Option<&str>,
+        path: &str,
+        catalog: &Catalog,
+        host: &str,
+        connections: &BTreeMap<String, String>,
+    ) -> Result<AppPlan, SwapError> {
+        let mut by_key = BTreeMap::new();
+        for (i, (key, provider)) in connections.iter().enumerate() {
+            if catalog.named(provider, true).is_none() {
+                return Err(SwapError::NotOffered { placeholder: format!("{{{{{key}}}}}") });
+            }
+            let tag = format!("{:032x}", i + 1);
+            by_key.insert(key.clone(), Placeholder::new(Kind::Connection, provider, &tag));
+        }
+        let substitute = |text: &str| -> String {
+            let mut s = text.to_string();
+            for (key, ph) in &by_key {
+                let needle = format!("{{{{{key}}}}}");
+                if s.contains(&needle) {
+                    s = s.replace(&needle, &ph.text());
+                }
+            }
+            s
+        };
+        let mut norm_headers = Vec::with_capacity(headers.len());
+        for (name, value) in headers {
+            let lower = name.to_ascii_lowercase();
+            let rewritten = match (lower.as_str(), basic_of(value)) {
+                ("authorization", Some((user, pass))) => {
+                    let u2 = substitute(&user);
+                    let p2 = substitute(&pass);
+                    if u2 == user && p2 == pass {
+                        value.clone()
+                    } else {
+                        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u2}:{p2}")))
+                    }
+                }
+                _ => {
+                    let sub = substitute(value);
+                    // A header carrying a lent connection is formatted whole by
+                    // `Plan::apply`: refuse mixing another `{{SECRET}}` in it.
+                    if sub != *value && !crate::secrets::placeholders(&sub).is_empty() {
+                        return Err(SwapError::NotAlone { at: Location::Header(lower).describe() });
+                    }
+                    sub
+                }
+            };
+            norm_headers.push((lower, rewritten));
+        }
+        let norm_query = query.map(|q| {
+            query_pieces(q)
+                .into_iter()
+                .map(|(raw, name, value)| {
+                    let sub = substitute(&value);
+                    if sub == value {
+                        raw.to_string()
+                    } else {
+                        let k: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+                        let v: String = url::form_urlencoded::byte_serialize(sub.as_bytes()).collect();
+                        format!("{k}={v}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("&")
+        });
+        let decoded_path = String::from_utf8_lossy(&crate::site::percent_decoded(path.as_bytes())).into_owned();
+        let norm_path = substitute(&decoded_path);
+        let plan = Plan::of(method, &norm_headers, norm_query.as_deref(), &norm_path, catalog, host)?;
+        Ok(AppPlan { plan, headers: norm_headers, query: norm_query, by_key })
+    }
+
+    /// Applies `values` (app placeholder key → vended access token) through
+    /// `Plan::apply`, returning the rendered request and every `(key, secret)`
+    /// pair to redact from responses and error messages (including any encoded
+    /// Basic auth header value).
+    pub fn apply(&self, catalog: &Catalog, values: &BTreeMap<String, String>) -> (Outgoing, Vec<(String, String)>) {
+        let mut secrets = BTreeMap::new();
+        for (key, ph) in &self.by_key {
+            if let Some(val) = values.get(key) {
+                secrets.insert(ph.clone(), val.clone());
+            }
+        }
+        let out = self.plan.apply(&self.headers, self.query.as_deref(), catalog, &secrets);
+        let mut hidden = Vec::new();
+        for (key, ph) in &self.by_key {
+            if let Some(val) = values.get(key) {
+                if !val.is_empty() {
+                    hidden.push((key.clone(), val.clone()));
+                }
+            }
+            if self.plan.found.iter().any(|f| &f.placeholder == ph && matches!(f.at, Location::Basic(_))) {
+                if let Some(sent) = out.headers.iter().find(|(n, _)| n == "authorization").and_then(|(_, v)| v.strip_prefix("Basic ")) {
+                    if !sent.is_empty() {
+                        hidden.push((key.clone(), sent.to_string()));
+                    }
+                }
+            }
+        }
+        (out, hidden)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1188,5 +1330,49 @@ mod tests {
         assert_eq!(hides(&h(&[("authorization", &auth)]), None, "api.mail.test", &[(&m, "mail-real")]), vec![]);
         // nothing swapped, nothing hidden
         assert_eq!(hides(&h(&[("authorization", "Bearer sk-own")]), None, "api.perplexity.ai", &[]), vec![]);
+    }
+
+    #[test]
+    fn app_connections_share_plan_of_for_headers_basic_query_and_path_refusal() {
+        let c = Catalog::parse(
+            &json!([
+                { "name": "google", "kind": "connection", "hosts": ["gmail.googleapis.com"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["GOOGLE_TOKEN"] },
+                { "name": "caldav", "kind": "connection", "hosts": ["dav.example.test"], "placements": [{ "basic": "password" }], "env": ["CALDAV_PASS"] },
+                { "name": "qconn", "kind": "connection", "hosts": ["api.q.test"], "placements": [{ "query": "access_token" }], "env": ["Q_TOKEN"] }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let conns = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let vals = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+
+        // Header placement renders canonical catalog format (ignores arbitrary surrounding text)
+        let headers = h(&[("authorization", "Bearer {{GOOGLE_TOKEN}}")]);
+        let plan = AppPlan::of("GET", &headers, None, "/gmail/v1/users/me/messages", &c, "gmail.googleapis.com", &conns(&[("GOOGLE_TOKEN", "google")])).expect("google bearer");
+        let (out, hidden) = plan.apply(&c, &vals(&[("GOOGLE_TOKEN", "ya29.real")]));
+        assert_eq!(out.headers, h(&[("authorization", "Bearer ya29.real")]));
+        assert_eq!(hidden, vec![("GOOGLE_TOKEN".into(), "ya29.real".into())]);
+
+        // Wrong host, wrong header, path, and mixed placeholders refused
+        assert!(matches!(AppPlan::of("GET", &headers, None, "/", &c, "evil.example.com", &conns(&[("GOOGLE_TOKEN", "google")])), Err(SwapError::WrongHost { .. })));
+        assert!(matches!(AppPlan::of("GET", &h(&[("x-token", "{{GOOGLE_TOKEN}}")]), None, "/", &c, "gmail.googleapis.com", &conns(&[("GOOGLE_TOKEN", "google")])), Err(SwapError::WrongPlace { .. })));
+        assert!(matches!(AppPlan::of("GET", &[], None, "/v1/%7B%7BGOOGLE_TOKEN%7D%7D", &c, "gmail.googleapis.com", &conns(&[("GOOGLE_TOKEN", "google")])), Err(SwapError::WrongPlace { .. })));
+        assert!(matches!(AppPlan::of("GET", &h(&[("authorization", "Bearer {{GOOGLE_TOKEN}} {{OTHER}}")]), None, "/", &c, "gmail.googleapis.com", &conns(&[("GOOGLE_TOKEN", "google")])), Err(SwapError::NotAlone { .. })));
+
+        // Basic auth half placement + Basic base64 redaction
+        let raw_basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("alice:{{CALDAV_PASS}}"));
+        let bheaders = h(&[("authorization", &raw_basic)]);
+        assert_eq!(basic_placeholders(&bheaders.iter().cloned().collect()), vec!["CALDAV_PASS".to_string()]);
+        let bplan = AppPlan::of("GET", &bheaders, None, "/dav", &c, "dav.example.test", &conns(&[("CALDAV_PASS", "caldav")])).expect("basic pass");
+        let (bout, bhidden) = bplan.apply(&c, &vals(&[("CALDAV_PASS", "secret-pass")]));
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode("alice:secret-pass");
+        assert_eq!(bout.headers, h(&[("authorization", &format!("Basic {expected_b64}"))]));
+        assert!(bhidden.contains(&("CALDAV_PASS".into(), "secret-pass".into())));
+        assert!(bhidden.contains(&("CALDAV_PASS".into(), expected_b64)));
+
+        // Query placement
+        let qplan = AppPlan::of("GET", &[], Some("foo=1&access_token=%7B%7BQ_TOKEN%7D%7D"), "/items", &c, "api.q.test", &conns(&[("Q_TOKEN", "qconn")])).expect("query");
+        let (qout, _) = qplan.apply(&c, &vals(&[("Q_TOKEN", "q+tok")]));
+        assert_eq!(qout.query.as_deref(), Some("foo=1&access_token=q%2Btok"));
     }
 }

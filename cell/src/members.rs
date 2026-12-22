@@ -65,7 +65,7 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::calls::{AgentMade, Claimed, InviteAnswer};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
-use crate::principal::calls::{Face, IndexChange, List};
+use crate::principal::calls::{ChatDeparture, Face, IndexChange, List};
 use crate::registry::calls::InviteEmail;
 use crate::registry::invites::ForgetInvite;
 
@@ -448,13 +448,18 @@ impl FragmentCell {
         };
         let due = self
             .rows(
-                "SELECT principal, role, version, attempts FROM index_outbox WHERE next_at <= ? ORDER BY version DESC LIMIT ?",
+                "SELECT i.principal, i.role, i.version, i.attempts, j.version AS chat_grant,
+                        (SELECT grant_id FROM chat_departures WHERE principal = i.principal ORDER BY grant_id LIMIT 1) AS departure
+                 FROM index_outbox i LEFT JOIN channel_joins j USING (principal) WHERE i.next_at <= ? ORDER BY i.version DESC LIMIT ?",
                 vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(INDEX_FLUSH_MAX)],
             )
             .unwrap_or_default();
         assert!(due.len() as i64 <= INDEX_FLUSH_MAX, "a flush sends a bounded batch");
         let incarnation = incarnation.parse::<i64>().unwrap_or(0);
         let mut batch = Vec::with_capacity(due.len());
+        // Across the parallel calls hold at most one search batch of text.
+        // Send the membership change even when its words must wait a turn.
+        let mut remaining = limits::SEARCH_BATCH_MAX;
         for row in &due {
             let principal = row["principal"].as_str().unwrap_or("").to_string();
             let version = row["version"].as_i64().unwrap_or(0);
@@ -471,7 +476,7 @@ impl FragmentCell {
                     continue;
                 }
             };
-            let mut change = IndexChange { role, ..IndexChange::gone(name.clone(), incarnation, version) };
+            let mut change = IndexChange { role, left: role.is_none(), ..IndexChange::gone(name.clone(), incarnation, version) };
             // every row a role names: the channels searched, the
             // fragment's face and its agents, and the listed records of the
             // channels its role reads, as they are now
@@ -485,6 +490,9 @@ impl FragmentCell {
                 match self.meta(MetaKey::Face) {
                     Ok(stored) => {
                         let mut shown = stored.and_then(|f| crate::json_text::<Face>(&f).ok()).unwrap_or_default();
+                        if shown.chat_release {
+                            change.chat_grant = row["chat_grant"].as_i64();
+                        }
                         shown.agents = agents.clone();
                         change.face = Some(shown);
                     }
@@ -503,6 +511,19 @@ impl FragmentCell {
                     }
                 }
             }
+            if let Some(grant) = row["departure"].as_i64().filter(|_| remaining > 0) {
+                match self.typed(
+                    "SELECT n, channel, seq, at, text, subject FROM chat_departures d JOIN search_log l ON l.n BETWEEN d.first_n AND d.last_n
+                     WHERE d.grant_id = ? AND l.channel = 'chat' ORDER BY l.n LIMIT ?",
+                    vec![SqlStorageValue::Integer(grant), SqlStorageValue::Integer(remaining as i64)],
+                ) {
+                    Ok(entries) => {
+                        remaining -= entries.len();
+                        change.departure = Some(ChatDeparture { grant, entries });
+                    }
+                    Err(e) => console_error!("{name}: pending chat messages did not read ({:?})", e.code),
+                }
+            }
             batch.push((principal, version, attempts, Some(change)));
         }
         let told = batch.iter().map(|(principal, _, _, change)| async move {
@@ -512,10 +533,26 @@ impl FragmentCell {
             }
         });
         let delivered = join_all(told).await;
-        for ((principal, version, attempts, _), delivered) in batch.into_iter().zip(delivered) {
+        if self.meta(MetaKey::CreatedAt).ok().flatten().and_then(|v| v.parse().ok()) != Some(incarnation) {
+            return;
+        }
+        for ((principal, version, attempts, change), delivered) in batch.into_iter().zip(delivered) {
             if delivered {
+                if let Some(page) = change.and_then(|c| c.departure) {
+                    // A newer index change can already have won at the
+                    // recipient. Only advance the version we still own.
+                    // No entries means the bounded log aged past this range.
+                    let through = page.entries.last().map_or(SqlStorageValue::Null, |e| SqlStorageValue::Integer(e.n));
+                    let _ = self.exec(
+                        "UPDATE chat_departures SET first_n = MAX(first_n, COALESCE(?, last_n) + 1)
+                         WHERE grant_id = ? AND EXISTS (SELECT 1 FROM index_outbox WHERE principal = ? AND version = ?)",
+                        vec![through, SqlStorageValue::Integer(page.grant), principal.as_str().into(), SqlStorageValue::Integer(version)],
+                    );
+                    let _ = self.exec("DELETE FROM chat_departures WHERE grant_id = ? AND first_n > last_n", vec![SqlStorageValue::Integer(page.grant)]);
+                }
                 let _ = self.exec(
-                    "DELETE FROM index_outbox WHERE principal = ? AND version = ?",
+                    "DELETE FROM index_outbox WHERE principal = ? AND version = ? AND NOT EXISTS
+                       (SELECT 1 FROM chat_departures WHERE principal = index_outbox.principal)",
                     vec![principal.as_str().into(), SqlStorageValue::Integer(version)],
                 );
             } else {

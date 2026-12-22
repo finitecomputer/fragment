@@ -22,16 +22,17 @@
 // - `mirror` (each reply the agent posts here, and what of its turns on
 //   `work` Slack hears, as applib/turn-status.mjs takes and words each)
 //   sends it to Slack: in the thread of the message its turn answers, or,
-//   with none known, in its room or its owner's DM. A question goes where
-//   its owner's answer counts: the room its turn was asked in, or their
-//   DM. A turn's end takes its message's 👀 off, and one that failed says
-//   so in its thread; the platform's own card asking its owner goes to
-//   their DM, saying to answer it in Finite. A refusal Slack would give
-//   again however often it is asked (its token, or a room that will not
-//   take it) ends its run, which returns saying so and keeps it as this
-//   door's trouble (`refused`, applib/refusals.mjs), never thrown, so its
-//   trigger is never paused for it; a connect mends a token, and what
-//   Slack delivers next from that room a room's.
+//   with none known, in its room or its owner's DM. A question for its
+//   owner goes only to their paired DM, even for a turn asked in a room,
+//   and with no account paired stays in Finite. A turn's end takes its
+//   message's 👀 off, and one that failed says so in its thread; the
+//   platform's own card asking its owner goes to their DM, saying to
+//   answer it in Finite. A refusal Slack would give again however often
+//   it is asked (its token, or a room that will not take it) ends its
+//   run, which returns saying so and keeps it as this door's trouble
+//   (`refused`, applib/refusals.mjs), never thrown, so its trigger is
+//   never paused for it; a connect mends a token, and what Slack delivers
+//   next from that room a room's.
 //
 // Anyone in a room the bot was added to, and anyone who DMs it, may ask
 // (decision 5), on its owner's computer and credits: a room takes at most
@@ -45,6 +46,7 @@
 // Slack carries it all as plain text to and from its servers, and every
 // member of a room reads what the agent says there. Text only, for now.
 import { DurableObject } from "cloudflare:workers";
+import { parts } from "./applib/parts.mjs";
 import { Refused, refusing } from "./applib/refusals.mjs";
 import { onWork, turnOf, continuations } from "./applib/turn-status.mjs";
 
@@ -62,11 +64,10 @@ const PAIRING_TEXT_MAX = 64;
 // What one message's text is cut to: in, 4,000 characters (at most 16 KB
 // of UTF-8, with its context's CONTEXT_MAX_BYTES well within a record's
 // RECORD_BODY_MAX_BYTES, 64 KiB, and the bridge's MESSAGE_TEXT_MAX_BYTES,
-// 32 KiB); out, Slack's own limit on a message's `markdown_text`.
+// 32 KiB); out, Slack's own limit on a message's `markdown_text`, a
+// longer reply going in parts of it (applib/parts.mjs).
 const TEXT_IN_MAX = 4000;
 const TEXT_OUT_MAX = 12_000;
-// A reply goes in at most this many messages; the rest is the chat's.
-const PARTS_MAX = 4;
 // What it remembers, each bounded, the oldest let go first.
 const SEEN_MAX = 2000;
 const NAMES_MAX = 2000;
@@ -511,7 +512,8 @@ export class App extends DurableObject {
     // `mirrorWork`); a room that refuses it is no failure
     await maybe(() => slack(job, api, "reactions.add", { body: { channel: m.channel, timestamp: m.ts, name: "eyes" } }));
     // its owner's DM is the chat's own conversation; any other place, a room
-    const inRoom = !(owner && m.dm);
+    const ownerDm = owner && m.dm && m.channel === paired.dm;
+    const inRoom = !ownerDm;
     const lines = inRoom && !m.dm ? await maybe(() => contextOf(job, api, m, bot), []) : [];
     const ids = [m.user, ...(m.dm ? [] : [m.channel]), ...mentioned(m.text), ...lines.flatMap((x) => [x.user, ...mentioned(x.text)])];
     const known = await names(job, api, [...new Set(ids)].filter((id) => id !== bot.user));
@@ -525,7 +527,8 @@ export class App extends DurableObject {
     const body = { text, to: [job.door.to] };
     if (owner) body.relayed = job.door.relayed;
     else body.heard = { via: "slack", from: m.user, name: known.get(m.user) ?? "someone" };
-    if (inRoom) {
+    if (ownerDm) body.ownerDm = true;
+    else {
       body.room = { id: m.channel, name: m.dm ? "DM" : `#${known.get(m.channel) ?? m.channel}`, ...(thread ? { thread } : {}) };
       const context = lines.map((x) => ({ name: known.get(x.user) ?? "someone", text: cut(readable(x.text, known).trim(), CONTEXT_TEXT_MAX), at: atOf(x.ts) }));
       while (context.length && new TextEncoder().encode(JSON.stringify(context)).length > CONTEXT_MAX_BYTES) context.shift();
@@ -568,30 +571,32 @@ export class App extends DurableObject {
       text = [said, files ? "(It sent a file, which stays in its owner's chat.)" : ""].filter(Boolean).join("\n\n");
       if (!text) return { sent: 0, why: "nothing said" };
     }
-    const { api, paired, bot } = route ?? (await job.call("route", {}));
-    // the thread its turn answers; a reply in a room whose thread is not
-    // known yet waits a moment for it (its intake keeps it as it
-    // publishes), then goes to its room; any other, its owner's DM
-    const room = token(b.room, 64) ? b.room : null;
+    const { api, paired } = route ?? (await job.call("route", {}));
     let to = (await job.call("thread", { turn: b.turn })).to;
-    if (!to && room) {
-      await job.sleep(THREAD_WAIT_MS);
-      to = (await job.call("thread", { turn: b.turn })).to ?? { channel: room, thread: null, ts: null };
+    if (record.channel === "work") {
+      // A card names who can answer it. Never send it to a room, even
+      // while intake is recording the thread or after it has expired.
+      if (!paired) return { sent: 0, why: "no paired owner" };
+      if (to?.channel !== paired.dm) {
+        to = { channel: paired.dm, thread: null };
+        // Words in this DM cannot answer a card from a different room.
+        if (b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true)) {
+          text = `${text}\n\n(Answer on the card in Finite. The final reply may go to a shared room.)`;
+        }
+      }
+    } else if (!to) {
+      // Intake records the thread just after publishing the message.
+      if (token(b.room, 64)) {
+        await job.sleep(THREAD_WAIT_MS);
+        to = (await job.call("thread", { turn: b.turn })).to ?? { channel: b.room, thread: null };
+      } else if (paired) {
+        to = { channel: paired.dm, thread: null };
+      }
     }
-    if (!to && paired) to = { channel: paired.dm, thread: null, ts: null };
     if (!to) return { sent: 0, why: "nowhere to send it" };
-    // a channel sends the bot only what mentions it: an answer there must
-    const words = Array.isArray(b.options) && b.options.some((o) => o?.words === true) && !b.options.some((o) => o?.computer === true);
-    if (record.channel === "work" && words && !to.channel.startsWith("D")) text = `${text}\n\n(Answer here by mentioning @${bot?.name ?? "me"}.)`;
-    const chars = [...text];
-    const size = TEXT_OUT_MAX - 64;
-    let parts = 0;
-    // bounded: PARTS_MAX messages; what is past them stays in the chat
-    for (let at = 0; at < chars.length && parts < PARTS_MAX; at += size) {
-      const last = parts === PARTS_MAX - 1 && at + size < chars.length;
-      await post(job, api, to.channel, to.thread, chars.slice(at, at + size).join("") + (last ? "\n\n(The rest is in its owner's chat.)" : ""));
-      parts += 1;
-    }
-    return { sent: parts };
+    // bounded by its record's size: a reply's parts (applib/parts.mjs)
+    const said = parts(text, TEXT_OUT_MAX);
+    for (const part of said) await post(job, api, to.channel, to.thread, part);
+    return { sent: said.length };
   }
 }

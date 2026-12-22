@@ -153,7 +153,10 @@ mod tests {
                 *found.entry(file).or_default() += n;
             }
         }
-        let levers = BTreeMap::from([("principal.rs".to_string(), 2), ("schema.rs".to_string(), 9)]);
+        // Step 24 adds triggers to the baseline members table. Only
+        // schema-unversion removes those to reproduce an older database.
+        assert_eq!(uses(&files, "DROP TRIGGER IF EXISTS {}"), only("schema.rs", 1));
+        let levers = BTreeMap::from([("principal.rs".to_string(), 2), ("schema.rs".to_string(), 10)]);
         assert_eq!(found, levers, "a schema changes by a step of its class's (crates/core/src/migrate.rs says how), not in the cell");
     }
 

@@ -476,7 +476,10 @@ const _: () = assert!(PAGE_ANSWER_MAX_BYTES >= CHANNEL_PAGE_MAX_BYTES + 64 * 102
 const _: () = assert!(CARD_READ_MS_MAX > HTTP_TIMEOUT_MS, "one hung call fits a card's read");
 const _: () = assert!(2 * KEEPALIVE_PING_MS < 60_000, "a cut keepalive is opened again well within the platform's idle hold (20 minutes)");
 const _: () = assert!(NOTE_MAX_BYTES < MESSAGE_TEXT_MAX_BYTES, "a note is small beside the message it comes with");
-const _: () = assert!(DISK_NOTE_MAX_BYTES + AGE_NOTE_MAX_BYTES + NOTE_MAX_BYTES + HISTORY_NOTE_MAX_BYTES + 6 <= MESSAGE_TEXT_MAX_BYTES, "a turn's notes together (its disk, its age, a cut turn's or a card's, a chat's history or a recap) are told in no more than a message holds");
+// A private door's audience line can accompany history. A shared
+// room's full context replaces history. Four blank lines join five notes.
+pub const TURN_NOTES_MAX_BYTES: usize = DISK_NOTE_MAX_BYTES + AGE_NOTE_MAX_BYTES + NOTE_MAX_BYTES + PLACE_LINE_MAX_BYTES + HISTORY_NOTE_MAX_BYTES + 8;
+const _: () = assert!(TURN_NOTES_MAX_BYTES <= MESSAGE_TEXT_MAX_BYTES, "a turn's notes together fit in a message");
 const _: () = assert!(RECAP_MESSAGE_MAX_BYTES + 1024 < HISTORY_NOTE_MAX_BYTES, "a recap's newest line fits beside its head and where the rest is (under 1 KiB: note.rs, `recap`)");
 const _: () = assert!(RECAP_PAGE_RECORDS as usize * (2 * REPLY_TEXT_MAX_BYTES + 1024) < ANSWER_MAX_BYTES, "a page of the longest replies is one answer");
 const _: () = assert!(RECAP_PAGE_RECORDS <= NOTE_PAGE_RECORDS && RECAP_PAGE_RECORDS as usize <= RECAP_SCAN_RECORDS && RECAP_SCAN_RECORDS + NOTE_SCAN_RECORDS_MAX <= HISTORY_RECORDS_MAX);

@@ -268,6 +268,15 @@ pub(crate) struct StoredSecret {
     pub(crate) hosts: Vec<String>,
 }
 
+/// What a job fetch's `{{NAME}}` placeholder resolved to.
+enum FillItem {
+    /// A local app secret or pasted Vault secret, ready to substitute directly.
+    Secret { value: String, lent: bool },
+    /// A connected account lent through its owner's Vault: planned through
+    /// `swap::AppPlan`, its token asked as it goes (`connections::lent_token`).
+    Connection { owner: String, conn: fragment_proto::vault::ConnectionRef },
+}
+
 /// A run as `GET runs` shows it to a reader; `detail` is its input and
 /// output, when one run is read; `shown`, whether the reader sees what may
 /// hold the record that started it (`input_shown`): its input and error.
@@ -1037,31 +1046,33 @@ impl FragmentCell {
     /// so a request that may change something names its step in an
     /// `Idempotency-Key`, the same on every try and replay, unless the job
     /// named its own: a vendor that honours the header acts on it once.
-    /// Secret `name`'s value, for a fetch to `url`: a secret's name, set,
-    /// for that host; its own first, else one its owner lends it (`lent`),
-    /// and whether it was lent.
-    async fn fill(&self, name: &str, url: &url::Url) -> Result<(String, bool), StepFail> {
+    /// Resolves one `{{NAME}}` placeholder for a fetch to `url`: the app's own
+    /// secret first (local precedence: a host refusal never falls through to
+    /// Vault), else one lent by its owner's Vault (`lent`), which may be a
+    /// pasted secret or a connected-account reference.
+    async fn fill(&self, name: &str, url: &url::Url) -> Result<FillItem, StepFail> {
         if !valid_secret_name(name) {
             return Err(permanent(format!("{{{{{name}}}}} is not a secret name (^[A-Z][A-Z0-9_]*$)")));
         }
         // its hosts and its sealed value read in one statement, so the value
         // opened is the one those hosts were set with
         let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? else {
-            return Ok((self.lent(name, url).await?, true));
+            return self.lent(name, url).await;
         };
         fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
         let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
-        Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, false))
+        Ok(FillItem::Secret {
+            value: String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?,
+            lent: false,
+        })
     }
 
-    /// Secret `name` lent by its owner's Vault (FIN-615, PR 12; docs/
-    /// secrets.md, "A person's Vault"), for a fetch to `url`, where it holds
-    /// none of its own by that name: the one its owner bound to this app as
-    /// `name`, toward one of its hosts, and checked against them as its own
-    /// is. Asked only then, so an app that holds its keys waits on no hop.
-    /// An owner who is no person (an org's app) has no Vault; whether a
-    /// lend goes at all is `permit::may_use`'s, for whoever's run this is.
-    async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
+    /// Secret or connected account `name` lent by its owner's Vault (FIN-615,
+    /// FIN-1101; docs/secrets.md, "A person's Vault"), for a fetch to `url`,
+    /// where the app holds none of its own by that name. An owner who is no
+    /// person (an org's app) has no Vault; whether a lend goes at all is
+    /// `permit::may_use`'s, for whoever's run this is.
+    async fn lent(&self, name: &str, url: &url::Url) -> Result<FillItem, StepFail> {
         let retry = |e: CellError| StepFail::Retry(e.public_message());
         let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
         let (owner, app) = self.app_hand().map_err(retry)?;
@@ -1072,10 +1083,11 @@ impl FragmentCell {
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
         // its life's alone: the life its owner lent it to (FIN-678)
         match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
-            Ok(crate::vault::Lent(value, hosts)) => {
+            Ok(crate::vault::Lent::Secret(value, hosts)) => {
                 fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
-                Ok(value)
+                Ok(FillItem::Secret { value, lent: true })
             }
+            Ok(crate::vault::Lent::Connection(conn)) => Ok(FillItem::Connection { owner, conn }),
             Err(e) if e.code == ErrorCode::NotConnected => Err(needs()),
             Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
             Err(e) => Err(retry(e)),
@@ -1287,21 +1299,30 @@ impl FragmentCell {
             return Err(permanent(format!("at most {FETCH_HEADERS_MAX} headers")));
         }
         let in_url = fragment_core::secrets::url_placeholders(&url);
+        let in_basic = fragment_core::swap::basic_placeholders(&f.headers);
         // a request carrying a secret goes to its URL's host, the one its
         // secrets' hosts are checked against, and to no host a header names
-        if !in_url.is_empty() || f.headers.values().any(|v| !placeholders(v).is_empty()) {
+        if !in_url.is_empty() || !in_basic.is_empty() || f.headers.values().any(|v| !placeholders(v).is_empty()) {
             if let Some(h) = fragment_core::secrets::routing_header(f.headers.keys().map(String::as_str)) {
                 return Err(permanent(format!("a fetch that carries a secret goes to its URL's host alone: it sets no {h} header")));
             }
         }
         let headers = Headers::new();
-        // each secret it names, its headers' then its URL's (checked against
-        // its host as it stands), opened once: the value it carries is the
-        // one named back as its placeholder in what goes back to the job
-        // (`redact`, below), whatever is set meanwhile
+        // each secret it names, its headers' (including Basic auth halves) then
+        // its URL's, opened once: the value it carries is the one named back as
+        // its placeholder in what goes back to the job (`redact`, below),
+        // whatever is set meanwhile
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
+        let mut conn_refs: BTreeMap<String, (String, fragment_proto::vault::ConnectionRef)> = BTreeMap::new();
         let mut lent = false;
-        let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
+        let names: Vec<String> = f
+            .headers
+            .values()
+            .flat_map(|v| placeholders(v))
+            .map(str::to_string)
+            .chain(in_basic)
+            .chain(in_url.iter().cloned())
+            .collect();
         // the life its run was let in as (`current_run`): each fill asks as
         // it, and a name deleted and made again meanwhile is asked nothing
         // for it, nor sent anything (FIN-678: what was lent the new life is
@@ -1309,34 +1330,115 @@ impl FragmentCell {
         let life = self.life().map_err(|e| StepFail::Retry(e.message))?;
         let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
         for name in names {
-            if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
-                same_life("while its secrets were filled")?;
-                let (secret, was_lent) = self.fill(slot.key(), &url).await?;
-                lent |= was_lent;
-                slot.insert(secret);
+            if filled.contains_key(&name) || conn_refs.contains_key(&name) {
+                continue;
+            }
+            same_life("while its secrets were filled")?;
+            match self.fill(&name, &url).await? {
+                FillItem::Secret { value, lent: was_lent } => {
+                    lent |= was_lent;
+                    filled.insert(name, value);
+                }
+                FillItem::Connection { owner, conn } => {
+                    lent = true;
+                    conn_refs.insert(name, (owner, conn));
+                }
             }
         }
-        for (k, given) in &f.headers {
-            let mut value = given.clone();
-            for name in placeholders(given) {
-                value = value.replace(&format!("{{{{{name}}}}}"), &filled[name]);
+        let mut extra_hidden: Vec<(String, String)> = Vec::new();
+        let url = if conn_refs.is_empty() {
+            for (k, given) in &f.headers {
+                let mut value = given.clone();
+                for name in placeholders(given) {
+                    value = value.replace(&format!("{{{{{name}}}}}"), &filled[name]);
+                }
+                headers.set(k, &value).map_err(|e| permanent(format!("header {k}: {e}")))?;
             }
-            headers.set(k, &value).map_err(|e| permanent(format!("header {k}: {e}")))?;
-        }
-        // a URL that names no secret goes as the job wrote it
-        let url = if in_url.is_empty() {
-            url
+            // a URL that names no secret goes as the job wrote it
+            if in_url.is_empty() {
+                url
+            } else {
+                fragment_core::secrets::fill_url(&url, |name| filled.get(name).cloned().ok_or_else(|| format!("{{{{{name}}}}} unopened"))).map_err(|why| match why {
+                    fragment_core::secrets::UrlUnfilled::Value(why) => permanent(why),
+                    fragment_core::secrets::UrlUnfilled::Moved => permanent("a secret's value would change where this fetch goes (its host, or its path's segments or query's parameters): it is not sent"),
+                })?
+            }
         } else {
-            fragment_core::secrets::fill_url(&url, |name| filled.get(name).cloned().ok_or_else(|| format!("{{{{{name}}}}} unopened"))).map_err(|why| match why {
-                fragment_core::secrets::UrlUnfilled::Value(why) => permanent(why),
-                fragment_core::secrets::UrlUnfilled::Moved => permanent("a secret's value would change where this fetch goes (its host, or its path's segments or query's parameters): it is not sent"),
-            })?
+            // Lent connected accounts go over HTTPS alone (or local fakes in
+            // dev/e2e) and share the catalog placement planner (`swap::AppPlan`).
+            if url.scheme() != "https" && !(self.cfg.egress_local && egress::local(&url)) {
+                return Err(permanent("a lent connected account is sent over https alone"));
+            }
+            let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_string();
+            // Substitute non-connection secrets first so `AppPlan::of` plans
+            // lent connection placeholders against the real request layout.
+            let mut header_pairs: Vec<(String, String)> = Vec::with_capacity(f.headers.len());
+            for (k, given) in &f.headers {
+                let mut value = given.clone();
+                for name in placeholders(given) {
+                    if let Some(secret) = filled.get(name) {
+                        value = value.replace(&format!("{{{{{name}}}}}"), secret);
+                    }
+                }
+                header_pairs.push((k.clone(), value));
+            }
+            let mut url = if in_url.iter().any(|n| filled.contains_key(n)) {
+                fragment_core::secrets::fill_url(&url, |name| match filled.get(name) {
+                    Some(secret) => Ok(secret.clone()),
+                    None => Ok(format!("{{{{{name}}}}}")),
+                })
+                .map_err(|why| match why {
+                    fragment_core::secrets::UrlUnfilled::Value(why) => permanent(why),
+                    fragment_core::secrets::UrlUnfilled::Moved => permanent("a secret's value would change where this fetch goes (its host, or its path's segments or query's parameters): it is not sent"),
+                })?
+            } else {
+                url
+            };
+            let conn_providers: BTreeMap<String, String> = conn_refs.iter().map(|(k, (_, c))| (k.clone(), c.provider.clone())).collect();
+            let app_plan = fragment_core::swap::AppPlan::of(
+                method.as_ref(),
+                &header_pairs,
+                url.query(),
+                url.path(),
+                &self.cfg.providers,
+                &host,
+                &conn_providers,
+            )
+            .map_err(|e| permanent(e.to_string()))?;
+            // Vend each planned connected account after placement passed.
+            let mut vended: BTreeMap<String, String> = BTreeMap::new();
+            for (key, (owner, conn)) in &conn_refs {
+                same_life("while its connections were filled")?;
+                let token = crate::connections::lent_token(&self.env, self.cfg, owner, conn, &host)
+                    .await
+                    .map_err(|e| match e.code {
+                        ErrorCode::Forbidden | ErrorCode::InvalidRequest | ErrorCode::NotConnected => permanent(e.message),
+                        _ => StepFail::Retry(e.public_message()),
+                    })?;
+                vended.insert(key.clone(), token);
+            }
+            let (outgoing, hidden) = app_plan.apply(&self.cfg.providers, &vended);
+            for (k, v) in outgoing.headers {
+                headers.set(&k, &v).map_err(|e| permanent(format!("header {k}: {e}")))?;
+            }
+            if outgoing.query.is_some() {
+                url.set_query(outgoing.query.as_deref());
+            }
+            extra_hidden = hidden;
+            url
         };
         // what goes back to the job names each secret it filled as the job
         // wrote it, however the vendor spelled it: a failure's message, and
         // an answer that echoes the request (a redirect's `location`, an
         // error page, a debug echo of its headers)
-        let redact = |text: String| fragment_core::secrets::redact(text, &filled);
+        let redact = |text: String| {
+            let text = if extra_hidden.is_empty() {
+                text
+            } else {
+                fragment_core::secrets::redact_passes(text, std::slice::from_ref(&extra_hidden))
+            };
+            fragment_core::secrets::redact(text, &filled)
+        };
         if !matches!(method, Method::Get | Method::Head) && !f.headers.keys().any(|k| k.eq_ignore_ascii_case(IDEMPOTENCY_HEADER)) {
             let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.public_message()))?);
             headers.set(IDEMPOTENCY_HEADER, &key).map_err(|e| permanent(e.to_string()))?;
@@ -1384,6 +1486,20 @@ impl FragmentCell {
             }
             None => None,
         };
+        let to = if door.is_some() {
+            format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path())
+        } else if !conn_refs.is_empty() {
+            match &self.cfg.swap_upstream {
+                Some(upstream) => {
+                    headers.set("x-fragment-upstream-host", url.host_str().unwrap_or_default()).map_err(|e| permanent(e.to_string()))?;
+                    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                    format!("{upstream}{}{query}", url.path())
+                }
+                None => url.as_str().to_string(),
+            }
+        } else {
+            url.as_str().to_string()
+        };
         let mut init = RequestInit::new();
         // A redirect comes back to the job as its 3xx: following it here
         // would skip the egress check for where it points.
@@ -1403,7 +1519,6 @@ impl FragmentCell {
             };
             init.with_body(Some(body));
         }
-        let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
         same_life("before its fetch was sent")?;
         // its door, as it was when this step began, read again in the turn
         // it is sent: its secrets were filled and its blob read meanwhile,

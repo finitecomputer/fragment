@@ -393,8 +393,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         connection_secret_values,
         connection_tokens: Some("vault".into()),
         swap_upstream: None,
-        // Slack only with the public inbox, its events' one way in
-        connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
+        // the messengers its config allows (Slack only with the public
+        // inbox, its events' one way in), checked as it was read
+        connectors: Some(devstack::celld::connectors(&config.messengers)),
         inbox_url: config.public_inbox.as_ref().map(|p| p.url.clone()),
         embedded_by: None,
         home_of: None,
@@ -764,6 +765,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         (Some(p), None) => println!("  inbox:     public at {} did not start (above): outside senders are refused", p.url),
         (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
     }
+    println!("  {}", messengers_said(config, release));
     println!("  node log:  {}", node.log.display());
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
@@ -827,6 +829,32 @@ fn engine_lines(config: &Config, health: Option<serde_json::Value>) -> Vec<Strin
         )],
         health => health.as_ref().map(machines).unwrap_or_default(),
     }
+}
+
+/// What `check` and the ready lines say of the messengers its people may
+/// use: those its config allows (`Config::messengers`), those it leaves
+/// off, and SimpleX allowed on a release that runs no doors (`plan`'s
+/// `doors`: a release packed before `door_image`), whose cell offers none.
+fn messengers_said(config: &Config, release: &Release) -> String {
+    let name = |id: &str| match id {
+        "simplex" => "SimpleX",
+        "slack" => "Slack",
+        "telegram" => "Telegram",
+        other => other,
+    }
+    .to_string();
+    let all = fragment_core::connectors::Policy::default();
+    let list = |ids: Vec<String>| if ids.is_empty() { "none".to_string() } else { ids.join(", ") };
+    let on = list(config.messengers.iter().map(|m| name(m)).collect());
+    let off: Vec<String> = all.entries().iter().filter(|c| !config.messengers.contains(&c.id)).map(|c| name(&c.id)).collect();
+    let mut said = format!("messengers: {on}");
+    if !off.is_empty() {
+        said.push_str(&format!("; off: {}", list(off)));
+    }
+    if release.manifest.door_image.is_none() && config.messengers.iter().any(|m| m == fragment_core::door::SIMPLEX) {
+        said.push_str("; SimpleX: not on this release, so Settings doesn't offer it");
+    }
+    said
 }
 
 /// What `check` says of the public inbox.
@@ -1044,6 +1072,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
             true => "connections: none".to_string(),
             false => format!("connections: {}", config.connections.iter().map(|c| c.row.as_str()).collect::<Vec<_>>().join(", ")),
         },
+        messengers_said(config, release),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
     if let Some(list) = list {
@@ -1119,6 +1148,11 @@ mod tests {
 
     /// A config whose secret files exist, under `root`.
     fn config(root: &Path) -> Config {
+        config_with(root, "")
+    }
+
+    /// As `config`, with `keys` (each `"key": value,`) beside its own.
+    fn config_with(root: &Path, keys: &str) -> Config {
         use std::os::unix::fs::PermissionsExt as _;
         for (f, value) in [("provider-secret", "s3cret\n".to_string()), ("model-key", "s3cret\n".to_string()), ("codestore-key.pem", fragment_fakes::codestorage::generate_org_key_pem())] {
             fs::write(root.join(f), value).unwrap();
@@ -1126,7 +1160,8 @@ mod tests {
         }
         let text = crate::config::tests::config_text(crate::config::tests::MODELS)
             .replace("/var/lib/fragment-box", &root.join("state").display().to_string())
-            .replace("/etc/fragment-box", &root.display().to_string());
+            .replace("/etc/fragment-box", &root.display().to_string())
+            .replace("\"engine\"", &format!("{keys} \"engine\""));
         Config::parse(&text).unwrap()
     }
 
@@ -1584,34 +1619,57 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Goal: a box tells its cell where senders reach its apps' inboxes,
-    /// and allows Slack's door, only with its public inbox: without one, no
-    /// inbox origin and no Slack; never Telegram. Replay: planned again, the
-    /// same.
+    /// Goal: a box tells its cell where senders reach its apps' inboxes
+    /// only with its public inbox, and allows the messengers its config
+    /// names (FIN-1289): unnamed, today's, SimpleX and, with the public
+    /// inbox, Slack; never Telegram. `check` and the ready lines say which
+    /// are on and off, and, on a release that names no doors' image, that
+    /// SimpleX can't run there, whose cell is told so. Replay: planned
+    /// again, the same.
     #[test]
-    fn slack_comes_with_the_public_inbox_alone() {
+    fn a_box_allows_the_messengers_its_config_names() {
         let root = scratch();
         let release = release(&root);
         let off = config(&root);
         let state = State { root: off.state_dir.clone() };
         state.prepare(&release).unwrap();
         let ids = |fleet: &devstack::Fleet| -> Vec<String> { fragment_core::connectors::Policy::parse(fleet.connectors.as_deref().unwrap()).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
-        let mut on = config(&root);
-        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        const INBOX: &str = r#""public_inbox": { "url": "https://inbox.tailnet.ts.net" },"#;
+        let on = config_with(&root, INBOX);
+        let slack_alone = config_with(&root, &format!(r#"{INBOX} "messengers": ["slack"],"#));
+        let none = config_with(&root, r#""messengers": [],"#);
         for _ in 0..2 {
             let without = plan(&off, &release, &state).unwrap().fleet;
             assert_eq!((without.inbox_url.as_deref(), ids(&without)), (None, vec!["simplex".to_string()]));
             let with = plan(&on, &release, &state).unwrap().fleet;
             assert_eq!((with.inbox_url.as_deref(), ids(&with)), (Some("https://inbox.tailnet.ts.net"), vec!["simplex".to_string(), "slack".to_string()]));
+            assert_eq!(ids(&plan(&slack_alone, &release, &state).unwrap().fleet), ["slack"]);
+            assert!(ids(&plan(&none, &release, &state).unwrap().fleet).is_empty(), "none: `[]`");
+            assert!(with.doors, "its release names the doors' image");
         }
-        // the cell's variables say it
-        let mut fleet = plan(&on, &release, &state).unwrap().fleet;
-        write_project(&release, &state.node()).unwrap();
-        fleet.secrets = devstack::Secrets::Vars;
-        fleet.configure(None, &state.node()).unwrap();
-        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
-        assert!(vars.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{vars}");
-        assert!(vars.contains("\"slack\"") && !vars.contains("telegram"), "{vars}");
+        // a release from before doors (its manifest names no image)
+        let mut old = release.clone();
+        old.manifest.door_image = None;
+        assert_eq!(messengers_said(&off, &release), "messengers: SimpleX; off: Telegram, Slack");
+        assert_eq!(messengers_said(&on, &release), "messengers: SimpleX, Slack; off: Telegram");
+        assert_eq!(messengers_said(&off, &old), "messengers: SimpleX; off: Telegram, Slack; SimpleX: not on this release, so Settings doesn't offer it");
+        assert_eq!(messengers_said(&on, &old), "messengers: SimpleX, Slack; off: Telegram; SimpleX: not on this release, so Settings doesn't offer it");
+        assert_eq!(messengers_said(&slack_alone, &old), "messengers: Slack; off: SimpleX, Telegram");
+        assert_eq!(messengers_said(&none, &release), "messengers: none; off: SimpleX, Telegram, Slack");
+        // the cell's variables say it: doors run, so nothing is said of them
+        let vars = |release: &Release| -> String {
+            let mut fleet = plan(&on, release, &state).unwrap().fleet;
+            write_project(release, &state.node()).unwrap();
+            fleet.secrets = devstack::Secrets::Vars;
+            fleet.configure(None, &state.node()).unwrap();
+            fs::read_to_string(state.node().join(".dev.vars")).unwrap()
+        };
+        let now = vars(&release);
+        assert!(now.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{now}");
+        assert!(now.contains("\"slack\"") && !now.contains("telegram"), "{now}");
+        assert!(!now.contains("FRAGMENT_DOORS"), "it runs doors, so its cell offers SimpleX: {now}");
+        let before = vars(&old);
+        assert!(before.contains("FRAGMENT_DOORS=off"), "it runs no doors, so its cell offers no SimpleX: {before}");
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -1587,7 +1587,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
 
 /// `GET /api/search?q=` (any signer): the signer's fragments whose title
 /// or name match every word of the query, then the messages that do,
-/// newest first, from the fragments they hold a role on now.
+/// newest first, including chat messages kept after leaving.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchAnswer {
@@ -1602,6 +1602,10 @@ pub struct SearchAnswer {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MessageHit {
     pub fragment: String,
+    /// A received copy with no current membership. Show the snippet without a link.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub retained: bool,
     pub channel: String,
     /// The record's place in its channel.
     pub seq: i64,
@@ -2043,6 +2047,14 @@ pub struct IdentityView {
     /// them, and whether its key is paired. None listed, none named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<PlaceView>,
+    /// On a person's own `GET /api/identities/me`, the messengers they may
+    /// set up for their agents here (docs/api.md, "An agent's doors"): each
+    /// a connector template's id (`simplex`, `telegram`, `slack`) that the
+    /// deployment's connectors allow and it runs
+    /// (`fragment_core::connectors::Policy::offered`); `[]` when none.
+    /// Absent from a release before it, whose Settings offered all three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messengers: Option<Vec<String>>,
 }
 
 /// One of a person's other places, as their own view names it: its
@@ -3744,7 +3756,7 @@ mod tests {
         assert!(serde_json::from_value::<SetRole>(serde_json::json!({ "role": "viewer", "peopleOnly": true })).is_err());
         let found = SearchAnswer {
             fragments: vec![],
-            messages: vec![MessageHit { fragment: "talk.ann".into(), channel: "chat".into(), seq: 4, at: 1, snippet: "water the tomatoes".into() }],
+            messages: vec![MessageHit { fragment: "talk.ann".into(), retained: false, channel: "chat".into(), seq: 4, at: 1, snippet: "water the tomatoes".into() }],
         };
         assert_eq!(
             value(&found),

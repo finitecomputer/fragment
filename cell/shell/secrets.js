@@ -45,7 +45,104 @@ function formatDate(ms) {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
-export function createSecrets({ api, el, section, named, computerAgents, asks, isOpen, reopenSettings, embedded = EMBEDDED }) {
+// Lists connected accounts eligible to lend through Vault from `/api/connections`.
+// Single-account providers omit `account`; multi-account providers require an
+// explicit connected account id and never fall back to the default account.
+export function availableConnections(linked) {
+  const out = [];
+  for (const p of linked?.providers ?? []) {
+    if (p.kind !== "connection") continue;
+    const title = p.name || p.provider;
+    if (Array.isArray(p.accounts)) {
+      for (const a of p.accounts) {
+        if (a.disconnecting || a.state !== "connected" || !a.id) continue;
+        const label = a.nickname || a.account || a.id;
+        out.push({
+          key: `${p.provider}:${a.id}`,
+          provider: p.provider,
+          providerName: title,
+          account: a.id,
+          label: `${title} · ${label}`,
+          accountLabel: label,
+          scopes: a.granted ?? [],
+          suggestedKey: `${p.provider.replace(/[^a-z0-9]/gi, "_").toUpperCase()}_TOKEN`,
+        });
+      }
+    } else if (p.state === "connected") {
+      const label = p.account || title;
+      out.push({
+        key: p.provider,
+        provider: p.provider,
+        providerName: title,
+        account: null,
+        label: p.account ? `${title} · ${p.account}` : title,
+        accountLabel: label,
+        scopes: p.granted ?? [],
+        suggestedKey: `${p.provider.replace(/[^a-z0-9]/gi, "_").toUpperCase()}_TOKEN`,
+      });
+    }
+  }
+  return out;
+}
+
+// What a Vault connection entry's account is doing now, as Settings →
+// Connections lists it (`/api/connections`): an app it is lent to uses that
+// account whenever it is connected, a reconnect of it included.
+export function connectionStatus(sec, linked) {
+  const conn = sec.connection;
+  const prov = (linked?.providers ?? []).find((p) => p.provider === conn.provider) ?? null;
+  const providerName = prov?.name || conn.provider;
+  let accountObj = null;
+  if (prov) {
+    if (conn.account && Array.isArray(prov.accounts)) {
+      accountObj = prov.accounts.find((a) => a.id === conn.account) ?? null;
+    } else if (!conn.account) {
+      accountObj = prov;
+    }
+  }
+  const accountLabel = accountObj?.nickname || accountObj?.account || conn.account || null;
+  const scopes = accountObj?.granted ?? [];
+  let state = "not_connected";
+  if (!linked) state = "unknown";
+  else if (!prov) state = "provider_unavailable";
+  else if (accountObj && !accountObj.disconnecting && accountObj.state === "connected") state = "active";
+  else if (accountObj?.state === "needs_reauthorization") state = "needs_reauthorization";
+  // one of several, no longer listed: its disconnect ended it, and
+  // connecting it again adds a new account (a new id), not this one
+  else if (conn.account && !accountObj) state = "gone";
+  const labels = {
+    active: "Connected",
+    needs_reauthorization: "Reconnect required",
+    not_connected: "Not connected",
+    gone: "Account disconnected",
+    provider_unavailable: "Provider unavailable",
+    unknown: "Couldn't check account",
+  };
+  return {
+    providerName,
+    accountLabel,
+    scopes,
+    state,
+    active: state === "active",
+    needsConnect: state === "needs_reauthorization" || state === "not_connected",
+    gone: state === "gone",
+    stateLabel: labels[state],
+  };
+}
+
+function suggestVaultName(provider, appName, kept) {
+  const clean = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+  const label = clean(String(appName || "").split("--")[0]);
+  const base = clean(`${provider}${label ? `-${label}` : ""}`).slice(0, 28) || clean(provider).slice(0, 28) || "account";
+  if (!kept.has(base)) return base;
+  for (let i = 2; i < 100; i++) {
+    const cand = `${base.slice(0, 28 - String(i).length)}-${i}`;
+    if (!kept.has(cand)) return cand;
+  }
+  return base;
+}
+
+export function createSecrets({ api, el, section, named, computerAgents, apps = () => [], asks, isOpen, reopenSettings, embedded = EMBEDDED }) {
   // Keep the open detail sheet across reloads in the same settings visit
   // (leaving Settings closes it: connections.js closes every provider-sheet).
   let openSheet = null;
@@ -109,20 +206,21 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   let drawn = null;
   const livesOf = () => computerAgents().map((a) => `${a.fragment} ${a.identity}`).join(" ");
 
-  function secretsSection(vault) {
+  function secretsSection(vault, linked = null) {
     const s = section("Secrets");
     s.id = "settings-secrets";
-    drawn = { section: s, vault, lives: livesOf() };
+    drawn = { section: s, vault, linked, lives: livesOf() };
     lines = el("div", "secret-lines");
     if (!vault) {
       s.append(el("p", "muted", "Your secrets could not be read."), lines);
       tell();
       return s;
     }
-    s.append(el("p", "muted", "Secrets your agents can send to specific hosts without ever seeing the values."));
+    s.append(el("p", "muted", "Secrets and connected accounts you lend to your agents and apps without ever exposing raw tokens."));
     const list = vault.secrets ?? [];
     s.append(lines);
     const agents = computerAgents();
+    const ownApps = apps() ?? [];
     // In another site's page, which could lay controls of its own over
     // these and steer a press, a secret is added, and what may use it and
     // where it goes are changed, in this home's own tab alone (embedded.js):
@@ -130,17 +228,27 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     if (embedded) s.append(ownTab());
     if (list.length) {
       const grid = el("div", "provider-grid");
-      grid.append(...list.map((sec) => secretCard(sec, agents, embedded)));
+      grid.append(...list.map((sec) => (sec.connection ? connectionCard(sec, linked, ownApps, embedded) : secretCard(sec, agents, embedded))));
       s.append(grid);
     } else {
-      s.append(el("p", "muted", embedded ? "No secrets saved yet." : "No secrets saved yet. Add one here, or let an agent ask when it needs one."));
+      s.append(el("p", "muted", embedded ? "No secrets saved yet." : "No secrets saved yet. Add one here, lend a connected account to an app, or let an agent ask when it needs one."));
     }
     if (embedded) {
       tell();
       return s;
     }
-    const add = addSecretControl(agents, new Set(list.map((sec) => sec.name)));
-    s.append(add.button, add.dialog);
+    const kept = new Set(list.map((sec) => sec.name));
+    const add = addSecretControl(agents, kept);
+    const actionsRow = el("div", "secret-actions-row");
+    actionsRow.append(add.button);
+    const connectables = availableConnections(linked);
+    const dialogs = [add.dialog];
+    if (connectables.length) {
+      const lend = addConnectionControl(connectables, ownApps, kept);
+      actionsRow.append(lend.button);
+      dialogs.push(lend.dialog);
+    }
+    s.append(actionsRow, ...dialogs);
     tell();
     return s;
   }
@@ -604,6 +712,433 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     return { button, dialog };
   }
 
+  // A Vault connected-account card and its detail sheet.
+  function connectionCard(sec, linked, ownApps, readOnly = false) {
+    const card = el("article", "provider secret-card connection-secret-card");
+    card.dataset.secret = sec.name;
+    card.dataset.connectionProvider = sec.connection.provider;
+    const info = connectionStatus(sec, linked);
+    const tile = (big) => {
+      const t = el("span", `provider-tile${big ? " big" : ""}`);
+      t.append(icon("link"));
+      return t;
+    };
+    const light = () => {
+      const st = el("span", "provider-state");
+      const cls = info.active ? " on" : info.needsConnect || info.gone ? " warn" : "";
+      st.append(el("span", `provider-light${cls}`));
+      return st;
+    };
+    const subParts = [info.providerName];
+    if (info.accountLabel && info.accountLabel !== info.providerName) subParts.push(info.accountLabel);
+    if (!info.active) subParts.push(info.stateLabel);
+    const subText = subParts.join(" · ");
+    const body = el("span", "provider-body");
+    body.append(el("span", "provider-name", sec.name), el("span", "provider-sub", subText));
+    const appCount = sec.apps?.length ?? 0;
+    const foot = el("span", "provider-foot", `${appCount} ${appCount === 1 ? "app" : "apps"} · Connected account`);
+
+    const open = el("button", "provider-open");
+    open.type = "button";
+    open.dataset.action = "open";
+    open.setAttribute("aria-haspopup", "dialog");
+    open.setAttribute("aria-label", `${sec.name}: ${subText}`);
+
+    const sheet = el("dialog", "provider-sheet secret-sheet");
+    sheet.dataset.secretSheet = sec.name;
+    sheet.setAttribute("aria-label", sec.name);
+    sheet.tabIndex = -1;
+    const show = () => {
+      sheet.showModal();
+      sheet.focus();
+    };
+    const top = el("div", "provider-sheet-head");
+    const titled = el("div");
+    titled.append(el("h3", null, sec.name), el("p", "provider-kind", `Connected account · ${info.providerName}`));
+    const close = el("button", "icon-button provider-close");
+    close.type = "button";
+    close.setAttribute("aria-label", "Close");
+    close.append(icon("x"));
+    close.onclick = () => sheet.close();
+    top.append(tile(true), titled, close);
+
+    const inner = el("div", "provider-sheet-body");
+    let shown = sec;
+    const said = el("p", "form-error secret-said");
+    said.hidden = true;
+    const entry = sheetFor(sec.name, sheet, said);
+    const dismiss = () => read(entry);
+    const reopen = openSheet?.secret === sec.name && asks.current(openSheet.visit) && isOpen();
+    const path = `/api/vault/${encodeURIComponent(sec.name)}`;
+    function written(write) {
+      const run = writing.then(async () => {
+        const saved = await write(shown);
+        if (saved?.revision) shown = saved;
+      });
+      writing = run.catch(() => {});
+      return run;
+    }
+    async function failed(e, fallback, visit) {
+      const text = e?.message || fallback;
+      if (e?.status !== 409) return say(sec.name, text, visit);
+      if (!asks.current(visit)) return;
+      say(sec.name, text, visit);
+      openSheet = { secret: sec.name, visit };
+      await reopenSettings();
+    }
+
+    // Status and Remove
+    const status = el("div", "provider-status");
+    const words = el("span", "provider-status-text");
+    words.append(el("span", "provider-state-name", info.stateLabel));
+    if (info.accountLabel) words.append(el("span", "provider-account", info.accountLabel));
+    if (info.scopes.length) words.append(el("span", "provider-account", `${info.scopes.length} ${info.scopes.length === 1 ? "permission" : "permissions"}`));
+    const actions = el("div", "settings-actions");
+    function renderActions(confirming) {
+      actions.replaceChildren();
+      if (!confirming) {
+        const rm = el("button", "quiet", "Remove");
+        rm.type = "button";
+        rm.dataset.action = "remove-secret";
+        rm.onclick = () => renderActions(true);
+        actions.append(rm);
+        return;
+      }
+      const yes = el("button", "quiet", `Remove ${sec.name}?`);
+      yes.type = "button";
+      yes.dataset.action = "confirm-remove-secret";
+      const cancel = el("button", "quiet", "Cancel");
+      cancel.type = "button";
+      cancel.onclick = () => {
+        dismiss();
+        renderActions(false);
+      };
+      yes.onclick = async () => {
+        const visit = asks.now("settings");
+        yes.disabled = true;
+        cancel.disabled = true;
+        dismiss();
+        try {
+          await written((now) => api("DELETE", now.revision ? `${path}?held=${encodeURIComponent(now.revision)}` : path));
+          openSheet = null;
+          sheet.close();
+          await reopenSettings();
+        } catch (e) {
+          yes.disabled = false;
+          cancel.disabled = false;
+          await failed(e, "Could not remove connected account access", visit);
+        }
+      };
+      actions.append(yes, cancel);
+    }
+    renderActions(false);
+    status.append(light(), words, actions);
+    inner.append(status, said);
+
+    if (info.needsConnect) {
+      inner.append(el("p", "muted provider-detail", `Connect ${info.providerName} again in Settings → Connections: its apps use the account as soon as it is.`));
+    } else if (info.gone) {
+      inner.append(el("p", "muted provider-detail", `This ${info.providerName} account was disconnected, and its apps with it. Connecting it again adds it as a new account: remove this, then lend that one.`));
+    }
+
+    // Apps bound to this connected account
+    const appsBlock = el("div", "provider-block");
+    appsBlock.append(
+      el("h4", null, "Which apps may use it"),
+      el("p", "muted provider-detail", "Anyone you share an app with can run its operations using this lent account, and editors can change how the app uses it."),
+    );
+    for (const binding of sec.apps ?? []) {
+      const row = el("div", "secret-app-row");
+      const meta = el("span", "secret-app-meta");
+      const appName = el("span", "settings-agent-name", binding.app);
+      const keyBadge = el("code", null, binding.key);
+      meta.append(appName, keyBadge);
+      const rowActions = el("span", "settings-actions");
+      const lifeVal = sec.lives?.apps?.[binding.app];
+      if (lifeVal === null) {
+        meta.append(el("span", "use", "App missing or recreated: no access"));
+        const grantAgain = el("button", "quiet", "Grant again");
+        grantAgain.type = "button";
+        grantAgain.dataset.action = "renew-app";
+        grantAgain.dataset.app = binding.app;
+        grantAgain.onclick = async () => {
+          dismiss();
+          const visit = asks.now("settings");
+          grantAgain.disabled = true;
+          openSheet = { secret: sec.name, visit };
+          try {
+            await written((now) => api("PUT", path, { connection: now.connection, apps: now.apps, renew: [binding.app], held: now.revision }));
+            await reopenSettings();
+          } catch (e) {
+            grantAgain.disabled = false;
+            await failed(e, "Could not renew app access", visit);
+          }
+        };
+        rowActions.append(grantAgain);
+      }
+      if ((sec.apps?.length ?? 0) > 1) {
+        const unbind = el("button", "quiet", "Remove");
+        unbind.type = "button";
+        unbind.dataset.action = "remove-app";
+        unbind.dataset.app = binding.app;
+        unbind.onclick = async () => {
+          dismiss();
+          const visit = asks.now("settings");
+          unbind.disabled = true;
+          openSheet = { secret: sec.name, visit };
+          try {
+            await written((now) => {
+              const nextApps = (now.apps ?? []).filter((a) => a.app !== binding.app);
+              return api("PUT", path, { connection: now.connection, apps: nextApps, held: now.revision });
+            });
+            await reopenSettings();
+          } catch (e) {
+            unbind.disabled = false;
+            await failed(e, "Could not remove app", visit);
+          }
+        };
+        rowActions.append(unbind);
+      }
+      row.append(meta, rowActions);
+      appsBlock.append(row);
+    }
+
+    // Add another app to this connected account (no app preselected).
+    const boundNames = new Set((sec.apps ?? []).map((a) => a.app));
+    const addableApps = ownApps.filter((f) => !boundNames.has(f.name));
+    if (addableApps.length) {
+      const addForm = el("form", "secret-app-form");
+      const appSelect = el("select");
+      appSelect.dataset.field = "app";
+      appSelect.setAttribute("aria-label", "Choose an app");
+      const blank = el("option", null, "Choose an app…");
+      blank.value = "";
+      appSelect.append(blank);
+      for (const f of addableApps) {
+        const opt = el("option", null, f.title ? `${f.title} (${f.name})` : f.name);
+        opt.value = f.name;
+        appSelect.append(opt);
+      }
+      const keyInput = el("input");
+      keyInput.type = "text";
+      keyInput.autocomplete = "off";
+      keyInput.spellcheck = false;
+      keyInput.dataset.field = "key";
+      keyInput.placeholder = `${sec.connection.provider.replace(/[^a-z0-9]/gi, "_").toUpperCase()}_TOKEN`;
+      keyInput.setAttribute("aria-label", "Placeholder key name");
+      const addBtn = el("button", "quiet", "Add app");
+      addBtn.type = "submit";
+      let busy = false;
+      const syncDisabled = () => {
+        addBtn.disabled = busy || !appSelect.value || !keyInput.value.trim();
+      };
+      appSelect.onchange = syncDisabled;
+      keyInput.oninput = syncDisabled;
+      syncDisabled();
+      addForm.append(appSelect, keyInput, addBtn);
+      addForm.onsubmit = async (e) => {
+        e.preventDefault();
+        dismiss();
+        const app = appSelect.value;
+        const key = keyInput.value.trim();
+        if (!app || !key || busy) return;
+        const visit = asks.now("settings");
+        busy = true;
+        syncDisabled();
+        openSheet = { secret: sec.name, visit };
+        try {
+          await written((now) => {
+            const nextApps = [...(now.apps ?? []).filter((a) => a.app !== app), { app, key }];
+            return api("PUT", path, { connection: now.connection, apps: nextApps, held: now.revision });
+          });
+          await reopenSettings();
+        } catch (err) {
+          busy = false;
+          syncDisabled();
+          await failed(err, "Could not add app", visit);
+        }
+      };
+      appsBlock.append(addForm);
+    }
+    inner.append(appsBlock);
+
+    sheet.append(top, inner);
+    closeOnOutsidePress(sheet);
+    sheet.onclose = () => {
+      dismiss();
+      if (openSheet?.secret === sec.name) openSheet = null;
+    };
+    open.onclick = () => {
+      openSheet = { secret: sec.name, visit: asks.now("settings") };
+      show();
+      tell();
+    };
+    card.append(tile(false), body, light(), foot);
+    if (readOnly) return card;
+    card.append(open, sheet);
+    if (reopen) {
+      queueMicrotask(() => {
+        if (!sheet.isConnected || sheet.open || !isOpen()) return;
+        show();
+        tell();
+      });
+    }
+    return card;
+  }
+
+  // Dialog to lend a connected account to an app as a Vault entry.
+  function addConnectionControl(connectables, ownApps, kept) {
+    const button = el("button", "quiet agent-add-open");
+    button.type = "button";
+    button.dataset.action = "add-connection";
+    button.append(icon("link"), el("span", null, "Lend connected account"));
+
+    const dialog = el("dialog", "provider-sheet secret-sheet");
+    dialog.dataset.addConnection = "1";
+    dialog.setAttribute("aria-label", "Lend connected account");
+    dialog.tabIndex = -1;
+
+    const top = el("div", "provider-sheet-head");
+    const tile = el("span", "provider-tile big");
+    tile.append(icon("link"));
+    const titled = el("div");
+    titled.append(el("h3", null, "Lend connected account"), el("p", "provider-kind", "Let an app call this account's API without ever holding its tokens."));
+    const close = el("button", "icon-button provider-close");
+    close.type = "button";
+    close.setAttribute("aria-label", "Close");
+    close.append(icon("x"));
+    close.onclick = () => dialog.close();
+    top.append(tile, titled, close);
+
+    const form = el("form", "provider-sheet-body secret-add-form");
+    const accountSelect = el("select");
+    accountSelect.dataset.field = "connection";
+    for (const c of connectables) {
+      const opt = el("option", null, c.label);
+      opt.value = c.key;
+      accountSelect.append(opt);
+    }
+    const accountLabel = el("label", "secret-field-label");
+    accountLabel.append(el("span", null, "Connected account"), accountSelect);
+
+    const appSelect = el("select");
+    appSelect.dataset.field = "app";
+    const blankApp = el("option", null, "Choose an app…");
+    blankApp.value = "";
+    appSelect.append(blankApp);
+    for (const f of ownApps) {
+      const opt = el("option", null, f.title ? `${f.title} (${f.name})` : f.name);
+      opt.value = f.name;
+      appSelect.append(opt);
+    }
+    const appLabel = el("label", "secret-field-label");
+    appLabel.append(el("span", null, "App"), appSelect);
+
+    const keyInput = el("input");
+    keyInput.type = "text";
+    keyInput.autocomplete = "off";
+    keyInput.spellcheck = false;
+    keyInput.dataset.field = "key";
+    keyInput.value = connectables[0]?.suggestedKey ?? "";
+    const keyLabel = el("label", "secret-field-label");
+    keyLabel.append(el("span", null, "Placeholder name in app code (e.g. GOOGLE_TOKEN)"), keyInput);
+
+    const nameInput = el("input");
+    nameInput.type = "text";
+    nameInput.autocomplete = "off";
+    nameInput.spellcheck = false;
+    nameInput.dataset.field = "name";
+    let nameEdited = false;
+    const nameLabel = el("label", "secret-field-label");
+    nameLabel.append(el("span", null, "Vault entry name"), nameInput);
+
+    const shareNote = el("p", "muted provider-detail", "Anyone you share this app with can run its operations using this lent account, and editors can change its code.");
+    const said = el("p", "form-error secret-said");
+    said.hidden = true;
+    const entry = sheetFor(ADD, dialog, said);
+    const dismiss = () => read(entry);
+
+    const footer = el("div", "settings-actions secret-form-actions");
+    const save = el("button", "primary", "Lend account");
+    save.type = "submit";
+    const cancel = el("button", "quiet", "Cancel");
+    cancel.type = "button";
+    cancel.onclick = () => dialog.close();
+    footer.append(save, cancel);
+
+    let busy = false;
+    const chosenConn = () => connectables.find((c) => c.key === accountSelect.value) ?? connectables[0];
+    const refreshSuggestion = () => {
+      const c = chosenConn();
+      if (!nameEdited && c) nameInput.value = suggestVaultName(c.provider, appSelect.value, kept);
+    };
+    const syncDisabled = () => {
+      save.disabled = busy || !appSelect.value || !keyInput.value.trim() || !nameInput.value.trim();
+    };
+    accountSelect.onchange = () => {
+      const c = chosenConn();
+      if (c) keyInput.value = c.suggestedKey;
+      refreshSuggestion();
+      syncDisabled();
+    };
+    appSelect.onchange = () => {
+      refreshSuggestion();
+      syncDisabled();
+    };
+    nameInput.oninput = () => {
+      nameEdited = true;
+      syncDisabled();
+    };
+    keyInput.oninput = syncDisabled;
+    refreshSuggestion();
+    syncDisabled();
+
+    form.append(accountLabel, appLabel, keyLabel, nameLabel, shareNote, said, footer);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      dismiss();
+      if (busy) return;
+      const c = chosenConn();
+      const name = nameInput.value.trim().toLowerCase();
+      const app = appSelect.value;
+      const key = keyInput.value.trim();
+      if (!c || !app || !key || !name) return;
+      if (kept.has(name)) {
+        said.textContent = `You already keep ${name}: open it to change it.`;
+        said.hidden = false;
+        nameInput.focus();
+        return;
+      }
+      const visit = asks.now("settings");
+      busy = true;
+      syncDisabled();
+      try {
+        const connection = c.account ? { provider: c.provider, account: c.account } : { provider: c.provider };
+        await api("PUT", `/api/vault/${encodeURIComponent(name)}`, {
+          connection,
+          apps: [{ app, key }],
+          held: "none",
+        });
+        dialog.close();
+        await reopenSettings();
+      } catch (err) {
+        busy = false;
+        syncDisabled();
+        say(ADD, err.message || "Could not lend connected account", visit);
+      }
+    };
+
+    dialog.append(top, form);
+    closeOnOutsidePress(dialog);
+    dialog.onclose = () => dismiss();
+    button.onclick = () => {
+      dialog.showModal();
+      appSelect.focus();
+      tell();
+    };
+    return { button, dialog };
+  }
+
   // The computer's agents read again while Settings are shown (settings.js
   // `agentsChanged`): one made again under its name holds another identity,
   // so the section is drawn again in place, from the Vault as it was read,
@@ -612,7 +1147,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   function secretsChanged() {
     const d = drawn;
     if (!d?.section.isConnected || !isOpen() || livesOf() === d.lives) return;
-    d.section.replaceWith(secretsSection(d.vault));
+    d.section.replaceWith(secretsSection(d.vault, d.linked));
   }
 
   return { secretsSection, secretsChanged };

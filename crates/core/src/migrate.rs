@@ -134,7 +134,10 @@ pub const FRAGMENT: Class = Class {
         step!("agent_wakes_forward_only", "fragment/0021_agent_wakes_forward_only.sql"),
         step!("agent_host_forward_only", "fragment/0022_agent_host_forward_only.sql"),
         step!("comments", "fragment/0023_comments.sql"),
-        step!("meter_batch_payer", "fragment/0024_meter_batch_payer.sql"),
+        step!("channel_joins", "fragment/0024_channel_joins.sql"),
+        step!("chat_departures", "fragment/0025_chat_departures.sql"),
+        step!("chat_subject", "fragment/0026_chat_subject.sql"),
+        step!("meter_batch_payer", "fragment/0027_meter_batch_payer.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -182,7 +185,7 @@ pub const REGISTRY: Class = Class {
 
 pub const PRINCIPAL: Class = Class {
     name: "Principal",
-    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql"), step!("notice_acks", "principal/0006_notice_acks.sql")],
+    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql"), step!("notice_acks", "principal/0006_notice_acks.sql"), step!("chat_history", "principal/0007_chat_history.sql"), step!("chat_subject", "principal/0008_chat_subject.sql")],
     variants: &[],
     kept: &["wiped"],
 };
@@ -573,6 +576,71 @@ mod tests {
         db.transaction(|db| migrate(db, class, at))
     }
 
+    #[test]
+    fn channel_joins_order_equal_time_records_and_survive_role_changes_and_restarts() {
+        let db = Lite::new();
+        migrated(&db, &with(&FRAGMENT.steps[..23]), 1).unwrap();
+        db.exec("INSERT INTO code_channels (channel, read) VALUES ('chat','public'), ('empty','viewer'), ('staff','editor');
+                 INSERT INTO records (channel, seq, at, principal, kind, body) VALUES ('chat',7,5,'p','post','{}')").unwrap();
+        let join = "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES ('p','viewer','o',5,'person')
+                    ON CONFLICT(principal) DO UPDATE SET role = 'editor'";
+        db.exec(join).unwrap();
+        db.exec("INSERT INTO members (principal, role, added_by, added_at) VALUES ('legacy','viewer','o',5)").unwrap();
+        migrated(&db, &FRAGMENT, 2).unwrap();
+        assert_eq!(db.count("SELECT COUNT(*) FROM channel_joins WHERE principal='legacy' AND json_extract(heads,'$.chat')=7"), 1);
+        db.exec("DELETE FROM members WHERE principal='legacy'").unwrap();
+        let version = db.count("SELECT version FROM channel_joins WHERE principal='p'");
+        assert_eq!(db.count("SELECT COUNT(*) FROM channel_joins WHERE json_extract(heads,'$.chat')=7
+            AND json_extract(heads,'$.empty')=0 AND json_extract(heads,'$.staff') IS NULL"), 1);
+        db.exec("INSERT INTO records (channel, seq, at, principal, kind, body) VALUES ('chat',8,5,'p','post','{}')").unwrap();
+        db.exec(join).unwrap();
+        migrated(&db, &FRAGMENT, 3).unwrap();
+        assert_eq!(db.count("SELECT version FROM channel_joins WHERE json_extract(heads,'$.chat')=7"), version);
+        db.exec("DELETE FROM members WHERE principal='p'").unwrap();
+        assert_eq!(db.count("SELECT COUNT(*) FROM channel_joins"), 0);
+        db.exec(join).unwrap();
+        db.exec("INSERT INTO records (channel, seq, at, principal, kind, body) VALUES ('chat',9,5,'p','post','{}')").unwrap();
+        assert!(db.count("SELECT version FROM channel_joins WHERE json_extract(heads,'$.chat')=8") > version);
+    }
+
+    #[test]
+    fn removal_closes_only_unsent_release_chat_messages_for_each_join() {
+        let db = Lite::new();
+        migrated(&db, &with(&FRAGMENT.steps[..24]), 1).unwrap();
+        db.exec(r#"INSERT INTO meta (key,value) VALUES ('face','{"chatRelease":true}');
+                   INSERT INTO code_channels (channel,read) VALUES ('chat','viewer');
+                   INSERT INTO records (channel,seq,at,principal,kind,body) VALUES ('chat',7,5,'o','post','{}')"#).unwrap();
+        let join = "INSERT INTO members (principal,role,added_by,added_at,kind) VALUES ('p','viewer','o',5,'person');
+                    INSERT INTO search_outbox (principal,sent,attempts) VALUES ('p',0,0)";
+        let leave = "DELETE FROM members WHERE principal='p'; DELETE FROM search_outbox WHERE principal='p'";
+        db.exec(join).unwrap();
+        migrated(&db, &FRAGMENT, 2).unwrap();
+        db.exec("UPDATE search_outbox SET sent=2;
+                 INSERT INTO search_log (n,channel,seq,at,text) VALUES
+                 (1,'chat',7,5,'before'), (2,'chat',8,5,'sent'), (3,'chat',9,5,'owed'),
+                 (4,'other',1,5,'other'), (5,'chat',10,5,'owed'), (6,'other',2,5,'other');
+                 UPDATE members SET role='editor' WHERE principal='p'").unwrap();
+        assert_eq!(db.count("SELECT COUNT(*) FROM chat_departures"), 0);
+        db.exec(leave).unwrap();
+        db.exec("INSERT INTO records (channel,seq,at,principal,kind,body) VALUES ('chat',11,5,'o','post','{}');
+                 INSERT INTO search_log (n,channel,seq,at,text) VALUES (7,'chat',11,5,'away')").unwrap();
+        db.exec(join).unwrap();
+        db.exec("INSERT INTO search_log (n,channel,seq,at,text) VALUES (8,'chat',12,5,'back')").unwrap();
+        db.exec(leave).unwrap();
+        migrated(&db, &FRAGMENT, 3).unwrap();
+        assert_eq!(db.count("SELECT COUNT(*) FROM chat_departures WHERE first_n=3 AND last_n=5"), 1);
+        assert_eq!(db.count("SELECT COUNT(*) FROM chat_departures WHERE first_n=8 AND last_n=8"), 1);
+        db.exec(join).unwrap();
+        db.exec("UPDATE search_outbox SET sent=8").unwrap();
+        db.exec(leave).unwrap();
+        db.exec("UPDATE meta SET value='{}' WHERE key='face'").unwrap();
+        db.exec(join).unwrap();
+        db.exec(leave).unwrap();
+        assert_eq!(db.count("SELECT COUNT(*) FROM chat_departures"), 2);
+        remake(&db, &FRAGMENT).unwrap();
+        assert_eq!(db.count("SELECT COUNT(*) FROM chat_departures"), 0);
+    }
+
     /// A class of two steps over the fragment's baseline: a column, then
     /// an index on it (what #369's `fenced` columns are as steps).
     const STEP_TWO: Step = Step { name: "members_fenced", sql: "ALTER TABLE members ADD COLUMN fenced INTEGER NOT NULL DEFAULT 0;\n" };
@@ -737,6 +805,23 @@ mod tests {
         let remade = remake(&fragment, &FRAGMENT).expect("a delete's remake");
         assert!(remade.contains(&"search_forget".to_string()), "a delete empties it: {remade:?}");
         assert_eq!(fragment.count("SELECT COUNT(*) FROM search_forget"), 0);
+    }
+
+    #[test]
+    fn upgrading_search_never_labels_legacy_words_as_received() {
+        let list = Lite::new();
+        migrated(&list, &Class { steps: &PRINCIPAL.steps[..6], ..PRINCIPAL }, 1).unwrap();
+        list.exec("INSERT INTO memberships (fragment, role, incarnation, version, archived) VALUES ('f', 'viewer', 1, 1, 0);
+                   INSERT INTO search_entries (fragment, n, channel, seq, at, text) VALUES ('f', 1, 'chat', 1, 1, 'legacy')").unwrap();
+        migrated(&list, &PRINCIPAL, 2).unwrap();
+        assert_eq!(list.count("SELECT COUNT(*) FROM memberships WHERE chat_grant IS NULL"), 1);
+        assert_eq!(list.count("SELECT COUNT(*) FROM search_entries WHERE chat_grant IS NULL"), 1);
+        assert_eq!(list.count("SELECT COUNT(*) FROM search_text WHERE search_text MATCH 'legacy'"), 1);
+        list.exec("INSERT INTO search_entries (fragment, n, channel, seq, at, text, chat_grant) VALUES ('f', 2, 'chat', 2, 2, 'received', 7)").unwrap();
+        migrated(&list, &PRINCIPAL, 3).unwrap();
+        assert_eq!(list.count("SELECT COUNT(*) FROM search_entries WHERE chat_grant = 7"), 1);
+        remake(&list, &PRINCIPAL).unwrap();
+        assert_eq!(list.count("SELECT COUNT(*) FROM search_text WHERE search_text MATCH 'received'"), 0);
     }
 
     /// Goal: the person's dock is step 3 of the Principal's (#587;

@@ -76,6 +76,7 @@ const SHELL_TESTS: &[&str] = &[
     "cell/shell-tests/apps-page.test.mjs",
     "cell/shell-tests/asked-agent.test.mjs",
     "cell/shell-tests/asks.test.mjs",
+    "cell/shell-tests/billing.test.mjs",
     "cell/shell-tests/chat-control.test.mjs",
     "cell/shell-tests/chat-list.test.mjs",
     "cell/shell-tests/chat-pages.test.mjs",
@@ -358,10 +359,10 @@ mod tests {
         assert_eq!(kind("cell/shell/shell.js"), Some(InputType::Module));
         // the Worker's backups' checks, a SimpleX door's object and its rules, a computer's disk route and its intercepts (each beside
         // the module it tests), the shell's tests, and the board's, brain's
-        // and the SimpleX, Slack and Telegram connectors' apps' and their question's
+        // and the SimpleX, Slack and Telegram connectors' apps' and their question's and reply parts'
         // and SimpleX's, Slack's and Telegram's setup pages', and the slides' build's and presenter's (beside the
         // templates crate: a file under templates/ would ship with its template)
-        assert_eq!(tests(&found), [&[".github/scripts/pr-preview-reconcile.test.mjs", "cell/backups.test.mjs", "cell/clock.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"], SHELL_TESTS, &["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/door_refusals.test.mjs", "crates/templates/tests/door_turn_status.test.mjs", "crates/templates/tests/setup_page_copy.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slack_connector.test.mjs", "crates/templates/tests/slack_setup_page.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_commands.test.mjs", "crates/templates/tests/telegram_connect.test.mjs", "crates/templates/tests/telegram_files.test.mjs", "crates/templates/tests/telegram_intake.test.mjs", "crates/templates/tests/telegram_setup_page.test.mjs"], &["xtask/preview-oauth/relay.test.mjs"]].concat());
+        assert_eq!(tests(&found), [&[".github/scripts/pr-preview-reconcile.test.mjs", "cell/backups.test.mjs", "cell/clock.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"], SHELL_TESTS, &["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/door_parts.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/door_refusals.test.mjs", "crates/templates/tests/door_turn_status.test.mjs", "crates/templates/tests/setup_page_copy.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slack_connector.test.mjs", "crates/templates/tests/slack_setup_page.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_commands.test.mjs", "crates/templates/tests/telegram_connect.test.mjs", "crates/templates/tests/telegram_files.test.mjs", "crates/templates/tests/telegram_intake.test.mjs", "crates/templates/tests/telegram_setup_page.test.mjs"], &["xtask/preview-oauth/relay.test.mjs"]].concat());
         // sorted, each once, so two changes conflict only where they add
         // beside each other (no count to bump)
         assert!(SHELL_TESTS.windows(2).all(|w| w[0] < w[1]), "SHELL_TESTS is sorted, each once");

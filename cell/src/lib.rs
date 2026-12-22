@@ -1016,6 +1016,8 @@ async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest:
             if *id == "me" {
                 view.private_home = orgs::private_home(cfg, &view).map(|h| fragment_proto::PrivateHome { origin: h.origin() });
                 view.places = places::places_of(cfg, &view);
+                // the messengers Settings offers them: the policy's, SimpleX's with doors
+                view.messengers = Some(cfg.connectors.offered(fragment_templates::blessed::CONNECTORS, cfg.doors));
             }
             json_answer(&view)
         }
