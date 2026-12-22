@@ -363,23 +363,24 @@ private struct NoticeItemView: View {
 
     private func row(_ notice: Notice) -> some View {
         let failure = library.failedNotices[notice.id]
-        // why its last answer failed is never hidden
-        let open = open || failure != nil
-        let more = notice.text != nil || notice.until != nil || notice.detail != nil || notice.actions.count > 1
+        // A question with no further detail shows both answers together.
+        let details = notice.text != nil || notice.until != nil || notice.detail != nil
+        let together = full || (!details && notice.actions.count == 2)
+        let open = open || together || failure != nil
         return card {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     Image(systemName: notice.warns ? "exclamationmark.circle.fill" : "info.circle.fill")
                         .font(.system(size: 18)).foregroundStyle(notice.warns ? Color.red : Color.secondary)
                     Text(notice.title).font(.subheadline.weight(.semibold)).lineLimit(open ? nil : 2)
-                    if more && !full {
+                    if !together && (details || notice.actions.count > 1) {
                         Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                             .rotationEffect(.degrees(open ? 180 : 0))
                     }
                     Spacer(minLength: 4)
-                    if !full && roomy, let main = notice.actions.first { button(notice, main, main: true) }
+                    if !together && roomy, let main = notice.actions.first { button(notice, main, main: true) }
                 }
-                if !full && !roomy, let main = notice.actions.first { button(notice, main, main: true).padding(.leading, 28) }
+                if !together && !roomy, let main = notice.actions.first { button(notice, main, main: true).padding(.leading, 28) }
                 if open {
                     // every word it says, however little room the page leaves (the keyboard up)
                     VStack(alignment: .leading, spacing: 2) {
@@ -392,12 +393,12 @@ private struct NoticeItemView: View {
                     .padding(.leading, 28)
                     // the full screen: every action under its words, full size and
                     // sharing the card's width; the band: the rest, small
-                    let shown = full ? Array(notice.actions) : Array(notice.actions.dropFirst())
+                    let shown = together ? notice.actions : Array(notice.actions.dropFirst())
                     if !shown.isEmpty {
                         let row = roomy ? AnyLayout(HStackLayout(spacing: full ? 12 : 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
                         row {
                             ForEach(Array(shown.enumerated()), id: \.offset) { index, action in
-                                button(notice, action, main: full && index == 0, wide: full)
+                                button(notice, action, main: together && index == 0, wide: full)
                             }
                         }
                         .padding(.leading, full ? 0 : 28).padding(.top, full ? 4 : 0)
@@ -405,7 +406,7 @@ private struct NoticeItemView: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture { if !full && (more || !open) { tap() } }
+            .onTapGesture { if !together && (details || notice.actions.count > 1 || !open) { tap() } }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("notice:\(notice.id)")
