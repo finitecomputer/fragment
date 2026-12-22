@@ -1197,7 +1197,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     return true;
   }
   return {
-    computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act, focusNotice,
+    computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act, focusNotice, readAgain,
     noticeError: (id) => failed.get(id)?.said ?? "",
     noticePending: (id) => pending.has(id),
     dispose: () => {

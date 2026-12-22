@@ -1943,3 +1943,17 @@ we have not scheduled, and a move still under way carry no date.
 - **Delete when:** production has served a hello's `busy` for a week:
   every shell open then has reloaded into a release that reads it.
 - **Retire by:** 2027-01-31.
+
+## Telegram's connect takes a `platform` it does not read
+
+- **Shortcut:** the Telegram connector's `connect` keeps `platform` in
+  its input's schema (templates/telegram/fragment.json) and never reads
+  it: its webhook goes to the inbox the platform says (`job.inbox`,
+  FIN-1294).
+- **Why:** a setup page loaded before that release still sends it, and
+  an input with a property its schema lacks is refused (400), so its
+  Connect would fail.
+- **Risk:** none: an unread string of at most 200 characters.
+- **Delete when:** production has served the page that sends none for a
+  week: every page open then has reloaded.
+- **Retire by:** 2027-01-31.

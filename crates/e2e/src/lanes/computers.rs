@@ -2665,6 +2665,46 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     Ok(())
 }
 
+/// A connection a release before made (FIN-1294's upgrade path): its
+/// webhook taking messages alone, its store saying nothing of what it
+/// takes. Its owner's next message sets it again, once, at its own inbox,
+/// with its secret (filled at the platform's egress, never read back) and
+/// the one list, before their words go on; its agent's question then goes
+/// with buttons, and the next message sets nothing. Its agent's menu says
+/// what its bridge takes through a door, which is what the connector
+/// relays to it.
+fn telegram_upgrade(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
+    use fragment_fakes::telegram::{Telegram, BOT_ID, BOT_USERNAME};
+    let ran = |r: &crate::api::Reply| super::jobs::settle(api, c.owner, name, r.body["runs"][0].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
+    let sent = |text: &str| tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains(text)));
+    let inbox = format!("{}/api/f/{name}/inbox", api.base);
+    // as a release before left it: connected, and nothing said of its list
+    let before = api.op(c.owner, name, "known", "known-before-taps", json!({ "bot": { "id": BOT_ID, "username": BOT_USERNAME }, "api": tg.url }))?;
+    tg.as_before(json!(["message"]));
+    let (hooks, from) = (tg.hooks(), tg.sent().len());
+    let first = ran(&deliver(Telegram::message(95, paul, "Paul", "choose a plant"), Some(hook))?);
+    let question = "What should I plant?\n\n(Tap one, or answer in your own words.)";
+    let shown = || tg.sent().into_iter().skip(from).find(|m| m["chat_id"] == paul && m["text"] == question);
+    let asked = s.eventually(wake, || shown().is_some());
+    let m = shown().unwrap_or_default();
+    s.ok(
+        "a connection a release before made (its webhook taking messages alone) is set again at its owner's next message, once: at its own inbox, with its secret, taking taps and edits too",
+        before.status == 200 && first["output"]["relayed"] == true && tg.hooks() == hooks + 1 && tg.allowed() == Some(json!(["message", "edited_message", "callback_query"])) && tg.webhook() == Some((inbox.clone(), hook.into())),
+        json!({ "known": before.body, "intake": first, "hooks": [hooks, tg.hooks()], "allowed": tg.allowed(), "webhook": tg.webhook().map(|(u, _)| u) }),
+    );
+    s.ok("then its agent's question goes with its buttons, without its owner connecting again", asked && m["reply_markup"]["inline_keyboard"].as_array().is_some_and(|rows| rows.len() == 2), &m);
+    let answer = ran(&deliver(Telegram::message(96, paul, "Paul", "Basil"), Some(hook))?);
+    let chose = s.eventually(wake, || sent("choose a plant (chose: Basil)"));
+    s.ok("its next message takes its webhook as it is: nothing set again", answer["status"] == "succeeded" && chose && tg.hooks() == hooks + 1, json!({ "answer": answer, "hooks": tg.hooks() }));
+    let menus: Vec<Value> = records(api, c.owner, name, "work").into_iter().filter(|r| r["body"]["kind"] == "commands").map(|r| r["body"].clone()).collect();
+    s.ok(
+        "its agent's menu says what its bridge takes through a door (stop, commands, answers): a bridge before says none, and is relayed only its owner's words",
+        !menus.is_empty() && menus.iter().all(|b| b["relays"] == json!(["stop", "command", "prompt_response"])),
+        json!(menus),
+    );
+    Ok(())
+}
+
 /// A photo the Telegram connector's lane sends its bot (FIN-1279).
 const RECEIPT_JPEG: &[u8] = include_bytes!("../../fixtures/telegram-receipt.jpg");
 /// And a document.
@@ -2844,11 +2884,11 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         anyhow::ensure!(r.status == 200, "its secret {key}: {r}");
     }
     let state = || api.op(c.owner, &name, "state", "state", json!({})).map(|r| r.body["result"].clone()).unwrap_or_default();
-    let r = api.op(c.owner, &name, "connect", "connect", json!({ "platform": api.base, "api": tg.url }))?;
+    let r = api.op(c.owner, &name, "connect", "connect", json!({ "api": tg.url }))?;
     let connected = s.eventually(wake, || state()["bot"]["username"] == BOT_USERNAME);
     let inbox = format!("{}/api/f/{name}/inbox", api.base);
     s.ok(
-        "its owner's connect checks the bot's token and points its webhook at the chat's inbox, with the webhook's secret",
+        "its owner's connect checks the bot's token and points its webhook at the chat's inbox, as the platform says it (`job.inbox`), with the webhook's secret",
         r.status == 200 && connected && tg.webhook() == Some((inbox.clone(), HOOK.into())),
         json!({ "connect": r.body, "state": state(), "webhook": tg.webhook() }),
     );
@@ -3081,6 +3121,7 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         json!({ "relay": relay, "typing": typing, "answer": answer, "actions": actions, "sent": tg.sent() }),
     );
     telegram_questions(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
+    telegram_upgrade(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
 
     // only its owner edits it: the agent, acting for its owner, sets none of
     // its secrets (it would know the webhook's and forge a delivery), writes
