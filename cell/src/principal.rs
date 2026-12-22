@@ -29,9 +29,11 @@
 //!   `limits::LISTED_UNREAD_MAX`). A chat they never marked counts every
 //!   entry it holds. Kept beside the row, never on it (a table of its own,
 //!   which an older list gains as it starts: docs/technical-debt-ledger.md,
-//!   "Objects made before versioned schemas"), and gone when they
-//!   leave the fragment, or it is made again. An entry names no author, so a
-//!   message of their own sent from elsewhere counts too.
+//!   "Objects made before versioned schemas"), and gone when they leave the
+//!   fragment, or it is made again; leaving a release chat instead puts it
+//!   at the last message they received there, so a rejoin counts only what
+//!   follows. An entry names no author, so a message of their own sent from
+//!   elsewhere counts too.
 //! - **Search** (docs/cloudflare-v1.md, decision 9 and lesson 12): the text
 //!   of the messages delivered to them, which each fragment sends
 //!   from an outbox of its own (search.rs), in FTS5. An entry is keyed by its
@@ -116,13 +118,20 @@ const CHANGED: &str = r#"{"type":"changed"}"#;
 /// after the place its person last saw (`unread`), counted up to the one
 /// bound number (`limits::LISTED_UNREAD_MAX`, `listed_binds`). Its
 /// readers order it, and a search narrows it to the rows it names.
+/// Each is a seek, however much a chat's retained words hold: the current
+/// grant's entries come after every older grant's in the log (`n`), so a
+/// chat's newest entry is its preview or it has none, and leaving moves
+/// `seen` past what was received (`index`, `take_departure`), so a count
+/// after a rejoin starts past the retained ones.
 const LISTED: &str = "SELECT fragment AS name, role, sharing, face, archived, dock, pinned,
   CASE WHEN json_extract(face, '$.chatRelease') THEN COALESCE((SELECT value FROM person_own WHERE name = 'microphone-chats'), 0) ELSE microphone END AS microphone,
   (SELECT records FROM listed l WHERE l.fragment = m.fragment) AS listed,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
-    THEN (SELECT text FROM search_entries e WHERE e.fragment = m.fragment AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant) ORDER BY e.n DESC LIMIT 1) END AS said,
+    THEN (SELECT text FROM search_entries e WHERE e.fragment = m.fragment AND e.n = (SELECT MAX(n) FROM search_entries x WHERE x.fragment = m.fragment)
+      AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)) END AS said,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
-    THEN (SELECT at FROM search_entries e WHERE e.fragment = m.fragment AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant) ORDER BY e.n DESC LIMIT 1) END AS said_at,
+    THEN (SELECT at FROM search_entries e WHERE e.fragment = m.fragment AND e.n = (SELECT MAX(n) FROM search_entries x WHERE x.fragment = m.fragment)
+      AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)) END AS said_at,
   CASE WHEN json_extract(face, '$.kind') = 'chat'
     THEN (SELECT COUNT(*) FROM (SELECT 1 FROM search_entries e WHERE e.fragment = m.fragment
       AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)
@@ -678,6 +687,14 @@ impl PrincipalCell {
             let keep_received = !reborn && (c.left || rejoined);
             self.rows("DELETE FROM search_entries WHERE fragment = ? AND (chat_grant IS NULL OR ? = 0)", vec![c.fragment.as_str().into(), SqlStorageValue::Integer(i64::from(keep_received))])?;
             self.rows("DELETE FROM seen WHERE fragment = ?", vec![c.fragment.as_str().into()])?;
+            // What they received stays out of a later count: the place
+            // starts past it, so an unread count never scans it (LISTED).
+            if keep_received {
+                self.rows(
+                    "INSERT INTO seen (fragment, n) SELECT fragment, MAX(n) FROM search_entries WHERE fragment = ? GROUP BY fragment",
+                    vec![c.fragment.as_str().into()],
+                )?;
+            }
         }
         if c.searched.is_some() {
             self.rows(
@@ -697,7 +714,17 @@ impl PrincipalCell {
         if !c.left && !c.searched.as_ref().is_some_and(|channels| channels.iter().any(|ch| ch == "chat")) {
             return Ok(false);
         }
-        Ok(self.store_entries(&c.fragment, Some(page.grant), &page.entries)? > 0)
+        let applied = self.store_entries(&c.fragment, Some(page.grant), &page.entries)?;
+        // An older grant's words were all said before the current grant
+        // began, so moving the place past them hides nothing unread.
+        if let Some(last) = page.entries.iter().map(|e| e.n).max() {
+            assert!(last >= 1, "a departure's entries have places in the log");
+            self.rows(
+                "INSERT INTO seen (fragment, n) VALUES (?, ?) ON CONFLICT (fragment) DO UPDATE SET n = MAX(seen.n, excluded.n)",
+                vec![c.fragment.as_str().into(), SqlStorageValue::Integer(last)],
+            )?;
+        }
+        Ok(applied > 0)
     }
 
     /// The person archives a fragment of theirs, or brings it back; takes
