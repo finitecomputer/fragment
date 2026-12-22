@@ -2383,6 +2383,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     );
     b.close(page)?;
     by_invoice_page(s, &mut b, api, &shots)?;
+    org_keys_page(s, &mut b, api, &shots)?;
     println!("      (screenshots: {})", shots.display());
     Ok(())
 }
@@ -2460,6 +2461,107 @@ fn by_invoice_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::P
             let _ = b.screenshot(&page, &shots.join(format!("invoiced-member-{width}-{scheme}.png")));
         }
     }
+    b.close(page)?;
+    Ok(())
+}
+
+/// An org's Keys (FIN-1299; docs/secrets.md, "An org's Vault"), in Chrome:
+/// its admin sees them under Settings → Org, each with how many of its
+/// people may use it; a key's sheet lists its people, one who left the org
+/// among them with no access, and a person let go there is no longer named.
+/// A person a key names sees it under Secrets as their org's, with nothing
+/// to press, and no Keys of the org's. Wide and narrow, light and dark, for
+/// review.
+fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Path) -> Result<()> {
+    let wait = Duration::from_secs(30);
+    let operator = s.operator.clone();
+    let comp = |body: Value| api.signed(&operator, "POST", "/api/admin/seats", Some(&body));
+    let (admin, mate, gone) = (api.person()?, api.person()?, api.person()?);
+    let made = comp(json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" }))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let org_name = made.body["org"]["name"].as_str().unwrap_or("").to_string();
+    let placed = comp(json!({ "email": Api::email_of(&mate), "kind": "seat_always_on", "org": org }))?;
+    let left_later = comp(json!({ "email": Api::email_of(&gone), "kind": "seat_always_on", "org": org }))?;
+    let (admin_id, mate_id, gone_id) = (api.identity(&admin)?, api.identity(&mate)?, api.identity(&gone)?);
+    let key = |name: &str, body: Value| api.signed(&admin, "PUT", &format!("/api/vault/org/{name}"), Some(&body));
+    let value = || format!("org-keys-page-{}", &Keys::generate().pubkey_hex()[..24]);
+    let linear = key("team-linear", json!({ "value": value(), "hosts": ["api.linear.app"], "people": [admin_id, mate_id, gone_id] }))?;
+    let notion = key("team-notion", json!({ "value": value(), "hosts": ["api.notion.com"], "place": { "header": "x-api-key" }, "people": [admin_id] }))?;
+    let left = api.signed(&gone, "POST", "/api/seat/leave", Some(&json!({})))?;
+    anyhow::ensure!(
+        [&made, &placed, &left_later, &linear, &notion, &left].iter().all(|r| r.status == 200) && !org_name.is_empty(),
+        "an org of three, two keys, one of its people gone since: {made} {placed} {left_later} {linear} {notion} {left}"
+    );
+    let shoot = |b: &mut Lease, page: &Page, name: &str, into: &str| -> Result<()> {
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+                b.viewport(page, width, height, mobile)?;
+                b.eval(page, &format!("document.querySelector({into:?})?.scrollIntoView({{ block: 'center' }})"))?;
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = b.screenshot(page, &shots.join(format!("{name}-{width}-{scheme}.png")));
+            }
+        }
+        b.color_scheme(page, "light")?;
+        b.viewport(page, 1280, 800, false)
+    };
+
+    // its admin
+    let session = api.sign_in(&Api::email_of(&admin))?;
+    let page = page_of(b, api, &session, "/settings")?;
+    let keys = "#settings-org-keys";
+    let shown = view(b, &page, &format!("location.pathname === '/settings' && document.querySelectorAll('{keys} .secret-card').length === 2"), wait);
+    let cards = b.eval(&page, &format!("[...document.querySelectorAll('{keys} .secret-card')].map((c) => [c.dataset.secret, c.dataset.org, c.querySelector('.provider-foot')?.textContent])"))?;
+    s.ok(
+        "an org's admin sees its keys under Settings → Org's Keys, each with how many of its people may use it",
+        shown && cards == json!([["team-linear", org_name, "3 people"], ["team-notion", org_name, "1 person · Header: x-api-key"]]),
+        &cards,
+    );
+    shoot(b, &page, "org-keys-admin", keys)?;
+    let sheet = format!("{keys} dialog[data-secret-sheet=\"team-linear\"]");
+    if !act(s, b, &page, "an org's key's sheet", &format!("(() => {{ const o = document.querySelector('{keys} [data-secret=\"team-linear\"] [data-action=open]'); if (!o) return false; o.click(); return true; }})()"))? {
+        return Ok(());
+    }
+    let opened = b.until(&page, &format!("!!document.querySelector('{sheet}')?.open"), wait);
+    let rows = b.eval(
+        &page,
+        &format!("[...document.querySelectorAll('{sheet} .provider-agent')].map((r) => [r.querySelector('button')?.dataset.person, r.querySelector('button')?.getAttribute('aria-pressed'), r.querySelector('.use')?.textContent ?? null])"),
+    )?;
+    let has = |person: &str, pressed: &str, note: Value| rows.as_array().is_some_and(|l| l.contains(&json!([person, pressed, note])));
+    s.ok(
+        "its sheet lists who may use it: each of the org's people, switched on where named, and one named who has left the org, with no access",
+        opened && rows.as_array().is_some_and(|l| l.len() == 3) && has(&admin_id, "true", Value::Null) && has(&mate_id, "true", Value::Null) && has(&gone_id, "true", json!("Left your org: no access")),
+        &rows,
+    );
+    shoot(b, &page, "org-keys-sheet", &sheet)?;
+    if !act(s, b, &page, "a person's switch in an org's key's sheet", &format!("(() => {{ const f = document.querySelector('{sheet} button[data-person={mate_id:?}]'); if (!f) return false; f.click(); return true; }})()"))? {
+        return Ok(());
+    }
+    let named = |api: &Api| -> Value {
+        let l = api.signed(&admin, "GET", "/api/vault/org", None).map(|r| r.body).unwrap_or(Value::Null);
+        l["secrets"].as_array().and_then(|l| l.iter().find(|k| k["name"] == "team-linear").map(|k| k["people"].clone())).unwrap_or(Value::Null)
+    };
+    let let_go = s.eventually(wait, || named(api) == json!([admin_id]));
+    s.ok("its admin lets a person go in its sheet: the key names them no more, and one who left is let go with them", let_go, named(api));
+    b.close(page)?;
+    let back = key("team-linear", json!({ "hosts": ["api.linear.app"], "people": [admin_id, mate_id] }))?;
+    anyhow::ensure!(back.status == 200, "the teammate named again: {back}");
+
+    // a person it names
+    let session = api.sign_in(&Api::email_of(&mate))?;
+    let page = page_of(b, api, &session, "/settings")?;
+    let theirs = ".secret-card[data-org][data-secret=\"team-linear\"]";
+    let shown = view(b, &page, &format!("location.pathname === '/settings' && !!document.querySelector('{theirs}')"), wait);
+    let row = b.eval(
+        &page,
+        &format!("(() => {{ const c = document.querySelector('{theirs}'); return [c?.dataset.org, c?.querySelector('.provider-foot')?.textContent, c?.querySelectorAll('button').length, !!document.querySelector('.secret-card[data-secret=\"team-notion\"]'), !!document.getElementById('settings-org-keys')]; }})()"),
+    )?;
+    s.ok(
+        "a person an org's key names sees it under Secrets as their org's, with nothing to press; a key naming others not at all, and no Keys of the org's",
+        shown && row == json!([org_name, format!("From {org_name}"), 0, false, false]),
+        &row,
+    );
+    shoot(b, &page, "org-keys-person", theirs)?;
     b.close(page)?;
     Ok(())
 }
