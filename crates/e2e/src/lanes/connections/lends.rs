@@ -167,6 +167,15 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         format!("{ran}; vends {vends_before}->{vends_after}; seen {last_seen:?}"),
     );
 
+    // A lend is a grant from the connected account to the app: connecting
+    // the same account again (a person's Reconnect) leaves it working, as it
+    // leaves their agents working.
+    let (again_url, again_cookie, _) = granting_at(api, &ada_session, PROVIDER, "ada-cal", None, "read")?;
+    let again = back(api, &again_url, Some(&ada_session), Some(&again_cookie))?;
+    anyhow::ensure!(again.status == 200, "reconnect {PROVIDER}: {again}");
+    let reconnected = spell(api, &ada, &cal, "cl-reconnected", "https://oauth.test/v1/me")?;
+    s.ok("reconnect the same account; the lent app still reads", reconnected["status"] == "succeeded", &reconnected);
+
     // Unauthorized host and query/path placement refused without hitting upstream.
     let seen_pre = s.upstream.seen().len();
     let wrong_host = spell(api, &ada, &cal, "cl-wrong-host", "https://other.test/v1/me")?;
