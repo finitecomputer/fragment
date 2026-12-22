@@ -31,6 +31,8 @@ function platform({ first: seeded = true, guest = false } = {}) {
   const computer = { computer: "c1", phase: "awake", agents: [] };
   let made = 0;
   let cut = null;
+  // reads of the ledger that still say guest: a seat given that has not reached it
+  let lag = 0;
   const writes = [];
   // calls held until `release` (FIN-1287: two tabs at once)
   let hold = null;
@@ -58,7 +60,12 @@ function platform({ first: seeded = true, guest = false } = {}) {
   };
   const answer = (method, path, body) => {
     let m;
-    if (method === "POST" && path === "/api/fragments") return { name: make(body.label, body.template, body.title) };
+    // a create refused while the ledger says guest, as `permit::guest` refuses it
+    if (method === "POST" && path === "/api/fragments") {
+      if (lag > 0) throw Object.assign(new Error("a guest makes nothing"), { status: 403 });
+      return { name: make(body.label, body.template, body.title) };
+    }
+    if (method === "GET" && path === "/api/ledger") return lag > 0 ? (lag--, { plan: "guest" }) : { plan: "seat", seat: "active" };
     if (method === "GET" && path === "/api/computers") return { computers: [computer] };
     if (method === "GET" && path === "/api/seat") return { guest, seat: null };
     if ((m = path.match(/^\/api\/computers\/c1\/agents\/([^/]+)$/)) && method === "PUT") {
@@ -154,6 +161,8 @@ function platform({ first: seeded = true, guest = false } = {}) {
     },
     // an agent of theirs on their computer, as an earlier making left it
     assign: (fragment, identity) => computer.agents.push({ fragment, identity }),
+    // their seat reaches the ledger only after `n` more reads of it
+    lagSeat: (n) => { lag = n; },
     // until no call has been made for a while: every making there is, done
     quiet: async () => {
       for (let n = -1; n !== calls; ) {
@@ -169,7 +178,7 @@ function platform({ first: seeded = true, guest = false } = {}) {
 // "settings"), or none (home), and the notices it drew. `atHere`: at a
 // private home, which names are the home's own (shell.js's `places`); the
 // rest are its platform's, shown beside them.
-function page(world, { at = null, atHere, guest = false, asked = null } = {}) {
+function page(world, { at = null, atHere, guest = false, asked = null, seat = null } = {}) {
   // `asked`: the chat the page was asked to show (an alert's `?chat=`, or the one it was on)
   const state = { fragments: [], computer: null, agents: new Map(), frames: new Set(), current: asked };
   const notices = [];
@@ -264,7 +273,9 @@ function page(world, { at = null, atHere, guest = false, asked = null } = {}) {
         state.frames.add(pick);
         state.current = pick;
       } else onboarding.nothingYet?.();
-      if (beside || owed !== "not owed") await onboarding.resumeFirstRun();
+      // `seat`: a seat of theirs (shell.js `start`'s `mine.seat`), waited for
+      if (owed === "owed") await onboarding.creatingAgent(seat);
+      else if (beside || owed !== "not owed") await onboarding.resumeFirstRun();
     }
     await load();
   };
@@ -1013,6 +1024,22 @@ for (const whose of ["their own", "shared with them"]) {
     assert.ok(id && world.members(own[0].name).has(id), "it is in its own chat");
   });
 }
+
+// ...and a seat of theirs that has not reached the ledger yet (just
+// given): waited for there, as at home, never refused and dropped; nothing
+// said over the chat (Codex, on this re-land: beside it, the first run
+// skipped the wait, its create was refused, and nothing tried again).
+test("a page asked to show a chat shared with them, their seat not yet in the ledger: it is waited for beside it, and their first agent made, nothing said over it", async () => {
+  const world = platform({ first: false });
+  const asked = world.shared("plans", "Plans");
+  world.lagSeat(2);
+  const p = page(world, { asked, seat: {} });
+  await p.opened();
+  await world.quiet();
+  madeBeside(world, asked);
+  assert.deepEqual(p.openings(), [[asked, false]], "the chat asked, and nothing else, opened");
+  assert.deepEqual(p.notices, [], "nothing said over it");
+});
 
 // ...and an Add a reload cut short, none owed, goes on beside the chat
 // asked, never in its place.

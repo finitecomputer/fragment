@@ -3456,9 +3456,11 @@ async function start(open) {
   else if (state.guest) guestHome(seat()?.offer);
   else if (!state.focusAsk) onboarding.nothingYet();
   if (state.focusAsk) renderComputer();
-  // beside what was asked, or unknown, asked again (`resumeFirstRun`:
-  // their seat, if it was unread)
-  if (!settings && (beside || owed !== "not owed")) resumeFirstRun().catch(() => {});
+  // owed beside what was asked: made there, its seat waited for, nothing
+  // said over it; a making a reload cut short beside it, or unknown, asked
+  // again (`resumeFirstRun`: their seat, if it was unread)
+  if (!settings && owed === "owed") creatingAgent(seat()?.seat ? {} : null);
+  else if (!settings && (beside || owed !== "not owed")) resumeFirstRun().catch(() => {});
   // an invite waits, and nothing it shares is open yet: a phone's sidebar,
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were

@@ -653,7 +653,9 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     if (c?.why && c.phase !== "awake") throw Object.assign(new Error(c.why), { refused: true });
     return c?.phase === "awake" && follows;
   }
-  // `seat` (`{session?}`): a seat comes first (`seatFirst`), then the agent.
+  // `seat` (`{session?}`): a seat comes first (`seatFirst`), then the agent;
+  // over a chat it does not go on in, the seat is waited for in its run,
+  // nothing said (shell.js `start`: a chat the page was asked to show).
   // At home, the middle column says what is being made until its chat is,
   // but over a chat it does not go on in (`elsewhere`), which stays open;
   // a page open (Settings' Add, a reload there going on with one) stays as
@@ -664,7 +666,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   // the first run's is said there, with Try again (FIN-1287: it was said
   // nowhere, and nothing made it again).
   function creatingAgent(seat = null) {
-    if (seat) return seatFirst(seat);
+    if (seat && !elsewhere()) return seatFirst(seat);
     if (setupRun) return setupRun;
     showLayout();
     if (!page() && !elsewhere()) {
@@ -673,6 +675,7 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
     }
     let left = false;
     setupRun = (async () => {
+      if (seat) await seated(seat.session);
       // One making at a time among this person's tabs (the browser's Web
       // Locks); the first run's asks again as it starts whether it is still
       // owed, and makes on from what the platform holds then, never a name
