@@ -159,10 +159,15 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   // `GET /api/org`'s, those who said yes), changed as a secret of theirs is
   function orgKeys(orgVault, org) {
     if (!orgVault?.admin || !orgVault.org) return null;
+    // its keys and its people read apart: drawn only when both are the
+    // same org's, so a key is never written for one org's people into
+    // another's Vault (each write names `orgVault.id`, which the Vault
+    // listed is)
+    if (!orgVault.id || org?.id !== orgVault.id) return null;
     const box = el("div", "org-keys");
     box.id = "settings-org-keys";
     box.append(el("h3", null, "Keys"), el("p", "muted", "Keys and tokens your org's people's agents send to specific hosts, without ever seeing the values. Choose who may use each."));
-    const whose = { name: orgVault.org, id: org?.id, members: (org?.members ?? []).filter((m) => m.person) };
+    const whose = { name: orgVault.org, id: orgVault.id, members: (org?.members ?? []).filter((m) => m.person) };
     const list = orgVault.secrets ?? [];
     if (embedded) box.append(ownTab());
     if (list.length) {

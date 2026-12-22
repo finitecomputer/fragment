@@ -483,7 +483,7 @@ async fn org(env: &Env, url: &Url, person: &str, method: Method, rest: &[&str], 
     let crate::registry::orgs::OrgVaulted { org, admin, strangers } = crate::ask_registry(env, &crate::registry::orgs::OrgVault { person: person.to_string(), named }).await?;
     let Some(org) = org else {
         if method == Method::Get {
-            return crate::json_response::json_response(&OrgSecretList { org: None, admin: false, secrets: vec![] });
+            return crate::json_response::json_response(&OrgSecretList { org: None, id: None, admin: false, secrets: vec![] });
         }
         return Err(CellError::new(ErrorCode::Forbidden, "you are in no org: an org's admins set its secrets"));
     };
@@ -504,7 +504,7 @@ async fn org(env: &Env, url: &Url, person: &str, method: Method, rest: &[&str], 
             true => held,
             false => held.into_iter().filter(|s| s.people.iter().any(|p| p == person)).map(|s| Secret { people: vec![person.to_string()], ..s }).collect(),
         };
-        return crate::json_response::json_response(&OrgSecretList { org: Some(org.name), admin, secrets });
+        return crate::json_response::json_response(&OrgSecretList { org: Some(org.name), id: Some(org.id), admin, secrets });
     }
     if !admin {
         return Err(CellError::new(ErrorCode::Forbidden, format!("only {}'s admins set and remove its secrets", org.name)));

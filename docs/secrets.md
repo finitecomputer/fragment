@@ -360,8 +360,10 @@ person's identity, and no later org takes it.
   admin chooses them in Settings → Org → Keys. A put that names anyone
   without a row in the org (one who said yes) is refused (400). No one
   named yet is allowed. Each write names the org it is meant for
-  (`?org=<id>`): a page left open while its admin moved to another org
-  is refused (409), and nothing lands in the other org's Vault.
+  (`?org=<id>`, the id its list came with): a page left open while its
+  admin moved to another org is refused (409), and nothing lands in the
+  other org's Vault. Settings draws the Keys only while the org its
+  people were read from is the one its keys were.
 - **A person it names, their agents use it**, as they use their own
   person's secrets: through their computer's swap, with the same
   stand-ins (`fck_<name>_<tag>`). The decider is the same one, `permit::may_use`

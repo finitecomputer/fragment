@@ -515,6 +515,7 @@ field OpDecl.input optional any
 field OpDecl.kind required OpKind
 field OpDecl.role required Role
 field OrgSecretList.admin required boolean
+field OrgSecretList.id required string|null
 field OrgSecretList.org required string|null
 field OrgSecretList.secrets required array<Secret>
 field PageError.kind required PageErrorKind

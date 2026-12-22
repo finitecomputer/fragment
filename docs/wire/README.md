@@ -500,7 +500,7 @@ A person's secrets, which their agents use without holding: set and listed by th
 `PUT /api/vault/org/{secret}`: One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps).
 
 - Credentials: NIP-98, the shell's session
-- Query `org` (`string`, required): The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.
+- Query `org` (`string`, required): The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.
 - Body: [`PutSecret`](#putsecret)
 - Answer: [`Secret`](#secret)
 - Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
@@ -510,7 +510,7 @@ A person's secrets, which their agents use without holding: set and listed by th
 `DELETE /api/vault/org/{secret}`: One of the signer's org's admins removes its secret: every agent's next use of it is refused.
 
 - Credentials: NIP-98, the shell's session
-- Query `org` (`string`, required): The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.
+- Query `org` (`string`, required): The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.
 - Query `held` (`string`, optional): The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.
 - Answer: [`SecretRemoved`](#secretremoved)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
@@ -1323,11 +1323,12 @@ Values: `query`, `mutation`, `job`.
 
 ### `OrgSecretList`
 
-out. `GET /api/vault/org`: the name of the asker's org, whether they admin it, and its secrets as they may read them (FIN-1299): every one, to an admin; to anyone else in it, those naming them. In no org, none.
+out. `GET /api/vault/org`: the asker's org (its name, and its id, which a write names: `?org=<id>`), whether they admin it, and its secrets as they may read them (FIN-1299): every one, to an admin; to anyone else in it, those naming them. In no org, none.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `admin` | `boolean` | required |  |
+| `id` | `string` or `null` | required | The org these secrets are its, by id: the one a write of them means. |
 | `org` | `string` or `null` | required |  |
 | `secrets` | `array` of [`Secret`](#secret) | required |  |
 

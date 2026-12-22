@@ -728,11 +728,12 @@ const BEA = "npub1bea";
 const GONE = "npub1gone";
 const acme = { id: "org-0123456789abcdef", members: [{ id: "mem-1", person: ADA, email: "ada@example.com" }, { id: "mem-2", person: BEA, email: "bea@example.com" }, { id: "mem-3", person: null, email: "offered@example.com" }] };
 const mailchimp = () => ({ name: "mailchimp", hosts: ["us1.api.mailchimp.com"], place: {}, agents: [], people: [ADA], setAt: 1700000000000, revision: "rev1" });
-const orgVault = (secrets, admin = true) => ({ org: "Acme", admin, secrets });
+const orgVault = (secrets, admin = true, id = "org-0123456789abcdef") => ({ org: "Acme", id, admin, secrets });
 
 test("an org's admin chooses who of its people may use each key, at /api/vault/org, and never names an agent", async () => {
   const { orgKeys, calls, reopened } = setup();
   assert.equal(orgKeys(orgVault([mailchimp()], false), acme), null, "a person who is no admin keeps no keys here");
+  assert.equal(orgKeys(orgVault([mailchimp()], true, "org-fedcba9876543210"), acme), null, "keys read for one org, people for another (moved between the reads): nothing to write with");
   const box = orgKeys(orgVault([mailchimp()]), acme);
   const card = walk(box).find((n) => n.dataset?.secret === "mailchimp");
   assert.equal(card.dataset.org, "Acme");

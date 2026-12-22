@@ -179,13 +179,16 @@ pub struct SecretList {
     pub secrets: Vec<Secret>,
 }
 
-/// `GET /api/vault/org`: the name of the asker's org, whether they admin
-/// it, and its secrets as they may read them (FIN-1299): every one, to an
-/// admin; to anyone else in it, those naming them. In no org, none.
+/// `GET /api/vault/org`: the asker's org (its name, and its id, which a
+/// write names: `?org=<id>`), whether they admin it, and its secrets as
+/// they may read them (FIN-1299): every one, to an admin; to anyone else
+/// in it, those naming them. In no org, none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrgSecretList {
     pub org: Option<String>,
+    /// The org these secrets are its, by id: the one a write of them means.
+    pub id: Option<String>,
     pub admin: bool,
     pub secrets: Vec<Secret>,
 }

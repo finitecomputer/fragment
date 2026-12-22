@@ -109,6 +109,7 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
             && again.body == kept.body
             && l.status == 200
             && l.body["org"] == org_name
+            && l.body["id"] == org.as_str()
             && l.body["admin"] == true
             && secrets(&l).len() == 1
             && secrets(&l)[0]["people"] == json!(both)
@@ -147,6 +148,7 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
             && listed_by_agent.status == 403
             && outside.status == 200
             && outside.body["org"].is_null()
+            && outside.body["id"].is_null()
             && outside.body["admin"] == false
             && outside.body["secrets"] == json!([])
             && by_outsider.status == 403

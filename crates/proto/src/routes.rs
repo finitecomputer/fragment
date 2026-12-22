@@ -214,7 +214,7 @@ const ORG_MEANT: Param = Param {
     at: ParamAt::Query,
     required: true,
     schema: shape::<String>,
-    doc: "The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
+    doc: "The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
 };
 
 pub const ROUTES: &[Route] = &[

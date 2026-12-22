@@ -1124,12 +1124,15 @@ export type OpDecl = {
 export type OpKind = ("query" | "mutation") | "job";
 
 /**
- * `GET /api/vault/org`: the name of the asker's org, whether they admin
- * it, and its secrets as they may read them (FIN-1299): every one, to an
- * admin; to anyone else in it, those naming them. In no org, none.
+ * `GET /api/vault/org`: the asker's org (its name, and its id, which a
+ * write names: `?org=<id>`), whether they admin it, and its secrets as
+ * they may read them (FIN-1299): every one, to an admin; to anyone else
+ * in it, those naming them. In no org, none.
  */
 export type OrgSecretList = {
   admin: boolean;
+  /** The org these secrets are its, by id: the one a write of them means. */
+  id: string | null;
   org: string | null;
   secrets: Secret[];
 };
@@ -2170,7 +2173,7 @@ export interface Routes {
   /** `vault.org_remove`: One of the signer's org's admins removes its secret: every agent's next use of it is refused. */
   "DELETE /api/vault/org/{secret}": {
     query: {
-      /** The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next. */
+      /** The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next. */
       org: string;
       /** The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held. */
       held?: string;
@@ -2181,7 +2184,7 @@ export interface Routes {
   /** `vault.org_put`: One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps). */
   "PUT /api/vault/org/{secret}": {
     query: {
-      /** The org the admin means, by its id (`OrgView::id`, as `GET /api/org` gave it): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next. */
+      /** The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next. */
       org: string;
     };
     body: PutSecret;
