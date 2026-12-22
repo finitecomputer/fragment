@@ -20,7 +20,10 @@ pub struct PutSecret {
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub value: Option<String>,
     /// The only hosts it is ever sent to (exact DNS names); none, it is
-    /// parked and fills nothing.
+    /// parked and fills nothing. Omitted for a connected account (`connection`),
+    /// whose provider's catalog row sets its hosts.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub hosts: Vec<String>,
     /// Where it goes on a request; none, `Authorization: Bearer {}`.
     #[serde(default)]
@@ -28,26 +31,50 @@ pub struct PutSecret {
     pub place: Place,
     /// The agents that may use it, each by its fragment's name (Paul,
     /// 2026-11-09: per agent). With `apps`, at least one between them.
+    /// Omitted for a connected account (`connection`), which lends to apps.
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub agents: Vec<String>,
     /// The apps that may use it, each under the name its code fills
     /// (FIN-615, PR 12: per app, as per agent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// A connected account of its person's (`GET /api/connections`) lent to
+    /// apps through their Vault, with no token kept here (FIN-1101). Its
+    /// provider's catalog row sets the allowed hosts and placements; `value`,
+    /// `hosts`, `agents` and custom `place` are refused with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub connection: Option<ConnectionRef>,
     /// The secret as its writer last read it (`Secret::revision`), or
     /// `none` for a name not kept: one that changed since is refused (409)
     /// and nothing is written. None, it is set whatever is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub held: Option<String>,
-    /// With `held`, agents of `agents` it grants as they are now though it
-    /// names them already: an agent made again since, which its person
-    /// turns on again (Settings). Every other agent and app it grants
-    /// already keeps the life it was granted, and each it adds is granted
-    /// the life it holds now (docs/secrets.md, "A person's Vault").
+    /// With `held`, agents of `agents` or apps of `apps` it grants as they
+    /// are now though it names them already: a fragment made again since,
+    /// which its person turns on again (Settings). Every other agent and app
+    /// it grants already keeps the life it was granted, and each it adds is
+    /// granted the life it holds now (docs/secrets.md, "A person's Vault").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub renew: Vec<String>,
+}
+
+/// A connected account of its person's (`GET /api/connections`) lent to apps
+/// through their Vault (`PutSecret::connection`, `Secret::connection`), with
+/// no token kept here. Single-account providers omit `account`; multi-account
+/// providers (`accounts_max`) name the chosen connected account id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionRef {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub account: Option<String>,
 }
 
 /// An app of its person's that may use a secret, and the name its code
@@ -118,6 +145,11 @@ pub struct Secret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// The connected account this entry lends to its `apps` (no token is
+    /// stored here); none for a pasted or signing secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub connection: Option<ConnectionRef>,
     /// The life each agent and app it names was granted in (FIN-678); none
     /// in a secret kept before lives were.
     #[serde(default)]

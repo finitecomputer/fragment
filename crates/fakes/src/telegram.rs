@@ -2,7 +2,7 @@
 //! `getMe`, `setWebhook`, `getWebhookInfo`, `sendMessage` (its inline keyboard kept),
 //! `sendRichMessage`, `sendChatAction`, `setMyCommands`,
 //! `answerCallbackQuery`, `editMessageReplyMarkup`, `getFile`, and
-//! `sendDocument` and `sendPhoto` (an upload: a
+//! `sendDocument`, `sendPhoto`, `sendVoice` and `sendAudio` (an upload: a
 //! `multipart/form-data` body, its file one part, as Telegram takes one)
 //! at `/bot<token>/<method>`, and a file's bytes at
 //! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
@@ -50,8 +50,9 @@ struct World {
     /// Keyboards taken off (`editMessageReplyMarkup`): `{chat_id,
     /// message_id, reply_markup}`.
     unbuttoned: Vec<Value>,
-    /// What the bot sent: `{chat_id, text, message_id}`, and its
-    /// `reply_markup` if it had one.
+    /// What the bot sent: `{chat_id, text, message_id}`, with `reply_to`,
+    /// the message it answers (`reply_parameters`), and its `reply_markup`
+    /// (an inline keyboard), each when it has one.
     sent: Vec<Value>,
     /// Its chat actions: `{chat_id, action, after}`, `after` how many
     /// messages it had sent before it.
@@ -66,7 +67,8 @@ struct World {
     uploads: Vec<Upload>,
 }
 
-/// A file the bot sent (`sendDocument`, `sendPhoto`), as its form carried it.
+/// A file the bot sent (`sendDocument`, `sendPhoto`, `sendVoice`,
+/// `sendAudio`), as its form carried it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upload {
     pub method: String,
@@ -89,7 +91,12 @@ fn upload(req: &Request, method: &str, field: &str) -> Result<Upload, &'static s
     let boundary = multipart::boundary(req.header("content-type").unwrap_or_default()).map_err(|_| "Bad Request: an upload is multipart/form-data")?;
     let parts = multipart::parts(&req.body, &boundary).map_err(|_| "Bad Request: the form is malformed")?;
     let chat_id = parts.iter().find(|p| p.name == "chat_id" && p.filename.is_none()).map(|p| String::from_utf8_lossy(p.data).into_owned()).ok_or("Bad Request: chat_id is empty")?;
-    let file = parts.iter().find(|p| p.name == field && p.filename.is_some()).ok_or(if field == "photo" { "Bad Request: there is no photo in the request" } else { "Bad Request: there is no document in the request" })?;
+    let file = parts.iter().find(|p| p.name == field && p.filename.is_some()).ok_or(match field {
+        "photo" => "Bad Request: there is no photo in the request",
+        "voice" => "Bad Request: there is no voice in the request",
+        "audio" => "Bad Request: there is no audio in the request",
+        _ => "Bad Request: there is no document in the request",
+    })?;
     let with_length = req.header("content-length").and_then(|l| l.parse::<usize>().ok()) == Some(req.body.len());
     Ok(Upload { method: method.into(), chat_id, field: field.into(), name: file.filename.clone(), content_type: file.content_type.clone(), bytes: file.data.to_vec(), with_length })
 }
@@ -153,6 +160,9 @@ impl Telegram {
                     let mut world = w.lock().expect("telegram");
                     let id = SENT_IDS + world.sent.len() as i64;
                     let mut sent = json!({ "chat_id": body["chat_id"], "text": body["text"], "message_id": id });
+                    if !body["reply_parameters"]["message_id"].is_null() {
+                        sent["reply_to"] = body["reply_parameters"]["message_id"].clone();
+                    }
                     if !body["reply_markup"].is_null() {
                         sent["reply_markup"] = body["reply_markup"].clone();
                     }
@@ -163,7 +173,11 @@ impl Telegram {
                     let text = body["rich_message"]["markdown"].clone();
                     let mut world = w.lock().expect("telegram");
                     let id = SENT_IDS + world.sent.len() as i64;
-                    world.sent.push(json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id }));
+                    let mut sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id });
+                    if !body["reply_parameters"]["message_id"].is_null() {
+                        sent["reply_to"] = body["reply_parameters"]["message_id"].clone();
+                    }
+                    world.sent.push(sent);
                     answer(json!({ "message_id": id }))
                 }
                 "getFile" => {
@@ -176,8 +190,13 @@ impl Telegram {
                         None => Response::json(400, &json!({ "ok": false, "error_code": 400, "description": "Bad Request: invalid file_id" })),
                     }
                 }
-                "sendDocument" | "sendPhoto" => {
-                    let field = if method == "sendPhoto" { "photo" } else { "document" };
+                "sendDocument" | "sendPhoto" | "sendVoice" | "sendAudio" => {
+                    let field = match method {
+                        "sendPhoto" => "photo",
+                        "sendVoice" => "voice",
+                        "sendAudio" => "audio",
+                        _ => "document",
+                    };
                     match upload(req, method, field) {
                         Ok(up) => {
                             let mut world = w.lock().expect("telegram");
@@ -358,8 +377,16 @@ mod tests {
         assert_eq!(send("sendDocument", &body, "multipart/form-data; boundary=fragment-1"), 200);
         assert_eq!(tg.uploads(), [Upload { method: "sendDocument".into(), chat_id: "42".into(), field: "document".into(), name: Some("r\u{e9}sum\u{e9}.pdf".into()), content_type: Some("application/pdf".into()), bytes, with_length: true }]);
         assert_eq!(send("sendPhoto", &body, "multipart/form-data; boundary=fragment-1"), 400, "a photo's field is `photo`");
+        assert_eq!(send("sendVoice", &body, "multipart/form-data; boundary=fragment-1"), 400, "a voice message's field is `voice`");
+        assert_eq!(send("sendAudio", &body, "multipart/form-data; boundary=fragment-1"), 400, "an audio file's field is `audio`");
         assert_eq!(send("sendDocument", b"{\"chat_id\":42}", "application/json"), 400, "an upload is a form");
         assert_eq!(tg.uploads().len(), 1);
+        let voice = form("fragment-2", &[Field { name: "chat_id", filename: None, content_type: None, data: b"42" }, Field { name: "voice", filename: Some("speech.ogg"), content_type: Some("audio/ogg"), data: b"OggS" }]).unwrap();
+        assert_eq!(send("sendVoice", &voice, "multipart/form-data; boundary=fragment-2"), 200);
+        assert_eq!(send("sendAudio", &voice, "multipart/form-data; boundary=fragment-2"), 400, "an audio file's field is `audio`, not `voice`");
+        let up = tg.uploads().pop().unwrap();
+        assert_eq!((up.method.as_str(), up.field.as_str(), up.name.as_deref(), up.content_type.as_deref(), up.bytes.as_slice()), ("sendVoice", "voice", Some("speech.ogg"), Some("audio/ogg"), b"OggS".as_slice()));
+        assert_eq!(tg.uploads().len(), 2);
     }
 
     /// Valid: a message's keyboard, the bot's menu and a tap's answer are
@@ -383,6 +410,12 @@ mod tests {
         assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": 9, "reply_markup": off })), 400);
         assert_eq!(tg.unbuttoned(), [json!({ "chat_id": 42, "message_id": SENT_IDS, "reply_markup": off })]);
         assert_eq!(Telegram::tap(5, 42, "Paul", 1, "q:1:0")["callback_query"]["data"], "q:1:0");
+        // an answer to a message is kept with the message it answers, its
+        // keyboard too; a rich message's the same
+        let answer = json!({ "message_id": 7, "allow_sending_without_reply": true });
+        assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "Yes.", "reply_parameters": answer, "reply_markup": keyboard })), 200);
+        assert_eq!(send("sendRichMessage", json!({ "chat_id": 42, "rich_message": { "markdown": "**Yes.**" }, "reply_parameters": answer })), 200);
+        assert_eq!(tg.sent()[2..], [json!({ "chat_id": 42, "text": "Yes.", "message_id": SENT_IDS + 2, "reply_to": 7, "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "**Yes.**", "rich_message": { "markdown": "**Yes.**" }, "message_id": SENT_IDS + 3, "reply_to": 7 })]);
     }
 
     /// Valid: `getWebhookInfo` says the webhook's URL and update types as

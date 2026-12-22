@@ -20,6 +20,7 @@ const HOOKS = `export async function resolve(specifier, context, next) {
 }`;
 register("data:text/javascript," + encodeURIComponent(HOOKS));
 const { App } = await import(new URL("../../../templates/telegram/app.mjs", import.meta.url).href);
+const { turnOf } = await import(new URL("../../../templates/telegram/applib/turn-status.mjs", import.meta.url).href);
 
 // the app's clock (its mutations' `Date.now()`), which only a sleep moves
 let clock = 1_800_000_000_000;
@@ -174,7 +175,7 @@ const attached = (id) => ({ sha256: sha(id), size: id.length, type: "image/jpeg"
 // part `n` of album `group`, its file `f<n>`
 const item = (n, group, fields = {}) => message(n, { media_group_id: group, photo: photo(`f${n}`), ...fields });
 
-test("an album is one message to its agent: every photo, in order, with its caption's question, 1.5 s after its last (Hermes' album wait); each photo then quotes that message", async () => {
+test("an album is one message to its agent: every photo, in order, with its caption's question, 1.5 s after its last (Hermes' album wait); each photo then quotes that message, and its agent's reply answers the last (as Hermes' merged message does)", async () => {
   const w = world();
   const started = clock;
   const lead = w.deliver(item(1, "g1", { caption: "which of these is cheapest?" }));
@@ -191,6 +192,7 @@ test("an album is one message to its agent: every photo, in order, with its capt
   assert.deepEqual(w.sent, [], "nothing said back but the agent's answer");
   // a reply to any photo of it quotes the one message
   assert.deepEqual([1, 2, 3].map((m) => w.app.quoted({ chat: OWNER, message: m }).seq), [101, 101, 101]);
+  assert.deepEqual(w.app.answers({ turn: await turnOf(RELAYED.agent, "telegram--k3x9", 101) }), { chat: OWNER, message: 3 });
 });
 
 test("a text sent just before a photo, and a long paste Telegram splits, are each one message with what came with them", async () => {

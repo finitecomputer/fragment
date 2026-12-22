@@ -27,6 +27,7 @@ bound Command.attempt range u32
 bound Command.phase default null
 bound Command.secrets default []
 bound Command.stage default null
+bound ConnectionRef.account default null
 bound Counts.events range u64
 bound Counts.files range u64
 bound Counts.members range u64
@@ -100,6 +101,7 @@ bound Member.kind default null
 bound Member.lend default null
 bound Member.owner default null
 bound MessageHit.at range i64
+bound MessageHit.retained default false
 bound MessageHit.seq range i64
 bound Notice.actions default []
 bound Notice.agent default null
@@ -139,8 +141,11 @@ bound Place.query default null
 bound Place.sign default null
 bound PlaceSign.payload default null
 bound PutDraft.text default null
+bound PutSecret.agents default []
 bound PutSecret.apps default []
+bound PutSecret.connection default null
 bound PutSecret.held default null
+bound PutSecret.hosts default []
 bound PutSecret.place default {}
 bound PutSecret.renew default []
 bound PutSecret.value default null
@@ -177,6 +182,7 @@ bound ScheduleRemoved.removed range i64
 bound ScheduleWhen.fragment default null
 bound ScheduleWhen.input default null
 bound Secret.apps default []
+bound Secret.connection default null
 bound Secret.lives default {}
 bound Secret.revision default null
 bound Secret.setAt range i64
@@ -272,6 +278,8 @@ field Command.old required string
 field Command.phase optional Phase|null
 field Command.secrets optional array<SecretKind>
 field Command.stage optional string|null
+field ConnectionRef.account optional string|null
+field ConnectionRef.provider required string
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
@@ -460,6 +468,7 @@ field MemberList.members required array<Member>
 field MessageHit.at required integer
 field MessageHit.channel required string
 field MessageHit.fragment required string
+field MessageHit.retained optional boolean
 field MessageHit.seq required integer
 field MessageHit.snippet required string
 field Microphone.microphone required boolean
@@ -552,10 +561,11 @@ field PutCallGrant.op required string
 field PutCallGrant.target required string
 field PutDraft.text optional string|null
 field PutDraft.turn required string
-field PutSecret.agents required array<string>
+field PutSecret.agents optional array<string>
 field PutSecret.apps optional array<AppUse>
+field PutSecret.connection optional ConnectionRef|null
 field PutSecret.held optional string|null
-field PutSecret.hosts required array<string>
+field PutSecret.hosts optional array<string>
 field PutSecret.place optional Place
 field PutSecret.renew optional array<string>
 field PutSecret.value optional string|null
@@ -623,6 +633,7 @@ field SearchAnswer.fragments required array<ListedFragment>
 field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
 field Secret.apps optional array<AppUse>
+field Secret.connection optional ConnectionRef|null
 field Secret.hosts required array<string>
 field Secret.lives required Lives
 field Secret.name required string
@@ -1124,6 +1135,7 @@ type ChannelRecord out object
 type CodeStatus out object
 type Command out object
 type CommandKind out enum open
+type ConnectionRef both object closed
 type Counts out object
 type DismissNotice in object closed
 type Docked out object

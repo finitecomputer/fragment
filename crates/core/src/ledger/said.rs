@@ -39,7 +39,7 @@ pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &st
     if !active_seat || balance_micros <= 0 {
         return None;
     }
-    let (threshold, included) = low_credit_threshold(plan)?;
+    let (threshold, _) = low_credit_threshold(plan)?;
     if balance_micros > threshold {
         return None;
     }
@@ -58,7 +58,7 @@ pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &st
         kind: "credit_low".into(),
         level: NoticeLevel::Warn,
         title: "Running low on credit".into(),
-        text: Some(format!("You have {} or less left of your {} monthly credit.", usd(threshold), usd(included))),
+        text: Some(format!("You have {}% or less of your monthly credit left.", 100 / LOW_CREDIT_DIVISOR)),
         detail: None,
         until: None,
         actions,
@@ -282,6 +282,7 @@ mod tests {
         assert!(low_credit(Plan::SeatAlwaysOn, false, 5_000_000, "2026-12", 0, true).is_none());
         let n = low_credit(Plan::SeatAlwaysOn, true, 20_000_000, "2026-12", 0, true).expect("at 20%");
         assert_eq!((n.id.as_str(), n.kind.as_str(), n.level, n.quiet, n.dismissible), ("credit_low:2026-12", "credit_low", NoticeLevel::Warn, true, true));
+        assert_eq!(n.text.as_deref(), Some("You have 20% or less of your monthly credit left."));
         assert_eq!(n.actions.len(), 2);
         assert_eq!(n.actions[1].open.as_deref(), Some("/settings#settings-billing"));
         assert_eq!(low_credit(Plan::SeatAlwaysOn, true, 19_500_000, "2026-12", 0, true), Some(n), "steady words below threshold");

@@ -84,6 +84,12 @@ pub struct Config {
     /// `FRAGMENT_CONNECTORS`: the connectors an owner may link, and their
     /// relay targets; absent, `connectors::Policy::default()` (docs/computers.md, "Connector policy").
     pub connectors: fragment_core::connectors::Policy,
+    /// `FRAGMENT_DOORS=off`: the deployment runs no SimpleX doors (no door
+    /// container: a deploy config without `doors`, or a local node's
+    /// `Fleet::doors` off, which drop the class and write this beside it),
+    /// so Settings offers no SimpleX (`connectors::Policy::offered`). Unset,
+    /// it runs them.
+    pub doors: bool,
     /// `CODESTORAGE_ORG` (required) and the settings beside it.
     codestorage: CodeStorageConfig,
     /// `FRAGMENT_HOST_SUFFIX`: fragments are served from `<name>.<suffix>`.
@@ -916,6 +922,7 @@ impl Config {
         let embedded_by = embedded_by(env, &platform_url);
         Config {
             connectors: connectors(env),
+            doors: var(env, "FRAGMENT_DOORS").is_none_or(|v| v != "off"),
             codestorage: codestorage(env),
             host_suffix,
             host_label_suffix,

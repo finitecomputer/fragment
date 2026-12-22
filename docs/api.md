@@ -343,7 +343,7 @@ signer's key, 64 hex>]`.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `POST /api/identities` | a person | `{kind: "agent", proof}` → a new agent identity they own, named by the proof's key; again, the same one. A key someone else holds 409; an agent making one 403; `kind: "person"` 400 (people come from sign-in) |
-| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
+| `GET /api/identities/{id\|me}` | the identity, or its owner | → `{id, kind, owner?, email?, picture?, createdAt, keys: [{npub, addedAt, addedBy, revokedAt?, place?, label?, writes?}], agents, subjects: [{issuer, email, linkedAt}], platformAgents?, messengers?}`; `privateHome: {origin}` on `me` alone, for a person the deployment lists a private home for (Operators, "A private agent"), absent for everyone else; `places: [{origin, key?}]` on `me` alone, the same homes as their places (Places), and a key's `place` the origin of the place it is; anyone else 404. `platformAgents`, `true` on a person's own `me` when they may put an agent on the platform (An agent on the platform), absent otherwise. `messengers` on `me` alone: the connector templates Settings offers them to set up (of `simplex`, `telegram` and `slack`, in that order): those the deployment's `FRAGMENT_CONNECTORS` allows, and SimpleX only where it runs doors; `[]` none. A release before it sends none, and a client then offers all three. `label` names an MCP client's connection, and `writes` says whether it may change things while it lives (Connecting an MCP client) |
 | `POST /api/identities/{id\|me}/keys` | a person for themselves; an owner for their agent | `{proof}` → the identity, the key added; a person is mailed (Mail). Held by someone else, or revoked: 409. At most `KEYS_PER_IDENTITY_MAX` live keys (revoked ones don't count), else 400 saying to revoke one; and `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, which the view lists: past that, the oldest revoked key, of any kind, is let go, with its sign-in session and pairing tickets; never the key the identity is named by. A revoked key stays revoked while it is kept; one let go of comes back only as a new key does, added by its person |
 | `DELETE /api/identities/{id\|me}/keys/{npub}` | the same | → the identity; the key is 401 from the next request, and stays revoked (above). An agent's last active key 400 |
 | `GET /api/identities/{id}/keys/{npub}` | the identity, or an agent it owns | → `{active}` |
@@ -1255,6 +1255,21 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/channels/{channel}` | the channel's `post` role | `PostRecord` → `Posted` (docs/wire, `channels.post`): `body` (any JSON, at most `RECORD_BODY_MAX_BYTES`, 413; with an object whose first key, keys sorted, is serde_json's own `$serde_json::private::RawValue`, 400: `fragment_proto::kept_raw`) appended as a `message` record naming the poster, with no app code, reaching sockets, subscriptions and triggers. The same id and body again answer that record (and finish what the first left); the same id otherwise 409. A channel without `post`, and `events`, `ops`, `inbox`, 403; `signedIn` refuses an anonymous poster (401); `from` refuses all but a member of that kind posting as itself (403). A `public` poster spends a public call |
 | `PUT /api/f/{name}/channels/{channel}/draft` | the channel's `post` role | `PutDraft` → `Done` (docs/wire, `channels.draft`): a record its poster is writing, whole so far (at most `RECORD_BODY_MAX_BYTES`), to the sockets following the channel (`draft` on `__live`), never stored; `text: null` stops it. At most 10 a second a fragment (429); `turn` is `^[A-Za-z0-9._:-]{1,128}$` |
 
+With `GET /api/f/{name}/channels?joined={channel}`, a signed-in person
+who is a direct member can also get `join` alongside `channels`. It holds
+`{fragment, principal, role, channel, version, after}`. The fragment is
+the life's npub. The version identifies this membership within that life,
+increases on rejoin and stays the same on a role change. The first
+subscription uses `after`, the last sequence at join (zero when empty).
+Resume from saved progress only for the same life, person, channel and
+version. A channel can expire records in the meantime.
+
+This applies to declared app channels readable by viewers both at join
+and now. The creator starts at zero for channels installed after creation.
+For memberships predating Fragment step 24 the snapshot starts at upgrade.
+Without a known boundary or a direct person membership, `join` is absent.
+The cursor grants no access. Page and socket reads still check permission.
+
 ### Search (decision 9; docs/cloudflare-v1.md, lesson 12)
 
 Search is FTS5 in each person's `Principal` cell, fed by the fragments as
@@ -1265,13 +1280,26 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   `text`, its first `SEARCH_TEXT_MAX_BYTES`. Only channels every member may
   read (`viewer` or weaker) are searched, never `events`, `ops` or `inbox`.
   Titles and labels are searched from the list. Files are not.
-- **Who gets it.** A fragment sends its messages to its members who are
-  not agents, from an outbox, in batches; one who joins gets what it still
-  logs.
-- **The fence.** A list takes a fragment's messages only while its row for
-  that fragment names a role, at the fragment's incarnation, each once.
-  Leaving, a delete, or a channel tightened past `viewer` drops its
-  entries. Search sees only what the person can see now.
+- **Who gets it.** A fragment sends its messages in batches to its people.
+  The release chat template delivers messages on `chat` only after the
+  person's join sequence, even on rejoin. Other channels send the log
+  they still hold. Agents receive no search deliveries.
+- **Received chat messages.** Live delivery requires a matching role,
+  fragment incarnation and join. Leaving or being removed closes delivery
+  at the last post already made. The fragment retries unsent chat snippets
+  still in its bounded log under the original join, even after a rejoin.
+  A retry never duplicates a hit. Former members can search these snippets.
+  These hits carry `retained: true` and appear without a link. They confer
+  no channel access and return no list row or title. Delivery skips posts
+  made before joining or while away. Earlier removals have no saved range
+  to retry.
+  Entries indexed before this upgrade remain searchable during membership,
+  even if they predate the join. They have no recorded grant and go away
+  on removal, as do messages on other channels.
+- **Deletion.** A deletion notification or a new incarnation clears the
+  fragment's entries. Former members may receive no deletion notification.
+  A channel that stops being readable by all members loses its entries
+  when the person's list receives the updated channel set.
 - **Limits.** `SEARCH_ENTRIES_PER_FRAGMENT_MAX` a fragment and
   `SEARCH_ENTRIES_MAX` in all, oldest first out; an answer has at most
   `SEARCH_FRAGMENTS_MAX` fragments and `SEARCH_MESSAGES_MAX` messages, each
@@ -1280,7 +1308,7 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   dropped) must be in the message as a word or a word's start, ignoring
   case and accents. FTS5's syntax is never read.
 
-A chat's newest entry is its row's `preview`.
+A chat's `preview` and unread count use the current membership only.
 
 ### Who wrote a record
 
@@ -2871,8 +2899,8 @@ card.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, lives?, setAt, revision}]}`, by name; `revision` says which one it is (a new value, or any change to what it says, including lent apps, makes another). `lives` (`{agents, apps}`, each grant's own): each agent and app named, the life it was granted in (its fragment's npub, or null where none held the name then); only that life uses it (docs/secrets.md, "A person's Vault"), and a name missing there was granted before lives were kept |
-| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents, apps?, held?, renew?}` → `Secret {name, hosts, place, agents, apps?, lives?, setAt, revision}`: set, or set again whole, granted to the life each agent and app named holds now (`lives`). `held`: the `revision` its writer read, or `none` for a new secret: one that changed since, or a name kept for `none`, is refused (409) and nothing written, checked again after a value is sealed or the lives are read (Settings → Secrets sends it). With `held`, each agent and app it already grants keeps the life it was granted (one made again since stays without it), and each it adds, or each agent in `renew`, is granted the life it holds now; `renew` names only agents in `agents`, and only with `held` (400 otherwise). `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value`, its ends' spaces and line ends trimmed (the value kept is the trimmed one), 1 to 4096 of plain ASCII's printing characters, a space inside among them only for a header or basic auth (never a query parameter), or with `place.sign` a Nostr secret key as 64 hex; a refusal names the kind of character (invisible, a space that isn't plain, a control character, or outside plain ASCII) and after which character it is, never the value. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets, and at most 8 distinct hosts across them, a catalog's host counted as any other (400 past either; a host already in the Vault costs nothing more, and a Vault over 8 from before the cap is refused only a host that would leave it over 8); anything else wrong 400, nothing written |
+| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, connection?, lives?, setAt, revision}]}`, by name; `revision` says which one it is (a new value, or any change to what it says, including lent apps, makes another). An entry with `connection` is used while that account is connected (`GET /api/connections` says so). `lives` (`{agents, apps}`, each grant's own): each agent and app named, the life it was granted in (its fragment's npub, or null where none held the name then); only that life uses it (docs/secrets.md, "A person's Vault"), and a name missing there was granted before lives were kept |
+| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts?, place?, agents?, apps?, connection?, held?, renew?}` → `Secret {name, hosts, place, agents, apps?, connection?, lives?, setAt, revision}`: set, or set again whole, granted to the life each agent and app named holds now (`lives`). `held`: the `revision` its writer read, or `none` for a new secret: one that changed since, or a name kept for `none`, is refused (409) and nothing written, checked again after a value is sealed or the lives are read (Settings → Secrets sends it). With `held`, each agent and app it already grants keeps the life it was granted (one made again since stays without it), and each it adds, or each agent or app in `renew`, is granted the life it holds now; `renew` names only agents in `agents` or apps in `apps`, and only with `held` (400 otherwise). `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). With `connection: {provider, account?}` (FIN-1101): lends one of the person's connected accounts to `apps` (at least one app; `account`, its id, required for multi-account providers, omitted for single-account), with no token kept; `value`, `hosts`, `agents` and custom `place` are refused (400), and the provider's catalog row sets allowed hosts and placements. Each fetch asks for the account's token as it goes, so it works while the account is connected, a reconnect of it included, and stops while it is not. Without `connection`: `value`, its ends' spaces and line ends trimmed (the value kept is the trimmed one), 1 to 4096 of plain ASCII's printing characters, a space inside among them only for a header or basic auth (never a query parameter), or with `place.sign` a Nostr secret key as 64 hex; a refusal names the kind of character (invisible, a space that isn't plain, a control character, or outside plain ASCII) and after which character it is, never the value. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets, and at most 8 distinct hosts across them, a catalog's host counted as any other (400 past either; a host already in the Vault costs nothing more, and a Vault over 8 from before the cap is refused only a host that would leave it over 8); anything else wrong 400, nothing written |
 | `PUT /api/vault/{secret}/apps/{app}` | a person | `LendSecret {key}` → `Secret`: lent to that app under `key`, the name its code fills, in place of any name it had for it, granted to the life that app holds now; nothing else of the secret changes (its value, hosts, place, agents, other apps, `setAt`), so a lend never puts back what its person changed meanwhile, and its `revision` advances. A secret not held 404; one that signs, or a `key` or `{app}` of another form, 400; that app's `key` lent by another secret, 409 |
 | `DELETE /api/vault/{secret}[?held=<revision>]` | a person | → `SecretRemoved {name, removed}`. With `held`, only the secret as its remover read it: one that changed since is 409, nothing removed |
 | `POST /api/vault/asks` | an agent | `AskSecret {name, why, hosts?, replace?}` → `SecretAsk {id, name, state, expiresAt, url}`: an ask of its owner for a secret, a card on their notices (Notices) and reachable directly at `url` (`/vault/ask/{id}`) that waits ten minutes (`state` `waiting`). `why` one line of 1 to 200 characters; `hosts` as a secret's, and held to the Vault as its answer's write would be (64 secrets for a new one; a kept secret's own 8 hosts and 16 agents for an Allow; 8 distinct hosts across the Vault, the catalog's too, with a kept secret's own for an Allow): 400 past them, in the write's words, no card drawn. Otherwise taken the same whether they keep one of that name or not (its card tells them: masked paste for a new secret, or for an existing one the masked field with Allow keeping the saved value, Replace swapping it, and Decline). `replace` (FIN-1144: the value they keep was refused): for an existing secret its card leads with the field and Replace, beside Decline; for a new name it changes nothing. The same agent's ask of the same name again ends the one before (`expired`); at most 8 waiting a person, and 64 kept, ended ones for an hour (429). Only an agent made from an agent fragment asks (409); a person, 403 |
@@ -3128,6 +3156,34 @@ turn is open).
 | `GET /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}` while it runs on the platform, else `{agent, host: null}`: the shell lists an operator's agents on the platform so, beside their computer's. Anyone else 403 |
 | `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
 | `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
+
+In a members-only chat its owner holds with just this agent, a turn the
+owner's own message starts also offers `fragment-search-messages`. The
+model decides whether to call it, and it takes only keywords (`q`), never
+a person, a chat or a turn. The platform checks the asking post (the
+owner's own, at that sequence and time) and the chat's current readers,
+then searches the owner's existing personal index. When the asking post
+has a verified `fragmentSubject` in the chat's search log, messages
+linked to that life can also match after a rename, and the model sees
+`sameFragment: true` on them; a different linked life is excluded, also
+from neighboring context. Unlinked text stays keyword evidence. The
+model receives snippets and times, including retained messages, without
+source handles or access to the original chats.
+
+The newest whole quotes that fit the tool's byte budget appear oldest
+first, with a marker when older matches were left out. Spare bytes can
+add `then`, the next message after a match in the same chat, which may be
+unrelated: both must be consecutive in the chat and the search log and
+share their recorded membership grant, so a gap, a rejoin or the asking
+post stops it, and a message already among the matches is shown once.
+
+No `for` delegation is added to personal search. An outside tool and a
+personal lookup never run in the same turn: after a lookup only another
+lookup may run. A turn that looked something up keeps its reply out of
+the agent's memory for later turns. The runtime marks private drafts and
+answers with `privateReply=1`, so the chat refuses them if it has since
+been shared. A reply already posted is part of that chat's history like
+any other message.
 
 ### An agent's awake hold (FIN-1198)
 

@@ -627,6 +627,9 @@ button:focus-visible, .rename-agent input:focus-visible { outline: 2px solid var
 .search-result .label { font-weight: 500; }
 .search-status { flex: none; margin: 0; padding: 10px 18px 14px; font-size: 12px; color: var(--text-secondary); background: transparent; }
 .search-result .meta { flex: none; }
+.search-retained { width: 100%; padding: 10px; user-select: text; }
+.search-retained .meta { margin-left: 8px; color: var(--text-tertiary); font-size: 12px; }
+.search-snippet { margin-top: 4px; color: var(--text-secondary); overflow-wrap: anywhere; white-space: pre-wrap; }
 .search-enter { display: flex; align-items: center; }
 /* the agents, with more than one (launcher.js `renderPick`), under the
    input as the iOS app's under its composer (HomeView.swift,
@@ -1074,7 +1077,12 @@ label.settings-line { cursor: pointer; }
 .secret-hosts-form input, .secret-replace-form input { flex: 1; min-width: 180px; }
 .secret-add-form { display: flex; flex-direction: column; gap: 12px; }
 .secret-field-label { display: flex; flex-direction: column; gap: 5px; font: var(--type-body-sm); color: var(--text-secondary); }
-.secret-field-label input { font: var(--type-field); height: 34px; width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
+.secret-field-label input, .secret-field-label select { font: var(--type-field); height: 34px; width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
+.secret-actions-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.secret-app-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; }
+.secret-app-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.secret-app-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.secret-app-form select, .secret-app-form input { font: var(--type-field); height: 34px; flex: 1 1 150px; min-width: 140px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
 .secret-said { margin: 4px 0 0; font: var(--type-body-sm); }
 .secret-form-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 .provider-accounts { display: flex; flex-direction: column; gap: 10px; margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--border-strong); }
@@ -1761,6 +1769,7 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 
 /* ---- Add to phone (phone.js): an iPhone's intro, and Finite's own steps */
 .settings-action-line .phone-said { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
+.settings-action-line .settings-off { color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
 .phone-sheet { box-sizing: border-box; width: min(420px, 100vw); max-width: none; margin: auto auto 0; padding: 24px 24px max(24px, env(safe-area-inset-bottom)); border: 1px solid var(--border-strong); border-bottom: 0; border-radius: 22px 22px 0 0; background: var(--bg-card); color: var(--text-primary); text-align: center; outline: none; }
 .phone-sheet::backdrop { background: rgba(0,0,0,.5); }
 .phone-sheet h2 { margin: 18px 0 6px; font-size: 22px; line-height: 1.2; text-wrap: balance; overflow-wrap: anywhere; }

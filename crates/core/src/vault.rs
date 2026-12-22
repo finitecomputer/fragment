@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use fragment_proto::notice::{Notice, NoticeAction, NoticeField, NoticeLevel, Until};
-use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, Lives, Place, PutSecret, Secret};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, ConnectionRef, Lives, Place, PutSecret, Secret};
 
 use crate::catalog::{self, Catalog, Half, Placement};
 
@@ -79,8 +79,9 @@ pub fn row(name: &str, hosts: Vec<String>, placement: Placement) -> catalog::Pro
 
 /// A secret that passed, in the form the Vault stores: its hosts, agents
 /// and apps sorted and each once, its place as given (its default spelled
-/// out). `renew`, the agents of an edit it grants as they are now
-/// (`PutSecret::renew`), sorted and each once: never stored.
+/// out), and an optional connected account (`connection`). `renew`, the
+/// agents or apps of an edit it grants as they are now (`PutSecret::renew`),
+/// sorted and each once: never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub hosts: Vec<String>,
@@ -88,6 +89,7 @@ pub struct Checked {
     pub placing: Placing,
     pub agents: Vec<String>,
     pub apps: Vec<AppUse>,
+    pub connection: Option<ConnectionRef>,
     pub renew: Vec<String>,
 }
 
@@ -100,6 +102,7 @@ pub enum VaultError {
     Place(String),
     Agents(String),
     Apps(String),
+    Connection(String),
     /// An agent's ask, or its person's answer to one.
     Ask(String),
 }
@@ -113,6 +116,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Place(why) => write!(f, "where a secret goes: {why}"),
             VaultError::Agents(why) => write!(f, "a secret's agents: {why}"),
             VaultError::Apps(why) => write!(f, "a secret's apps: {why}"),
+            VaultError::Connection(why) => write!(f, "a secret's connection: {why}"),
             VaultError::Ask(why) => write!(f, "an ask: {why}"),
         }
     }
@@ -253,15 +257,75 @@ fn ordinal(n: usize) -> String {
 }
 
 /// `put`, under `name`, checked against the rules above; `held`, the
-/// place of the secret already kept under `name`, if one is; `local`,
-/// whether its hosts may be its fleet's own (`host_ok`). A put with no
-/// value keeps the one held (`kept`); one with a value is checked as it is
-/// kept, `trimmed`.
-pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
+/// secret already kept under `name`, if one is; `local`, whether its hosts
+/// may be its fleet's own (`host_ok`). A put with no value keeps the one
+/// held (`kept`); one with a value is checked as it is kept, `trimmed`. A
+/// put with `connection` lends a connected account to `apps` using the
+/// provider catalog's hosts and placements, with no sealed value.
+pub fn check(name: &str, put: &PutSecret, held: Option<&Secret>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
     name_ok(name, catalog)?;
+    if let Some(conn) = &put.connection {
+        if held.is_some_and(|h| h.connection.is_none()) {
+            return Err(VaultError::Connection(format!("{name} is a saved secret: remove it first to use this name for a connected account")));
+        }
+        if put.value.is_some() {
+            return Err(VaultError::Value("a connected account has no pasted value: omit value".into()));
+        }
+        if !put.hosts.is_empty() {
+            return Err(VaultError::Hosts("a connected account uses its provider's hosts: omit hosts".into()));
+        }
+        if put.place != Place::default() {
+            return Err(VaultError::Place("a connected account uses its provider's placement: omit place".into()));
+        }
+        if !put.agents.is_empty() {
+            return Err(VaultError::Agents("a connected account in your vault is lent to apps: manage agent access in Settings → Connections".into()));
+        }
+        let provider = catalog.named(&conn.provider, true).ok_or_else(|| {
+            VaultError::Connection(format!("{:?} is not a connected-account provider this deployment offers", conn.provider))
+        })?;
+        if provider.several() {
+            let Some(account) = conn.account.as_deref() else {
+                return Err(VaultError::Connection(format!("{} takes several accounts: name the connected account id to lend", conn.provider)));
+            };
+            if !crate::connection_accounts::valid_account_id(account) {
+                return Err(VaultError::Connection("an account is its id, as GET /api/connections lists it".into()));
+            }
+        } else if conn.account.is_some() {
+            return Err(VaultError::Connection(format!("{} connects one account here: omit account", conn.provider)));
+        }
+        if put.apps.is_empty() {
+            return Err(VaultError::Apps("name at least one app of yours (apps) to lend this connected account to".into()));
+        }
+        let default_placing = Placing::Fill(Placement::Header { name: "authorization".into(), format: "Bearer {}".into() });
+        let checked_apps = apps(&put.apps, &default_placing)?;
+        if !put.renew.is_empty() && put.held.is_none() {
+            return Err(VaultError::Agents("renew is for an edit naming the revision it read (held): set again without it, every app named is granted as it is now".into()));
+        }
+        if let Some(bad) = put.renew.iter().find(|a| !checked_apps.iter().any(|u| &u.app == *a)) {
+            return Err(VaultError::Apps(format!("{bad:?} is renewed but not one of the apps it names")));
+        }
+        let mut renew = put.renew.clone();
+        renew.sort();
+        renew.dedup();
+        return Ok(Checked {
+            hosts: vec![],
+            place: Place::default(),
+            placing: default_placing,
+            agents: vec![],
+            apps: checked_apps,
+            connection: Some(conn.clone()),
+            renew,
+        });
+    }
+    if held.is_some_and(|h| h.connection.is_some()) {
+        return Err(VaultError::Connection(match put.value.is_some() {
+            false => format!("{name} lends a connected account: include connection to edit it, or remove it first"),
+            true => format!("{name} lends a connected account: remove it first to save a secret under this name"),
+        }));
+    }
     let (placing, place) = placing(&put.place)?;
     match (&placing, put.value.as_deref().map(trimmed)) {
-        (_, None) => kept(name, held, &placing)?,
+        (_, None) => kept(name, held.map(|h| &h.place), &placing)?,
         (Placing::Fill(placement), Some(value)) => fill_value(value, placement)?,
         (Placing::Nip98, Some(value)) => {
             // a key on the curve too: the cell's to check, where its signer is
@@ -288,16 +352,17 @@ pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalo
     let mut agents = put.agents.clone();
     agents.sort();
     agents.dedup();
+    let checked_apps = apps(&put.apps, &placing)?;
     if !put.renew.is_empty() && put.held.is_none() {
         return Err(VaultError::Agents("renew is for an edit naming the revision it read (held): set again without it, every agent named is granted as it is now".into()));
     }
-    if let Some(bad) = put.renew.iter().find(|a| !agents.contains(a)) {
-        return Err(VaultError::Agents(format!("{bad:?} is renewed but not one of the agents it names")));
+    if let Some(bad) = put.renew.iter().find(|a| !agents.contains(a) && !checked_apps.iter().any(|u| &u.app == *a)) {
+        return Err(VaultError::Agents(format!("{bad:?} is renewed but not one of the agents or apps it names")));
     }
     let mut renew = put.renew.clone();
     renew.sort();
     renew.dedup();
-    Ok(Checked { hosts, place, apps: apps(&put.apps, &placing)?, placing, agents, renew })
+    Ok(Checked { hosts, place, apps: checked_apps, placing, agents, connection: None, renew })
 }
 
 /// The apps a put binds, checked: at most `APPS_MAX`, each an app's
@@ -554,7 +619,10 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             }
             let value = answer.value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| VaultError::Ask("paste the secret first".into()))?;
             let hosts = ask_hosts(ask, None);
-            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None, renew: vec![] })
+            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], connection: None, held: None, renew: vec![] })
+        }
+        Some(h) if h.connection.is_some() => {
+            Err(VaultError::Ask(format!("{} lends a connected account, not a pasted secret: choose another name", ask.name)))
         }
         Some(h) => {
             let value = match (answer.allow, answer.replace, answer.value.as_deref()) {
@@ -573,7 +641,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             if agents.len() > AGENTS_MAX {
                 return Err(VaultError::Agents(format!("at most {AGENTS_MAX}, not {}", agents.len())));
             }
-            Ok(PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
+            Ok(PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), connection: None, held: None, renew: vec![] })
         }
     }
 }
@@ -609,10 +677,10 @@ pub fn answer_lives(held: Option<&Secret>, put: &PutSecret, agent: &str, life: &
 }
 
 /// The agents and apps an edit of `held` (`checked`) grants as they are
-/// now: each `held` does not grant yet, and each agent it renews.
+/// now: each `held` does not grant yet, and each agent or app it renews.
 fn granted_now<'a>(held: Option<&Secret>, checked: &'a Checked) -> (Vec<&'a str>, Vec<&'a str>) {
     let agents = checked.agents.iter().filter(|a| checked.renew.contains(a) || !held.is_some_and(|h| h.agents.contains(a)));
-    let apps = checked.apps.iter().filter(|u| !held.is_some_and(|h| h.apps.iter().any(|x| x.app == u.app)));
+    let apps = checked.apps.iter().filter(|u| checked.renew.contains(&u.app) || !held.is_some_and(|h| h.apps.iter().any(|x| x.app == u.app)));
     (agents.map(String::as_str).collect(), apps.map(|u| u.app.as_str()).collect())
 }
 
@@ -675,6 +743,11 @@ pub fn ask_notice(
                 Some(NoticeField { placeholder: "Paste it here".into() }),
                 vec![NoticeAction::post_field("Save to Vault", route, serde_json::json!({ "held": revision })).done(format!("{} saved to your Vault", ask.name)).grants(), decline],
             )
+        }
+        (Some(secret), _) if secret.connection.is_some() => {
+            let title = format!("{agent} asks for {}", ask.name);
+            let detail = format!("You already use {} in your Vault to lend a connected account to apps, not a pasted secret: decline this ask, or ask {agent} to use another name.", ask.name);
+            (title, detail, None, vec![decline])
         }
         (Some(secret), revision) => {
             let shares = !secret.agents.iter().any(|a| a == agent_fragment);
@@ -802,7 +875,7 @@ mod tests {
     }
 
     fn put(value: &str, hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
-        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], held: None, renew: vec![] }
+        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], connection: None, held: None, renew: vec![] }
     }
 
     const AGENT: &str = "ada--k3x9";
@@ -1190,11 +1263,13 @@ mod tests {
     #[test]
     fn a_parked_key_set_again_with_no_value_keeps_it_toward_its_new_hosts() {
         let parked = check("nostr-ada--k3x9", &put(NSEC, &[], sign(), &[AGENT]), None, &catalog(), false).expect("parked");
-        let c = check("nostr-ada--k3x9", &keep(&["finite.site"], sign(), &[AGENT]), Some(&parked.place), &catalog(), false).expect("kept");
+        let parked_sec = held(&[], parked.place, &[AGENT]);
+        let c = check("nostr-ada--k3x9", &keep(&["finite.site"], sign(), &[AGENT]), Some(&parked_sec), &catalog(), false).expect("kept");
         assert_eq!((c.hosts, c.placing), (vec!["finite.site".to_string()], Placing::Nip98));
         // a fill's value kept from one fill place to another
         let bearer = check("linear", &put("lin_api_abc", &["api.linear.app"], Place::default(), &[AGENT]), None, &catalog(), false).expect("bearer");
-        let q = check("linear", &keep(&["api.linear.app"], Place { query: Some("key".into()), ..Place::default() }, &[AGENT, "bo--k3x9"]), Some(&bearer.place), &catalog(), false).expect("query");
+        let bearer_sec = held(&["api.linear.app"], bearer.place, &[AGENT]);
+        let q = check("linear", &keep(&["api.linear.app"], Place { query: Some("key".into()), ..Place::default() }, &[AGENT, "bo--k3x9"]), Some(&bearer_sec), &catalog(), false).expect("query");
         assert_eq!((q.placing, q.agents), (Placing::Fill(Placement::Query { name: "key".into() }), vec![AGENT.to_string(), "bo--k3x9".to_string()]));
     }
 
@@ -1202,21 +1277,21 @@ mod tests {
     fn no_value_for_a_new_secret_or_across_sign_and_fill_is_refused() {
         let new = check("nostr-ada", &keep(&["finite.site"], sign(), &[AGENT]), None, &catalog(), false);
         assert!(matches!(&new, Err(VaultError::Value(why)) if why.contains("a new one needs its value")), "{new:?}");
-        let signer = sign();
+        let signer = held(&[], sign(), &[AGENT]);
         let to_fill = check("nostr-ada", &keep(&["finite.site"], Place::default(), &[AGENT]), Some(&signer), &catalog(), false);
         assert!(matches!(&to_fill, Err(VaultError::Value(why)) if why.contains("Nostr key that signs")), "{to_fill:?}");
-        let bearer = Place { header: Some("authorization".into()), format: Some("Bearer {}".into()), ..Place::default() };
+        let bearer = held(&["api.linear.app"], Place { header: Some("authorization".into()), format: Some("Bearer {}".into()), ..Place::default() }, &[AGENT]);
         let to_sign = check("linear", &keep(&["api.linear.app"], sign(), &[AGENT]), Some(&bearer), &catalog(), false);
         assert!(matches!(&to_sign, Err(VaultError::Value(why)) if why.contains("set it again with a Nostr key")), "{to_sign:?}");
         // a stored place that reads as none keeps nothing
-        let two = Place { header: Some("authorization".into()), query: Some("key".into()), ..Place::default() };
+        let two = held(&["api.linear.app"], Place { header: Some("authorization".into()), query: Some("key".into()), ..Place::default() }, &[AGENT]);
         assert!(matches!(check("linear", &keep(&["api.linear.app"], Place::default(), &[AGENT]), Some(&two), &catalog(), false), Err(VaultError::Value(_))));
     }
 
     /// With no value, everything else is checked as with one.
     #[test]
     fn no_value_is_no_pass_on_the_name_hosts_place_or_agents() {
-        let signer = sign();
+        let signer = held(&[], sign(), &[AGENT]);
         let held = Some(&signer);
         assert!(matches!(check("openrouter", &keep(&["finite.site"], sign(), &[AGENT]), held, &catalog(), false), Err(VaultError::Name(_))));
         assert!(matches!(check("k", &keep(&["1.2.3.4"], sign(), &[AGENT]), held, &catalog(), false), Err(VaultError::Hosts(_))));
@@ -1308,7 +1383,7 @@ mod tests {
         h.lives.agents.insert("old-agent".into(), Some("npub-old-agent-life".into()));
         h.lives.apps.insert("bot--1".into(), Some("npub-first-bot-life".into()));
         // an Allow: the asker added beside what the secret grants
-        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], held: None, renew: vec![] };
+        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], connection: None, held: None, renew: vec![] };
         let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
         assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
         assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
@@ -1319,7 +1394,7 @@ mod tests {
         h.agents.push("asker".into());
         assert_eq!(answer_lives(Some(&h), &put, "asker", "npub-asker-life").agents.get("asker"), Some(&Some("npub-asker-life".into())));
         // a new secret: the asker alone
-        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], held: None, renew: vec![] };
+        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], connection: None, held: None, renew: vec![] };
         let lives = answer_lives(None, &save, "asker", "npub-asker-life");
         assert_eq!((lives.agents.len(), lives.apps.len()), (1, 0));
         // kept_lives names nothing a secret does not grant
@@ -1345,7 +1420,7 @@ mod tests {
             apps: vec![app("bot--b4t2")],
             ..keep(&["h0.example.com"], Place::default(), &["kept--k3x9", "remade--k3x9", "added--k3x9"])
         };
-        let checked = check("github", &edit(&[]), Some(&Place::default()), &catalog(), false).expect("an edit");
+        let checked = check("github", &edit(&[]), Some(&h), &catalog(), false).expect("an edit");
         assert_eq!(edit_asks(Some(&h), &checked), vec!["added--k3x9"], "only what it adds");
         let now: BTreeMap<String, Option<String>> = [("added--k3x9".to_string(), Some("npub-added-now".to_string()))].into();
         let lives = edit_lives(Some(&h), &checked, &now);
@@ -1354,16 +1429,16 @@ mod tests {
         assert_eq!(lives.agents.get("added--k3x9"), Some(&Some("npub-added-now".into())));
         assert_eq!(lives.apps.get("bot--b4t2"), Some(&Some("npub-first-bot".into())));
         // its person turns the agent made again since on: it, as it is now
-        let renewed = check("github", &edit(&["remade--k3x9"]), Some(&Place::default()), &catalog(), false).expect("a renew");
+        let renewed = check("github", &edit(&["remade--k3x9"]), Some(&h), &catalog(), false).expect("a renew");
         assert_eq!(edit_asks(Some(&h), &renewed), vec!["added--k3x9", "remade--k3x9"]);
         let now: BTreeMap<String, Option<String>> = [("added--k3x9".to_string(), Some("npub-added-now".to_string())), ("remade--k3x9".to_string(), Some("npub-new-life".to_string()))].into();
         let lives = edit_lives(Some(&h), &renewed, &now);
         assert_eq!(lives.agents.get("remade--k3x9"), Some(&Some("npub-new-life".into())));
         assert_eq!(lives.agents.get("kept--k3x9"), Some(&Some("npub-first-life".into())), "the others keep theirs");
-        // a renew is an edit's, of an agent it names
+        // a renew is an edit's, of an agent or app it names
         let outside = PutSecret { held: None, ..edit(&["remade--k3x9"]) };
-        assert!(matches!(check("github", &outside, Some(&Place::default()), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("held")));
-        assert!(matches!(check("github", &edit(&["someone--k3x9"]), Some(&Place::default()), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("not one of the agents")));
+        assert!(matches!(check("github", &outside, Some(&h), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("held")));
+        assert!(matches!(check("github", &edit(&["someone--k3x9"]), Some(&h), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("not one of the agents")));
     }
 
     fn held(hosts: &[&str], place: Place, agents: &[&str]) -> Secret {
@@ -1373,6 +1448,7 @@ mod tests {
             place,
             agents: agents.iter().map(|a| a.to_string()).collect(),
             apps: vec![],
+            connection: None,
             lives: Default::default(),
             set_at: 1,
             revision: None,
@@ -1399,7 +1475,7 @@ mod tests {
     fn an_answer_makes_a_new_secret_or_allows_an_existing_one_without_overwriting() {
         let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false, replace: false };
         let new = answered(&ask("github", "push", &["uploads.github.com", "api.github.com"]), AGENT, None, &new_ans).expect("answered");
-        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None, renew: vec![] }, "trimmed as a paste ends");
+        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], connection: None, held: None, renew: vec![] }, "trimmed as a paste ends");
         assert!(check("github", &new, None, &catalog(), false).is_ok());
 
         for blank in [None, Some(String::new()), Some("  \n".into())] {
@@ -1424,10 +1500,11 @@ mod tests {
             place: custom_place.clone(),
             agents: vec![AGENT.into(), "bea--k3x9".into()],
             apps: lent,
+            connection: None,
             held: None,
             renew: vec![],
         });
-        assert!(check("github", &shared, Some(&existing.place), &catalog(), false).is_ok());
+        assert!(check("github", &shared, Some(&existing), &catalog(), false).is_ok());
 
         // existing secret: refuses overwrite (allow: false) or value on Allow
         assert!(matches!(
@@ -1590,6 +1667,7 @@ mod tests {
                 place: place.clone(),
                 agents: vec![AGENT.into(), "bea--k3x9".into()],
                 apps: lent,
+                connection: None,
                 held: None,
                 renew: vec![],
             }
@@ -1611,5 +1689,109 @@ mod tests {
         // its limits are an Allow's
         let eight = held(&["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], Place::default(), &[AGENT]);
         assert!(matches!(answered(&replacing("cloudflare", "x", &["i.example.com"]), AGENT, Some(&eight), &replace(Some("v"))), Err(VaultError::Hosts(_))));
+    }
+
+    fn conn_catalog() -> Catalog {
+        Catalog::parse(
+            r#"[
+                {"name": "openrouter", "kind": "own", "hosts": ["openrouter.ai"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["OPENROUTER_API_KEY"]},
+                {"name": "linear", "kind": "connection", "hosts": ["api.linear.app"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["LINEAR_TOKEN"]},
+                {"name": "google", "kind": "connection", "hosts": ["gmail.googleapis.com"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["GOOGLE_TOKEN"], "accounts_max": 5, "connection_oauth": {"authorize": "https://accounts.google.com/o/oauth2/v2/auth", "exchange": "https://oauth2.googleapis.com/token", "client_id": "cid", "access": {"read": {"scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}}}}
+            ]"#,
+        )
+        .expect("conn catalog")
+    }
+
+    fn put_conn(provider: &str, account: Option<&str>, apps: &[AppUse]) -> PutSecret {
+        PutSecret {
+            value: None,
+            hosts: vec![],
+            place: Place::default(),
+            agents: vec![],
+            apps: apps.to_vec(),
+            connection: Some(ConnectionRef { provider: provider.into(), account: account.map(str::to_string) }),
+            held: None,
+            renew: vec![],
+        }
+    }
+
+    #[test]
+    fn a_vault_connection_entry_validates_provider_account_apps_and_rejects_secret_fields() {
+        let c = conn_catalog();
+        let linear = check("linear-work", &put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]), None, &c, false).expect("single-account connection");
+        assert_eq!(linear.connection, Some(ConnectionRef { provider: "linear".into(), account: None }));
+        assert!(linear.hosts.is_empty() && linear.agents.is_empty());
+        assert_eq!(linear.apps, vec![app(APP, "LINEAR_TOKEN")]);
+
+        // multi-account requires explicit account id; single-account rejects it
+        let google = check("google-work", &put_conn("google", Some("data_installation_1"), &[app(APP, "GOOGLE_TOKEN")]), None, &c, false).expect("multi-account connection");
+        assert_eq!(google.connection.as_ref().and_then(|r| r.account.as_deref()), Some("data_installation_1"));
+        assert!(matches!(check("google-work", &put_conn("google", None, &[app(APP, "GOOGLE_TOKEN")]), None, &c, false), Err(VaultError::Connection(_))));
+        assert!(matches!(check("google-work", &put_conn("google", Some("../bad"), &[app(APP, "GOOGLE_TOKEN")]), None, &c, false), Err(VaultError::Connection(_))));
+        assert!(matches!(check("linear-work", &put_conn("linear", Some("acct_1"), &[app(APP, "LINEAR_TOKEN")]), None, &c, false), Err(VaultError::Connection(_))));
+
+        // non-connection or unknown provider refused
+        assert!(matches!(check("or-work", &put_conn("openrouter", None, &[app(APP, "OR_KEY")]), None, &c, false), Err(VaultError::Connection(_))));
+        assert!(matches!(check("nope", &put_conn("unknown", None, &[app(APP, "KEY")]), None, &c, false), Err(VaultError::Connection(_))));
+
+        // refuses value, hosts, place, agents, empty apps
+        let mut with_val = put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]);
+        with_val.value = Some("tok".into());
+        assert!(matches!(check("linear-work", &with_val, None, &c, false), Err(VaultError::Value(_))));
+
+        let mut with_hosts = put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]);
+        with_hosts.hosts = vec!["api.linear.app".into()];
+        assert!(matches!(check("linear-work", &with_hosts, None, &c, false), Err(VaultError::Hosts(_))));
+
+        let mut with_place = put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]);
+        with_place.place = Place { query: Some("k".into()), ..Place::default() };
+        assert!(matches!(check("linear-work", &with_place, None, &c, false), Err(VaultError::Place(_))));
+
+        let mut with_agents = put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]);
+        with_agents.agents = vec![AGENT.into()];
+        assert!(matches!(check("linear-work", &with_agents, None, &c, false), Err(VaultError::Agents(_))));
+
+        assert!(matches!(check("linear-work", &put_conn("linear", None, &[]), None, &c, false), Err(VaultError::Apps(_))));
+
+        // refuses kind switches without deleting first
+        let saved_secret = held(&["api.linear.app"], Place::default(), &[AGENT]);
+        assert!(matches!(check("linear-work", &put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]), Some(&saved_secret), &c, false), Err(VaultError::Connection(_))));
+        let mut saved_conn = held(&[], Place::default(), &[]);
+        saved_conn.connection = Some(ConnectionRef { provider: "linear".into(), account: None });
+        saved_conn.apps = vec![app(APP, "LINEAR_TOKEN")];
+        assert!(matches!(check("linear-work", &keep(&["api.linear.app"], Place::default(), &[AGENT]), Some(&saved_conn), &c, false), Err(VaultError::Connection(_))));
+        assert!(matches!(check("linear-work", &put("secret", &["api.linear.app"], Place::default(), &[AGENT]), Some(&saved_conn), &c, false), Err(VaultError::Connection(_))));
+
+        // agent asks cannot Allow or Replace an existing connection entry
+        let allow = AnswerAsk { held: "rev1".into(), value: None, allow: true, replace: false };
+        assert!(matches!(answered(&ask("linear-work", "need it", &[]), AGENT, Some(&saved_conn), &allow), Err(VaultError::Ask(_))));
+        let card = ask_notice("0123456789abcdef0123456789abcdef", &ask("linear-work", "need it", &[]), AGENT, "Ada", None, 9, (Some(&saved_conn), "rev1"));
+        assert!(card.field.is_none() && card.actions.len() == 1 && card.actions[0].label == "Decline");
+
+        // editing a connection entry preserves other app lives and renews only named app
+        saved_conn.apps = vec![app("a--k3x9", "LINEAR_TOKEN"), app("b--k3x9", "LINEAR_TOKEN")];
+        saved_conn.lives.apps.insert("a--k3x9".into(), Some("npub-a-old".into()));
+        saved_conn.lives.apps.insert("b--k3x9".into(), Some("npub-b-old".into()));
+        let mut edit = put_conn("linear", None, &[app("a--k3x9", "LINEAR_TOKEN"), app("b--k3x9", "LINEAR_TOKEN")]);
+        edit.held = Some("rev1".into());
+        edit.renew = vec!["a--k3x9".into()];
+        let checked = check("linear-work", &edit, Some(&saved_conn), &c, false).expect("renew app");
+        assert_eq!(edit_asks(Some(&saved_conn), &checked), vec!["a--k3x9"]);
+        let now: BTreeMap<String, Option<String>> = [("a--k3x9".into(), Some("npub-a-new".into()))].into();
+        let lives = edit_lives(Some(&saved_conn), &checked, &now);
+        assert_eq!(lives.apps.get("a--k3x9"), Some(&Some("npub-a-new".into())));
+        assert_eq!(lives.apps.get("b--k3x9"), Some(&Some("npub-b-old".into())));
+
+        // a release from before connections reads such an entry as one
+        // parked, for no agent: it fills nothing
+        #[derive(serde::Deserialize)]
+        struct LegacyBound {
+            hosts: Vec<String>,
+            agents: Vec<String>,
+            apps: Vec<AppUse>,
+        }
+        let json = serde_json::to_string(&saved_conn).expect("serialize");
+        let legacy: LegacyBound = serde_json::from_str(&json).expect("an older reader skips connection");
+        assert!(legacy.hosts.is_empty() && legacy.agents.is_empty() && legacy.apps.len() == 2);
     }
 }

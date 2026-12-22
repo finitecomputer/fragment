@@ -256,8 +256,15 @@ export function createLauncher(shell) {
       // the desktop's apps and brains, as the Apps and Brains pages list them
       ["Apps", fragments.filter((f) => f.kind === "app").map((f) => foundRow(f.name, ""))],
       ["Brains", fragments.filter((f) => f.kind === "brain").map((f) => foundRow(f.name, ""))],
-      // a message in a fragment the list has not shown yet is left out until it has
-      ["Messages", messages.filter((m) => byName(m.fragment)).map((m) => {
+      // A received copy can outlive access to its chat, even if the
+      // launcher's cached list hasn't caught up with the removal yet.
+      ["Messages", messages.map((m) => {
+        if (m.retained) {
+          const row = el("div", "search-result search-retained");
+          row.append(el("span", "label", "Past chat"), el("span", "meta", when(m.at)), el("div", "search-snippet", m.snippet));
+          return row;
+        }
+        if (!byName(m.fragment)) return null;
         const row = foundRow(m.fragment, m.snippet, el("span", "meta", when(m.at)));
         row?.classList.add("search-message");
         if (row) row.dataset.seq = String(m.seq);

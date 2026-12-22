@@ -15,7 +15,8 @@ const HOOKS = `export async function resolve(specifier, context, next) {
   return next(specifier, context);
 }`;
 register("data:text/javascript," + encodeURIComponent(HOOKS));
-const { App, readable, taken, continuations } = await import(new URL("../../../templates/slack/app.mjs", import.meta.url).href);
+const { App, readable, taken } = await import(new URL("../../../templates/slack/app.mjs", import.meta.url).href);
+const { continuations } = await import(new URL("../../../templates/slack/applib/turn-status.mjs", import.meta.url).href);
 
 const TEAM = "T0TEAM";
 const BOT = "U0BOT";
@@ -126,10 +127,14 @@ test("someone in a channel is heard, in its room, with what was said there just 
 test("its owner's DM is theirs, in the chat's own conversation; their words in a channel are theirs, in its room", async () => {
   const w = await paired(await connected(world()));
   await w.app.intake({ record: dm(PAUL, "hello", "1790000005.000100") }, w.job());
-  assert.deepEqual(w.published.at(-1).body, { text: "hello", to: ["npub1juniper"], relayed: RELAYED });
+  assert.deepEqual(w.published.at(-1).body, { text: "hello", to: ["npub1juniper"], relayed: RELAYED, ownerDm: true });
   await w.app.intake({ record: mention(PAUL, "<@U0BOT> status?", "1790000006.000100", { thread_ts: "1790000000.000100" }) }, w.job());
   const rec = w.published.at(-1).body;
   assert.deepEqual([rec.relayed, rec.heard, rec.room], [RELAYED, undefined, { id: "C0DEPLOY", name: "#deploys", thread: "1790000000.000100" }]);
+  assert.equal(rec.ownerDm, undefined);
+  await w.app.intake({ record: dm(PAUL, "another DM", "1790000007.000100", "DOTHER") }, w.job());
+  assert.equal(w.published.at(-1).body.ownerDm, undefined);
+  assert.equal(w.published.at(-1).body.room.id, "DOTHER");
 });
 
 test("someone else's DM is heard in a room of its own, with no context", async () => {
@@ -245,14 +250,17 @@ test("a reply goes to the thread its turn answers, 👀 left for its turn's end;
   assert.equal(w.calls.length, 0);
 });
 
-test("a question that asks its owner goes where their answer counts: its turn's thread, or their DM; one asking anyone else goes nowhere", async () => {
+test("owner questions only reach the paired DM, including a channel turn continued after a restart", async () => {
   const w = await paired(await connected(world()));
   await w.app.intake({ record: mention(MAPLE, "<@U0BOT> deploy it?", "1790000400.000100") }, w.job());
   w.calls.length = 0;
   const card = (turn, asks = "npub1paul") => ({ channel: "work", principal: "npub1juniper", body: { kind: "turn.prompt", turn, prompt: "p1", text: "Deploy now?", asks, options: [{ id: "yes", label: "Yes" }, { id: "w", label: "Other", words: true }] } });
   assert.deepEqual(await w.app.mirror({ record: card(turnOf(1)) }, w.job()), { sent: 1 });
-  assert.deepEqual(w.calls.map((c) => [c.method, c.body.channel, c.body.thread_ts]), [["chat.postMessage", "C0DEPLOY", "1790000400.000100"]], "in the room's thread, its 👀 kept: no answer yet");
-  assert.match(w.calls[0].body.markdown_text, /^Deploy now\?\n\n\(Answer with one of: Yes, or in your own words\.\)\n\n\(Answer here by mentioning @juniper\.\)$/);
+  assert.deepEqual(w.calls.map((c) => [c.method, c.body.channel, c.body.thread_ts]), [["chat.postMessage", `D${PAUL}`, undefined]]);
+  assert.match(w.calls[0].body.markdown_text, /^Deploy now\?[\s\S]*card in Finite/);
+  const [next] = await continuations(turnOf(1));
+  await w.app.mirror({ record: card(next) }, w.job());
+  assert.equal(w.calls.at(-1).body.channel, `D${PAUL}`);
   w.calls.length = 0;
   await w.app.mirror({ record: card("cafe00000000000000000001") }, w.job());
   assert.deepEqual(w.calls.map((c) => c.body.channel), [`D${PAUL}`]);
@@ -260,6 +268,20 @@ test("a question that asks its owner goes where their answer counts: its turn's 
   assert.equal((await w.app.mirror({ record: card(turnOf(1), "slack:U0MAPLE") }, w.job())).why, "it asks someone else");
   assert.equal((await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.step", turn: turnOf(1) } } }, w.job())).why, "nothing its door tells");
   assert.equal(w.calls.length, 0);
+  w.app.unpair({}, w.owner);
+  assert.equal((await w.app.mirror({ record: card(turnOf(1)) }, w.job())).sent, 0);
+  assert.equal(w.calls.length, 0, "never fall back to a channel after unpairing");
+});
+
+test("a question in the paired DM keeps its thread and permits a DM answer", async () => {
+  const w = await paired(await connected(world()));
+  const msg = dm(PAUL, "please ask", "1790000601.000100");
+  msg.body.payload.event.thread_ts = "1790000600.000100";
+  await w.app.intake({ record: msg }, w.job());
+  w.calls.length = 0;
+  const record = { channel: "work", principal: "npub1juniper", body: { kind: "turn.prompt", turn: turnOf(1), prompt: "p", text: "Which day?", asks: "npub1paul", options: [{ id: "w", words: true }] } };
+  await w.app.mirror({ record }, w.job());
+  assert.deepEqual(w.calls.map((c) => c.body), [{ channel: `D${PAUL}`, thread_ts: "1790000600.000100", markdown_text: "Which day?" }]);
 });
 
 test("a turn a restart cut, continued, answers where it would have: its thread", async () => {
@@ -270,12 +292,13 @@ test("a turn a restart cut, continued, answers where it would have: its thread",
   for (const turn of [next]) assert.deepEqual(w.app.thread({ turn }).to, { channel: "C0DEPLOY", thread: "1790000500.000100", ts: "1790000500.000100" });
 });
 
-test("a question in a channel's thread says to answer by mentioning the bot, and that answer comes in as its words alone", async () => {
+test("a teammate DM never receives the owner's card, and channel mentions keep their words", async () => {
   const w = await paired(await connected(world()));
-  await w.app.intake({ record: mention(MAPLE, "<@U0BOT> deploy it?", "1790000600.000100") }, w.job());
+  await w.app.intake({ record: dm(MAPLE, "deploy it?", "1790000600.000100") }, w.job());
   w.calls.length = 0;
   await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.prompt", turn: turnOf(1), prompt: "p", text: "Sure?", asks: "npub1paul", options: [{ id: "w", label: "Other", words: true }] } } }, w.job());
-  assert.match(w.calls[0].body.markdown_text, /\(Answer here by mentioning @juniper\.\)$/);
+  assert.equal(w.calls[0].body.channel, `D${PAUL}`);
+  assert.match(w.calls[0].body.markdown_text, /card in Finite/);
   await w.app.intake({ record: mention(PAUL, "<@U0BOT>: yes, go", "1790000601.000100", { thread_ts: "1790000600.000100" }) }, w.job());
   assert.equal(w.published.at(-1).body.text, "yes, go");
   await w.app.intake({ record: mention(PAUL, "ask <@U0BOT> later", "1790000602.000100") }, w.job());
@@ -284,6 +307,7 @@ test("a question in a channel's thread says to answer by mentioning the bot, and
   assert.equal(w.published.at(-1).body.text, "@juniper", "a mention alone is still said to it");
   w.calls.length = 0;
   await w.app.mirror({ record: { channel: "work", principal: "npub1juniper", body: { kind: "turn.prompt", turn: turnOf(1), prompt: "q", text: "Approve?", asks: "npub1paul", options: [{ id: "yes", label: "Yes" }] } } }, w.job());
+  assert.equal(w.calls[0].body.channel, `D${PAUL}`);
   assert.doesNotMatch(w.calls[0].body.markdown_text, /mentioning/, "a question that takes a button alone is answered in the chat");
 });
 
@@ -304,12 +328,15 @@ test("a thread's context is read up to its mention, its newest lines kept", asyn
   assert.deepEqual([context.length, context[0].text, context.at(-1).text], [20, "line 10", "line 29"]);
 });
 
-test("a long reply goes in at most 4 messages, the rest in the chat", async () => {
+test("a long reply goes whole, in marked parts within Slack's length, cut at its paragraphs (applib/parts.mjs)", async () => {
   const w = await paired(await connected(world()));
-  const out = await w.app.mirror({ record: { principal: "npub1juniper", body: { kind: "message", turn: "t", text: "x".repeat(60_000) } } }, w.job());
-  assert.equal(out.sent, 4);
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `${i} ${"word ".repeat(1000)}`.trim());
+  const text = paragraphs.join("\n\n");
+  const out = await w.app.mirror({ record: { principal: "npub1juniper", body: { kind: "message", turn: "t", text } } }, w.job());
   const sent = w.calls.filter((c) => c.method === "chat.postMessage").map((c) => c.body.markdown_text);
-  assert.ok(sent.every((t) => t.length <= 12_000) && sent[3].endsWith("(The rest is in its owner's chat.)"));
+  assert.equal(out.sent, sent.length);
+  assert.ok(sent.length > 4 && sent.every((t, i) => t.length <= 12_000 && t.endsWith(`\n\n(${i + 1}/${sent.length})`)), sent.map((t) => t.length).join());
+  assert.equal(sent.map((t) => t.replace(/\n\n\(\d+\/\d+\)$/, "")).join("\n\n"), text, "every word goes, none cut, each part whole paragraphs");
 });
 
 test("another workspace's token forgets the account paired and what it remembered", async () => {

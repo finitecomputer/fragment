@@ -261,8 +261,7 @@ pub fn shell_platform(s: &mut Suite, api: &Api) -> Result<()> {
 /// a mark clears it and tells their open shell, a new message counts one;
 /// another member's count is theirs alone. Replay: a mark again answers
 /// the same. Invalid: a body, a name that is none, a bare label, a
-/// fragment not theirs, no one. Leaving the chat drops the mark: back in,
-/// everything counts again.
+/// fragment not theirs, no one. A new join starts a fresh count.
 fn unread_and_seen(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r = shell(api, session, "POST", "/api/fragments", Some(&json!({ "label": "unread-talk", "template": "chat", "title": "Unread talk" })), &[])?;
     let chat = r.body["name"].as_str().unwrap_or("").to_string();
@@ -295,24 +294,25 @@ fn unread_and_seen(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let one = s.eventually(SEARCH_WAIT, || mine()["unread"] == 1);
     s.ok("a message after the mark counts one", one, mine());
 
-    // each person's own: a member never marked counts all three; theirs moves alone
+    // Each person's own: only the fourth message reaches a new member.
     let member = api.person()?;
     let member_id = api.identity(&member)?;
     let r = api.share(&chat, &member_id, "viewer")?;
     anyhow::ensure!(r.status == 200, "adding the member: {r}");
     let theirs = || api.signed(&member, "GET", "/api/fragments", None).map(|r| row_in(&r)).unwrap_or(Value::Null);
-    let three = s.eventually(SEARCH_WAIT, || theirs()["unread"] == 3);
+    anyhow::ensure!(post("u4", "after joining")?.status == 200, "posting after joining");
+    let counted = s.eventually(SEARCH_WAIT, || theirs()["unread"] == 1 && mine()["unread"] == 2);
     let r = api.signed(&member, "PUT", &format!("/api/fragments/{chat}/seen"), None)?;
     s.ok(
-        "a member's count is theirs (all three, never marked); their mark (signed, with their key) clears theirs, and the person's stays one",
-        three && r.status == 200 && theirs()["unread"].is_null() && mine()["unread"] == 1,
+        "a member counts only the message after joining and marking it seen leaves the other person's two",
+        counted && r.status == 200 && theirs()["unread"].is_null() && mine()["unread"] == 2,
         json!({ "theirs": theirs(), "mine": mine(), "mark": r.body }),
     );
-    // leaving drops their mark: back in, all three count again
+    // Leaving drops their mark. A previous delivery stays out of the count.
     let out = shell(api, session, "DELETE", &format!("/api/f/{chat}/members/{member_id}"), None, &[])?;
     let back = api.share(&chat, &member_id, "viewer")?;
-    let again = s.eventually(SEARCH_WAIT, || theirs()["unread"] == 3);
-    s.ok("removed and added again, the member counts all three again (their mark went with them)", out.status == 200 && back.status == 200 && again, theirs());
+    let fresh = theirs();
+    s.ok("removed and added again, the member starts with nothing unread", out.status == 200 && back.status == 200 && !fresh.is_null() && fresh["unread"].is_null(), fresh);
 
     // refused: a body, no name, a bare label, not theirs, no one
     let body = seen(Some(&json!({ "n": 1 })))?;
@@ -501,7 +501,7 @@ fn query(q: &str) -> String {
 
 /// Search (decision 9) and archiving, the person's own view (docs/api.md,
 /// Search): a message's words find it, for the chat's people only, in
-/// fragments they are in now; a query is words, never FTS5 syntax; a
+/// including received copies after leaving; a query is words, never FTS5 syntax; a
 /// person archives a fragment for themselves alone, twice the same as
 /// once, and only one of theirs; a chat's row names its agents and shows
 /// its newest message from each person's own search, so the shell's
@@ -612,15 +612,17 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r = api.call(Call { method: "GET", url: format!("{}/api/search?q=tomatoes", api.base), ..Call::default() })?;
     s.ok("and no one unsigned searches (401)", r.status == 401, &r);
 
-    // a member finds what was said before they joined; an outsider never does
+    // Wait for a positive hit after joining before checking the older message.
     let member = api.person()?;
     let outsider = api.person()?;
     let member_id = api.identity(&member)?;
     let r = api.share(&chat, &member_id, "viewer")?;
     anyhow::ensure!(r.status == 200, "adding the member: {r}");
     let theirs = |keys: &fragment_nip98::Keys, q: &str| api.signed(keys, "GET", &format!("/api/search?q={}", query(q)), None);
-    let found = s.eventually(SEARCH_WAIT, || theirs(&member, "tomatoes").is_ok_and(|r| !hits_in(&r, &chat).is_empty()));
-    s.ok("a new member's search finds what the chat said before they joined (signed, with their key)", found, theirs(&member, "tomatoes")?);
+    anyhow::ensure!(post("m3", "chat", json!({ "text": "Peppers need compost" }))?.status == 200, "posting after joining");
+    let found = s.eventually(SEARCH_WAIT, || theirs(&member, "peppers").is_ok_and(|r| hits_in(&r, &chat).len() == 1));
+    let before = theirs(&member, "tomatoes")?;
+    s.ok("a new member finds messages starting at their join", found && before.status == 200 && hits_in(&before, &chat).is_empty(), &before);
 
     // the chat's agents, the first added first, are named in every member's
     // row (agents of someone in no part of it, by a lever: a member's own
@@ -635,7 +637,7 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
         added.iter().all(|r| r.as_ref().is_ok_and(|r| r.status == 200))
             && my_row["agents"] == json!([lead, second])
             && their_row["agents"] == json!([lead, second])
-            && their_row["preview"] == "Basil wants water too",
+            && their_row["preview"] == "Peppers need compost",
         json!([my_row, their_row]),
     );
     let removed = shell(api, session, "DELETE", &format!("/api/f/{chat}/members/{second}"), None, &[])?;
@@ -702,20 +704,34 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r2 = archive(&chat, json!({ "archived": "yes" }))?;
     s.ok("a body without `archived`, or not a boolean, is refused (400)", r.status == 400 && r2.status == 400, format!("{r} {r2}"));
 
-    // removed, a member's results go, and so does their archiving
+    // Removal takes away the chat, but leaves the person's received copy.
     let r = shell(api, session, "DELETE", &format!("/api/f/{chat}/members/{member_id}"), None, &[])?;
     anyhow::ensure!(r.status == 200, "removing the member: {r}");
-    let gone = s.eventually(SEARCH_WAIT, || theirs(&member, "tomatoes").is_ok_and(|r| r.status == 200 && hits_in(&r, &chat).is_empty()));
+    let gone = s.eventually(SEARCH_WAIT, || list(Some(&member)).is_ok_and(|r| r.status == 200 && row(&r).is_null()));
     let r = theirs(&member, "garden")?;
     let titled = r.body["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["name"] == chat.as_str()));
-    s.ok("a removed member's search finds nothing of the chat, by its words or its title", gone && !titled, &r);
+    let read = api.signed(&member, "GET", &format!("/api/f/{chat}/channels/chat"), None)?;
+    let kept = theirs(&member, "peppers")?;
+    s.ok("a removed member keeps received words without the title, list row or channel access",
+        gone && r.status == 200 && !titled && matches!(read.status, 403 | 404) && hits_in(&kept, &chat).len() == 1 && hits_in(&kept, &chat)[0]["retained"] == true,
+        json!([read.status, r.body, kept.body]));
     let r = api.signed(&member, "PUT", &format!("/api/fragments/{chat}/archived"), Some(&json!({ "archived": false })))?;
     s.ok("nor may they archive it now (404)", r.status == 404, &r);
+    anyhow::ensure!(post("m4", "chat", json!({ "text": "Squash while away" }))?.status == 200, "posting during absence");
     let r = api.share(&chat, &member_id, "viewer")?;
     anyhow::ensure!(r.status == 200, "adding the member again: {r}");
-    let back = s.eventually(SEARCH_WAIT, || theirs(&member, "tomatoes").is_ok_and(|r| hits_in(&r, &chat).len() == 1));
+    let fresh = row(&list(Some(&member))?);
+    s.ok("a previous membership adds no preview or unread messages on rejoin", fresh["preview"].is_null() && fresh["unread"].as_i64().unwrap_or(0) == 0 && !fresh.is_null(), &fresh);
+    anyhow::ensure!(post("m5", "chat", json!({ "text": "Carrots after rejoining" }))?.status == 200, "posting after rejoin");
+    let back = s.eventually(SEARCH_WAIT, || theirs(&member, "carrots").is_ok_and(|r| hits_in(&r, &chat).len() == 1));
     let member_list = list(Some(&member))?;
-    s.ok("back in, they find it again, once, and it is not archived for them", back && archived(&member_list, &chat) == Some(false), &member_list);
+    let absent = theirs(&member, "squash")?;
+    let before = theirs(&member, "tomatoes")?;
+    s.ok("rejoining keeps received words once, skips both gaps and starts the unread count afresh",
+        back && archived(&member_list, &chat) == Some(false) && row(&member_list)["unread"] == 1
+            && hits_in(&theirs(&member, "peppers")?, &chat).len() == 1 && absent.status == 200 && hits_in(&absent, &chat).is_empty()
+            && before.status == 200 && hits_in(&before, &chat).is_empty(),
+        json!([member_list.body, absent.body, before.body]));
 
     // a deleted fragment's messages go from its people's search
     let r = api.signed(&outsider, "DELETE", &format!("/api/f/{own}"), None)?;
@@ -1569,19 +1585,38 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && has("#settings-page form[method=post][action='/auth/logout'] button"),
         &text[..text.len().min(600)],
     );
-    // SimpleX: its connector's on any seat (D3), and its computer's where an
+    // SimpleX: its connector's on any seat (D3) where the stack runs doors
+    // (a SimpleX connector's door is the platform's: on one that runs none,
+    // Settings offers no SimpleX, FIN-1289), and its computer's where an
     // always-on computer whose image does it keeps a link made there before
     // (until it moves to a door: D4; a new link is a door, FIN-947); the
     // stub's bridge never says its image does
     const CONNECTOR_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for]:not([data-simplex-computer])";
     const COMPUTER_ROW: &str = "#settings-simplex:not([hidden]) [data-simplex-for][data-simplex-computer]";
+    let doors = s.runs_doors();
     let computers = shell(api, &session, "GET", "/api/computers", None, &[])?;
     let said = computers.body["computers"][0].get("simplex").cloned();
     let simplex_id = computers.body["computers"][0]["computer"].as_str().unwrap_or("").to_string();
+    // what their own view says the deployment offers: the e2e's policy is
+    // the default (all three), a self-hosted stack's SimpleX alone
+    // (devstack's `celld::messengers`, with no public inbox here), and
+    // SimpleX's only with doors
+    let messengers = shell(api, &session, "GET", "/api/identities/me", None, &[])?.body["messengers"].clone();
+    let offered = match (s.on_celld(), doors) {
+        (true, true) => json!(["simplex"]),
+        (true, false) => json!([]),
+        (false, true) => json!(["simplex", "telegram", "slack"]),
+        (false, false) => json!(["telegram", "slack"]),
+    };
+    let nav_shown = has(".settings-nav-link[data-section=settings-simplex]:not([hidden])");
     s.ok(
-        "settings offer SimpleX's connector on a computer whose image does not do it (the stub's, as every agent's own computer's): its section and nav link shown, each agent's Set up its connector's, and the computer's view says nothing of SimpleX",
-        computers.status == 200 && said.is_none() && has(CONNECTOR_ROW) && !has(COMPUTER_ROW) && has(".settings-nav-link[data-section=settings-simplex]:not([hidden])"),
-        json!({ "simplex": said, "settings": &text[..text.len().min(600)] }),
+        if doors {
+            "settings offer SimpleX's connector on a computer whose image does not do it (the stub's, as every agent's own computer's), on a stack that runs doors: its section and nav link shown, each agent's Set up its connector's, and the computer's view says nothing of SimpleX"
+        } else {
+            "settings offer no SimpleX on a stack that runs no doors, where a connector's door could never start: their view's messengers leave it out, and its section and nav link are hidden, no agent's Set up shown (FIN-1289)"
+        },
+        computers.status == 200 && said.is_none() && messengers == offered && !has(COMPUTER_ROW) && if doors { has(CONNECTOR_ROW) && nav_shown } else { !has(CONNECTOR_ROW) && !has("#settings-simplex:not([hidden])") && !nav_shown },
+        json!({ "simplex": said, "messengers": messengers, "doors": doors, "settings": &text[..text.len().min(600)] }),
     );
     // marked what it is, a word each (Paul, 2026-10-31), its nav link still
     // its name alone
@@ -1614,19 +1649,25 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // the first agent's row, the connector's or its computer's
     let its = |row: &str| format!("document.querySelector({})", js(&format!("{row}[data-simplex-for={}]", js(&first_agent))));
     let row_is = |which: &str| format!("(!!{} && !{})", its(which), its(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }));
+    // its connector's Set up where the stack runs doors; else no row at all
+    let door_row = || if doors { row_is(CONNECTOR_ROW) } else { format!("(!{} && !{})", its(CONNECTOR_ROW), its(COMPUTER_ROW)) };
     let opens = format!("{}?.closest('.settings-line')?.querySelector('[data-simplex-open]')?.dataset.simplexOpen === {}", its(COMPUTER_ROW), js(&sx));
     let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {} && {opens}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
-    let sleeps = b.until(&page, &row_is(CONNECTOR_ROW), std::time::Duration::from_secs(30));
+    let sleeps = b.until(&page, &door_row(), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
     let back = b.until(&page, &row_is(COMPUTER_ROW), std::time::Duration::from_secs(30));
     b.eval(&page, "(document.getElementById('build-prompt').value += 'kept as typed', true)")?;
     let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;
-    let followed = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    let followed = b.until(&page, &door_row(), wait);
     let kept = b.eval(&page, "location.pathname === '/settings' && document.getElementById('build-prompt').value.endsWith('kept as typed')")?;
     b.eval(&page, "(document.getElementById('build-prompt').value = document.getElementById('build-prompt').value.replace('kept as typed', ''), true)")?;
     s.ok(
-        "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
+        if doors {
+            "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn"
+        } else {
+            "an always-on computer whose image does SimpleX keeps an agent's link made there before (its SimpleX chat): its computer's row, Open and Set up, though the stack runs no doors; let sleep from Billing with Settings left open, no row (no connector's Set up without doors); kept on again, its computer's; its image no longer doing it, none, with nothing else on the page redrawn"
+        },
         on.status == 200 && comped.status == 200 && kept_on && sleeps && back && off.status == 200 && off.body["simplex"] == false && followed && kept == json!(true),
         json!({ "on": on.body, "comped": comped.status, "keptOn": kept_on, "sleeps": sleeps, "back": back, "off": off.body, "followed": followed, "kept": kept, "simplex": b.eval(&page, "document.getElementById('settings-simplex')?.innerText ?? ''")? }),
     );
@@ -1638,12 +1679,17 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let again = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": true }))?;
     let seen_on = b.until(&page, &format!("!({box_}).checked && {}", row_is(COMPUTER_ROW)), wait);
     let gone = shell(api, &session, "DELETE", &format!("/api/f/{sx}"), None, &[])?;
-    let door = b.until(&page, &row_is(CONNECTOR_ROW), wait);
+    let door = b.until(&page, &door_row(), wait);
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), row_is(CONNECTOR_ROW)))?;
+    let row = b.eval(&page, &format!("(() => {{ const go = {}; return {{ only: {}, kept_on: !({box_}).checked, buttons: [...(go?.closest('.settings-line')?.querySelectorAll('button') ?? [])].map((x) => x.textContent) }}; }})()", its(CONNECTOR_ROW), door_row()))?;
+    let buttons = if doors { json!(["Set up"]) } else { json!([]) };
     s.ok(
-        "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's",
-        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": ["Set up"] }),
+        if doors {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's"
+        } else {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is never offered its computer's, and with no doors to run one, no connector's Set up either"
+        },
+        again.status == 200 && seen_on && matches!(gone.status, 200 | 204) && door && row == json!({ "only": true, "kept_on": true, "buttons": buttons }),
         json!({ "again": again.body, "seenOn": seen_on, "gone": gone.status, "door": door, "row": row }),
     );
     let off = super::computers::lever_with(api, &simplex_id, json!({ "op": "simplex", "on": false }))?;

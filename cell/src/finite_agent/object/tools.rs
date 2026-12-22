@@ -8,7 +8,7 @@
 //! the operator's key for its host, charged to its owner as they lend it
 //! (computer/egress.rs `egress_vendor`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use finite_agent::tools::{ToolProvider, ToolSpec};
 use finite_agent::{anyhow, async_trait};
@@ -33,11 +33,25 @@ const VENDOR_READ_MAX_BYTES: usize = 1024 * 1024;
 pub(super) struct FragmentTools {
     pub(super) egress: Egress,
     pub(super) owner: String,
+    /// Set by the runtime, never taken from a tool argument.
+    pub(super) private_turn: Option<Value>,
+    pub(super) result_bytes: usize,
+    pub(super) used: Cell<agent::TurnTools>,
     /// The tools its owner's skills declare, as this turn read them.
     pub(super) declared: RefCell<Vec<Declared>>,
 }
 
 impl FragmentTools {
+    async fn messages(&self, q: &str) -> Result<String, String> {
+        let mut request = self.private_turn.clone().ok_or("personal messages require a private turn")?;
+        request["q"] = json!(q);
+        request["context"] = json!(true);
+        let mut resp = self.egress.send("messages", Method::Post, "http://messages.fragment.internal/", Some(&request), None).await.map_err(|e| e.message)?;
+        let status = resp.status_code();
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        super::answered(&Method::Post, "messages", status, text).map_err(|e| e.message)
+    }
+
     /// `ask`'s answer, as text; one refused or failed is why, in words.
     async fn text(&self, ask: &Ask) -> Result<String, String> {
         let method = match ask.method {
@@ -84,13 +98,22 @@ fn spec_of(t: Value) -> anyhow::Result<ToolSpec> {
 impl ToolProvider for FragmentTools {
     async fn tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let declared = self.declared().await;
-        let specs = agent::offered(false).into_iter().chain(declared.iter().map(declared::spec)).map(spec_of).collect();
+        let personal = self.private_turn.as_ref().map(|_| agent::messages_tool());
+        let specs = agent::offered(false).into_iter().chain(personal).chain(declared.iter().map(declared::spec)).map(spec_of).collect();
         *self.declared.borrow_mut() = declared;
         specs
     }
 
     async fn call(&self, name: &str, arguments: Map<String, Value>) -> Result<String, String> {
         let vendors = self.declared.borrow().iter().find(|d| d.name == name).cloned();
+        // Reserve the turn before any await, even for parallel tool calls.
+        self.used.set(self.used.get().calling(name, vendors.is_some())?);
+        if name == agent::MESSAGES {
+            let q = agent::message_query(self.private_turn.is_some(), &arguments)?;
+            let result = self.messages(q).await?;
+            let quotes: Vec<Value> = crate::json_text(&result).map_err(|e| e.to_string())?;
+            return Ok(agent::message_evidence(&quotes, self.result_bytes));
+        }
         if let Some(d) = vendors {
             return self.vendor(&d, arguments).await;
         }

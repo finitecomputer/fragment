@@ -2540,8 +2540,8 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     let card = card_of("What should I plant?");
     let labels: Vec<String> = keys(&m).into_iter().map(|(l, _)| l).collect();
     s.ok(
-        "its agent's question goes to Telegram with its choices as buttons, saying it takes words too",
-        asked && card["body"]["asks"] == c.owner_id && labels == ["Basil", "Mint"] && keys(&m).iter().all(|(_, d)| d.starts_with("q:")),
+        "its agent's question goes to Telegram with its choices as buttons, saying it takes words too, answering the message that asked (FIN-1294)",
+        asked && card["body"]["asks"] == c.owner_id && labels == ["Basil", "Mint"] && keys(&m).iter().all(|(_, d)| d.starts_with("q:")) && m["reply_to"] == 15,
         json!({ "sent": tg.sent(), "card": card }),
     );
     deliver(Telegram::message(16, paul, "Paul", "Mint"), Some(hook))?;
@@ -2960,11 +2960,13 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     anyhow::ensure!(made.status == 200, "making the Telegram connector: {made}");
     s.owned(&made.body, c.owner);
     if s.on_celld() {
-        // a self-hosted stack's connectors are SimpleX alone (devstack's
-        // `celld::connectors`: Telegram's webhook needs inbound internet):
+        // a self-hosted stack's messengers never name Telegram (devstack's
+        // `celld::messengers`: Telegram's webhook needs inbound internet):
         // the policy refuses its door, saying so, and nothing after it runs
         let r = api.signed(c.owner, "POST", &format!("/api/f/{name}/door"), Some(&json!({ "act": "link", "agent": c.agent })))?;
         s.ok("a self-hosted stack links no Telegram: its owner's binding of the connector as their agent's door is refused, 403, as a connector the deployment does not allow", r.status == 403 && r.text.contains("does not allow"), &r);
+        // nor does its Settings offer it, or any messenger it can't run
+        super::telegram_settings::none_offered_on_a_box(s, api, c.owner, c.agent)?;
         s.skip("the Telegram connector end to end (its setup, pairing, door, replies, a release later)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet (docs/self-host.md); its asked replies are not asked for");
         return Ok(0);
     }
@@ -3098,6 +3100,10 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         replied && start["body"]["asker"] == c.owner_id,
         json!({ "sent": tg.sent(), "reply": reply, "turn.start": start }),
     );
+    // as an answer to the message it came from, as Telegram shows one
+    // (`reply_parameters`, its turn's message kept as it was relayed)
+    let answering = sent("hello from telegram").map(|m| m["reply_to"].clone());
+    s.ok("its reply answers the message it came from, as Telegram shows an answer (FIN-1294)", answering == Some(json!(5)), json!({ "reply_to": answering, "sent": tg.sent() }));
     // an agent reply containing Markdown goes via Telegram's native rich
     // message API (`sendRichMessage`, FIN-1280)
     deliver(Telegram::message(70, PAUL, "Paul", "check **bold** and `code` with [docs](https://example.com)"), Some(HOOK))?;
@@ -3175,6 +3181,23 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
             && !tg.sent().iter().any(|m| m["text"].as_str().is_some_and(|t| ["didn't come through here", "a Telegram bot can send", "too big for Telegram", "open the chat to see it"].iter().any(|said| t.contains(said))))
             && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
         json!({ "sent": tg.sent(), "upload": up.map(|u| json!({ "method": u.method, "chat_id": u.chat_id, "field": u.field, "name": u.name, "type": u.content_type, "bytes": String::from_utf8_lossy(&u.bytes), "with_length": u.with_length })), "reply": drawn, "blob": blob.status }),
+    );
+    // a reply's spoken MP3 (Hermes' `text_to_speech` default) goes as
+    // audio, as Hermes' own Telegram adapter sends it; only Ogg Opus is a
+    // voice message (FIN-1293)
+    deliver(Telegram::message(19, PAUL, "Paul", "speak to me"), Some(HOOK))?;
+    let speech = || tg.uploads().into_iter().find(|u| u.name.as_deref() == Some("speech.mp3"));
+    let spoken = s.eventually(wake, || speech().is_some());
+    let said = agent_replies(&records(api, c.owner, &name, "chat"), c.identity).into_iter().find(|r| r["body"]["attachments"][0]["name"] == "speech.mp3").unwrap_or_default();
+    let blob = api.signed(c.owner, "GET", &format!("/api/f/{name}/blobs/{}", said["body"]["attachments"][0]["sha256"].as_str().unwrap_or("")), None)?;
+    let up = speech();
+    s.ok(
+        "its agent's spoken MP3 reaches Telegram as audio (`sendAudio`, as Hermes sends an MP3), its bytes the chat's blob, sent with its length (FIN-1293)",
+        spoken
+            && blob.status == 200
+            && up.as_ref().is_some_and(|u| u.method == "sendAudio" && u.chat_id == PAUL.to_string() && u.field == "audio" && u.content_type.as_deref() == Some("audio/mpeg") && u.bytes == blob.bytes && u.with_length)
+            && sent("speak to me").is_some(),
+        json!({ "upload": up.map(|u| json!({ "method": u.method, "field": u.field, "name": u.name, "type": u.content_type, "bytes": u.bytes.len(), "with_length": u.with_length })), "blob": blob.status, "reply": said }),
     );
     // its owner unlinks it while a reply's file is read for its upload (the
     // lever stands in for R2's read, the step's last wait): its door, read
@@ -3284,6 +3307,17 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     let off_doors = doors();
     s.ok("with Telegram off, no row of its members says a door", off_doors == Some(vec![]), json!(off_doors));
     anyhow::ensure!(policy(Value::Null)?.status == 200, "the connectors lever");
+    // on again, it works as it did, set up by no one again: its binding was
+    // kept while off (cell/src/doors.rs `open_binding`; FIN-1289)
+    let back = ran(&deliver(Telegram::message(23, PAUL, "Paul", "back on, as before"), Some(HOOK2))?);
+    let relayed = records(api, c.owner, &name, "chat").into_iter().find(|r| r["body"]["text"] == "back on, as before").unwrap_or_default();
+    let back_doors = doors();
+    let answered = s.eventually(wake, || sent("back on, as before").is_some());
+    s.ok(
+        "Telegram on again, the chat set up before works as it did, with nothing set up again: its owner's message is published to their agent through its door, its members list says the door again, and the reply goes back to Telegram",
+        back["output"]["relayed"] == true && relayed["body"]["relayed"]["via"] == "telegram" && back_doors == telegram_door && answered,
+        json!({ "run": back, "record": relayed, "doors": back_doors, "sent": tg.sent() }),
+    );
 
     // unlinked from its page (its owner's session there): the door is shut
     // at once, and Telegram is told; its agent stays a viewer of its chat,

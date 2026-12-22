@@ -1353,6 +1353,7 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
         );
     }
     browser_logout(s, api)?;
+    session_over_ui(s, api)?;
     yes_to_a_name_made_again(s, api)?;
     a_name_made_again_inherits_nothing(s, api)?;
     rows_from_before_lives(s, api)?;
@@ -1544,6 +1545,105 @@ pub(super) fn switched_out(s: &mut Suite, browser: &mut crate::browser::Browser,
     let out = back && s.workos.held().is_none() && s.workos.ended().contains(&held) && !browser.cookies()?.iter().any(|c| c["name"] == "fragment_session");
     s.ok(what, out, format!("returned: {back}"));
     Ok(out)
+}
+
+/// A tab left open as its person's session ends elsewhere (they signed out
+/// in another tab, or its 30 days ran out): its list's socket, once shut,
+/// is refused for good, and a browser never says why (2026-12-21, in
+/// production: one such tab asked twice a minute for hours). Valid: a
+/// socket shut while the session lives is only opened again. Ended: the
+/// page says so, with Sign in back to where it was, asks no more, and stays
+/// as it is, words typed in it too. Reverse: signed in again in another
+/// tab, it goes on as it was once looked at, whether its socket was shut or
+/// outlived the session; and a read that fails then offers Try again.
+fn session_over_ui(s: &mut Suite, api: &Api) -> Result<()> {
+    let Some(mut browser) = s.browser()? else {
+        s.ok("Chrome is installed for a session that ends (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let shots = s.dir("session-over");
+    let wait = Duration::from_secs(30);
+    let email = "session-over@e2e.test";
+    let home = format!("{}/", api.base);
+    let end = |session: &str| -> Result<()> {
+        let r = api.call(Call { method: "POST", url: format!("{}/auth/logout", api.base), cookie: Some(format!("fragment_session={session}")), extra: vec![("origin", api.base.clone())], ..Call::default() })?;
+        anyhow::ensure!(r.status == 200 && who(api, session)?.is_null(), "the session ends elsewhere: {r}");
+        Ok(())
+    };
+    let session = api.sign_in(email)?;
+    browser.set_cookie(&home, "fragment_session", &session)?;
+    // the page's own sockets on its list, so the test can shut one, and its
+    // reads of the list, counted, and failed while `__listFails`
+    let page = browser.open_with_script(
+        &format!("{}/settings", api.base),
+        "(() => { if (window !== window.top) return; const Real = window.WebSocket, read = window.fetch; window.__lists = []; window.__reads = 0; \
+         window.WebSocket = new Proxy(Real, { construct(target, args) { const ws = new target(...args); if (String(args[0]).includes('/api/fragments/watch')) window.__lists.push(ws); return ws; } }); \
+         window.fetch = (input, init) => { if (input !== '/api/fragments') return read(input, init); window.__reads++; \
+           return window.__listFails ? Promise.resolve(new Response('{\"error\":\"internal\"}', { status: 500 })) : read(input, init); }; })();",
+    )?;
+    browser.viewport(&page, 1280, 800, false)?;
+    let live = "(!document.getElementById('layout').hidden && window.__lists.at(-1)?.readyState === WebSocket.OPEN)";
+    let row = "document.querySelector('#computer-notices [data-kind=signed-out]')";
+    let look = "(document.dispatchEvent(new Event('visibilitychange')), true)";
+    let first = browser.until(&page, live, wait);
+    browser.eval(&page, "(window.__samePage = true, window.__lists[0].close(), true)")?;
+    let again = browser.until(&page, &format!("window.__lists.length === 2 && {live}"), wait);
+    let quiet = browser.eval(&page, &format!("window.__samePage === true && !{row}"))?;
+    s.ok("a shell whose list socket shuts while its person is signed in opens another, and says nothing of it", first && again && quiet == true, json!({ "first": first, "again": again, "quiet": quiet }));
+
+    // words typed in the shell's own field, then the session ended elsewhere
+    // (after the read its new socket brings, so only the refusal tells it)
+    browser.click(&page, "#sidebar-new-chat")?;
+    browser.until(&page, "document.getElementById('search-dialog').open", wait);
+    browser.type_text(&page, "beans")?;
+    std::thread::sleep(Duration::from_secs(1));
+    end(&session)?;
+    let untold = browser.eval(&page, &format!("!{row}"))?;
+    browser.eval(&page, "(window.__lists[1].close(), true)")?;
+    let told = browser.until(&page, &format!("{row}?.innerText.includes(\"You're signed out\") && {row}.querySelector('a[data-action=sign-in]').getAttribute('href') === '/auth/login?screen_hint=sign-in&return=%2Fsettings'"), wait);
+    s.ok("its session ended elsewhere and its socket refused, the page says they're signed out, with Sign in back to where they are", untold == true && told, browser.eval(&page, "document.getElementById('computer-notices').innerText")?);
+    // the next openings would come 1 to 3 s and 2 to 6 s after the last
+    let asked = browser.eval(&page, "window.__lists.length")?;
+    std::thread::sleep(Duration::from_secs(10));
+    let after = browser.eval(&page, "({ asked: window.__lists.length, same: window.__samePage === true, words: document.querySelector('#search-dialog input, #search-dialog textarea')?.value ?? null })")?;
+    s.ok("it asks for its list no more, and stays as it is, with the words typed in it", told && after == json!({ "asked": asked, "same": true, "words": "beans" }), json!({ "asked": asked, "after": after }));
+
+    browser.eval(&page, "(document.getElementById('search-dialog').close(), true)")?;
+    let _ = browser.eval(&page, "document.fonts.ready.then(() => true)");
+    let _ = browser.screenshot(&page, &shots.join("over-1280.png"));
+    browser.viewport(&page, 390, 844, true)?;
+    let _ = browser.screenshot(&page, &shots.join("over-390.png"));
+    browser.viewport(&page, 1280, 800, false)?;
+
+    browser.eval(&page, &format!("(window.__before = window.__reads, {look})"))?;
+    let looked = browser.until(&page, "window.__reads > window.__before", wait);
+    std::thread::sleep(Duration::from_secs(1));
+    let still = browser.eval(&page, &format!("({{ asked: window.__lists.length, told: !!{row} }})"))?;
+    s.ok("looked at while still signed out, it reads the list once more, and says so still", looked && still == json!({ "asked": asked, "told": told }), &still);
+
+    // signed in again in another tab, its first read back failing
+    let session = api.sign_in(email)?;
+    browser.set_cookie(&home, "fragment_session", &session)?;
+    browser.eval(&page, &format!("(window.__listFails = true, {look})"))?;
+    let again = "document.querySelector('#computer-notices [data-kind=refresh] button[data-action=refresh]:enabled')";
+    let offered = browser.until(&page, &format!("!!{again} && !{row} && {live}"), wait);
+    browser.eval(&page, &format!("(window.__listFails = false, {again}?.click(), true)"))?;
+    let back = browser.until(&page, &format!("window.__samePage === true && {live} && document.getElementById('computer-notices').hidden"), wait);
+    s.ok("signed in again in another tab, it goes on as it was once looked at, its list live; a read that fails then says so, with Try again", offered && back, json!({ "offered": offered, "back": back }));
+
+    // the session ends with the socket still open, which a change then tells
+    browser.eval(&page, "(window.__kept = window.__lists.at(-1), true)")?;
+    std::thread::sleep(Duration::from_secs(1));
+    end(&session)?;
+    browser.eval(&page, "(window.__kept.dispatchEvent(new MessageEvent('message', { data: '{\"type\":\"changed\"}' })), true)")?;
+    let told = browser.until(&page, &format!("!!{row}"), wait);
+    let session = api.sign_in(email)?;
+    browser.set_cookie(&home, "fragment_session", &session)?;
+    browser.eval(&page, look)?;
+    let back = browser.until(&page, &format!("window.__samePage === true && {live} && window.__lists.at(-1) === window.__kept && document.getElementById('computer-notices').hidden"), wait);
+    s.ok("signed out with its socket still open, it says so as its next read is refused, and goes on as it was once they're back", told && back, json!({ "told": told, "back": back }));
+    browser.close(page)?;
+    Ok(())
 }
 
 /// Chromium applies a form's CSP to HTTP redirects too. Drive the shell's
