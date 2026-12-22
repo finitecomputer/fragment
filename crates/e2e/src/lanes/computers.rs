@@ -2665,6 +2665,68 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     Ok(())
 }
 
+/// How its agent's turns end, and the platform's own card, reach Telegram
+/// (FIN-489, FIN-1294; applib/turn-status.mjs, every connector's): a turn
+/// that says nothing stops the bot typing as it ends, not minutes later,
+/// and sends nothing; one that fails says so, in the chat page's words;
+/// and the card the platform posts when its agent asks to delete its
+/// owner's app for them (a confirm only Finite answers) says to answer it
+/// in Finite.
+fn telegram_turn_status(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
+    use fragment_fakes::telegram::Telegram;
+    let ran = |r: &crate::api::Reply| super::jobs::settle(api, c.owner, name, r.body["runs"][0].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
+    let typed = |relay: &Value| super::jobs::settle(api, c.owner, name, relay["output"]["typing"].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
+    let to_paul = || tg.sent().into_iter().filter(|m| m["chat_id"] == paul).collect::<Vec<_>>();
+    let ended = |text: &str| records(api, c.owner, name, "chat").into_iter().rev().find(|r| r["body"]["text"] == text).and_then(|r| r["seq"].as_i64()).map(|seq| turn_of(c.agent, name, "chat", seq)).and_then(|turn| work_of(&records(api, c.owner, name, "work"), &turn).into_iter().find(|r| r["body"]["kind"] == "turn.end"));
+
+    let before = to_paul().len();
+    let quiet = "end this turn with exactly [silent]";
+    let relay = ran(&deliver(Telegram::message(110, paul, "Paul", quiet), Some(hook))?);
+    let typing = typed(&relay);
+    let end = ended(quiet).unwrap_or_default();
+    let after: Vec<Value> = to_paul().into_iter().skip(before).collect();
+    s.ok(
+        "a turn that says nothing stops the bot typing in Telegram as it ends, not minutes later, and sends nothing there (FIN-489)",
+        relay["output"]["relayed"] == true
+            && end["body"]["outcome"] == "idle"
+            && typing["status"] == "succeeded"
+            && typing["output"]["why"] == "answered"
+            && typing["output"]["rounds"].as_u64().is_some_and(|n| n < 60)
+            && after.is_empty(),
+        json!({ "relay": relay, "typing": typing, "end": end, "sent": after }),
+    );
+
+    let failing = "the message that fails";
+    let relay = ran(&deliver(Telegram::message(111, paul, "Paul", failing), Some(hook))?);
+    let said = "Your agent could not finish: the script was asked to fail.";
+    let told = s.eventually(wake, || to_paul().iter().any(|m| m["text"] == said));
+    let typing = typed(&relay);
+    let end = ended(failing).unwrap_or_default();
+    s.ok(
+        "a turn that fails says so in Telegram, as the chat's page says it, and the bot stops typing",
+        told && end["body"]["outcome"] == "error" && typing["output"]["why"] == "answered" && to_paul().iter().filter(|m| m["text"] == said).count() == 1,
+        json!({ "end": end, "typing": typing, "sent": to_paul() }),
+    );
+
+    // its owner's app, which their agent asks to delete for them: a confirm,
+    // the platform's own card, which only Finite answers
+    let doomed = s.named(api, c.owner, "telegram-doomed")?;
+    let r = api.create_with(c.owner, json!({ "name": doomed, "template": "todo" }))?;
+    anyhow::ensure!(r.status == 200, "the app its agent asks to delete: {r}");
+    s.owned(&r.body, c.owner);
+    let asks = format!("fetch http://api.fragment.internal/api/f/{doomed}?for={} with {} in x-fragment-agent deleting {{}}", c.owner_id, c.agent);
+    deliver(Telegram::message(112, paul, "Paul", &asks), Some(hook))?;
+    let waiting = |m: &Value| m["text"].as_str().is_some_and(|t| t.starts_with("Your agent is waiting for your OK in Finite: it wants to delete \u{201c}") && t.ends_with("\u{201d}. Answer it on the card in its chat there."));
+    let told = s.eventually(wake, || to_paul().iter().any(waiting));
+    let card = records(api, c.owner, name, "work").into_iter().rev().find(|r| r["author"] == "platform" && r["body"]["kind"] == "ask").unwrap_or_default();
+    s.ok(
+        "the platform's card asking its owner to confirm what their agent asked for, from Telegram, reaches Telegram saying to answer it in Finite, once; the app is still there",
+        told && card["body"]["what"] == "delete" && card["body"]["asks"] == c.owner_id && to_paul().iter().filter(|m| waiting(m)).count() == 1 && api.status(c.owner, &doomed)?.status == 200,
+        json!({ "card": card, "sent": to_paul() }),
+    );
+    Ok(())
+}
+
 /// A connection a release before made (FIN-1294's upgrade path): its
 /// webhook taking messages alone, its store saying nothing of what it
 /// takes. Its owner's next message sets it again, once, at its own inbox,
@@ -3124,6 +3186,7 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     );
     telegram_questions(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
     telegram_upgrade(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
+    telegram_turn_status(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
 
     // only its owner edits it: the agent, acting for its owner, sets none of
     // its secrets (it would know the webhook's and forge a delivery), writes

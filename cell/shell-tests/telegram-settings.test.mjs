@@ -5,8 +5,10 @@
 // that fails, or a list not read, shows no Set up (which would make a
 // second chat beside one not read). Set up opens a bound chat's setup page;
 // with none, it makes one, binds it as the agent's door, and opens its; a
-// binding refused deletes the one it made. Run by `cargo xtask check` on
-// the pinned Node (xtask/src/js_syntax.rs).
+// binding refused deletes the one it made. A bound chat's health is read
+// beside its door (FIN-1294, B2): its trouble and a pause are said under its
+// agent's name, a pause with its Resume. Run by `cargo xtask check` on the
+// pinned Node (xtask/src/js_syntax.rs).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -45,7 +47,9 @@ const DOORS = { "maple-telegram--e5f6": { door: "telegram", agent: "maple--a1b2"
 // `computerRow`: SimpleX's row on an agent's computer, where it keeps one
 // `messengers`: what the deployment offers, as their view names it (none: a release before it)
 // `agents`: the agents on their computer
-function world({ refuse = new Set(), listed = true, link = (name, body, doors) => (doors[name] = { door: name.includes("-simplex--") ? "simplex" : "telegram", agent: body.agent }), vault, computerRow, messengers, agents = AGENTS } = {}) {
+// `paused`, `refused`: each connector's health, as the platform and it say
+// (none: nothing paused, no trouble); `sick`: those whose health reads fail
+function world({ refuse = new Set(), listed = true, link = (name, body, doors) => (doors[name] = { door: name.includes("-simplex--") ? "simplex" : "telegram", agent: body.agent }), vault, computerRow, messengers, agents = AGENTS, paused = {}, refused = {}, sick = new Set() } = {}) {
   const doors = { ...DOORS };
   // the person's list as the platform holds it, and as this page last read it
   const server = listOf();
@@ -58,7 +62,18 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
   // each chat Settings asked the shell to delete (its Remove)
   const removed = [];
   const at = { listed, loads: 0, made: 0, messengers };
+  // each health read, apart from the reads and writes above
+  const looked = [];
+  const pauses = structuredClone(paused);
   const api = async (method, path, body) => {
+    const health = path.match(/^\/api\/f\/([^/]+)\/(triggers|ops\/state)$/);
+    if (health && (method === "GET") === (health[2] === "triggers")) {
+      const [, name, what] = health;
+      looked.push(`${name} ${what}`);
+      if (sick.has(name)) throw Object.assign(new Error("refused"), { status: 500 });
+      assert.ok(what === "triggers" || (typeof body?.id === "string" && body.id.length > 0 && body.input && Object.keys(body.input).length === 0), "a query called with an id, asking nothing");
+      return what === "triggers" ? { triggers: [], paused: pauses[name] ?? [] } : { result: { refused: refused[name] ?? null }, replayed: false };
+    }
     asked.push(`${method} ${path}`);
     if (method !== "GET") bodies.push(body);
     const door = path.match(/^\/api\/f\/([^/]+)\/door$/)?.[1];
@@ -89,6 +104,12 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
       return { name: lent[1], apps: [{ app: lent[2], key: body.key }], setAt: 1 };
     }
     if (method === "DELETE" && /^\/api\/f\/[^/]+\/secrets\/[A-Z_]+$/.test(path)) return { ok: true, removed: false };
+    const pause = path.match(/^\/api\/f\/([^/]+)\/pause$/)?.[1];
+    if (method === "POST" && pause) {
+      if (at.pauseRefused) throw Object.assign(new Error("not an editor of it"), { status: 403 });
+      pauses[pause] = (pauses[pause] ?? []).filter((op) => op !== body.op);
+      return { ok: true, op: body.op, paused: false };
+    }
     if (method === "DELETE") {
       const name = path.split("/")[3];
       delete doors[name];
@@ -157,7 +178,9 @@ function world({ refuse = new Set(), listed = true, link = (name, body, doors) =
     server.push({ name, kind: "chat", role: "owner", sharing: { reach: true } });
     doors[name] = { door: "telegram", agent };
   };
-  return { telegram, asked, bodies, frames, message, originAt, opened, notices, removed, draw, rows, said, press, shown, doors, list, server, at, refuse, elsewhere };
+  // what its row says under its agent's name
+  const health = (i) => all(rows()[i]).filter((n) => n.className === "connector-health").map((n) => n.textContent);
+  return { telegram, asked, bodies, frames, message, originAt, opened, notices, removed, draw, rows, said, press, shown, health, looked, pauses, doors, list, server, at, refuse, elsewhere };
 }
 
 test("its own chats with reach are read, and an agent's bound one is Open and Set up; another's Set up alone", async () => {
@@ -587,4 +610,89 @@ test("off, the SimpleX chat its computer keeps (the release's chat template, lab
     assert.ok(!w.shown().flat().includes("Remove"), `${failing}: nothing offers to delete it`);
     if (!failing) assert.equal(s.hidden, true);
   }
+});
+
+// ---- a door's health (FIN-1294, B2) ----
+
+const MAPLE_TG = "maple-telegram--e5f6";
+const TOKEN = "Telegram refused your bot's token: set it up again.";
+const PAUSED = "Paused: nothing is relayed until you resume it.";
+
+test("a bound chat's health is read beside its door, and none other's: its trouble and a pause said under its agent's name, a pause with Resume", async () => {
+  const w = world({ paused: { [MAPLE_TG]: ["mirror", "intake"] }, refused: { [MAPLE_TG]: TOKEN } });
+  await w.telegram.readConnectors();
+  w.draw();
+  assert.deepEqual(w.looked.sort(), [`${MAPLE_TG} ops/state`, `${MAPLE_TG} triggers`], "a chat bound to no agent has none read");
+  assert.deepEqual(w.shown(), [["Resume", "Open", "Set up"], ["Set up"]]);
+  assert.deepEqual(w.health(0), [TOKEN, PAUSED]);
+  assert.deepEqual(w.health(1), []);
+  assert.equal(buttons(w.rows()[0])[0].dataset.telegramResume, MAPLE_TG);
+  assert.deepEqual(w.rows()[0].offer, ["maple--a1b2", "doors"], "its health is shown only where its row is");
+  // healthy, it is drawn as before
+  const fine = world();
+  await fine.telegram.readConnectors();
+  fine.draw();
+  assert.deepEqual([fine.shown(), fine.health(0)], [[["Open", "Set up"], ["Set up"]], []]);
+  assert.equal(fine.rows()[0].children[0].textContent, "maple--a1b2", "its agent's name alone, as before");
+  // trouble alone, no pause: said, and no Resume
+  const told = world({ refused: { [MAPLE_TG]: TOKEN } });
+  await told.telegram.readConnectors();
+  told.draw();
+  assert.deepEqual([told.shown()[0], told.health(0)], [["Open", "Set up"], [TOKEN]]);
+});
+
+test("Resume resumes each operation of its paused, then reads it again: no pause, no Resume; pressed twice, once", async () => {
+  const w = world({ paused: { [MAPLE_TG]: ["mirror", "intake"] } });
+  await w.telegram.readConnectors();
+  w.draw();
+  const resume = buttons(w.rows()[0]).find((b) => b.textContent === "Resume");
+  await Promise.all([resume.onclick(), resume.onclick()]);
+  assert.deepEqual(w.asked.filter((a) => a.startsWith("POST")), [`POST /api/f/${MAPLE_TG}/pause`, `POST /api/f/${MAPLE_TG}/pause`]);
+  assert.deepEqual(w.bodies, [{ op: "mirror", paused: false }, { op: "intake", paused: false }]);
+  assert.deepEqual([w.pauses[MAPLE_TG], w.shown()[0], w.health(0)], [[], ["Open", "Set up"], []]);
+});
+
+test("a Resume refused says so, and its pause stays shown", async () => {
+  const w = world({ paused: { [MAPLE_TG]: ["mirror"] } });
+  await w.telegram.readConnectors();
+  w.draw();
+  w.at.pauseRefused = true;
+  await w.press(0, "Resume");
+  assert.deepEqual(w.notices, [["Telegram was not resumed", "not an editor of it"]]);
+  assert.deepEqual([w.shown()[0], w.health(0)], [["Resume", "Open", "Set up"], [PAUSED]]);
+});
+
+test("Set up of a paused chat resumes it, then opens its setup page; a resume refused still opens it", async () => {
+  const w = world({ paused: { [MAPLE_TG]: ["mirror"] } });
+  await w.telegram.readConnectors();
+  w.draw();
+  await w.press(0, "Set up");
+  assert.deepEqual(w.bodies, [{ op: "mirror", paused: false }]);
+  assert.deepEqual(w.opened.map((o) => o.name), [MAPLE_TG]);
+  assert.deepEqual(w.shown()[0], ["Open", "Set up"]);
+  const v = world({ paused: { [MAPLE_TG]: ["mirror"] } });
+  await v.telegram.readConnectors();
+  v.draw();
+  v.at.pauseRefused = true;
+  await v.press(0, "Set up");
+  assert.deepEqual([v.opened.map((o) => o.name), v.notices], [[MAPLE_TG], []]);
+});
+
+test("a health read that fails says nothing of it, and keeps its door's row as it was", async () => {
+  const w = world({ sick: new Set([MAPLE_TG]) });
+  await w.telegram.readConnectors();
+  w.draw();
+  assert.deepEqual([w.shown(), w.health(0), w.said()], [[["Open", "Set up"], ["Set up"]], [], "Message your agents from Telegram."]);
+});
+
+test("its health is the platform's and its connector's, read anew by each page: a page opened again sees the pause another lifted", async () => {
+  const paused = { [MAPLE_TG]: ["mirror"] };
+  const w = world({ paused });
+  await w.telegram.readConnectors();
+  w.draw();
+  assert.deepEqual(w.health(0), [PAUSED]);
+  const later = world({ paused: {} });
+  await later.telegram.readConnectors();
+  later.draw();
+  assert.deepEqual([later.shown()[0], later.health(0)], [["Open", "Set up"], []]);
 });

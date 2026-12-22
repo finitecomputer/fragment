@@ -1,42 +1,53 @@
 ---
 name: trading-agent-finite
-description: "Build sourced stock/crypto/macro comparisons and Plotly market charts with yfinance, CCXT and public FRED data. Analysis only; no order execution."
+description: "Compare stock and crypto returns, chart CSV or live prices, revise charts after price corrections"
 tags: [finance, trading, charts, macro, crypto, stocks, polymarket]
 ---
 
-## Deployment prerequisites
+# Market analysis
 
-The deployment may have no operator exchange key or paid research key. Public yfinance/CCXT/FRED reads and this charting workflow need none. Authenticated exchange actions require separately provisioned credentials: say plainly when missing; this skill does not place orders. Use Hermes native web research for current news instead of the deleted Perplexity helper. Optional Hermes stock skills handle simple standalone quotes; use this skill for combined analysis/charts.
+This skill is for analysis only.
 
-Package versions checked 2026-10-09: Plotly 7.1.0, Kaleido 1.5.0, pandas 3.0.6, yfinance 1.7.0, CCXT 4.5.85, Pillow 12.3.0. Kaleido needs a working Chromium executable; use the image's browser via `BROWSER_PATH=/opt/fragment/bin/chromium`.
+**When the user corrects a price**, start the calculation with the change.
+Copy the new number and its units directly from the latest message into a
+separate variable before loading any data. Keep it independent of the file
+and earlier calculations. If the number or target is unclear, ask.
 
-Fragment names are `<label>--<suffix>`; people are email addresses. Provider handles, wallet addresses and Nostr pubkeys are separate identities. Never interpret them as Fragment names or people.
+- **Source or library advice.** Use the source table below. Give a short
+  recommendation for each requested series. Plotly supports interactive
+  comparisons. Skip setup and data collection for advice alone.
+- **Supplied prices or CSV.** Work from a copy. Keep the source intact.
+  Use the comparison steps below, even for a correction to an earlier answer.
+  For offline work, use installed tools such as Python’s `csv` module and Pillow.
+  Skip downloads, setup and browser rendering.
+- **Tables.** If the user wants numbers for a chart, give them the requested
+  table. Render a chart only when the chart itself is a deliverable.
+- **Live data.** Fetch only the missing series. Match dates and units before
+  comparing them, and report the source and observation period.
 
+## Compare returns
 
-# Trading Agent Finite
-
-Use this when the user wants market analysis, charting, macro overlays, or trading-oriented research.
-
-The workflow uses this Python stack:
-- `plotly` + `kaleido` for chart rendering
-- `pandas`
-- `yfinance`
-- `ccxt`
-- `Pillow`
-
-## Environment
-
-Keep these packages in a virtualenv of your own, made once in your home
-(your computer keeps it across sleeps), and activate it before running
-Python snippets:
-
-```bash
-MARKETS_UV="$(cd /opt/hermes && /opt/hermes/.venv/bin/python -c 'from pm._uv import _toolchain; print(_toolchain(realize=False)[0])')"
-[ -d ~/.venvs/markets ] || "$MARKETS_UV" --no-config venv ~/.venvs/markets
-"$MARKETS_UV" --no-config pip install --python ~/.venvs/markets/bin/python plotly==7.1.0 kaleido==1.5.0 pandas==3.0.6 yfinance==1.7.0 ccxt==4.5.85 Pillow==12.3.0
-export BROWSER_PATH=/opt/fragment/bin/chromium
-source ~/.venvs/markets/bin/activate
-```
+1. Identify each series, its currency and the exchange rate direction.
+   Sort by date. For a common-date comparison, keep dates with every required
+   price and rate. Leave gaps unfilled unless the user specifies a rule.
+2. Resolve relative dates such as “last common date” from the aligned rows.
+   For each correction, match exactly one row and series. Save the old
+   value, then assign the new price in the stated currency to the working
+   copy before conversion. Print the date, series, units and old → new
+   values and compare them with the latest message. If they look unchanged,
+   reread the correction before proceeding. Keep all other cells intact.
+3. Convert each observation at that date’s rate. For USD per local unit,
+   multiply the local price by the rate. Divide each converted price by that
+   series’ first converted price. If the starting value is missing or zero,
+   explain why the return is undefined.
+4. Multiply the ratio by the requested base for an index. For percentage
+   return use `(ratio - 1) × 100`. Round only for display. Generate the
+   answer, table and requested chart from the same calculation.
+5. For a corrected endpoint, calculate its expected return directly from
+   the separate input variable and the applicable rates. Check it against
+   the exported table and chart before attaching either. Report the dated
+   old → new price with units alongside the returns. Check labels for
+   accurate dates and values, keeping them clear of lines and other text.
 
 ## Source Selection
 
@@ -57,15 +68,27 @@ Notes:
 - Exchange API keys are per-user and should be requested only for authenticated trading actions.
 - Do not rely on a shared Massive/Polygon key in the platform baseline.
 
-## Workflow
+## Deployment prerequisites
 
-1. Pick the right live source.
-2. Pull the data with a short Python snippet in your virtualenv.
-3. If the user wants an image, build a Plotly chart and save it as `.jpg` under `~/charts/`.
-4. If event odds or private-company valuation matter, augment with:
-   - `polymarket-finite` for prediction-market probabilities
-   - Hermes native web research for live funding and valuation research
-5. Attach the chart to your reply with `MEDIA:~/charts/<name>.jpg` (an absolute path works too).
+The deployment may have no operator exchange key or paid research key. Public yfinance/CCXT/FRED reads and this charting workflow need none. Authenticated exchange actions require separately provisioned credentials: say plainly when missing; this skill does not place orders. Use Hermes native web research for current news instead of the deleted Perplexity helper. Optional Hermes stock skills handle simple standalone quotes; use this skill for combined analysis/charts.
+
+Package versions checked 2026-10-09: Plotly 7.1.0, Kaleido 1.5.0, pandas 3.0.6, yfinance 1.7.0, CCXT 4.5.85, Pillow 12.3.0. Kaleido needs a working Chromium executable; use the image's browser via `BROWSER_PATH=/opt/fragment/bin/chromium`.
+
+Fragment names are `<label>--<suffix>`; people are email addresses. Provider handles, wallet addresses and Nostr pubkeys are separate identities. Never interpret them as Fragment names or people.
+
+## Environment
+
+Keep these packages in a virtualenv of your own, made once in your home
+(your computer keeps it across sleeps), and activate it before running
+Python snippets:
+
+```bash
+MARKETS_UV="$(cd /opt/hermes && /opt/hermes/.venv/bin/python -c 'from pm._uv import _toolchain; print(_toolchain(realize=False)[0])')"
+[ -d ~/.venvs/markets ] || "$MARKETS_UV" --no-config venv ~/.venvs/markets
+"$MARKETS_UV" --no-config pip install --python ~/.venvs/markets/bin/python plotly==7.1.0 kaleido==1.5.0 pandas==3.0.6 yfinance==1.7.0 ccxt==4.5.85 Pillow==12.3.0
+export BROWSER_PATH=/opt/fragment/bin/chromium
+source ~/.venvs/markets/bin/activate
+```
 
 ## Core Snippets
 
@@ -125,12 +148,13 @@ book = exchange.fetch_order_book("BTC/USDT")
 
 ## Charting
 
-Use a dark Plotly default and export charts as JPEG:
+Use the requested file type and renderer. For a static image without a browser,
+draw the chart with Pillow. When browser rendering is available, this Plotly
+example defaults to a dark theme and JPEG.
 
 ```python
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from PIL import Image
 
 CHART_DEFAULTS = dict(
     template="plotly_dark",
@@ -144,11 +168,9 @@ CHART_DEFAULTS = dict(
 def save_chart(fig, path="~/charts/chart.jpg"):
     import os
     path = os.path.expanduser(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     fig.update_layout(**CHART_DEFAULTS)
-    png_path = path.replace(".jpg", ".png")
-    fig.write_image(png_path)
-    Image.open(png_path).convert("RGB").save(path, "JPEG", quality=95)
+    fig.write_image(path)
     return path
 ```
 
@@ -201,7 +223,9 @@ Use Hermes native web tools, prioritize primary filings or company announcements
 
 ## Delivery Rules
 
-- Save charts you send as `.jpg`, not `.png`.
+- Attach each requested file with its own `MEDIA:` line, for example
+  `MEDIA:~/charts/<name>.jpg`. Preserve requested filenames and formats.
+  Give revisions distinct paths so earlier attachments remain available.
 - Use descriptive filenames such as:
   - `~/charts/btc-daily-chart.jpg`
   - `~/charts/openai-ipo-odds.jpg`

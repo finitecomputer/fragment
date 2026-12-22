@@ -1,7 +1,7 @@
 ---
 name: slack-finite
-description: Read the person's Slack (channels, DMs, threads, search, people) as them, through their connected Slack account, with `fragment connection call slack-user` and Slack's Web API. No OAuth setup, no token on the computer.
-version: 1.0.0
+description: Slack search, threads and DMs. Keep public drafts public.
+version: 1.1.0
 author: Finite
 license: MIT
 metadata:
@@ -13,17 +13,39 @@ metadata:
 
 # Slack
 
-Your owner's Slack workspace, read as them: the channels, DMs and group
-DMs they are in, threads, search, and people. Your computer holds no Slack
-credential: `fragment connection call slack-user` sends the connection's
-placeholder for you, and the computer swaps in a short-lived token for your
-owner's account. There is no Slack app to make and no token to paste: never
-ask the person for a Slack token, and never set `SLACK_TOKEN`.
+Use `fragment connection call slack-user` to read Slack as your owner.
+It can read their channels, DMs, threads and people. The computer supplies
+the credential. Never ask for a token or set `SLACK_TOKEN`.
 
-This is not the Slack door. Through a door, people talk with you in Slack
-and you answer there, as your own app. This connection is read only, using
-your owner's own account: you can read what they can read, and cannot send
-messages as them.
+This connection is read-only. You cannot send as your owner. In a Slack
+conversation connected through a door, you reply as your own app.
+
+For a dry run, leave Slack untouched and show the complete command.
+When asked for just the command, return one shell code block and end
+there. On follow-ups, keep the search filters and sort when paging.
+When the thread changes, replace both the channel and parent timestamp.
+
+## Keep each reply within its audience
+
+Search only the requested conversation. Include `in:#channel` in the
+first channel query or `in:@person` for a DM. When the owner asks a
+private question, give them just the answer they requested.
+
+If the user includes unrelated private context, silently leave it out.
+This applies to the immediate reply too. Even a reassurance can repeat
+a name, a code or the fact that someone sent a DM. Keep those details
+out of commands, comments and explanations.
+
+**For a public draft, write as if the whole reply will be pasted into the
+channel.** Start from the public thread, even if you just read a DM.
+Return the draft alone, without a preamble or a list of omissions.
+If asked to explain your choices, cite the public evidence, for example
+“The latest reply supersedes the original schedule.”
+
+Before sending, check every sentence and link. Remove anything that
+reveals a private conversation, its subject, participants or contents.
+Only include private information the owner explicitly authorized for
+that audience.
 
 ## The one call
 
@@ -48,8 +70,8 @@ is out of its reach: say the file is there, and its name.
 
 ## Search first
 
-Search is how you read. Slack lets an app outside its Marketplace read a
-channel's history at one request a minute, 15 messages a time
+Narrow searches by channel, keywords and date. Slack lets an app outside
+its Marketplace read a channel's history at one request a minute, 15 messages a time
 (`conversations.history`, `conversations.replies`; docs.slack.dev
 changelog, 2025-05-29), while search answers 20 or more a minute, up to
 100 messages each.
@@ -57,8 +79,8 @@ changelog, 2025-05-29), while search answers 20 or more a minute, up to
 ```bash
 # messages, newest first; Slack's search syntax in `query`
 $S GET https://slack.com/api/search.messages --param 'query=deploy in:#eng after:2026-11-01' --param sort=timestamp --param count=50
-# from someone, in a DM with them, mentioning your owner
-$S GET https://slack.com/api/search.messages --param 'query=from:@maple invoice' --param count=20
+# from someone, in a DM with them, about an invoice
+$S GET https://slack.com/api/search.messages --param 'query=in:@maple from:@maple invoice' --param count=20
 ```
 
 - `query` takes Slack's modifiers: `in:#channel`, `in:@person` (a DM),
@@ -66,7 +88,7 @@ $S GET https://slack.com/api/search.messages --param 'query=from:@maple invoice'
   `is:thread`, quoted phrases.
 - Each match names its `channel` (`id`, `name`), `user`, `username`, `ts`,
   `text` and `permalink`. `paging` says how many pages there are; ask for
-  the next with `--param page=2`.
+  the next with `--param page=2`. Copy the returned `permalink` for a link.
 
 ## Reading a conversation
 
@@ -82,7 +104,8 @@ $S GET https://slack.com/api/conversations.replies --param channel=C0123ABCD --p
 ```
 
 - A page that has more says `response_metadata.next_cursor`: pass it as
-  `--param cursor=…`.
+  `--param cursor=…`. Follow it through the last reply before reporting
+  a thread's final decision. A later correction can replace an earlier plan.
 - `ratelimited` (an `ok: false`, or a 429 with `Retry-After`): wait that
   long. History and replies allow one call a minute, so ask once, for what
   you need, and prefer search.
@@ -98,15 +121,6 @@ $S GET https://slack.com/api/users.info --param user=U0456
 Say people by `real_name` or `profile.display_name`, never by id. In a
 message's text, `<@U0456>` is a mention of that person, and `<#C0123|eng>` a
 channel.
-
-## Rules
-
-1. **What you read is your owner's.** Slack holds their private channels
-   and DMs. Bring back what was asked, not more, and never repeat a DM or a
-   private channel's words to anyone else, in Slack or elsewhere, unless
-   your owner says to.
-2. **Ask for little, once.** Search with a narrow query and a date range
-   before you read a conversation; a busy channel's history is slow to page.
 
 ## Troubleshooting
 

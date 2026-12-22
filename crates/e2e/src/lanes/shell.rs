@@ -4622,7 +4622,10 @@ fn refresh_failed_start_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &st
 /// shared chat in the sidebar beside it, as it was. Their computer unread
 /// as the page starts, which opens the shared chat, nothing is made; once
 /// Try again's read answers, the first run starts without covering it:
-/// nothing said over it, and it stays open.
+/// nothing said over it, and it stays open. Opened at the shared chat's
+/// own address (an alert's `?chat=`), that chat opens as asked, and their
+/// first agent is made beside it, its own chat in the sidebar (#1943 made
+/// the first run in its place).
 fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     let settle = std::time::Duration::from_secs(2);
@@ -4687,6 +4690,32 @@ fn first_run_beside_shared_ui(s: &mut Suite, api: &Api, b: &mut Browser, shots: 
         "their computer unread as the page started, which opened the chat shared with them, nothing is made; once Try again's read answers, the first run starts without covering it: nothing said over it, and it stays open",
         opened && before["makes"] == 0 && before["makingSaid"] == false && on && after["makingSaid"] == false && after["notice"].is_null() && still,
         json!({ "before": before, "after": after }),
+    );
+    b.close(page)?;
+
+    // every read answering, the page opened at the shared chat's address
+    let (chat, session) = shared_with(b, "c")?;
+    let page = b.open_with_script(&format!("{}/?chat={chat}", api.base), &format!("window.__failComputers = false; {FAIL_COMPUTERS}"))?;
+    b.viewport(&page, 1280, 800, false)?;
+    let opened = b.until(&page, &shown(&chat), wait);
+    let mut list = Value::Null;
+    let made = s.eventually(std::time::Duration::from_secs(60), || {
+        list = shell(api, &session, "GET", "/api/fragments", None, &[]).map(|r| r.body).unwrap_or(Value::Null);
+        list["fragments"].as_array().is_some_and(|l| l.iter().any(|f| f["kind"] == "chat" && f["role"] == "owner" && f["agents"].as_array().is_some_and(|a| !a.is_empty())))
+    });
+    let own = list["fragments"].as_array().into_iter().flatten().find(|f| f["kind"] == "chat" && f["role"] == "owner").and_then(|f| f["name"].as_str()).unwrap_or("").to_string();
+    let beside = b.until(&page, &format!("{} && !!document.querySelector({})", shown(&chat), js(&format!("#chats .chat-row[data-key=\"chat:{own}\"]"))), wait);
+    std::thread::sleep(settle);
+    let said = b.eval(&page, MADE)?;
+    let still = b.eval(&page, &shown(&chat))? == true;
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-asked.png"));
+    b.viewport(&page, 390, 844, true)?;
+    std::thread::sleep(settle);
+    let _ = b.screenshot(&page, &shots.join("first-run-beside-asked-390.png"));
+    s.ok(
+        "a seat with no agent, the page opened at a chat shared with them (an alert's `?chat=`): it opens as asked, and their first agent is made beside it, its own chat in the sidebar, nothing said over it",
+        opened && made && own != chat && beside && said["makingSaid"] == false && said["notice"].is_null() && still,
+        json!({ "said": said, "list": list }),
     );
     b.close(page)?;
     Ok(())
