@@ -589,19 +589,22 @@ async fn tell(env: &Env, person: &str) {
 
 /// Whether `person`'s org's key answers their `agent`'s `ask` at once
 /// (`rules::org_answers`), asked of the registry and the org's Vault as
-/// the egress asks them: either not answering is logged, and the ask goes
-/// to its person's card as before.
+/// the egress asks them, beside their own Vault's secrets (whose hosts
+/// share a computer's): any not answering is logged, and the ask goes to
+/// its person's card as before.
 async fn org_answers(env: &Env, person: &str, agent: &str, life: &str, ask: &AskSecret) -> bool {
     if ask.replace {
         return false;
     }
-    let held = async {
-        let Some(org) = org_of(env, person).await? else { return Ok(vec![]) };
-        let SecretList { secrets } = serde_json::from_slice(&crate::vault::ask(env, &rules::org_vault(&org.id), "vault/list", None).await?).map_err(|e| CellError::host(format!("an org's secrets: {e}")))?;
-        CellResult::Ok(secrets)
+    let lists = async {
+        let Some(org) = org_of(env, person).await? else { return Ok(None) };
+        let read = |vault: String| async move { serde_json::from_slice::<SecretList>(&crate::vault::ask(env, &vault, "vault/list", None).await?).map_err(|e| CellError::host(format!("a Vault's secrets: {e}"))) };
+        let (mine, org) = futures_util::future::try_join(read(person.to_string()), read(rules::org_vault(&org.id))).await?;
+        CellResult::Ok(Some((mine.secrets, org.secrets)))
     };
-    match held.await {
-        Ok(held) => held.iter().any(|s| rules::org_answers(ask, s, agent, life, person)),
+    match lists.await {
+        Ok(Some((mine, org))) => rules::org_answers(ask, &mine, &org, agent, life, person),
+        Ok(None) => false,
         Err(e) => {
             console_error!("{}", serde_json::json!({ "vault": "org-ask", "error": e.code }));
             false

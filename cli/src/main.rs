@@ -1545,17 +1545,34 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
         return Err(usage("an agent on a computer asks its person for a secret: your own you set with `fragment vault set`"));
     };
     let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
-    if no_wait {
-        json_exit(j, &json!({ "ask": at }));
-        println!("asked your person for {} (id: {}): its card is on their screen in Finite", at.name, at.id);
-        println!("only over Telegram or SimpleX, send them its link: {}", at.url);
-        println!("wait for their answer with: fragment vault wait {}", at.id);
-        return Ok(());
-    }
-    if !j {
-        eprintln!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url);
+    match ask_waiting_said(&at, no_wait) {
+        Some(said) if no_wait => {
+            json_exit(j, &json!({ "ask": at }));
+            println!("{said}");
+            return Ok(());
+        }
+        Some(said) if !j => eprintln!("{said}"),
+        _ => {}
     }
     finish_vault_ask(c, &me, j, at)
+}
+
+/// What `fragment vault ask` tells its agent of an ask on its person's
+/// card: with `--no-wait`, its link and how to wait for it; else that it
+/// waits. None for one answered as it was made (their org's key gives it,
+/// FIN-1299): no card to send them or wait on, its stand-in printed as
+/// after a Save.
+fn ask_waiting_said(at: &fragment_proto::vault::SecretAsk, no_wait: bool) -> Option<String> {
+    if at.state != fragment_proto::vault::AskState::Waiting {
+        return None;
+    }
+    Some(match no_wait {
+        true => format!(
+            "asked your person for {} (id: {}): its card is on their screen in Finite\nonly over Telegram or SimpleX, send them its link: {}\nwait for their answer with: fragment vault wait {}",
+            at.name, at.id, at.url, at.id
+        ),
+        false => format!("asked your person for {}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: {}", at.name, at.url),
+    })
 }
 
 /// `fragment vault wait <id>`: poll an existing ask until it ends, then
@@ -4580,6 +4597,22 @@ mod tests {
     /// Goal: a secret's value and an inbox token never come from argv,
     /// and a secret is never set without the hosts it may go to (the
     /// audit's M3). Method: the command lines clap takes and refuses.
+    /// An ask on its person's card is told as one (its link, how to wait);
+    /// one answered as it was made (their org's key, FIN-1299) sends them
+    /// no link and waits on nothing.
+    #[test]
+    fn an_ask_answered_as_it_was_made_tells_of_no_card() {
+        use fragment_proto::vault::{AskState, SecretAsk};
+        let at = |state| SecretAsk { id: "0123456789abcdef0123456789abcdef".into(), name: "linear".into(), state, expires_at: 1, url: "https://finite.test/vault/ask/0123456789abcdef0123456789abcdef".into() };
+        let later = ask_waiting_said(&at(AskState::Waiting), true).unwrap_or_default();
+        assert!(later.contains("/vault/ask/0123456789abcdef0123456789abcdef") && later.contains("fragment vault wait 0123456789abcdef0123456789abcdef"), "{later}");
+        assert!(ask_waiting_said(&at(AskState::Waiting), false).is_some_and(|s| s.contains("waiting for their answer")));
+        for state in [AskState::Saved, AskState::Declined, AskState::Expired] {
+            assert_eq!(ask_waiting_said(&at(state), true), None, "{state:?}");
+            assert_eq!(ask_waiting_said(&at(state), false), None, "{state:?}");
+        }
+    }
+
     #[test]
     fn secrets_and_tokens_never_come_from_argv() {
         let parses = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).is_ok();

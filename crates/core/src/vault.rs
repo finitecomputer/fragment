@@ -662,19 +662,28 @@ pub fn ask_hosts(ask: &AskSecret, held: Option<&Secret>) -> Vec<String> {
     join_unique(held.map(|h| h.hosts.as_slice()).unwrap_or_default(), &ask.hosts)
 }
 
-/// Whether `org_held`, a secret of `person`'s org's Vault, answers their
-/// agent's `ask` at once (FIN-1299), with no card: it is the name asked,
-/// it grants the agent (`grants`: its person named), it goes somewhere,
-/// and every host asked is one it goes to (none asked: wherever it goes).
-/// Never a Replace: its value was refused, and one their person pastes
-/// takes its place. One their own Vault keeps under the name is theirs to
-/// answer, as before (the Vault's `ask`).
-pub fn org_answers(ask: &AskSecret, org_held: &Secret, agent: &str, life: &str, person: &str) -> bool {
-    !ask.replace
-        && org_held.name == ask.name
-        && !org_held.hosts.is_empty()
-        && ask.hosts.iter().all(|h| org_held.hosts.contains(h))
-        && grants(&org_held.agents, &org_held.lives, &org_held.people, agent, life, person) != LifeUse::Not
+/// Whether `person`'s org's Vault answers their agent's `ask` at once
+/// (FIN-1299), with no card. Its secret of the name asked (in `org`, the
+/// org's secrets) grants the agent (`grants`: its person named), goes
+/// somewhere, and goes every host asked (none asked: wherever it goes).
+/// And it is sure to be in each of their computers' views: every host
+/// their own Vault's secrets (`mine`) and the org's naming them go to fits
+/// in the hosts a computer catches, so `beside` keeps it whichever of
+/// their agents a computer runs. Never one they keep themselves (theirs to
+/// answer, a card as before), nor a Replace (its value was refused: one
+/// their person pastes takes its place).
+pub fn org_answers(ask: &AskSecret, mine: &[Secret], org: &[Secret], agent: &str, life: &str, person: &str) -> bool {
+    use crate::computer::egress::VAULT_HOSTS_MAX;
+    let theirs = |s: &&Secret| grants(&s.agents, &s.lives, &s.people, agent, life, person) != LifeUse::Not;
+    if ask.replace || mine.iter().any(|s| s.name == ask.name) {
+        return false;
+    }
+    let Some(held) = org.iter().filter(theirs).find(|s| s.name == ask.name) else { return false };
+    if held.hosts.is_empty() || !ask.hosts.iter().all(|h| held.hosts.contains(h)) {
+        return false;
+    }
+    let hosts: std::collections::BTreeSet<&String> = mine.iter().chain(org.iter().filter(theirs)).flat_map(|s| &s.hosts).collect();
+    hosts.len() <= VAULT_HOSTS_MAX
 }
 
 /// What `agent`'s ask puts in its person's Vault as they answer it:
@@ -1825,20 +1834,34 @@ mod tests {
     /// An org's secret answers a named person's agent's ask at once
     /// (`org_answers`): its name, going every host asked (none asked: where
     /// it goes); never for someone it doesn't name, a host it doesn't go
-    /// to, one parked, nor a Replace.
+    /// to, one parked, a Replace, a name they keep themselves, nor one their
+    /// computers might leave out for the hosts they catch.
     #[test]
     fn an_org_s_secret_answers_an_ask_of_a_person_it_names_toward_its_hosts() {
-        let org = Secret { people: strings(&["npub-person-a"]), ..held(&["api.github.com", "uploads.github.com"], Place::default(), &[]) };
-        let answers = |a: &AskSecret, s: &Secret, person: &str| org_answers(a, s, AGENT, "npub-ada-life", person);
-        assert!(answers(&ask("github", "to open a pull request", &["api.github.com"]), &org, "npub-person-a"), "named, a host it goes to");
-        assert!(answers(&ask("github", "to open a pull request", &[]), &org, "npub-person-a"), "none asked: where it goes");
-        assert!(answers(&ask("github", "both", &["api.github.com", "uploads.github.com"]), &org, "npub-person-a"));
-        assert!(!answers(&ask("github", "to open a pull request", &["api.github.com"]), &org, "npub-person-b"), "a person it doesn't name");
-        assert!(!answers(&ask("github", "elsewhere", &["api.github.com", "evil.example.com"]), &org, "npub-person-a"), "a host it doesn't go to");
-        assert!(!answers(&ask("gitlab", "another name", &["api.github.com"]), &org, "npub-person-a"));
-        assert!(!answers(&replacing("github", "its value was refused", &["api.github.com"]), &org, "npub-person-a"), "a Replace: their person pastes one");
-        let parked = Secret { hosts: vec![], ..org.clone() };
-        assert!(!answers(&ask("github", "anywhere", &[]), &parked, "npub-person-a"), "parked: it goes nowhere");
+        use crate::computer::egress::VAULT_HOSTS_MAX;
+        let github = Secret { people: strings(&["npub-person-a"]), ..held(&["api.github.com", "uploads.github.com"], Place::default(), &[]) };
+        let org = vec![github.clone()];
+        let answers = |a: &AskSecret, mine: &[Secret], org: &[Secret], person: &str| org_answers(a, mine, org, AGENT, "npub-ada-life", person);
+        assert!(answers(&ask("github", "to open a pull request", &["api.github.com"]), &[], &org, "npub-person-a"), "named, a host it goes to");
+        assert!(answers(&ask("github", "to open a pull request", &[]), &[], &org, "npub-person-a"), "none asked: where it goes");
+        assert!(answers(&ask("github", "both", &["api.github.com", "uploads.github.com"]), &[], &org, "npub-person-a"));
+        assert!(!answers(&ask("github", "to open a pull request", &["api.github.com"]), &[], &org, "npub-person-b"), "a person it doesn't name");
+        assert!(!answers(&ask("github", "elsewhere", &["api.github.com", "evil.example.com"]), &[], &org, "npub-person-a"), "a host it doesn't go to");
+        assert!(!answers(&ask("gitlab", "another name", &["api.github.com"]), &[], &org, "npub-person-a"));
+        assert!(!answers(&replacing("github", "its value was refused", &["api.github.com"]), &[], &org, "npub-person-a"), "a Replace: their person pastes one");
+        let parked = vec![Secret { hosts: vec![], ..github.clone() }];
+        assert!(!answers(&ask("github", "anywhere", &[]), &[], &parked, "npub-person-a"), "parked: it goes nowhere");
+        let own = Secret { name: "github".into(), ..held(&["api.github.com"], Place::default(), &["bo--k3x9"]) };
+        assert!(!answers(&ask("github", "theirs", &["api.github.com"]), &[own], &org, "npub-person-a"), "a name they keep themselves: theirs to answer");
+        // their own Vault's hosts and the org's naming them, past what a computer catches: their card
+        let many = |n: usize, name: &str| Secret { name: name.into(), ..held(&(0..n).map(|i| format!("h{i}.{name}.example.com")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>(), Place::default(), &["bo--k3x9"]) };
+        let room = VAULT_HOSTS_MAX - github.hosts.len();
+        assert!(answers(&ask("github", "fits", &[]), &[many(room, "mine")], &org, "npub-person-a"), "every host within what a computer catches");
+        assert!(!answers(&ask("github", "past", &[]), &[many(room + 1, "mine")], &org, "npub-person-a"), "one host past it");
+        let theirs_too = Secret { people: strings(&["npub-person-a"]), ..many(room + 1, "slack") };
+        assert!(!answers(&ask("github", "past", &[]), &[], &[github.clone(), theirs_too], "npub-person-a"), "the org's other secrets naming them count too");
+        let others = Secret { people: strings(&["npub-person-b"]), ..many(room + 1, "slack") };
+        assert!(answers(&ask("github", "fits", &[]), &[], &[github.clone(), others], "npub-person-a"), "one naming someone else does not");
     }
 
     /// The org's secrets a computer lists beside its person's own

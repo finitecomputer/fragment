@@ -377,10 +377,13 @@ person's identity, and no later org takes it.
 - **An agent's ask its org answers.** An agent's `fragment vault ask`
   for a name its person's org keeps, naming them and going every host
   asked (none asked: wherever it goes), is saved at once with no card
-  (`vault::org_answers`): its CLI then reads the stand-in from its
-  computer's view, as after a card's Save. One they keep themselves under
-  the name, a Replace, a key that names them not, or a registry or org
-  Vault not answering leaves it to their card, as before.
+  (`vault::org_answers`), while every host their own Vault and the org's
+  keys naming them go to fits in the 8 a computer catches (so each of
+  their computers' views lists it, whatever its agents use). Its CLI
+  then prints the stand-in from its computer's view, as after a card's
+  Save, and with `--no-wait` sends them no link. One they keep themselves
+  under the name, a Replace, a key that names them not, hosts past the 8,
+  or a registry or Vault not answering leaves it to their card, as before.
 - **A name both Vaults keep is the person's own.** Their own secret wins
   where it grants the agent, whatever host the request goes to; the
   org's fills only one their own does not grant (`vault::pick`). The
