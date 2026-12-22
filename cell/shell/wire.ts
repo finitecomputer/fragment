@@ -2145,7 +2145,7 @@ export interface Routes {
     body: undefined;
     answer: SecretList;
   };
-  /** `vault.ask`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes. */
+  /** `vault.ask`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes. One their org's key gives it already is saved at once, with no card. */
   "POST /api/vault/asks": {
     body: AskSecret;
     answer: SecretAsk;

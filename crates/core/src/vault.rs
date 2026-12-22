@@ -662,6 +662,21 @@ pub fn ask_hosts(ask: &AskSecret, held: Option<&Secret>) -> Vec<String> {
     join_unique(held.map(|h| h.hosts.as_slice()).unwrap_or_default(), &ask.hosts)
 }
 
+/// Whether `org_held`, a secret of `person`'s org's Vault, answers their
+/// agent's `ask` at once (FIN-1299), with no card: it is the name asked,
+/// it grants the agent (`grants`: its person named), it goes somewhere,
+/// and every host asked is one it goes to (none asked: wherever it goes).
+/// Never a Replace: its value was refused, and one their person pastes
+/// takes its place. One their own Vault keeps under the name is theirs to
+/// answer, as before (the Vault's `ask`).
+pub fn org_answers(ask: &AskSecret, org_held: &Secret, agent: &str, life: &str, person: &str) -> bool {
+    !ask.replace
+        && org_held.name == ask.name
+        && !org_held.hosts.is_empty()
+        && ask.hosts.iter().all(|h| org_held.hosts.contains(h))
+        && grants(&org_held.agents, &org_held.lives, &org_held.people, agent, life, person) != LifeUse::Not
+}
+
 /// What `agent`'s ask puts in its person's Vault as they answer it:
 /// - when `held` is `None`: a new secret with the pasted value (neither
 ///   `allow` nor `replace`), toward the hosts asked, in the default place,
@@ -1805,6 +1820,25 @@ mod tests {
         assert_eq!(pick(refused(false, "none of theirs"), Some(refused(false, "not given them"))), Err("none of theirs"));
         assert_eq!(pick(refused(false, "none of theirs"), None), Err("none of theirs"), "in no org");
         assert_eq!(pick(filled("mine"), None), Ok("mine"));
+    }
+
+    /// An org's secret answers a named person's agent's ask at once
+    /// (`org_answers`): its name, going every host asked (none asked: where
+    /// it goes); never for someone it doesn't name, a host it doesn't go
+    /// to, one parked, nor a Replace.
+    #[test]
+    fn an_org_s_secret_answers_an_ask_of_a_person_it_names_toward_its_hosts() {
+        let org = Secret { people: strings(&["npub-person-a"]), ..held(&["api.github.com", "uploads.github.com"], Place::default(), &[]) };
+        let answers = |a: &AskSecret, s: &Secret, person: &str| org_answers(a, s, AGENT, "npub-ada-life", person);
+        assert!(answers(&ask("github", "to open a pull request", &["api.github.com"]), &org, "npub-person-a"), "named, a host it goes to");
+        assert!(answers(&ask("github", "to open a pull request", &[]), &org, "npub-person-a"), "none asked: where it goes");
+        assert!(answers(&ask("github", "both", &["api.github.com", "uploads.github.com"]), &org, "npub-person-a"));
+        assert!(!answers(&ask("github", "to open a pull request", &["api.github.com"]), &org, "npub-person-b"), "a person it doesn't name");
+        assert!(!answers(&ask("github", "elsewhere", &["api.github.com", "evil.example.com"]), &org, "npub-person-a"), "a host it doesn't go to");
+        assert!(!answers(&ask("gitlab", "another name", &["api.github.com"]), &org, "npub-person-a"));
+        assert!(!answers(&replacing("github", "its value was refused", &["api.github.com"]), &org, "npub-person-a"), "a Replace: their person pastes one");
+        let parked = Secret { hosts: vec![], ..org.clone() };
+        assert!(!answers(&ask("github", "anywhere", &[]), &parked, "npub-person-a"), "parked: it goes nowhere");
     }
 
     /// The org's secrets a computer lists beside its person's own

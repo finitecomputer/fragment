@@ -225,7 +225,8 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     const whoParts = [];
     if (count || !appCount) whoParts.push(`${count} ${count === 1 ? "agent" : "agents"}`);
     if (appCount) whoParts.push(`${appCount} ${appCount === 1 ? "app" : "apps"}`);
-    const people = sec.people?.length ?? 0;
+    // its people still in the org: one who left counts for no one
+    const people = org ? whom(sec).people.length : 0;
     const whoText = !org ? whoParts.join(" · ") : org.members ? `${people} ${people === 1 ? "person" : "people"}` : `From ${org.name}`;
     const footText = place === "Authorization: Bearer" ? whoText : `${whoText} · ${place}`;
     const foot = el("span", "provider-foot", footText);

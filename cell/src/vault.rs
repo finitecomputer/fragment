@@ -234,8 +234,8 @@ pub(crate) async fn names(env: &Env, vault: &str, person: &str, agents: &[(Strin
 }
 
 /// The org `person` is in now (FIN-1299), asked of the registry at each
-/// use: whose Vault their agents use beside their own.
-#[cfg(feature = "computer")]
+/// use: whose Vault their agents use beside their own, and which answers
+/// their asks (`org_answers`).
 pub(crate) async fn org_of(env: &Env, person: &str) -> CellResult<Option<fragment_proto::org::OrgRef>> {
     Ok(crate::ask_registry(env, &crate::registry::orgs::OrgVault { person: person.to_string(), named: vec![] }).await?.org)
 }
@@ -587,6 +587,28 @@ async fn tell(env: &Env, person: &str) {
     }
 }
 
+/// Whether `person`'s org's key answers their `agent`'s `ask` at once
+/// (`rules::org_answers`), asked of the registry and the org's Vault as
+/// the egress asks them: either not answering is logged, and the ask goes
+/// to its person's card as before.
+async fn org_answers(env: &Env, person: &str, agent: &str, life: &str, ask: &AskSecret) -> bool {
+    if ask.replace {
+        return false;
+    }
+    let held = async {
+        let Some(org) = org_of(env, person).await? else { return Ok(vec![]) };
+        let SecretList { secrets } = serde_json::from_slice(&crate::vault::ask(env, &rules::org_vault(&org.id), "vault/list", None).await?).map_err(|e| CellError::host(format!("an org's secrets: {e}")))?;
+        CellResult::Ok(secrets)
+    };
+    match held.await {
+        Ok(held) => held.iter().any(|s| rules::org_answers(ask, s, agent, life, person)),
+        Err(e) => {
+            console_error!("{}", serde_json::json!({ "vault": "org-ask", "error": e.code }));
+            false
+        }
+    }
+}
+
 /// `/api/vault/asks[/{id}[/decline]]`: an agent asks its person (`POST`)
 /// and reads how its ask stands (`GET {id}`); its person answers (`POST
 /// {id}`, their paste) or declines (`POST {id}/decline`) from the
@@ -596,9 +618,15 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
         (Method::Post, []) => {
             let (owner, fragment, title, picture) = asker(env, signed, true).await?;
             let ask: AskSecret = crate::json_body(body)?;
+            // their org's key, naming them and going where it is asked,
+            // answers it at once: no card (FIN-1299)
+            let op = match org_answers(env, &owner, &fragment, &signed.identity.id, &ask).await {
+                true => "vault/ask/org",
+                false => "vault/ask",
+            };
             // its life too, its identity as it asks: what an answer grants (FIN-678)
             let body = serde_json::to_string(&Asked(fragment, title, picture, ask, signed.identity.id.clone())).map_err(|e| CellError::host(e.to_string()))?;
-            let made = crate::routed::object_answer(env, "VAULT", &owner, "vault/ask", body).await?;
+            let made = crate::routed::object_answer(env, "VAULT", &owner, op, body).await?;
             tell(env, &owner).await;
             made
         }
@@ -752,7 +780,9 @@ impl VaultCell {
             ["vault", "list"] => self.list()?,
             ["vault", "delete", name] => self.delete(name, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
-            ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?, false)?,
+            // one its person's org's key answers (FIN-1299, `rules::org_answers`)
+            ["vault", "ask", "org"] => self.ask(crate::json_body(&req.bytes().await?)?, true)?,
             ["vault", "asked", id] => self.asked(id, &crate::json_body::<String>(&req.bytes().await?)?)?,
             ["vault", "answer", id] => self.answer(id, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "decline", id] => self.decline(id)?,
@@ -1506,25 +1536,31 @@ impl VaultCell {
     /// answer will be (`rules::ask_ok`, and its hosts by `room`), the same agent's ask for the same
     /// name before it ended (one card for one secret), and refused past
     /// `ASKS_MAX` waiting. One turn: nothing here yields.
-    fn ask(&self, asked: Asked) -> CellResult<String> {
+    fn ask(&self, asked: Asked, org_answers: bool) -> CellResult<String> {
         if self.wiped.get() {
             return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
         }
         let Asked(agent, _, _, a, _) = &asked;
         rules::ask_ok(a, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
-        // held to the Vault as it is now, as its answer's write will be, so
-        // its person is never asked to answer what that write would refuse:
-        // a new secret's room among the Vault's, an Allow's own limits
         let held = self.held_at(&a.name)?.0;
-        match &held {
-            None => self.room_for_one_more()?,
-            Some(h) => {
-                // a Replace is held to the same: it grants as an Allow does
-                let allow = AnswerAsk { held: String::new(), value: None, allow: true, replace: false };
-                rules::answered(a, agent, Some(h), &allow).map_err(|e| CellError::invalid(e.to_string()))?;
+        // their org's key answers it (FIN-1299): saved at once, no card,
+        // nothing written here; one of their own under the name keeps its
+        // say, a card as before
+        let answered = org_answers && held.is_none();
+        if !answered {
+            // held to the Vault as it is now, as its answer's write will be, so
+            // its person is never asked to answer what that write would refuse:
+            // a new secret's room among the Vault's, an Allow's own limits
+            match &held {
+                None => self.room_for_one_more()?,
+                Some(h) => {
+                    // a Replace is held to the same: it grants as an Allow does
+                    let allow = AnswerAsk { held: String::new(), value: None, allow: true, replace: false };
+                    rules::answered(a, agent, Some(h), &allow).map_err(|e| CellError::invalid(e.to_string()))?;
+                }
             }
+            self.room(&a.name, &rules::ask_hosts(a, held.as_ref()))?;
         }
-        self.room(&a.name, &rules::ask_hosts(a, held.as_ref()))?;
         let now = js::now_ms();
         self.expire(now)?;
         let kept = self.kept_asks()?;
@@ -1540,7 +1576,8 @@ impl VaultCell {
                 waiting += 1;
             }
         }
-        if waiting >= rules::ASKS_MAX {
+        // one answered makes no card: no wait for one
+        if !answered && waiting >= rules::ASKS_MAX {
             return Err(CellError::new(ErrorCode::RateLimited, format!("your person has {} asks waiting: wait for one to be answered", rules::ASKS_MAX)));
         }
         let id = hex::encode(js::random_bytes::<16>());
@@ -1548,8 +1585,9 @@ impl VaultCell {
         let name = a.name.clone();
         let mut asked = asked;
         let replace = std::mem::take(&mut asked.3.replace);
-        self.keep_ask(&id, &KeptAsk { ask: asked, at: now, expires, state: AskState::Waiting, replace })?;
-        self.ask_text(&id, &name, AskState::Waiting, expires)
+        let state = if answered { AskState::Saved } else { AskState::Waiting };
+        self.keep_ask(&id, &KeptAsk { ask: asked, at: now, expires, state, replace })?;
+        self.ask_text(&id, &name, state, expires)
     }
 
     /// The ask `id` as `agent`, who made it, reads it; anyone else's is none.

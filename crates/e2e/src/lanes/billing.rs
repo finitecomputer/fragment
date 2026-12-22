@@ -2513,8 +2513,8 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     let shown = view(b, &page, &format!("location.pathname === '/settings' && document.querySelectorAll('{keys} .secret-card').length === 2"), wait);
     let cards = b.eval(&page, &format!("[...document.querySelectorAll('{keys} .secret-card')].map((c) => [c.dataset.secret, c.dataset.org, c.querySelector('.provider-foot')?.textContent])"))?;
     s.ok(
-        "an org's admin sees its keys under Settings → Org's Keys, each with how many of its people may use it",
-        shown && cards == json!([["team-linear", org_name, "3 people"], ["team-notion", org_name, "1 person · Header: x-api-key"]]),
+        "an org's admin sees its keys under Settings → Org's Keys, each with how many of its people may use it: one named who has left the org counts for no one",
+        shown && cards == json!([["team-linear", org_name, "2 people"], ["team-notion", org_name, "1 person · Header: x-api-key"]]),
         &cards,
     );
     shoot(b, &page, "org-keys-admin", keys)?;

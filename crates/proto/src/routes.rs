@@ -919,7 +919,7 @@ pub const ROUTES: &[Route] = &[
         operation: "vault.ask",
         method: Method::Post,
         path: "/api/vault/asks",
-        summary: "An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.",
+        summary: "An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes. One their org's key gives it already is saved at once, with no card.",
         auth: SIGNED,
         params: &[],
         request: Some(Body::Json(ty::<AskSecret>())),

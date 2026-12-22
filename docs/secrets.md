@@ -374,6 +374,13 @@ person's identity, and no later org takes it.
   org's Vault side by side. Membership is asked at each use, never kept.
   A registry that does not answer is logged, and the org's secrets go
   unasked (refused) while the person's own still fill.
+- **An agent's ask its org answers.** An agent's `fragment vault ask`
+  for a name its person's org keeps, naming them and going every host
+  asked (none asked: wherever it goes), is saved at once with no card
+  (`vault::org_answers`): its CLI then reads the stand-in from its
+  computer's view, as after a card's Save. One they keep themselves under
+  the name, a Replace, a key that names them not, or a registry or org
+  Vault not answering leaves it to their card, as before.
 - **A name both Vaults keep is the person's own.** Their own secret wins
   where it grants the agent, whatever host the request goes to; the
   org's fills only one their own does not grant (`vault::pick`). The

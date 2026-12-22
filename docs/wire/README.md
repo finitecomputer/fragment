@@ -447,7 +447,7 @@ A person's secrets, which their agents use without holding: set and listed by th
 
 #### `vault.ask`
 
-`POST /api/vault/asks`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.
+`POST /api/vault/asks`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes. One their org's key gives it already is saved at once, with no card.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`AskSecret`](#asksecret)

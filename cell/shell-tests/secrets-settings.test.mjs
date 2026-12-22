@@ -738,6 +738,9 @@ test("an org's admin chooses who of its people may use each key, at /api/vault/o
   const card = walk(box).find((n) => n.dataset?.secret === "mailchimp");
   assert.equal(card.dataset.org, "Acme");
   assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "1 person"));
+  // one it names who has left the org counts for no one
+  const left = walk(orgKeys(orgVault([{ ...mailchimp(), people: [ADA, BEA, GONE] }]), acme)).find((n) => n.className === "provider-foot");
+  assert.equal(left.textContent, "2 people", "its people still in the org");
   const switches = walk(card).filter((n) => n.className === "provider-switch");
   assert.deepEqual(switches.map((n) => [n.dataset.person, n.getAttribute("aria-pressed")]), [[ADA, "true"], [BEA, "false"]], "those who said yes, not an offer");
   await switches[1].onclick();
