@@ -725,6 +725,10 @@ impl FragmentCell {
                     "channels": self.declared_channel_names()?,
                     // a connector's binding, its door's (doors.rs), or null
                     "door": self.job_door()?,
+                    // where outside senders reach its inbox (a webhook's
+                    // URL): the public inbox's origin, else the platform's,
+                    // as a page's hello says (live.rs), never a home's
+                    "inbox": format!("{}/api/f/{}/inbox", self.cfg.inbox().unwrap_or_else(|| self.cfg.platform()), self.name()?),
                 });
                 let results: Vec<Value> = results.iter().map(|r| serde_json::to_value(r).expect("a step result serializes")).collect();
                 let answer = facet.call("__job", &[op.as_str().into(), input, meta, Value::Array(results)]).await.map_err(|e| match e.code {

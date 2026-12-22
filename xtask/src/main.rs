@@ -31,11 +31,12 @@
 //!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
 //!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
 //!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
+//!       --door-image <ref@sha256:…|celld-image:…>
 //!       [--cli <version>] [--out <dir>] [--version <id>]
 //!                    a self-hosted box's release from this checkout: its
 //!                    directory and tarball under target/box (the release
 //!                    cell, fragment-box, the celld named, esbuild and
-//!                    OpenBao, the agents' image by its pinned name, and
+//!                    OpenBao, the agents' and the doors' images by their pinned names, and
 //!                    the CLI release its people install, finite.chat's
 //!                    unless named),
 //!                    which a box runs with no cargo or checkout
@@ -494,6 +495,7 @@ fn dev(args: &[String]) -> Result<()> {
             Some(_) => vec![(dev_agent::RealAgent::IMAGE.into(), devstack::hermes_image())],
             None => vec![],
         },
+        door_image: None,
         computer_snapshots: false,
         computers: true,
         // a door's image is built only for a stack that runs them (the e2e's door lane)
@@ -1219,7 +1221,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | preview --help | scenario --help | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> --door-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
