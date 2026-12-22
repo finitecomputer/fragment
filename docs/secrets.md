@@ -160,7 +160,9 @@ their Vault and never move, and an app's own stay with the app).
   does for agents: a disconnect stops it, and connecting the same account
   again (whatever its scopes) keeps every lend working. A single-account
   provider's lend is that provider's account, whichever the person
-  connects; one of several names the account's id.
+  connects; one of several names the account's id, and a disconnect of
+  that account ends its lends, as it ends its nickname and default:
+  connected again, it is a new account, lent to nothing until lent again.
 - **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
   what is bound to a fragment or agent is bound to its life, its npub).
   Its person names agents and apps by their fragments' names; as a secret

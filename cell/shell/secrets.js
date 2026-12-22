@@ -107,10 +107,14 @@ export function connectionStatus(sec, linked) {
   else if (!prov) state = "provider_unavailable";
   else if (accountObj && !accountObj.disconnecting && accountObj.state === "connected") state = "active";
   else if (accountObj?.state === "needs_reauthorization") state = "needs_reauthorization";
+  // one of several, no longer listed: its disconnect ended it, and
+  // connecting it again adds a new account (a new id), not this one
+  else if (conn.account && !accountObj) state = "gone";
   const labels = {
     active: "Connected",
     needs_reauthorization: "Reconnect required",
     not_connected: "Not connected",
+    gone: "Account disconnected",
     provider_unavailable: "Provider unavailable",
     unknown: "Couldn't check account",
   };
@@ -121,6 +125,7 @@ export function connectionStatus(sec, linked) {
     state,
     active: state === "active",
     needsConnect: state === "needs_reauthorization" || state === "not_connected",
+    gone: state === "gone",
     stateLabel: labels[state],
   };
 }
@@ -720,7 +725,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     };
     const light = () => {
       const st = el("span", "provider-state");
-      const cls = info.active ? " on" : info.needsConnect ? " warn" : "";
+      const cls = info.active ? " on" : info.needsConnect || info.gone ? " warn" : "";
       st.append(el("span", `provider-light${cls}`));
       return st;
     };
@@ -832,6 +837,8 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
 
     if (info.needsConnect) {
       inner.append(el("p", "muted provider-detail", `Connect ${info.providerName} again in Settings → Connections: its apps use the account as soon as it is.`));
+    } else if (info.gone) {
+      inner.append(el("p", "muted provider-detail", `This ${info.providerName} account was disconnected, and its apps with it. Connecting it again adds it as a new account: lend that one, and remove this.`));
     }
 
     // Apps bound to this connected account

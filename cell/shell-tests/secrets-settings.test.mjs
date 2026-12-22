@@ -730,6 +730,7 @@ const linkedAccounts = () => ({
       accounts: [
         { id: "acct_1", account: "alice@work.test", nickname: "Work", state: "connected", granted: ["gmail.readonly"] },
         { id: "acct_2", account: "alice@home.test", state: "needs_reauthorization", granted: ["gmail.readonly"] },
+        { id: "acct_3", account: "alice@old.test", state: "not_connected" },
       ],
     },
     { provider: "linear", name: "Linear", kind: "connection", state: "connected", account: "alice@linear.test", granted: ["read"] },
@@ -756,12 +757,44 @@ test("availableConnections and connectionStatus read the account's state from th
   assert.equal(reauth.needsConnect, true);
   assert.equal(reauth.stateLabel, "Reconnect required");
 
+  // listed but not connected (its disconnect under way, or fenced): connecting it again revives it
+  const fenced = connectionStatus({ connection: { provider: "google", account: "acct_3" } }, linkedAccounts());
+  assert.equal(fenced.needsConnect, true);
+  assert.equal(fenced.stateLabel, "Not connected");
+  const off = linkedAccounts();
+  off.providers[1].state = "not_connected";
+  assert.equal(connectionStatus({ connection: { provider: "linear" } }, off).needsConnect, true, "a single-account lend waits for its provider's account");
+
+  // one of several no longer listed: its disconnect ended it; connected again, it is a new account
   const gone = connectionStatus({ connection: { provider: "google", account: "acct_9" } }, linkedAccounts());
-  assert.equal(gone.needsConnect, true);
-  assert.equal(gone.stateLabel, "Not connected");
+  assert.equal(gone.needsConnect, false);
+  assert.equal(gone.gone, true);
+  assert.equal(gone.stateLabel, "Account disconnected");
 
   assert.equal(connectionStatus({ connection: { provider: "gone" } }, linkedAccounts()).stateLabel, "Provider unavailable");
   assert.equal(connectionStatus({ connection: { provider: "linear" } }, null).stateLabel, "Couldn't check account");
+});
+
+test("Vault connected account card: an account of several disconnected says its lend ended with it", () => {
+  const entry = {
+    name: "google-old",
+    hosts: [],
+    place: {},
+    agents: [],
+    apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }],
+    connection: { provider: "google", account: "acct_9" },
+    lives: { agents: {}, apps: { "cal--k3x9": "npub-cal" } },
+    setAt: 1700000000000,
+    revision: "rev-conn-9",
+  };
+  const { secretsSection } = setup({ secrets: [entry] }, undefined, null, null, undefined, false, [{ name: "cal--k3x9", title: "Calendar" }]);
+  const card = walk(secretsSection({ secrets: [entry] }, linkedAccounts())).find((n) => n.dataset?.secret === "google-old");
+  assert.ok(card, "card rendered");
+  assert.ok(walk(card).some((n) => n.className === "provider-light warn"), "warned");
+  assert.ok(walk(card).some((n) => n.textContent.includes("Account disconnected")), "says so");
+  const sheet = walk(card).find((n) => n.dataset?.secretSheet === "google-old");
+  assert.ok(walk(sheet).some((n) => n.textContent.includes("adds it as a new account")), "and that connecting it again is a new account");
+  assert.ok(!walk(sheet).some((n) => n.textContent.includes("its apps use the account as soon as it is")), "never promises it comes back");
 });
 
 test("Vault connected account card: lend dialog (no preselected app), app removal, per-app renewal, embedded read-only", async () => {

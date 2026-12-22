@@ -10,8 +10,9 @@
 //!   recreating an app revokes access until renewed (`renew`).
 //! - The account's own life decides the rest, as for agents: a reconnect of
 //!   the same account (wider or narrower scopes too) keeps every lend
-//!   working, a disconnect stops it until the account is connected again,
-//!   and a sibling account's lend carries on.
+//!   working, a disconnect stops it until the account is connected again
+//!   (one of several connected again is a new account, lent nothing), and a
+//!   sibling account's lend carries on.
 //! - Real CLI `fragment vault set --connection ...`, `vault list`, `vault rm`.
 use std::time::Duration;
 
@@ -279,6 +280,18 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         w_after["status"] == "held" && h_still["status"] == "succeeded",
         format!("work: {w_after}; home: {h_still}"),
     );
+    // A disconnect of one of several is that account's end, as for its
+    // nickname and default: connecting it again adds a new account (a new
+    // id), lent to nothing until lent again.
+    connect_several(api, &ada_session, "work-cal", Some("mail.read openid"), json!({ "access": "write", "add": true }))?;
+    let again_row = row(api, &ada_session, SEVERAL)?;
+    let work_again = again_row["accounts"].as_array().and_then(|a| a.iter().find(|a| a["account"] == "work-cal@oauth.test")).and_then(|a| a["id"].as_str()).unwrap_or_default().to_string();
+    let w_again = spell(api, &ada, &work_app, "cl-work-again", &url_several)?;
+    s.ok(
+        "an account of several disconnected and connected again is a new account: the old lend, naming the old one, stays held",
+        !work_again.is_empty() && work_again != work_id && w_again["status"] == "held",
+        format!("new id {work_again:?} (was {work_id}); work: {w_again}"),
+    );
 
     // CLI end-to-end: `fragment vault set --connection ...`, `fragment vault list`, `fragment vault rm`.
     let cli_home = s.dir("conn-lends-cli");
@@ -389,7 +402,7 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
             let dialog_mobile = b.eval(&page, dialog_check_js)?;
             b.viewport(&page, 1280, 900, false)?;
             b.eval(&page, "document.querySelector('#settings-secrets dialog[data-add-connection=\"1\"]')?.close()")?;
-            // Also open the `several-work` sheet, whose account was disconnected: it says so and where to connect it.
+            // Also open the `several-work` sheet, whose account was disconnected: it says so, and that its lend ends with it.
             b.eval(&page, "document.querySelector('#settings-secrets [data-secret=\"several-work\"] [data-action=\"open\"]')?.click()")?;
             let gone_open = b.until(&page, "document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]')?.open === true", wait);
             let gone_sheet = b.eval(
@@ -414,10 +427,10 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
                     && cards["hasAddConn"] == true
                     && cards["oauth"].as_str().is_some_and(|t| t.contains("renamed-ada@oauth.test") && !t.contains("undefined"))
                     && cards["home"].as_str().is_some_and(|t| t.contains("home-cal@oauth.test") && !t.contains("undefined"))
-                    && cards["work"].as_str().is_some_and(|t| t.contains("Not connected") && !t.contains("undefined"))
+                    && cards["work"].as_str().is_some_and(|t| t.contains("Account disconnected") && !t.contains("undefined"))
                     && gone_sheet["hasApprove"] == false
                     && gone_sheet["hasRemove"] == true
-                    && gone_sheet["text"].as_str().is_some_and(|t| t.contains("in Settings → Connections"))
+                    && gone_sheet["text"].as_str().is_some_and(|t| t.contains("adds it as a new account"))
                     && dialog_desktop["app"] == ""
                     && dialog_desktop["disabled"] == true
                     && dialog_desktop["fits"] == true
