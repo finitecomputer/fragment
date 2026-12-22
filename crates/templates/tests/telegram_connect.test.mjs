@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 
 const BASE = "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }";
 const HOOKS = `export async function resolve(specifier, context, next) {
@@ -106,17 +107,21 @@ function inbox() {
   const job = {
     via: "channel",
     door: DOOR,
+    fragment: "telegram--k3x9",
     call: async (op, input) => app[op](input, owner),
-    publish: async (channel, body, kind) => published.push({ channel, body, kind }),
-    fetch: async (_url, init) => {
-      if (init?.body) sent.push(JSON.parse(init.body));
+    // each record its seq, as the platform answers a publish
+    publish: async (channel, body, kind) => ({ seq: published.push({ channel, body, kind }) }),
+    fetch: async (url, init) => {
+      const method = new URL(url).pathname.split("/").pop();
+      if (init?.body) sent.push({ method, ...JSON.parse(init.body) });
+      else if (init?.form) sent.push({ method, form: init.form });
       return { ok: true, status: 200, json: () => ({ ok: true, result: true }) };
     },
     sleep: async () => {},
   };
   let next = 1000;
   const deliver = (fields) => app.intake({ record: { body: { payload: { update_id: next++, message: { message_id: next, from: OWNER, chat: CHAT, date: 1790000000, ...fields } } } } }, job);
-  return { app, deliver, published, sent };
+  return { app, deliver, published, sent, job };
 }
 
 const relayedText = async (fields) => {
@@ -232,7 +237,7 @@ test("its bound agent's question to its owner goes to the paired chat, worded as
   const m = mirroring();
   m.app.put("typing", { id: 3, answered: false });
   assert.deepEqual(await m.app.mirror(card(9), m.job()), { sent: 1 });
-  assert.deepEqual(m.sent, [{ method: "sendMessage", chat_id: 424242, text: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" }]);
+  assert.deepEqual(m.sent, [{ method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" } }], "its Markdown shown as a reply's is (FIN-1280)");
   assert.equal(m.app.owed({ id: 3 }).typing, false, "it waits on its owner now: no longer typing");
 });
 
@@ -253,19 +258,194 @@ const PNG = { sha256: "b".repeat(64), size: 912_004, type: "image/png", name: "c
 const sentAs = (method, field, f, type = f.type) => ({ method, form: { chat_id: "424242", [field]: { blob: f.sha256, name: f.name, type } } });
 const replying = (m, text, extra = {}, via) => m.app.mirror({ record: { channel: "chat", seq: 10, principal: "npub1juniper", body: { turn: "t1", text, ...extra } } }, m.job(via));
 
-test("agent replies go via sendRichMessage with native Markdown, bounded with its note (FIN-1280)", async () => {
+test("agent replies go via sendRichMessage with native Markdown, a long one whole in marked parts, nothing cut (FIN-1280)", async () => {
   const m = mirroring();
   assert.deepEqual(await replying(m, "## Report\n\n**Passed** with `code`"), { sent: 1 });
   assert.deepEqual(m.sent, [{ method: "sendRichMessage", chat_id: 424242, rich_message: { markdown: "## Report\n\n**Passed** with `code`" } }]);
 
-  // Past Telegram's 32,768-char rich limit, its truncation note within cap.
+  // past half a rich message's 32,768 (room to escape its `#`s), in parts
+  // of whole paragraphs, each marked, every word of it sent
   m.sent.length = 0;
-  assert.deepEqual(await replying(m, "a".repeat(35_000)), { sent: 1 });
-  assert.equal(m.sent.length, 1);
-  assert.equal(m.sent[0].method, "sendRichMessage");
-  const md = m.sent[0].rich_message.markdown;
-  assert.ok([...md].length <= 32_768);
-  assert.ok(md.endsWith("\n\n(The rest is in the chat.)"));
+  const paragraphs = Array.from({ length: 10 }, (_, i) => `**${i}.** ${"word ".repeat(800).trim()}`);
+  const text = paragraphs.join("\n\n");
+  const out = await replying(m, text);
+  const md = m.sent.map((s) => s.rich_message.markdown);
+  assert.ok(out.sent === md.length && md.length === 3 && m.sent.every((s) => s.method === "sendRichMessage"), JSON.stringify(out));
+  assert.ok(md.every((p, i) => p.length <= 16_384 && p.endsWith(`\n\n(${i + 1}/3)`)), md.map((p) => p.length).join());
+  assert.equal(md.map((p) => p.replace(/\n\n\(\d\/3\)$/, "")).join("\n\n"), text);
+});
+
+// a message from its owner, relayed as `intake` relays one, then its
+// agent's reply to it as `mirror` gets one: the turn's id is its record's
+// (applib/turn-status.mjs), as the bridge names the turn it starts
+const turnFor = (seq) => createHash("sha256").update(`${DOOR.relayed.agent}|telegram--k3x9/chat/${seq}`).digest("hex").slice(0, 24);
+const answered = (message_id) => ({ message_id, allow_sending_without_reply: true });
+
+test("a reply answers the message its turn does, its first message alone, as Telegram shows an answer; a question too, and after a restart (FIN-1294)", async () => {
+  const at = inbox();
+  await at.deliver({ text: "how's the build?" });
+  // its message's id, as the harness numbers it (its update's, plus one)
+  assert.equal(at.published.length, 1);
+  const message = 1001;
+  const reply = (seq, body, channel = "chat") => at.app.mirror({ record: { channel, seq, principal: DOOR.to, body } }, at.job);
+  at.sent.length = 0;
+  assert.deepEqual(await reply(5, { turn: turnFor(1), text: "Green.", attachments: [PDF] }), { sent: 2, files: 1 });
+  assert.deepEqual(at.sent, [
+    { method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "Green." }, reply_parameters: answered(message) },
+    { method: "sendDocument", form: { chat_id: String(CHAT.id), document: { blob: PDF.sha256, name: PDF.name, type: PDF.type } } },
+  ]);
+  // its files alone: the first answers it, as its words would
+  at.sent.length = 0;
+  await reply(6, { turn: turnFor(1), attachments: [PDF, PNG] });
+  assert.deepEqual(at.sent.filter((s) => s.form).map((s) => s.form.reply_parameters ?? null), [JSON.stringify(answered(message)), null]);
+  // its question, worded as every door words one
+  at.sent.length = 0;
+  await reply(7, { kind: "turn.prompt", turn: turnFor(1), prompt: "p-1", text: "Ship it?", asks: DOOR.relayed.for, expiresAt: 1, options: [{ id: "y", label: "Yes" }, { id: "w", label: "Other", words: true }] }, "work");
+  assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "Ship it?\n\n(Answer with one of: Yes, or in your own words.)" }, reply_parameters: answered(message) }]);
+  // restarted (the same storage, a new object): it still knows, and a
+  // restart's cut turn, continued, answers it too
+  const again = new App(at.app.ctx, {});
+  const cut = createHash("sha256").update(`continue\0${turnFor(1)}`).digest("hex").slice(0, 24);
+  at.sent.length = 0;
+  await again.mirror({ record: { channel: "chat", seq: 8, principal: DOOR.to, body: { turn: cut, text: "Still green." } } }, { ...at.job, call: async (op, input) => again[op](input, { agent: null }) });
+  assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "Still green." }, reply_parameters: answered(message) }]);
+});
+
+test("a reply to a turn Telegram didn't start, or to a message from a chat no longer paired, answers none; a turn's message is kept once (FIN-1294)", async () => {
+  const at = inbox();
+  await at.deliver({ text: "first" });
+  const reply = (body) => at.app.mirror({ record: { channel: "chat", seq: 9, principal: DOOR.to, body } }, at.job);
+  // a turn its owner started in the chat on the web
+  at.sent.length = 0;
+  await reply({ turn: "a".repeat(24), text: "From the web." });
+  assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "From the web." } }]);
+  // the same turn's message told again (a replayed step) keeps the first
+  at.app.took({ turn: turnFor(1), chat: CHAT.id, message: 4321, bot: 7 });
+  assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: CHAT.id, message: 1001 });
+  // another account paired since: its chat's message is none of this one's
+  at.app.put("paired", { user: 77, chat: 77, name: "Sam", bot: 7 });
+  at.sent.length = 0;
+  await reply({ turn: turnFor(1), text: "Hello?" });
+  assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: 77, rich_message: { markdown: "Hello?" } }]);
+  // another bot: what it remembered of the one before goes
+  at.app.known({ bot: { id: 8, username: "wren_bot" }, api: "https://tg.example" }, { agent: null });
+  assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: null, message: null });
+});
+
+test("a message relayed as another bot connects (and its account pairs with that one) gives its turn no message to answer: its id is its chat with the bot before (FIN-1294)", async () => {
+  const at = inbox();
+  // as its record is published, bot 8 connects and the same account pairs
+  // with it, before the run's next step
+  const publish = at.job.publish;
+  at.job.publish = async (...args) => {
+    const done = await publish(...args);
+    at.app.known({ bot: { id: 8, username: "wren_bot" }, api: "https://tg.example" }, { agent: null });
+    at.app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 8 });
+    return done;
+  };
+  assert.equal((await at.deliver({ text: "before the switch" })).relayed, true);
+  assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: null, message: null }, "its bot's message id is no message of the bot paired now");
+  at.sent.length = 0;
+  await at.app.mirror({ record: { channel: "chat", seq: 2, principal: DOOR.to, body: { turn: turnFor(1), text: "Done." } } }, at.job);
+  assert.deepEqual(at.sent, [{ method: "sendRichMessage", chat_id: CHAT.id, rich_message: { markdown: "Done." } }], "it goes, answering none");
+  // the bot connected now: its messages' turns are kept
+  at.job.publish = publish;
+  await at.deliver({ text: "after the switch" });
+  assert.deepEqual(at.app.answers({ turn: turnFor(2) }), { chat: CHAT.id, message: 1002 });
+});
+
+test("…and so does one whose run restarts after the switch: the bot it was taken with is a step's answer, read back as it was (FIN-1294)", async () => {
+  const at = inbox();
+  // a run's steps as the platform keeps them: a call's or a publish's
+  // answer read back on a restart, a query's (`route`) asked again
+  const kept = [];
+  let step = 0;
+  const keep = async (op, f) => {
+    const i = step++;
+    if (i < kept.length && op !== "route") return kept[i];
+    return (kept[i] = await f());
+  };
+  const job = { ...at.job, call: (op, input) => keep(op, () => at.app[op](input, { agent: null })), publish: (...args) => keep("publish", () => at.job.publish(...args)) };
+  const record = { body: { payload: { update_id: 5000, message: { message_id: 5001, from: OWNER, chat: CHAT, date: 1790000000, text: "before the restart" } } } };
+  // its record published, bot 8 connects, the same account pairs with it,
+  // and a deploy restarts the run before its next step
+  const first = { ...job, publish: async (...args) => {
+    const done = await job.publish(...args);
+    at.app.known({ bot: { id: 8, username: "wren_bot" }, api: "https://tg.example" }, { agent: null });
+    at.app.put("paired", { user: OWNER.id, chat: CHAT.id, name: "Robin", bot: 8 });
+    throw new Error("run.restarted");
+  } };
+  await assert.rejects(at.app.intake({ record }, first), /run.restarted/);
+  step = 0;
+  assert.equal((await at.app.intake({ record }, job)).relayed, true);
+  assert.equal(at.published.length, 1, "published once");
+  assert.deepEqual(at.app.answers({ turn: turnFor(1) }), { chat: null, message: null }, "bot 7's message id is no message of bot 8's");
+});
+
+test("an account unpaired, or another paired, while a long reply goes gets none of the rest of it: no part after, no plain text for a part refused as formatted (FIN-1294)", async () => {
+  const text = Array.from({ length: 10 }, (_, i) => `**${i}.** ${"word ".repeat(800).trim()}`).join("\n\n");
+  // unpaired as its first part goes
+  const m = mirroring(undefined, (method) => {
+    if (method === "sendRichMessage") m.app.unpair({}, { agent: null });
+    return null;
+  });
+  assert.deepEqual(await replying(m, text, { attachments: [PDF] }), { sent: 1, files: 0, why: "no longer paired" });
+  assert.deepEqual(m.sent.map((s) => s.method), ["sendRichMessage"], "one part of three, and no file");
+  // another paired as Telegram refuses its first part as formatted
+  const refused = mirroring(undefined, (method) => {
+    refused.app.put("paired", { user: 77, chat: 77, name: "Sam", bot: 7 });
+    return { ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }) };
+  });
+  assert.deepEqual(await replying(refused, text), { sent: 0, why: "no longer paired" });
+  assert.deepEqual(refused.sent.map((s) => s.method), ["sendRichMessage"], "no plain text after, to either account");
+  // a question too
+  const asked = mirroring(undefined, (method) => {
+    if (method === "sendRichMessage") asked.app.unpair({}, { agent: null });
+    return null;
+  });
+  assert.deepEqual(await asked.app.mirror(card(9, { text }), asked.job()), { sent: 1, why: "no longer paired" });
+  assert.equal(asked.sent.length, 1);
+});
+
+test("an email-shaped token goes with Telegram's link detection off, so it can't refuse the whole message; a reply with none keeps it (FIN-1280)", async () => {
+  const m = mirroring();
+  await replying(m, "Signed in as openai:user@example.com, see https://example.com");
+  await replying(m, "Ping @bob at https://example.com");
+  assert.deepEqual(m.sent.map((s) => s.rich_message), [
+    { markdown: "Signed in as openai:user@example.com, see https://example.com", skip_entity_detection: true },
+    { markdown: "Ping @bob at https://example.com" },
+  ]);
+});
+
+test("a # that starts a line's words goes escaped, not as a heading; a heading, a code block's lines and the plain fallback keep theirs (FIN-1280)", async () => {
+  const text = "#89 is fixed\n# Release\n- #tag and > quote\n> #quoted\n```sh\n#!/bin/sh\n# a comment\n```\nsee issue #12";
+  const escaped = "\\#89 is fixed\n# Release\n- \\#tag and > quote\n> \\#quoted\n```sh\n#!/bin/sh\n# a comment\n```\nsee issue #12";
+  const m = mirroring();
+  await replying(m, text);
+  assert.deepEqual(m.sent.map((s) => s.rich_message.markdown), [escaped]);
+  // refused as formatted: the plain text is the agent's, unescaped
+  const refused = mirroring(undefined, (method) => (method === "sendRichMessage" ? { ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: can't parse entities" }) } : null));
+  await replying(refused, text);
+  assert.deepEqual(refused.sent.map((s) => [s.method, s.text ?? s.rich_message.markdown]), [["sendRichMessage", escaped], ["sendMessage", text]]);
+});
+
+test("a long reply Telegram refuses as formatted goes whole as plain text, in marked parts within sendMessage's 4,096, the first answering its message (FIN-1280)", async () => {
+  const at = inbox();
+  await at.deliver({ text: "write it all" });
+  at.sent.length = 0;
+  const paragraphs = Array.from({ length: 6 }, (_, i) => `${i} ${"word ".repeat(500).trim()}`);
+  const text = paragraphs.join("\n\n");
+  const job = { ...at.job, fetch: async (url, init) => {
+    const method = new URL(url).pathname.split("/").pop();
+    at.sent.push({ method, ...JSON.parse(init.body) });
+    if (method === "sendRichMessage") return { ok: false, status: 400, json: () => ({ ok: false, error_code: 400, description: "Bad Request: too many blocks" }) };
+    return { ok: true, status: 200, json: () => ({ ok: true, result: {} }) };
+  } };
+  const out = await at.app.mirror({ record: { channel: "chat", seq: 3, principal: DOOR.to, body: { turn: turnFor(1), text } } }, job);
+  const plain = at.sent.filter((s) => s.method === "sendMessage");
+  assert.ok(out.sent === plain.length && plain.length > 4 && plain.every((s, i) => s.text.length <= 4096 && s.text.endsWith(`\n\n(${i + 1}/${plain.length})`)), plain.map((s) => s.text.length).join());
+  assert.equal(plain.map((s) => s.text.replace(/\n\n\(\d+\/\d+\)$/, "")).join("\n\n"), text, "every word of it, none cut");
+  assert.deepEqual(plain.map((s) => s.reply_parameters ?? null), [answered(1001), ...plain.slice(1).map(() => null)]);
 });
 
 test("a reply's files reach Telegram after its words: an image within a photo's bound as a photo, anything else as a document, each from the chat's blobs (FIN-1279)", async () => {

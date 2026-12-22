@@ -46,6 +46,7 @@
 // Slack carries it all as plain text to and from its servers, and every
 // member of a room reads what the agent says there. Text only, for now.
 import { DurableObject } from "cloudflare:workers";
+import { parts } from "./applib/parts.mjs";
 import { Refused, refusing } from "./applib/refusals.mjs";
 import { onWork, turnOf, continuations } from "./applib/turn-status.mjs";
 
@@ -63,11 +64,10 @@ const PAIRING_TEXT_MAX = 64;
 // What one message's text is cut to: in, 4,000 characters (at most 16 KB
 // of UTF-8, with its context's CONTEXT_MAX_BYTES well within a record's
 // RECORD_BODY_MAX_BYTES, 64 KiB, and the bridge's MESSAGE_TEXT_MAX_BYTES,
-// 32 KiB); out, Slack's own limit on a message's `markdown_text`.
+// 32 KiB); out, Slack's own limit on a message's `markdown_text`, a
+// longer reply going in parts of it (applib/parts.mjs).
 const TEXT_IN_MAX = 4000;
 const TEXT_OUT_MAX = 12_000;
-// A reply goes in at most this many messages; the rest is the chat's.
-const PARTS_MAX = 4;
 // What it remembers, each bounded, the oldest let go first.
 const SEEN_MAX = 2000;
 const NAMES_MAX = 2000;
@@ -594,15 +594,9 @@ export class App extends DurableObject {
       }
     }
     if (!to) return { sent: 0, why: "nowhere to send it" };
-    const chars = [...text];
-    const size = TEXT_OUT_MAX - 64;
-    let parts = 0;
-    // bounded: PARTS_MAX messages; what is past them stays in the chat
-    for (let at = 0; at < chars.length && parts < PARTS_MAX; at += size) {
-      const last = parts === PARTS_MAX - 1 && at + size < chars.length;
-      await post(job, api, to.channel, to.thread, chars.slice(at, at + size).join("") + (last ? "\n\n(The rest is in its owner's chat.)" : ""));
-      parts += 1;
-    }
-    return { sent: parts };
+    // bounded by its record's size: a reply's parts (applib/parts.mjs)
+    const said = parts(text, TEXT_OUT_MAX);
+    for (const part of said) await post(job, api, to.channel, to.thread, part);
+    return { sent: said.length };
   }
 }

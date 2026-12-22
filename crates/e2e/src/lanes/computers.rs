@@ -2540,8 +2540,8 @@ fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::
     let card = card_of("What should I plant?");
     let labels: Vec<String> = keys(&m).into_iter().map(|(l, _)| l).collect();
     s.ok(
-        "its agent's question goes to Telegram with its choices as buttons, saying it takes words too",
-        asked && card["body"]["asks"] == c.owner_id && labels == ["Basil", "Mint"] && keys(&m).iter().all(|(_, d)| d.starts_with("q:")),
+        "its agent's question goes to Telegram with its choices as buttons, saying it takes words too, answering the message that asked (FIN-1294)",
+        asked && card["body"]["asks"] == c.owner_id && labels == ["Basil", "Mint"] && keys(&m).iter().all(|(_, d)| d.starts_with("q:")) && m["reply_to"] == 15,
         json!({ "sent": tg.sent(), "card": card }),
     );
     deliver(Telegram::message(16, paul, "Paul", "Mint"), Some(hook))?;
@@ -3072,6 +3072,10 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
         replied && start["body"]["asker"] == c.owner_id,
         json!({ "sent": tg.sent(), "reply": reply, "turn.start": start }),
     );
+    // as an answer to the message it came from, as Telegram shows one
+    // (`reply_parameters`, its turn's message kept as it was relayed)
+    let answering = sent("hello from telegram").map(|m| m["reply_to"].clone());
+    s.ok("its reply answers the message it came from, as Telegram shows an answer (FIN-1294)", answering == Some(json!(5)), json!({ "reply_to": answering, "sent": tg.sent() }));
     // an agent reply containing Markdown goes via Telegram's native rich
     // message API (`sendRichMessage`, FIN-1280)
     deliver(Telegram::message(70, PAUL, "Paul", "check **bold** and `code` with [docs](https://example.com)"), Some(HOOK))?;

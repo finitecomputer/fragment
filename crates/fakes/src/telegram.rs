@@ -50,8 +50,9 @@ struct World {
     /// Keyboards taken off (`editMessageReplyMarkup`): `{chat_id,
     /// message_id, reply_markup}`.
     unbuttoned: Vec<Value>,
-    /// What the bot sent: `{chat_id, text, message_id}`, and its
-    /// `reply_markup` if it had one.
+    /// What the bot sent: `{chat_id, text, message_id}`, with `reply_to`,
+    /// the message it answers (`reply_parameters`), and its `reply_markup`
+    /// (an inline keyboard), each when it has one.
     sent: Vec<Value>,
     /// Its chat actions: `{chat_id, action, after}`, `after` how many
     /// messages it had sent before it.
@@ -159,6 +160,9 @@ impl Telegram {
                     let mut world = w.lock().expect("telegram");
                     let id = SENT_IDS + world.sent.len() as i64;
                     let mut sent = json!({ "chat_id": body["chat_id"], "text": body["text"], "message_id": id });
+                    if !body["reply_parameters"]["message_id"].is_null() {
+                        sent["reply_to"] = body["reply_parameters"]["message_id"].clone();
+                    }
                     if !body["reply_markup"].is_null() {
                         sent["reply_markup"] = body["reply_markup"].clone();
                     }
@@ -169,7 +173,11 @@ impl Telegram {
                     let text = body["rich_message"]["markdown"].clone();
                     let mut world = w.lock().expect("telegram");
                     let id = SENT_IDS + world.sent.len() as i64;
-                    world.sent.push(json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id }));
+                    let mut sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id });
+                    if !body["reply_parameters"]["message_id"].is_null() {
+                        sent["reply_to"] = body["reply_parameters"]["message_id"].clone();
+                    }
+                    world.sent.push(sent);
                     answer(json!({ "message_id": id }))
                 }
                 "getFile" => {
@@ -402,6 +410,12 @@ mod tests {
         assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": 9, "reply_markup": off })), 400);
         assert_eq!(tg.unbuttoned(), [json!({ "chat_id": 42, "message_id": SENT_IDS, "reply_markup": off })]);
         assert_eq!(Telegram::tap(5, 42, "Paul", 1, "q:1:0")["callback_query"]["data"], "q:1:0");
+        // an answer to a message is kept with the message it answers, its
+        // keyboard too; a rich message's the same
+        let answer = json!({ "message_id": 7, "allow_sending_without_reply": true });
+        assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "Yes.", "reply_parameters": answer, "reply_markup": keyboard })), 200);
+        assert_eq!(send("sendRichMessage", json!({ "chat_id": 42, "rich_message": { "markdown": "**Yes.**" }, "reply_parameters": answer })), 200);
+        assert_eq!(tg.sent()[2..], [json!({ "chat_id": 42, "text": "Yes.", "message_id": SENT_IDS + 2, "reply_to": 7, "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "**Yes.**", "rich_message": { "markdown": "**Yes.**" }, "message_id": SENT_IDS + 3, "reply_to": 7 })]);
     }
 
     /// Valid: `getWebhookInfo` says the webhook's URL and update types as
