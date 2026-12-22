@@ -2681,7 +2681,7 @@ fn telegram_turn_status(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes
 
     let before = to_paul().len();
     let quiet = "end this turn with exactly [silent]";
-    let relay = ran(&deliver(Telegram::message(19, paul, "Paul", quiet), Some(hook))?);
+    let relay = ran(&deliver(Telegram::message(110, paul, "Paul", quiet), Some(hook))?);
     let typing = typed(&relay);
     let end = ended(quiet).unwrap_or_default();
     let after: Vec<Value> = to_paul().into_iter().skip(before).collect();
@@ -2697,7 +2697,7 @@ fn telegram_turn_status(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes
     );
 
     let failing = "the message that fails";
-    let relay = ran(&deliver(Telegram::message(20, paul, "Paul", failing), Some(hook))?);
+    let relay = ran(&deliver(Telegram::message(111, paul, "Paul", failing), Some(hook))?);
     let said = "Your agent could not finish: the script was asked to fail.";
     let told = s.eventually(wake, || to_paul().iter().any(|m| m["text"] == said));
     let typing = typed(&relay);
@@ -2715,7 +2715,7 @@ fn telegram_turn_status(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes
     anyhow::ensure!(r.status == 200, "the app its agent asks to delete: {r}");
     s.owned(&r.body, c.owner);
     let asks = format!("fetch http://api.fragment.internal/api/f/{doomed}?for={} with {} in x-fragment-agent deleting {{}}", c.owner_id, c.agent);
-    deliver(Telegram::message(21, paul, "Paul", &asks), Some(hook))?;
+    deliver(Telegram::message(112, paul, "Paul", &asks), Some(hook))?;
     let waiting = |m: &Value| m["text"].as_str().is_some_and(|t| t.starts_with("Your agent is waiting for your OK in Finite: it wants to delete \u{201c}") && t.ends_with("\u{201d}. Answer it on the card in its chat there."));
     let told = s.eventually(wake, || to_paul().iter().any(waiting));
     let card = records(api, c.owner, name, "work").into_iter().rev().find(|r| r["author"] == "platform" && r["body"]["kind"] == "ask").unwrap_or_default();

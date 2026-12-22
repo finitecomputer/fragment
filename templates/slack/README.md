@@ -73,9 +73,9 @@ from Settings, its secrets theirs, a fork no door again.
   it all as any fragment's runs pause, or unlinks it.
 - **What goes out** (`mirror`, each reply its bound agent posts here,
   not interim): in the thread of the message its turn answers (`took`,
-  kept as its record is published: the turn's id is the record's), 👀
-  off once it goes; a reply whose turn it doesn't know, in its `room`, or
-  else its owner's DM. As Markdown (`markdown_text`), at most 4 messages
+  kept as its record is published: the turn's id is the record's); a
+  reply whose turn it doesn't know, in its `room`, or else its owner's
+  DM. As Markdown (`markdown_text`), at most 4 messages
   of 12,000 characters; the rest, and any file, stays in this chat.
   What of its turns on `work` Slack hears is taken and worded by
   `applib/turn-status.mjs`, every connector's. A question the agent asks

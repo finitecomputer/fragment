@@ -146,9 +146,12 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let threaded = s.eventually(c.wake, || sent_to(DEPLOYS, asked).is_some_and(|m| m["thread_ts"] == "1790000004.000100"));
     let reply = agent_replies(&chat(), c.identity).into_iter().find(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains(asked))).unwrap_or_default();
     let start = start_of(&reply["body"]["turn"]);
-    let eyes: Vec<Value> = slack.reactions().into_iter().filter(|r| r["timestamp"] == "1790000004.000100").collect();
+    let eyes_of = || slack.reactions().into_iter().filter(|r| r["timestamp"] == "1790000004.000100").collect::<Vec<Value>>();
+    // its turn's end takes it off (FIN-1294), once
+    s.eventually(c.wake, || eyes_of().len() == 2);
+    let eyes = eyes_of();
     s.ok(
-        "its agent answers them asked as them (`slack:<user>`), in that room, and the reply goes to the message's thread, 👀 on it until then",
+        "its agent answers them asked as them (`slack:<user>`), in that room, and the reply goes to the message's thread, 👀 on it until its turn ends",
         threaded
             && start["body"]["asker"] == format!("slack:{MAPLE}")
             && start["body"]["room"] == DEPLOYS

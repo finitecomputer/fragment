@@ -467,8 +467,8 @@ export class App extends DurableObject {
         return { ignored: "resting" };
       }
     }
-    // 👀 on it while the agent works (its reply takes it off); a room that
-    // refuses it is no failure
+    // 👀 on it while the agent works (its turn's end takes it off,
+    // `mirrorWork`); a room that refuses it is no failure
     await maybe(() => slack(job, api, "reactions.add", { body: { channel: m.channel, timestamp: m.ts, name: "eyes" } }));
     // its owner's DM is the chat's own conversation; any other place, a room
     const inRoom = !(owner && m.dm);
@@ -547,8 +547,6 @@ export class App extends DurableObject {
       await post(job, api, to.channel, to.thread, chars.slice(at, at + size).join("") + (last ? "\n\n(The rest is in its owner's chat.)" : ""));
       parts += 1;
     }
-    // its answer (a question is none): 👀 off
-    if (to.ts && record.channel !== "work") await maybe(() => slack(job, api, "reactions.remove", { body: { channel: to.channel, timestamp: to.ts, name: "eyes" } }));
     return { sent: parts };
   }
 }

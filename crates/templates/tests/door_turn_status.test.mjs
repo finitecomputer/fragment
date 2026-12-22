@@ -394,6 +394,18 @@ test("in Slack a turn's end takes its 👀 off, a turn that said nothing saying 
   assert.deepEqual([w.posts(), w.eyesOff()], [[[`D${PAUL_SL}`, undefined, failed]], []]);
 });
 
+test("in Slack a turn that answers takes its 👀 off once, as it ends, never as its reply goes", async () => {
+  const w = await slack().ready();
+  await w.mention("is it green?", "1790000300.000100");
+  w.calls.length = 0;
+  const reply = { record: { channel: "chat", seq: 4, principal: AGENT, body: { kind: "message", text: "Green.", turn: turnOf(1), room: "C0DEPLOY" } } };
+  assert.deepEqual(await w.app.mirror(reply, w.job()), { sent: 1 });
+  assert.deepEqual([w.posts(), w.eyesOff()], [[["C0DEPLOY", "1790000300.000100", "Green."]], []], "its reply leaves 👀 for its end");
+  w.calls.length = 0;
+  assert.deepEqual(await w.app.mirror(end(5, turnOf(1)), w.job()), { sent: 0, ended: true });
+  assert.deepEqual([w.posts(), w.eyesOff()], [[], [["C0DEPLOY", "1790000300.000100"]]], "its end takes it off");
+});
+
 test("in Slack a turn's end that comes before its message's intake kept where it was asked waits a moment for it, so 👀 comes off there and a failure is said in its thread (Codex)", async () => {
   const w = await slack().ready();
   await w.mention("fail fast", "1790000302.000100");
