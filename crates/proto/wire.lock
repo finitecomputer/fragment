@@ -182,7 +182,6 @@ bound ScheduleWhen.fragment default null
 bound ScheduleWhen.input default null
 bound Secret.apps default []
 bound Secret.connection default null
-bound Secret.connectionState default null
 bound Secret.lives default {}
 bound Secret.revision default null
 bound Secret.setAt range i64
@@ -633,7 +632,6 @@ field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
 field Secret.apps optional array<AppUse>
 field Secret.connection optional ConnectionRef|null
-field Secret.connectionState optional ConnectionState|null
 field Secret.hosts required array<string>
 field Secret.lives required Lives
 field Secret.name required string
@@ -1136,7 +1134,6 @@ type CodeStatus out object
 type Command out object
 type CommandKind out enum open
 type ConnectionRef both object closed
-type ConnectionState out enum
 type Counts out object
 type DismissNotice in object closed
 type Docked out object
@@ -1421,11 +1418,6 @@ value Author platform
 value CommandKind restart
 value CommandKind retire
 value CommandKind stop_and_stage
-value ConnectionState active
-value ConnectionState needs_reauthorization
-value ConnectionState provider_unavailable
-value ConnectionState review
-value ConnectionState unavailable
 value ErrorCode already_exists
 value ErrorCode app_failed
 value ErrorCode budget_used_up

@@ -77,26 +77,6 @@ pub struct ConnectionRef {
     pub account: Option<String>,
 }
 
-/// Derived live status of a Vault entry's `connection`, computed on read
-/// (`GET /api/vault`) from the same account and consent check the fetch path
-/// runs, never stored in Vault storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ConnectionState {
-    /// The exact connected account is active and consent is current.
-    Active,
-    /// The provider account needs reauthorizing in Settings → Connections.
-    NeedsReauthorization,
-    /// The account was disconnected, replaced, or its permissions expanded:
-    /// review and re-approve access before apps can use it again.
-    Review,
-    /// The provider is no longer offered by this deployment.
-    ProviderUnavailable,
-    /// The connection service could not be reached to verify status right now.
-    Unavailable,
-}
-
 /// An app of its person's that may use a secret, and the name its code
 /// fills it by: `{{KEY}}` in a job's fetch, which an app's own secret of
 /// that name fills first (docs/secrets.md, "A person's Vault").
@@ -170,10 +150,6 @@ pub struct Secret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub connection: Option<ConnectionRef>,
-    /// Derived status of `connection` when read, never stored.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
-    pub connection_state: Option<ConnectionState>,
     /// The life each agent and app it names was granted in (FIN-678); none
     /// in a secret kept before lives were.
     #[serde(default)]

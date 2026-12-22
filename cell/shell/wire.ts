@@ -261,13 +261,6 @@ export type ConnectionRef = {
   provider: string;
 };
 
-/**
- * Derived live status of a Vault entry's `connection`, computed on read
- * (`GET /api/vault`) from the same account and consent check the fetch path
- * runs, never stored in Vault storage.
- */
-export type ConnectionState = "active" | "needs_reauthorization" | "review" | "provider_unavailable" | "unavailable";
-
 export type Counts = {
   /** Records of its `events` channel. */
   events: number;
@@ -1599,8 +1592,6 @@ export type Secret = {
    * stored here); none for a pasted or signing secret.
    */
   connection?: ConnectionRef | null;
-  /** Derived status of `connection` when read, never stored. */
-  connectionState?: ConnectionState | null;
   hosts: string[];
   /**
    * The life each agent and app it names was granted in (FIN-678); none

@@ -67,16 +67,11 @@ pub async fn token(env: &Env, cfg: &impl Connecting, api: &str, provider: &str, 
     }
 }
 
-/// Access token vended by custody together with any OAuth scopes returned on
-/// the vend answer (`None` if the provider/Pipes omitted scopes).
-pub(crate) struct Vended {
-    pub token: String,
-    pub scopes: Option<Vec<String>>,
-}
-
-/// Both app fetches and computer swaps use the selected account's token from
-/// this single seam. Only a computer keeps a cached view of its connection
-/// state (`note`).
+/// The person's access token at `provider` (of several, `account`'s), as a
+/// computer's swap and an app's lent fetch both send it: `token`'s answer
+/// read, Pipes' word on the account's state told to `note` (only a computer
+/// keeps a view of it), and with `at` (an account host's call) only where
+/// the account's own host is that one.
 pub(crate) async fn access_token(
     env: &Env,
     cfg: &impl Connecting,
@@ -85,7 +80,7 @@ pub(crate) async fn access_token(
     account: Option<&str>,
     at: Option<(&AccountHost, &str)>,
     note: impl FnOnce(ProviderState),
-) -> CellResult<Vended> {
+) -> CellResult<String> {
     let (status, answer) = token(env, cfg, cfg.workos()?.api.as_str(), provider, whose, account, at.is_some()).await?;
     if status != 200 {
         crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
@@ -116,8 +111,5 @@ pub(crate) async fn access_token(
             None => return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS names no host under {} for this {provider} account: connect {provider} again", a.under))),
         }
     }
-    let scopes = container["scopes"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
-    Ok(Vended { token: token.to_string(), scopes })
+    Ok(token.to_string())
 }

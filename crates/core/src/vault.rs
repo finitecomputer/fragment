@@ -11,10 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use fragment_proto::computer::ProviderState;
 use fragment_proto::notice::{Notice, NoticeAction, NoticeField, NoticeLevel, Until};
-use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, ConnectionRef, ConnectionState, Lives, Place, PutSecret, Secret};
-use serde::{Deserialize, Serialize};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, ConnectionRef, Lives, Place, PutSecret, Secret};
 
 use crate::catalog::{self, Catalog, Half, Placement};
 
@@ -93,155 +91,6 @@ pub struct Checked {
     pub apps: Vec<AppUse>,
     pub connection: Option<ConnectionRef>,
     pub renew: Vec<String>,
-}
-
-/// Consent snapshot captured when a person approves a Vault connection entry
-/// (`PutSecret::connection`). Excludes cosmetic labels and display timestamps
-/// so ordinary token refresh never invalidates a grant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConnectionConsent {
-    /// Timestamp (ms since epoch) captured before checking live account state
-    /// so a disconnect racing the grant wins.
-    pub granted_at: i64,
-    /// Provider account identifier (e.g. OIDC `sub`) when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identifier: Option<String>,
-    /// Approved non-identity OAuth scopes, sorted and deduplicated. `None`
-    /// when the provider reported no scopes at grant time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scopes: Option<Vec<String>>,
-}
-
-/// Normalizes a provider's reported OAuth scopes for consent checks: drops
-/// sign-in-only identity scopes (`connection_signin::IDENTITY_SCOPES`), sorts
-/// and deduplicates. Returns `None` when `scopes` is `None`.
-pub fn normalized_scopes(scopes: Option<&[String]>) -> Option<Vec<String>> {
-    let mut out: Vec<String> = scopes?
-        .iter()
-        .filter(|s| !crate::connection_signin::IDENTITY_SCOPES.contains(&s.as_str()))
-        .cloned()
-        .collect();
-    out.sort();
-    out.dedup();
-    Some(out)
-}
-
-/// Whether `live` OAuth scopes stay within `approved` scopes (ignoring
-/// sign-in-only identity scopes). Narrowed or identical scopes pass; newly
-/// expanded scopes fail closed so the person re-approves before apps get
-/// broader access.
-pub fn scopes_within(live: &[String], approved: Option<&[String]>) -> bool {
-    let live_non_id = normalized_scopes(Some(live)).unwrap_or_default();
-    if live_non_id.is_empty() {
-        return true;
-    }
-    let Some(approved) = approved else {
-        return false;
-    };
-    let approved_non_id = normalized_scopes(Some(approved)).unwrap_or_default();
-    live_non_id.iter().all(|s| approved_non_id.contains(s))
-}
-
-/// Evaluates whether a Vault connection entry's stored `consent` still holds
-/// for its account right now. Shared by both the fetch path (`vend_for_app`)
-/// and live status derivation (`GET /api/vault`).
-///
-/// - `live_identifier`: `Some(ident)` when the caller read the full account
-///   record (listing); `None` on the fast-path vend when only vend metadata
-///   is available (registry's `invalidated_at` already fences unverified or
-///   changed reauthorizations).
-/// - `live_scopes`: `Some(scopes)` when scopes were returned; `None` if no
-///   scopes were supplied.
-pub fn check_connection_consent(
-    consent: &ConnectionConsent,
-    fenced: bool,
-    invalidated_at: Option<i64>,
-    live_state: ProviderState,
-    live_identifier: Option<Option<&str>>,
-    live_scopes: Option<&[String]>,
-) -> ConnectionState {
-    if fenced || invalidated_at.is_some_and(|at| at >= consent.granted_at) {
-        return ConnectionState::Review;
-    }
-    match live_state {
-        ProviderState::NotConnected => return ConnectionState::Review,
-        ProviderState::NeedsReauthorization => return ConnectionState::NeedsReauthorization,
-        _ => {}
-    }
-    if let Some(ident) = live_identifier {
-        if consent.identifier.as_deref() != ident {
-            return ConnectionState::Review;
-        }
-    }
-    if let Some(scopes) = live_scopes {
-        if !scopes_within(scopes, consent.scopes.as_deref()) {
-            return ConnectionState::Review;
-        }
-    }
-    ConnectionState::Active
-}
-
-/// What a `PUT /api/vault/{name}` on a connected-account entry does to its
-/// stored consent snapshot. Keeps ordinary binding edits (`Add app`, `Grant
-/// again` / `renew`, `Remove`) separate from explicit account-wide re-approval
-/// so editing or renewing one app can never silently approve another app that
-/// awaits review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionConsentAction {
-    /// Brand-new entry, connection-target switch, disjoint app replacement, or
-    /// explicit re-approval (same bindings, empty `renew`): requires fresh live
-    /// consent and stores it.
-    Approve,
-    /// Pure app removal (`held` named, empty `renew`, strict subset of existing
-    /// apps): leaves stored consent untouched and tolerates an inactive account.
-    KeepUnchanged,
-    /// Adding/editing apps or renewing an app's life while existing apps are
-    /// bound and already active (and consent matches): keeps existing consent
-    /// untouched so an ordinary binding edit never silently advances `granted_at`
-    /// or widens approved scopes.
-    KeepActive,
-    /// Refused: adding/editing/renewing apps while any kept existing binding
-    /// awaits review or is inactive.
-    RequireApprovalFirst,
-}
-
-/// Decides how a connected-account `PUT /api/vault/{name}` treats stored
-/// consent, given the existing Vault entry (`kept`), the checked request,
-/// whether `held` was named, the live `existing_state` derived before the write,
-/// and whether the stored consent snapshot still matches what `existing_state`
-/// evaluated.
-pub fn connection_consent_action(
-    kept: Option<&Secret>,
-    checked: &Checked,
-    held_named: bool,
-    existing_state: Option<ConnectionState>,
-    consent_matches: bool,
-) -> ConnectionConsentAction {
-    let Some(held) = kept else {
-        return ConnectionConsentAction::Approve;
-    };
-    if held.connection != checked.connection || held.apps.is_empty() {
-        return ConnectionConsentAction::Approve;
-    }
-    if held_named
-        && checked.renew.is_empty()
-        && checked.apps.len() < held.apps.len()
-        && checked.apps.iter().all(|a| held.apps.contains(a))
-    {
-        return ConnectionConsentAction::KeepUnchanged;
-    }
-    if checked.renew.is_empty() && checked.apps.len() == held.apps.len() && checked.apps.iter().all(|a| held.apps.contains(a)) {
-        return ConnectionConsentAction::Approve;
-    }
-    let retains_existing = checked.apps.iter().any(|a| held.apps.contains(a));
-    if !retains_existing {
-        return ConnectionConsentAction::Approve;
-    }
-    if existing_state == Some(ConnectionState::Active) && consent_matches {
-        ConnectionConsentAction::KeepActive
-    } else {
-        ConnectionConsentAction::RequireApprovalFirst
-    }
 }
 
 /// Why a secret is refused, typed; each says what to do instead.
@@ -1600,7 +1449,6 @@ mod tests {
             agents: agents.iter().map(|a| a.to_string()).collect(),
             apps: vec![],
             connection: None,
-            connection_state: None,
             lives: Default::default(),
             set_at: 1,
             revision: None,
@@ -1933,157 +1781,17 @@ mod tests {
         let lives = edit_lives(Some(&saved_conn), &checked, &now);
         assert_eq!(lives.apps.get("a--k3x9"), Some(&Some("npub-a-new".into())));
         assert_eq!(lives.apps.get("b--k3x9"), Some(&Some("npub-b-old".into())));
-    }
 
-    #[test]
-    fn connection_consent_preserves_refresh_and_narrowing_and_flags_disconnect_replacement_or_expansion() {
-        let consent = ConnectionConsent {
-            granted_at: 1000,
-            identifier: Some("sub-alice".into()),
-            scopes: normalized_scopes(Some(&["openid".into(), "gmail.readonly".into(), "calendar.readonly".into()])),
-        };
-        // ordinary refresh or identical scopes: active
-        assert_eq!(
-            check_connection_consent(&consent, false, Some(900), ProviderState::Connected, Some(Some("sub-alice")), Some(&["gmail.readonly".into(), "calendar.readonly".into(), "email".into()])),
-            ConnectionState::Active
-        );
-        // narrowed scopes: active with reduced capabilities
-        assert_eq!(
-            check_connection_consent(&consent, false, None, ProviderState::Connected, Some(Some("sub-alice")), Some(&["gmail.readonly".into()])),
-            ConnectionState::Active
-        );
-        // expanded scopes: requires fresh approval
-        assert_eq!(
-            check_connection_consent(&consent, false, None, ProviderState::Connected, Some(Some("sub-alice")), Some(&["gmail.readonly".into(), "gmail.send".into()])),
-            ConnectionState::Review
-        );
-        // explicit disconnect or unverified replacement at/after grant: review
-        assert_eq!(
-            check_connection_consent(&consent, false, Some(1000), ProviderState::Connected, Some(Some("sub-alice")), Some(&["gmail.readonly".into()])),
-            ConnectionState::Review
-        );
-        // fenced: review
-        assert_eq!(
-            check_connection_consent(&consent, true, None, ProviderState::Connected, Some(Some("sub-alice")), Some(&["gmail.readonly".into()])),
-            ConnectionState::Review
-        );
-        // different account identifier: review
-        assert_eq!(
-            check_connection_consent(&consent, false, None, ProviderState::Connected, Some(Some("sub-bob")), Some(&["gmail.readonly".into()])),
-            ConnectionState::Review
-        );
-        // provider needs reauthorization: needs_reauthorization
-        assert_eq!(
-            check_connection_consent(&consent, false, None, ProviderState::NeedsReauthorization, Some(Some("sub-alice")), Some(&["gmail.readonly".into()])),
-            ConnectionState::NeedsReauthorization
-        );
-        // rollback compatibility: legacy reader ignoring `connection` sees empty hosts & agents and fails closed
-        let row = Secret {
-            name: "google-work".into(),
-            hosts: vec![],
-            place: Place::default(),
-            agents: vec![],
-            apps: vec![app(APP, "GOOGLE_TOKEN")],
-            connection: Some(ConnectionRef { provider: "google".into(), account: Some("data_installation_1".into()) }),
-            connection_state: None,
-            lives: Lives::default(),
-            set_at: 1000,
-            revision: None,
-        };
-        #[derive(Deserialize)]
+        // a release from before connections reads such an entry as one
+        // parked, for no agent: it fills nothing
+        #[derive(serde::Deserialize)]
         struct LegacyBound {
             hosts: Vec<String>,
             agents: Vec<String>,
             apps: Vec<AppUse>,
         }
-        let json = serde_json::to_string(&row).expect("serialize");
-        let legacy: LegacyBound = serde_json::from_str(&json).expect("legacy reader tolerates additive connection field");
-        assert!(legacy.hosts.is_empty() && legacy.agents.is_empty() && legacy.apps.len() == 1);
-    }
-
-    #[test]
-    fn connection_consent_action_separates_binding_edits_from_reapproval() {
-        let cat = conn_catalog();
-        let app_b = "second-app--b2c3";
-        let app_c = "third-app--d4e5";
-        let conn = ConnectionRef { provider: "google".into(), account: Some("data_installation_1".into()) };
-        let existing = Secret {
-            name: "google-work".into(),
-            hosts: vec![],
-            place: Place::default(),
-            agents: vec![],
-            apps: vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN")],
-            connection: Some(conn.clone()),
-            connection_state: None,
-            lives: Lives::default(),
-            set_at: 1000,
-            revision: Some("rev1".into()),
-        };
-        let chk = |apps: Vec<AppUse>, renew: Vec<&str>, held: Option<&str>| {
-            let put = PutSecret {
-                value: None,
-                hosts: vec![],
-                place: Place::default(),
-                agents: vec![],
-                apps,
-                connection: Some(conn.clone()),
-                held: held.map(str::to_string),
-                renew: renew.into_iter().map(str::to_string).collect(),
-            };
-            check("google-work", &put, Some(&existing), &cat, false).expect("valid put")
-        };
-
-        // Brand-new entry -> Approve
-        let create_put = PutSecret {
-            value: None,
-            hosts: vec![],
-            place: Place::default(),
-            agents: vec![],
-            apps: vec![app(APP, "GOOGLE_TOKEN")],
-            connection: Some(conn.clone()),
-            held: Some("none".into()),
-            renew: vec![],
-        };
-        let create_checked = check("google-work", &create_put, None, &cat, false).expect("create");
-        assert_eq!(connection_consent_action(None, &create_checked, true, None, false), ConnectionConsentAction::Approve);
-
-        // Adding app C while entry awaits review -> REFUSED (must approve existing apps first)
-        let add_c = chk(vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN"), app(app_c, "GOOGLE_TOKEN")], vec![], Some("rev1"));
-        assert_eq!(
-            connection_consent_action(Some(&existing), &add_c, true, Some(ConnectionState::Review), true),
-            ConnectionConsentAction::RequireApprovalFirst
-        );
-        // Renewing app B while entry awaits review -> REFUSED (must not silently re-approve app A)
-        let renew_b = chk(vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN")], vec![app_b], Some("rev1"));
-        assert_eq!(
-            connection_consent_action(Some(&existing), &renew_b, true, Some(ConnectionState::Review), true),
-            ConnectionConsentAction::RequireApprovalFirst
-        );
-        // Pure removal of app B while entry awaits review -> ALLOWED and keeps stale consent untouched
-        let remove_b = chk(vec![app(APP, "GOOGLE_TOKEN")], vec![], Some("rev1"));
-        assert_eq!(
-            connection_consent_action(Some(&existing), &remove_b, true, Some(ConnectionState::Review), true),
-            ConnectionConsentAction::KeepUnchanged
-        );
-        // Explicit re-approval (same bindings, empty renew) while in review -> Approve
-        let approve = chk(vec![app(APP, "GOOGLE_TOKEN"), app(app_b, "GOOGLE_TOKEN")], vec![], Some("rev1"));
-        assert_eq!(
-            connection_consent_action(Some(&existing), &approve, true, Some(ConnectionState::Review), true),
-            ConnectionConsentAction::Approve
-        );
-        // Adding app C or renewing app B while Active and consent matches -> KeepActive (never silently advances consent)
-        assert_eq!(
-            connection_consent_action(Some(&existing), &add_c, true, Some(ConnectionState::Active), true),
-            ConnectionConsentAction::KeepActive
-        );
-        assert_eq!(
-            connection_consent_action(Some(&existing), &renew_b, true, Some(ConnectionState::Active), true),
-            ConnectionConsentAction::KeepActive
-        );
-        // Stale consent snapshot race (consent_matches = false) even if pre-read saw Active -> RequireApprovalFirst
-        assert_eq!(
-            connection_consent_action(Some(&existing), &add_c, true, Some(ConnectionState::Active), false),
-            ConnectionConsentAction::RequireApprovalFirst
-        );
+        let json = serde_json::to_string(&saved_conn).expect("serialize");
+        let legacy: LegacyBound = serde_json::from_str(&json).expect("an older reader skips connection");
+        assert!(legacy.hosts.is_empty() && legacy.agents.is_empty() && legacy.apps.len() == 2);
     }
 }

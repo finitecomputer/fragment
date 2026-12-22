@@ -737,27 +737,34 @@ const linkedAccounts = () => ({
   ],
 });
 
-test("availableConnections and connectionStatus derive live labels and states without stored copies", () => {
+test("availableConnections and connectionStatus read the account's state from the connections listing alone", () => {
   const avail = availableConnections(linkedAccounts());
   assert.deepEqual(avail.map((c) => [c.provider, c.account, c.label]), [
     ["google", "acct_1", "Google · Work"],
     ["linear", null, "Linear · alice@linear.test"],
   ]);
-  const active = connectionStatus({ connection: { provider: "google", account: "acct_1" }, connectionState: "active" }, linkedAccounts());
+  const active = connectionStatus({ connection: { provider: "google", account: "acct_1" } }, linkedAccounts());
   assert.equal(active.active, true);
   assert.equal(active.accountLabel, "Work");
   assert.equal(active.stateLabel, "Connected");
 
-  const review = connectionStatus({ connection: { provider: "linear" }, connectionState: "review" }, linkedAccounts());
-  assert.equal(review.active, false);
-  assert.equal(review.needsReview, true);
-  assert.equal(review.stateLabel, "Review account access");
+  // a single-account lend is its provider's slot: connected again, it is the one used
+  const single = connectionStatus({ connection: { provider: "linear" } }, linkedAccounts());
+  assert.equal(single.active, true);
 
-  const missing = connectionStatus({ connection: { provider: "gone" }, connectionState: "provider_unavailable" }, linkedAccounts());
-  assert.equal(missing.stateLabel, "Provider unavailable");
+  const reauth = connectionStatus({ connection: { provider: "google", account: "acct_2" } }, linkedAccounts());
+  assert.equal(reauth.needsConnect, true);
+  assert.equal(reauth.stateLabel, "Reconnect required");
+
+  const gone = connectionStatus({ connection: { provider: "google", account: "acct_9" } }, linkedAccounts());
+  assert.equal(gone.needsConnect, true);
+  assert.equal(gone.stateLabel, "Not connected");
+
+  assert.equal(connectionStatus({ connection: { provider: "gone" } }, linkedAccounts()).stateLabel, "Provider unavailable");
+  assert.equal(connectionStatus({ connection: { provider: "linear" } }, null).stateLabel, "Couldn't check account");
 });
 
-test("Vault connected account card supports lend dialog (no preselected app), review approval, app removal, per-app renewal, and embedded read-only", async () => {
+test("Vault connected account card: lend dialog (no preselected app), app removal, per-app renewal, embedded read-only", async () => {
   const apps = [
     { name: "cal--k3x9", title: "Calendar" },
     { name: "chute--k3x9", title: "Chute" },
@@ -773,7 +780,6 @@ test("Vault connected account card supports lend dialog (no preselected app), re
       { app: "chute--k3x9", key: "GOOGLE_TOKEN" },
     ],
     connection: { provider: "google", account: "acct_1" },
-    connectionState: "review",
     lives: { agents: {}, apps: { "cal--k3x9": "npub-cal", "chute--k3x9": null } },
     setAt: 1700000000000,
     revision: "rev-conn-1",
@@ -785,52 +791,34 @@ test("Vault connected account card supports lend dialog (no preselected app), re
   assert.ok(walk(embSec).some((n) => n.dataset?.secret === "google-cal"));
   assert.deepEqual(walk(embSec).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "select"), []);
 
-  // Full settings (in review): Grant again and Add app are disabled until approved,
-  // while Remove stays enabled and Approve again sends explicit account-wide re-approval.
   const { secretsSection, calls } = setup({ secrets: [entry] }, undefined, null, null, undefined, false, apps);
   const page = secretsSection({ secrets: [entry] }, linkedAccounts());
   const card = walk(page).find((n) => n.dataset?.secret === "google-cal");
   assert.ok(card, "connection card rendered");
-  assert.ok(walk(card).some((n) => n.className === "provider-light warn"), "amber warning light when review needed");
+  assert.ok(walk(card).some((n) => n.className === "provider-light on"), "lit while its account is connected");
   assert.ok(walk(card).some((n) => n.textContent.includes("Anyone you share an app with")), "sharing notice shown");
-  assert.ok(walk(card).some((n) => n.textContent.includes("Approve account access above before adding or renewing apps")), "review guard copy shown");
+  assert.ok(!walk(card).some((n) => n.dataset?.action === "approve-connection"), "nothing to approve again");
 
-  const renewDuringReview = walk(card).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
-  assert.ok(renewDuringReview, "Grant again shown for null-life app");
-  assert.equal(renewDuringReview.disabled, true, "Grant again disabled while awaiting review");
-  const addFormDuringReview = walk(card).find((n) => n.className === "secret-app-form");
-  const addSelectDuringReview = walk(addFormDuringReview).find((n) => n.dataset?.field === "app");
-  const addBtnDuringReview = walk(addFormDuringReview).find((n) => n.tag === "button" && n.type === "submit");
-  assert.equal(addSelectDuringReview.disabled, true, "Add app select disabled while awaiting review");
-  assert.equal(addBtnDuringReview.disabled, true, "Add app button disabled while awaiting review");
-
-  // Remove one app stays allowed during review without re-approving
+  // Remove one app
   const rmApp = walk(card).find((n) => n.dataset?.action === "remove-app" && n.dataset?.app === "chute--k3x9");
-  assert.equal(rmApp.disabled, false, "Remove stays enabled during review");
   await rmApp.onclick();
-  assert.deepEqual(calls[0].body.apps, [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }]);
+  assert.deepEqual(calls[0].body, { connection: { provider: "google", account: "acct_1" }, apps: [{ app: "cal--k3x9", key: "GOOGLE_TOKEN" }], held: "rev-conn-1" });
 
-  // Approve again explicitly re-approves existing bindings
-  const approve = walk(card).find((n) => n.dataset?.action === "approve-connection");
-  assert.ok(approve, "approve button shown for review state");
-  await approve.onclick();
-  assert.equal(calls[1].method, "PUT");
-  assert.equal(calls[1].path, "/api/vault/google-cal");
-  assert.deepEqual(calls[1].body, {
-    connection: { provider: "google", account: "acct_1" },
-    apps: entry.apps,
-    held: "rev-conn-1",
-  });
+  // Grant again: an app made again since, as it is now
+  const renew = walk(card).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
+  assert.equal(renew.disabled, false);
+  await renew.onclick();
+  assert.deepEqual(calls[1].body.renew, ["chute--k3x9"]);
 
-  // Once active, Grant again and Add app are enabled
-  const activeEntry = { ...entry, connectionState: "active", revision: "rev-conn-2" };
-  const activeSetup = setup({ secrets: [activeEntry] }, undefined, null, null, undefined, false, apps);
-  const activePage = activeSetup.secretsSection({ secrets: [activeEntry] }, linkedAccounts());
-  const activeCard = walk(activePage).find((n) => n.dataset?.secret === "google-cal");
-  const renewActive = walk(activeCard).find((n) => n.dataset?.action === "renew-app" && n.dataset?.app === "chute--k3x9");
-  assert.equal(renewActive.disabled, false, "Grant again enabled once active");
-  await renewActive.onclick();
-  assert.deepEqual(activeSetup.calls[0].body.renew, ["chute--k3x9"]);
+  // Its account not connected: amber, told where to connect it, and its apps still editable
+  const lapsed = setup({ secrets: [entry] }, undefined, null, null, undefined, false, apps);
+  const lapsedLinked = linkedAccounts();
+  lapsedLinked.providers[0].accounts[0].state = "needs_reauthorization";
+  const lapsedCard = walk(lapsed.secretsSection({ secrets: [entry] }, lapsedLinked)).find((n) => n.dataset?.secret === "google-cal");
+  assert.ok(walk(lapsedCard).some((n) => n.className === "provider-light warn"));
+  assert.ok(walk(lapsedCard).some((n) => n.textContent.includes("Connect Google again in Settings → Connections")));
+  const addSelect = walk(walk(lapsedCard).find((n) => n.className === "secret-app-form")).find((n) => n.dataset?.field === "app");
+  assert.equal(addSelect.disabled, false);
 
   // Lend connected account dialog never preselects an app
   const dialog = walk(page).find((n) => n.dataset?.addConnection === "1");

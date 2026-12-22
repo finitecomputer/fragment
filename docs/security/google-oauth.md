@@ -190,18 +190,18 @@ What Settings shows is read from the grant, never from what was asked
 - **Who can get a token from Pipes:** anything holding the WorkOS API
   key. Only the cell reads that key, from Cloudflare Secrets Store
   (`keys.rs`, `store::WORKOS_KEY`; docs/secrets.md). The cell asks Pipes
-  for a token in exactly three places:
+  for a token in exactly four places:
   - each swapped agent request (`cell/src/computer.rs:4126`,
     `connection_token`, via `custody::access_token`), only for an agent of the
     account's owner, not narrowed away from Google, and only while the
     connection is connected and not fenced by a disconnect;
   - an app's `job.fetch` using a Google account lent through its owner's Vault
     (`jobs.rs` `step_fetch` → `vault::lent` → `swap::AppPlan::of` →
-    `connections::vend_for_app` → `custody::access_token`), governed by
+    `connections::lent_token` → `custody::access_token`), governed by
     `permit::may_use(Hand::App, What::Lent)` (members-only person-owned apps,
     not unmade connectors), bound to the app's life (`Secret::lives`),
-    redacted in responses/errors, and invalidated on disconnect, unverified
-    replacement, or expanded scopes;
+    redacted in responses and errors, and only while the account is
+    connected and not fenced by a disconnect, as for an agent;
   - a disconnect, to revoke the grant (`connections.rs:446`,
     `revoke_grant`);
   - an account wipe's `connections` step, to revoke each grant

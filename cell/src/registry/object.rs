@@ -926,7 +926,6 @@ impl RegistryCell {
             calls::ConnectionFences::PATH => reply::<calls::ConnectionFences>(self.connection_fences(body(&bytes)?)),
             calls::SetConnectionAccountPref::PATH => reply::<calls::SetConnectionAccountPref>(self.set_connection_account_pref(body(&bytes)?)),
             calls::Disconnected::PATH => reply::<calls::Disconnected>(self.disconnected(body(&bytes)?)),
-            calls::ConnectionAuth::PATH => reply::<calls::ConnectionAuth>(self.connection_auth(body(&bytes)?)),
             Resolve::PATH => reply::<Resolve>(self.key_holder(&body::<Resolve>(&bytes)?.key)),
             Lookup::PATH => reply::<Lookup>(self.lookup(body(&bytes)?)),
             RegisterAgent::PATH => reply::<RegisterAgent>(self.register_agent(body(&bytes)?)),

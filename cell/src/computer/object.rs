@@ -5480,12 +5480,11 @@ impl ComputerCell {
         let user = self.workos_user(owner).await?.ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("{owner} has no WorkOS account to connect {provider} with")))?;
         // Pipes', or held in the owner's Vault (`custody`), refreshed there first when due
         let whose = crate::custody::Whose { person: owner, user: &user };
-        let vended = crate::custody::access_token(&self.env, self.cfg, provider, whose, account.as_deref(), at, |state| match &account {
+        crate::custody::access_token(&self.env, self.cfg, provider, whose, account.as_deref(), at, |state| match &account {
             Some(id) => self.note_account(provider, id, state),
             None => self.note_state(provider, state),
         })
-        .await?;
-        Ok(vended.token)
+        .await
     }
 
     /// Keeps the newest `max` rows of `table` (by expiry).

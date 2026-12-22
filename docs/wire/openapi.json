@@ -538,37 +538,6 @@
         "type": "object",
         "x-fragment-direction": "both"
       },
-      "ConnectionState": {
-        "description": "Derived live status of a Vault entry's `connection`, computed on read\n(`GET /api/vault`) from the same account and consent check the fetch path\nruns, never stored in Vault storage.",
-        "oneOf": [
-          {
-            "const": "active",
-            "description": "The exact connected account is active and consent is current.",
-            "type": "string"
-          },
-          {
-            "const": "needs_reauthorization",
-            "description": "The provider account needs reauthorizing in Settings → Connections.",
-            "type": "string"
-          },
-          {
-            "const": "review",
-            "description": "The account was disconnected, replaced, or its permissions expanded:\nreview and re-approve access before apps can use it again.",
-            "type": "string"
-          },
-          {
-            "const": "provider_unavailable",
-            "description": "The provider is no longer offered by this deployment.",
-            "type": "string"
-          },
-          {
-            "const": "unavailable",
-            "description": "The connection service could not be reached to verify status right now.",
-            "type": "string"
-          }
-        ],
-        "x-fragment-direction": "out"
-      },
       "Counts": {
         "properties": {
           "events": {
@@ -3854,18 +3823,6 @@
             ],
             "default": null,
             "description": "The connected account this entry lends to its `apps` (no token is\nstored here); none for a pasted or signing secret."
-          },
-          "connectionState": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ConnectionState"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Derived status of `connection` when read, never stored."
           },
           "hosts": {
             "items": {

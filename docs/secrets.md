@@ -150,15 +150,17 @@ their Vault and never move, and an app's own stay with the app).
   app's inbox-verification keys stay its own.
 - **Connected accounts lent to apps** (FIN-1101): a Vault entry may name a
   connected account (`connection: {provider, account?}`) instead of a
-  pasted value (`sealed = ""`, no token stored). Its provider's catalog row
-  sets the allowed hosts and placements (`swap::AppPlan` behind `Plan::of`),
-  `permit::may_use(Hand::App, What::Lent)` decides app eligibility, and
-  `connections::vend_for_app` vends a fresh token through `custody::access_token`
-  on each fetch with response redaction. A consent snapshot (`consent:<name>`
-  in Vault KV, free of cosmetic labels and display timestamps) keeps grants
-  working across ordinary token refresh and narrowed scopes, and fails closed
-  (`connectionState: "review"`) on explicit disconnect, unverified account
-  replacement, or expanded OAuth scopes until its person approves again.
+  pasted value (`sealed = ""`, no token stored): a grant from that account
+  to the apps it names, nothing more. Its provider's catalog row sets the
+  allowed hosts and placements (`swap::AppPlan` behind `Plan::of`),
+  `permit::may_use(Hand::App, What::Lent)` decides whether a run may use
+  it, and `connections::lent_token` asks for the account's token on each
+  fetch through `custody::access_token`, as a computer's swap does, with
+  the response redacted. The account's own state decides the rest, as it
+  does for agents: a disconnect stops it, and connecting the same account
+  again (whatever its scopes) keeps every lend working. A single-account
+  provider's lend is that provider's account, whichever the person
+  connects; one of several names the account's id.
 - **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
   what is bound to a fragment or agent is bound to its life, its npub).
   Its person names agents and apps by their fragments' names; as a secret

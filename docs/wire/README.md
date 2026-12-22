@@ -728,12 +728,6 @@ both, closed. A connected account of its person's (`GET /api/connections`) lent 
 | `account` | `string` or `null` | optional |  |
 | `provider` | `string` | required |  |
 
-### `ConnectionState`
-
-out. Derived live status of a Vault entry's `connection`, computed on read (`GET /api/vault`) from the same account and consent check the fetch path runs, never stored in Vault storage.
-
-Values: `active`, `needs_reauthorization`, `review`, `provider_unavailable`, `unavailable`.
-
 ### `Counts`
 
 out. 
@@ -1683,7 +1677,6 @@ out. A secret as its person reads it: everything but its value.
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
 | `connection` | [`ConnectionRef`](#connectionref) or `null` | optional | The connected account this entry lends to its `apps` (no token is stored here); none for a pasted or signing secret. |
-| `connectionState` | [`ConnectionState`](#connectionstate) or `null` | optional | Derived status of `connection` when read, never stored. |
 | `hosts` | `array` of `string` | required |  |
 | `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |

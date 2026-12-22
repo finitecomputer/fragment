@@ -273,12 +273,8 @@ enum FillItem {
     /// A local app secret or pasted Vault secret, ready to substitute directly.
     Secret { value: String, lent: bool },
     /// A connected account lent through its owner's Vault: planned through
-    /// `swap::AppPlan` and vended through `connections::vend_for_app`.
-    Connection {
-        owner: String,
-        conn: fragment_proto::vault::ConnectionRef,
-        consent: fragment_core::vault::ConnectionConsent,
-    },
+    /// `swap::AppPlan`, its token asked as it goes (`connections::lent_token`).
+    Connection { owner: String, conn: fragment_proto::vault::ConnectionRef },
 }
 
 /// A run as `GET runs` shows it to a reader; `detail` is its input and
@@ -1091,7 +1087,7 @@ impl FragmentCell {
                 fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
                 Ok(FillItem::Secret { value, lent: true })
             }
-            Ok(crate::vault::Lent::Connection(conn, consent)) => Ok(FillItem::Connection { owner, conn, consent }),
+            Ok(crate::vault::Lent::Connection(conn)) => Ok(FillItem::Connection { owner, conn }),
             Err(e) if e.code == ErrorCode::NotConnected => Err(needs()),
             Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
             Err(e) => Err(retry(e)),
@@ -1317,7 +1313,7 @@ impl FragmentCell {
         // its placeholder in what goes back to the job (`redact`, below),
         // whatever is set meanwhile
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
-        let mut conn_refs: BTreeMap<String, (String, fragment_proto::vault::ConnectionRef, fragment_core::vault::ConnectionConsent)> = BTreeMap::new();
+        let mut conn_refs: BTreeMap<String, (String, fragment_proto::vault::ConnectionRef)> = BTreeMap::new();
         let mut lent = false;
         let names: Vec<String> = f
             .headers
@@ -1343,9 +1339,9 @@ impl FragmentCell {
                     lent |= was_lent;
                     filled.insert(name, value);
                 }
-                FillItem::Connection { owner, conn, consent } => {
+                FillItem::Connection { owner, conn } => {
                     lent = true;
-                    conn_refs.insert(name, (owner, conn, consent));
+                    conn_refs.insert(name, (owner, conn));
                 }
             }
         }
@@ -1398,7 +1394,7 @@ impl FragmentCell {
             } else {
                 url
             };
-            let conn_providers: BTreeMap<String, String> = conn_refs.iter().map(|(k, (_, c, _))| (k.clone(), c.provider.clone())).collect();
+            let conn_providers: BTreeMap<String, String> = conn_refs.iter().map(|(k, (_, c))| (k.clone(), c.provider.clone())).collect();
             let app_plan = fragment_core::swap::AppPlan::of(
                 method.as_ref(),
                 &header_pairs,
@@ -1411,9 +1407,9 @@ impl FragmentCell {
             .map_err(|e| permanent(e.to_string()))?;
             // Vend each planned connected account after placement passed.
             let mut vended: BTreeMap<String, String> = BTreeMap::new();
-            for (key, (owner, conn, consent)) in &conn_refs {
+            for (key, (owner, conn)) in &conn_refs {
                 same_life("while its connections were filled")?;
-                let token = crate::connections::vend_for_app(&self.env, self.cfg, owner, key, conn, consent, &host)
+                let token = crate::connections::lent_token(&self.env, self.cfg, owner, conn, &host)
                     .await
                     .map_err(|e| match e.code {
                         ErrorCode::Forbidden | ErrorCode::InvalidRequest | ErrorCode::NotConnected => permanent(e.message),

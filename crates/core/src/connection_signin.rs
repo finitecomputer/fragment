@@ -56,17 +56,12 @@ pub const FENCED_ACCOUNTS: &str = "SELECT provider, identifier FROM connection_a
 pub const DISCONNECTING: &str = "INSERT INTO connection_disconnects (issuer, subject, provider, account, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET at = excluded.at";
 /// The most disconnects of a person's accounts at a provider kept.
 pub const DISCONNECTS_MAX: u64 = 64;
-/// Keeps a person's newest `DISCONNECTS_MAX` named-account disconnects at a
-/// provider: (issuer, subject, provider). The whole-provider/single-account
-/// slot (`account = ''`) is kept apart so it is never evicted by account churn.
-pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account != '' AND account NOT IN (SELECT account FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account != '' ORDER BY at DESC LIMIT 64)";
+/// Keeps a person's newest `DISCONNECTS_MAX` disconnects at a provider:
+/// (issuer, subject, provider).
+pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY at DESC LIMIT 64)";
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
-/// Most recent disconnect or unverified replacement timestamp for either the
-/// whole provider (`account = ''`) or the named account:
-/// (issuer, subject, provider, account).
-pub const DISCONNECTED_AT: &str = "SELECT MAX(at) AS at FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND (account = '' OR account = ?4)";
 /// Owner-chosen nickname for one of their connected accounts at a provider:
 /// (issuer, subject, provider, account, nickname, updated_at).
 pub const SET_ACCOUNT_NICKNAME: &str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at";
@@ -117,32 +112,6 @@ pub const IDENTITY_IMPORTS_HELD: &str = "SELECT COUNT(*) AS n FROM connection_im
 /// calls to Pipes, each within the vendor's 30 s), then the while one
 /// whose outcome is unknown may still land (`UNCERTAIN_HOLD_MS`).
 pub const IMPORT_HELD_MS: i64 = crate::connection_accounts::DECIDE_WAIT_MS + crate::connection_accounts::UNCERTAIN_HOLD_MS;
-
-/// Which account key (if any) must record a monotonic replacement watermark
-/// BEFORE sending an import to custody so that even a lost reply or Registry
-/// restart after custody commits cannot leave an old app grant vending the
-/// replaced account once `IMPORT_HELD_MS` expires.
-///
-/// - Single-account providers (`import: None`): always `Some("")` (no verified
-///   continuity identifier).
-/// - Multi-account `Reauthorize(id)`: `None` only when both `previous_identifier`
-///   and `new_identifier` are present and identical; otherwise `Some(id)`.
-/// - Multi-account `Compatibility` / `Add`: `None` (adds a brand-new account).
-pub fn pre_import_invalidation<'a>(
-    import: Option<&'a crate::connection_accounts::Import>,
-    previous_identifier: Option<&str>,
-    new_identifier: Option<&str>,
-) -> Option<&'a str> {
-    use crate::connection_accounts::Import;
-    match import {
-        None => Some(""),
-        Some(Import::Reauthorize(id)) => {
-            let same_account = previous_identifier.is_some() && previous_identifier == new_identifier;
-            if same_account { None } else { Some(id.as_str()) }
-        }
-        Some(Import::Compatibility | Import::Add) => None,
-    }
-}
 const RESERVED: &[&str] = &["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "code", "code_verifier", "client_secret"];
 
 fn token(s: &str, max: usize) -> bool {
@@ -1598,24 +1567,5 @@ mod tests {
         assert!(with(&|o| f(o).grant_at = Some("authed user".into())).is_err(), "no field name");
         assert!(with(&|o| f(o).token_type = Some("User Token".into())).is_err(), "no token type");
         assert!(with(&|o| { f(o).scope_param = "scope".into(); f(o).grant_at = None; f(o).token_type = None; }).is_ok(), "`scope` itself, comma-joined, the answer itself (Linear's)");
-    }
-
-    #[test]
-    fn pre_import_invalidation_covers_single_and_unverified_reauth() {
-        use crate::connection_accounts::Import;
-        // Single-account import always invalidates pre-import (even if reply is lost)
-        assert_eq!(pre_import_invalidation(None, None, None), Some(""));
-        assert_eq!(pre_import_invalidation(None, Some("sub-a"), Some("sub-a")), Some(""));
-        // Verified same-account multi-account reauth preserves working grants
-        let reauth = Import::Reauthorize("data_installation_1".into());
-        assert_eq!(pre_import_invalidation(Some(&reauth), Some("sub-a"), Some("sub-a")), None);
-        // Unverified or changed multi-account reauth invalidates pre-import
-        assert_eq!(pre_import_invalidation(Some(&reauth), Some("sub-a"), None), Some("data_installation_1"));
-        assert_eq!(pre_import_invalidation(Some(&reauth), None, Some("sub-a")), Some("data_installation_1"));
-        assert_eq!(pre_import_invalidation(Some(&reauth), None, None), Some("data_installation_1"));
-        assert_eq!(pre_import_invalidation(Some(&reauth), Some("sub-a"), Some("sub-b")), Some("data_installation_1"));
-        // Adding a new multi-account never invalidates existing accounts
-        assert_eq!(pre_import_invalidation(Some(&Import::Add), None, None), None);
-        assert_eq!(pre_import_invalidation(Some(&Import::Compatibility), None, None), None);
     }
 }

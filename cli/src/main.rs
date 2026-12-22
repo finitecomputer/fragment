@@ -3505,23 +3505,15 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             VaultCmd::List => {
-                use fragment_proto::vault::ConnectionState;
                 let v: fragment_proto::vault::SecretList = c.call_as(c.get("/api/vault")?)?;
                 json_exit(j, &v);
                 for s in &v.secrets {
+                    // a connected account's state is its connection's (`fragment connection list`)
                     let to = if let Some(ref conn) = s.connection {
-                        let which = match &conn.account {
+                        match &conn.account {
                             Some(id) => format!("connection:{}/{id}", conn.provider),
                             None => format!("connection:{}", conn.provider),
-                        };
-                        let status = match s.connection_state {
-                            Some(ConnectionState::Active) => "active",
-                            Some(ConnectionState::NeedsReauthorization) => "reconnect needed",
-                            Some(ConnectionState::Review) => "review needed",
-                            Some(ConnectionState::ProviderUnavailable) => "provider unavailable",
-                            Some(ConnectionState::Unavailable) | None => "status unavailable",
-                        };
-                        format!("{which} ({status})")
+                        }
                     } else if s.hosts.is_empty() {
                         "(parked)".to_string()
                     } else {

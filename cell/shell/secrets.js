@@ -85,8 +85,9 @@ export function availableConnections(linked) {
   return out;
 }
 
-// Derives live presentation for a Vault connection entry from its derived
-// `connectionState` and the existing `/api/connections` listing.
+// What a Vault connection entry's account is doing now, as Settings →
+// Connections lists it (`/api/connections`): an app it is lent to uses that
+// account whenever it is connected, a reconnect of it included.
 export function connectionStatus(sec, linked) {
   const conn = sec.connection;
   const prov = (linked?.providers ?? []).find((p) => p.provider === conn.provider) ?? null;
@@ -101,13 +102,17 @@ export function connectionStatus(sec, linked) {
   }
   const accountLabel = accountObj?.nickname || accountObj?.account || conn.account || null;
   const scopes = accountObj?.granted ?? [];
-  const state = sec.connectionState ?? "unavailable";
+  let state = "not_connected";
+  if (!linked) state = "unknown";
+  else if (!prov) state = "provider_unavailable";
+  else if (accountObj && !accountObj.disconnecting && accountObj.state === "connected") state = "active";
+  else if (accountObj?.state === "needs_reauthorization") state = "needs_reauthorization";
   const labels = {
     active: "Connected",
     needs_reauthorization: "Reconnect required",
-    review: "Review account access",
+    not_connected: "Not connected",
     provider_unavailable: "Provider unavailable",
-    unavailable: "Couldn't check account",
+    unknown: "Couldn't check account",
   };
   return {
     providerName,
@@ -115,10 +120,8 @@ export function connectionStatus(sec, linked) {
     scopes,
     state,
     active: state === "active",
-    needsReview: state === "review",
-    needsReconnect: state === "needs_reauthorization",
-    unavailable: state === "unavailable",
-    stateLabel: labels[state] ?? "Review account access",
+    needsConnect: state === "needs_reauthorization" || state === "not_connected",
+    stateLabel: labels[state],
   };
 }
 
@@ -717,7 +720,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     };
     const light = () => {
       const st = el("span", "provider-state");
-      const cls = info.active ? " on" : info.needsReview || info.needsReconnect ? " warn" : "";
+      const cls = info.active ? " on" : info.needsConnect ? " warn" : "";
       st.append(el("span", `provider-light${cls}`));
       return st;
     };
@@ -779,7 +782,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
       await reopenSettings();
     }
 
-    // Status + repair/retry/remove actions
+    // Status and Remove
     const status = el("div", "provider-status");
     const words = el("span", "provider-status-text");
     words.append(el("span", "provider-state-name", info.stateLabel));
@@ -789,35 +792,6 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     function renderActions(confirming) {
       actions.replaceChildren();
       if (!confirming) {
-        if (info.needsReview) {
-          const approve = el("button", "primary", "Approve again");
-          approve.type = "button";
-          approve.dataset.action = "approve-connection";
-          approve.onclick = async () => {
-            dismiss();
-            const visit = asks.now("settings");
-            approve.disabled = true;
-            openSheet = { secret: sec.name, visit };
-            try {
-              await written((now) => api("PUT", path, { connection: now.connection, apps: now.apps, held: now.revision }));
-              await reopenSettings();
-            } catch (e) {
-              approve.disabled = false;
-              await failed(e, "Could not approve account access", visit);
-            }
-          };
-          actions.append(approve);
-        } else if (info.unavailable) {
-          const retry = el("button", "quiet", "Retry");
-          retry.type = "button";
-          retry.dataset.action = "retry-connection";
-          retry.onclick = async () => {
-            retry.disabled = true;
-            openSheet = { secret: sec.name, visit: asks.now("settings") };
-            await reopenSettings();
-          };
-          actions.append(retry);
-        }
         const rm = el("button", "quiet", "Remove");
         rm.type = "button";
         rm.dataset.action = "remove-secret";
@@ -856,8 +830,8 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     status.append(light(), words, actions);
     inner.append(status, said);
 
-    if (info.needsReconnect) {
-      inner.append(el("p", "muted provider-detail", `Reconnect ${info.providerName} in Settings → Connections to restore access.`));
+    if (info.needsConnect) {
+      inner.append(el("p", "muted provider-detail", `Connect ${info.providerName} again in Settings → Connections: its apps use the account as soon as it is.`));
     }
 
     // Apps bound to this connected account
@@ -880,9 +854,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
         grantAgain.type = "button";
         grantAgain.dataset.action = "renew-app";
         grantAgain.dataset.app = binding.app;
-        grantAgain.disabled = !info.active;
         grantAgain.onclick = async () => {
-          if (!info.active) return;
           dismiss();
           const visit = asks.now("settings");
           grantAgain.disabled = true;
@@ -891,7 +863,7 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
             await written((now) => api("PUT", path, { connection: now.connection, apps: now.apps, renew: [binding.app], held: now.revision }));
             await reopenSettings();
           } catch (e) {
-            grantAgain.disabled = !info.active;
+            grantAgain.disabled = false;
             await failed(e, "Could not renew app access", visit);
           }
         };
@@ -925,19 +897,13 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
     }
 
     // Add another app to this connected account (no app preselected).
-    // Disabled while the account awaits review or is inactive so adding/renewing
-    // one app can never silently approve other existing bindings.
     const boundNames = new Set((sec.apps ?? []).map((a) => a.app));
     const addableApps = ownApps.filter((f) => !boundNames.has(f.name));
-    if (info.needsReview) {
-      appsBlock.append(el("p", "muted provider-detail", "Approve account access above before adding or renewing apps."));
-    }
     if (addableApps.length) {
       const addForm = el("form", "secret-app-form");
       const appSelect = el("select");
       appSelect.dataset.field = "app";
       appSelect.setAttribute("aria-label", "Choose an app");
-      appSelect.disabled = !info.active;
       const blank = el("option", null, "Choose an app…");
       blank.value = "";
       appSelect.append(blank);
@@ -953,12 +919,11 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
       keyInput.dataset.field = "key";
       keyInput.placeholder = `${sec.connection.provider.replace(/[^a-z0-9]/gi, "_").toUpperCase()}_TOKEN`;
       keyInput.setAttribute("aria-label", "Placeholder key name");
-      keyInput.disabled = !info.active;
       const addBtn = el("button", "quiet", "Add app");
       addBtn.type = "submit";
       let busy = false;
       const syncDisabled = () => {
-        addBtn.disabled = !info.active || busy || !appSelect.value || !keyInput.value.trim();
+        addBtn.disabled = busy || !appSelect.value || !keyInput.value.trim();
       };
       appSelect.onchange = syncDisabled;
       keyInput.oninput = syncDisabled;
@@ -966,7 +931,6 @@ export function createSecrets({ api, el, section, named, computerAgents, apps = 
       addForm.append(appSelect, keyInput, addBtn);
       addForm.onsubmit = async (e) => {
         e.preventDefault();
-        if (!info.active) return;
         dismiss();
         const app = appSelect.value;
         const key = keyInput.value.trim();

@@ -1,18 +1,17 @@
 //! Connected-account lends through a person's Vault (FIN-1101 / FIN-1277):
 //!
-//! Proves the One Right Way rebuild on top of `permit::may_use` (#1908):
 //! - Single-account (`e2e-oauth`) and multi-account (`e2e-several`) connected
 //!   accounts lent as Vault entries (`PUT /api/vault/{name}` with `connection`),
-//!   with zero stored tokens and live derived `connectionState` on `GET /api/vault`.
-//! - Shared `swap::AppPlan` placement enforcement (authorized host, header,
-//!   query/path refusal, local secret precedence) and response redaction.
-//! - `#1908` sharing rules: owner, owner's agent, and shared members may run
-//!   the app's operations; link/public visibility is refused; deleting and
-//!   recreating an app revokes access until explicitly renewed (`renew`).
-//! - Lifecycle (Bug 2): narrowed same-account reauthorization stays `active`;
-//!   expanded scopes fail closed to `review` until re-approved; explicit
-//!   disconnect permanently invalidates prior consent (`review`) even after
-//!   reconnecting, while sibling accounts stay `active`.
+//!   with no token stored: a lend is a grant from that account to a named app.
+//! - Shared `swap::AppPlan` placement (authorized host, local secret
+//!   precedence) and response redaction.
+//! - `permit::may_use` (#1908): owner, owner's agent and shared members run
+//!   the app's operations; a link-visible app is refused; deleting and
+//!   recreating an app revokes access until renewed (`renew`).
+//! - The account's own life decides the rest, as for agents: a reconnect of
+//!   the same account (wider or narrower scopes too) keeps every lend
+//!   working, a disconnect stops it until the account is connected again,
+//!   and a sibling account's lend carries on.
 //! - Real CLI `fragment vault set --connection ...`, `vault list`, `vault rm`.
 use std::time::Duration;
 
@@ -136,13 +135,12 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
     )?;
     let listed = vault_entry(api, &ada, "oauth-cal")?;
     s.ok(
-        "owner lends a connected account through Vault; PUT and GET return connection ref and active status with no token",
+        "owner lends a connected account through Vault; PUT and GET return the connection it names, with no token",
         grant.status == 200
             && grant.body["connection"]["provider"] == PROVIDER
             && grant.body["connection"].get("account").is_none()
-            && grant.body["connectionState"] == "active"
             && !grant.text.contains("pipes_")
-            && listed.as_ref().is_some_and(|e| e["connection"]["provider"] == PROVIDER && e["connectionState"] == "active" && e["hosts"] == json!([]) && e["agents"] == json!([])),
+            && listed.as_ref().is_some_and(|e| e["connection"]["provider"] == PROVIDER && e["hosts"] == json!([]) && e["agents"] == json!([])),
         format!("{grant}; {listed:?}"),
     );
 
@@ -226,69 +224,20 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         &linked_run,
     );
 
-    // Explicit disconnect of single-account provider -> Vault shows `review` immediately, fetch fails closed,
-    // and reconnecting does NOT silently revive prior consent until explicitly re-approved.
+    // A disconnect stops the lend at once; connecting the account again is
+    // all it takes to work again, as for an agent: nothing to approve twice.
     let off = shell_with(api, &ada_session, "DELETE", &format!("/api/connections/{PROVIDER}"), None)?;
     anyhow::ensure!(off.status == 200, "disconnect {PROVIDER}: {off}");
-    let after_off = vault_entry(api, &ada, "oauth-cal")?;
     let run_off = spell(api, &ada, &cal, "cl-after-off", "https://oauth.test/v1/me")?;
     let (url2, cookie2, _) = granting_at(api, &ada_session, PROVIDER, "ada-cal", None, "read")?;
     let reconnected = back(api, &url2, Some(&ada_session), Some(&cookie2))?;
     anyhow::ensure!(reconnected.status == 200, "reconnect {PROVIDER}: {reconnected}");
-    let after_reconn = vault_entry(api, &ada, "oauth-cal")?;
     let run_reconn = spell(api, &ada, &cal, "cl-after-reconn", "https://oauth.test/v1/me")?;
     s.ok(
-        "disconnect invalidates consent (Vault shows review, fetch fails closed) and reconnect does not silently revive it",
-        after_off.as_ref().is_some_and(|e| e["connectionState"] == "review")
-            && run_off["status"] == "held"
-            && after_reconn.as_ref().is_some_and(|e| e["connectionState"] == "review")
-            && run_reconn["status"] == "held",
-        format!("off: {after_off:?} / {run_off}; reconn: {after_reconn:?} / {run_reconn}"),
+        "a disconnect stops the lent app's fetch, and connecting the account again makes it work with no other step",
+        run_off["status"] == "held" && run_off["error"].as_str().is_some_and(|e| e.contains("connect")) && run_reconn["status"] == "succeeded",
+        format!("off: {run_off}; reconnected: {run_reconn}"),
     );
-
-    // Explicit re-approval restores active status and fetch succeeds again.
-    let rev = after_reconn.as_ref().and_then(|e| e["revision"].as_str()).context("revision")?.to_string();
-    let reapprove = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [{ "app": cal, "key": "API_KEY" }],
-            "held": rev
-        })),
-    )?;
-    let run_reapproved = spell(api, &ada, &cal, "cl-reapproved", "https://oauth.test/v1/me")?;
-    s.ok(
-        "explicit re-approval restores active state and live fetches succeed again",
-        reapprove.status == 200 && reapprove.body["connectionState"] == "active" && run_reapproved["status"] == "succeeded",
-        format!("{reapprove}; {run_reapproved}"),
-    );
-
-    // Replacing a single account directly via sign-in (without DELETE) invalidates prior consent immediately.
-    let (url_rep, cookie_rep, _) = granting_at(api, &ada_session, PROVIDER, "replacement-ada", None, "read")?;
-    let switched = back(api, &url_rep, Some(&ada_session), Some(&cookie_rep))?;
-    let after_switch = vault_entry(api, &ada, "oauth-cal")?;
-    let run_switched = spell(api, &ada, &cal, "cl-switched", "https://oauth.test/v1/me")?;
-    s.ok(
-        "replacing a single-account connection directly through sign-in moves Vault to review and blocks fetches",
-        switched.status == 200
-            && after_switch.as_ref().is_some_and(|e| e["connectionState"] == "review")
-            && run_switched["status"] == "held",
-        format!("{switched}; {after_switch:?}; {run_switched}"),
-    );
-    let rev2 = after_switch.as_ref().and_then(|e| e["revision"].as_str()).context("revision2")?.to_string();
-    let reapprove2 = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [{ "app": cal, "key": "API_KEY" }],
-            "held": rev2
-        })),
-    )?;
-    anyhow::ensure!(reapprove2.status == 200, "reapprove2: {reapprove2}");
 
     // Multi-account lifecycle: lend `work_id` (read) to `work_app` and `home_id` (write) to `home_app`.
     let (work_app, _) = jobs_fragment(s, api, &ada, "work-cal", |_| {})?;
@@ -308,41 +257,27 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         format!("work: {w_ok}; home: {h_ok}"),
     );
 
-    // Same-account reauthorization with EXPANDED scopes (mail.read -> mail.read + files.read) fails closed to `review`!
+    // Reconnecting the same account of several, with wider scopes and then
+    // narrower ones, keeps its lend working.
     connect_several(api, &ada_session, "work-cal", None, json!({ "access": "write", "account": work_id }))?;
-    let work_expanded = vault_entry(api, &ada, "several-work")?;
-    let work_run_exp = spell(api, &ada, &work_app, "cl-work-exp", &url_several)?;
-    s.ok(
-        "expanding OAuth scopes on a lent account requires fresh approval (connectionState: review, fetch refused)",
-        work_expanded.as_ref().is_some_and(|e| e["connectionState"] == "review") && work_run_exp["status"] == "held",
-        format!("{work_expanded:?}; {work_run_exp}"),
-    );
-
-    // Approve expanded scopes, then narrow back to mail.read -> stays active!
-    let w_rev = work_expanded.as_ref().and_then(|e| e["revision"].as_str()).context("work rev")?.to_string();
-    let w_reapp = api.signed(&ada, "PUT", "/api/vault/several-work", Some(&json!({ "connection": { "provider": SEVERAL, "account": work_id }, "apps": [{ "app": work_app, "key": "API_KEY" }], "held": w_rev })))?;
-    anyhow::ensure!(w_reapp.status == 200, "reapprove work: {w_reapp}");
+    let work_wider = spell(api, &ada, &work_app, "cl-work-wider", &url_several)?;
     connect_several(api, &ada_session, "work-cal", Some("mail.read openid"), json!({ "access": "write", "account": work_id }))?;
-    let work_narrowed = vault_entry(api, &ada, "several-work")?;
-    let work_run_narrow = spell(api, &ada, &work_app, "cl-work-narrow", &url_several)?;
+    let work_narrower = spell(api, &ada, &work_app, "cl-work-narrower", &url_several)?;
     s.ok(
-        "narrowing OAuth scopes on the same verified account keeps the grant active",
-        work_narrowed.as_ref().is_some_and(|e| e["connectionState"] == "active") && work_run_narrow["status"] == "succeeded",
-        format!("{work_narrowed:?}; {work_run_narrow}"),
+        "reconnect the same account of several, wider or narrower; its lent app still reads",
+        work_wider["status"] == "succeeded" && work_narrower["status"] == "succeeded",
+        format!("wider: {work_wider}; narrower: {work_narrower}"),
     );
 
-    // Disconnecting `work_id` invalidates `several-work` (`review`) while `several-home` stays `active` and working!
+    // Disconnecting `work_id` stops `several-work` while `several-home` carries on.
     let off_work = shell_with(api, &ada_session, "DELETE", &format!("/api/connections/{SEVERAL}?account={work_id}"), None)?;
     anyhow::ensure!(off_work.status == 200, "disconnect work: {off_work}");
-    let w_after = vault_entry(api, &ada, "several-work")?;
-    let h_after = vault_entry(api, &ada, "several-home")?;
+    let w_after = spell(api, &ada, &work_app, "cl-work-off", &url_several)?;
     let h_still = spell(api, &ada, &home_app, "cl-home-still", &url_several)?;
     s.ok(
-        "disconnecting one multi-account invalidates only its Vault grant while sibling accounts stay active",
-        w_after.as_ref().is_some_and(|e| e["connectionState"] == "review")
-            && h_after.as_ref().is_some_and(|e| e["connectionState"] == "active")
-            && h_still["status"] == "succeeded",
-        format!("work: {w_after:?}; home: {h_after:?}; fetch: {h_still}"),
+        "disconnecting one account of several stops only its lend while a sibling account's carries on",
+        w_after["status"] == "held" && h_still["status"] == "succeeded",
+        format!("work: {w_after}; home: {h_still}"),
     );
 
     // CLI end-to-end: `fragment vault set --connection ...`, `fragment vault list`, `fragment vault rm`.
@@ -364,21 +299,16 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         cli_set["connection"]["provider"] == SEVERAL
             && cli_set["connection"]["account"] == home_id
             && cli_list_out.status.success()
-            && cli_list_text.contains(&format!("connection:{SEVERAL}/{home_id} (active)"))
+            && cli_list_text.contains(&format!("connection:{SEVERAL}/{home_id}"))
             && cli_ran["status"] == "succeeded"
             && cli_rm["removed"] == true,
         format!("set: {cli_set}; list: {cli_list_text}; fetch: {cli_ran}; rm: {cli_rm}"),
     );
 
-    // Cosmetic account label change (like profile rename / ordinary refresh) preserves consent.
+    // An account's label changing at the provider changes nothing of its lend.
     s.workos.label(ada_email, PROVIDER, "renamed-ada@oauth.test");
-    let o_renamed = vault_entry(api, &ada, "oauth-cal")?;
     let o_run_renamed = spell(api, &ada, &cal, "cl-oauth-renamed", "https://oauth.test/v1/me")?;
-    s.ok(
-        "cosmetic account label changes do not invalidate consent; Vault stays active and fetches succeed",
-        o_renamed.as_ref().is_some_and(|e| e["connectionState"] == "active") && o_run_renamed["status"] == "succeeded",
-        format!("{o_renamed:?}; {o_run_renamed}"),
-    );
+    s.ok("a connected account renamed at its provider keeps its lend working", o_run_renamed["status"] == "succeeded", &o_run_renamed);
 
     // Deleting and recreating an app under the same name (new life) revokes access until explicitly renewed (`renew`).
     let (life_app, first_life) = jobs_fragment(s, api, &ada, "life-lend", |_| {})?;
@@ -418,7 +348,7 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         format!("del={}; remade={remade_run}; renewed={renewed}; run={renewed_run}", del_app.status),
     );
 
-    // Real browser check of Settings -> Secrets: connected account cards, Review/Approve again, and Lend dialog.
+    // Real browser check of Settings -> Secrets: connected account cards, one whose account is gone, and the Lend dialog.
     if let Some(mut b) = s.browser()? {
         let wait = Duration::from_secs(30);
         b.set_cookie(&api.base, "fragment_session", &ada_session)?;
@@ -459,35 +389,40 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
             let dialog_mobile = b.eval(&page, dialog_check_js)?;
             b.viewport(&page, 1280, 900, false)?;
             b.eval(&page, "document.querySelector('#settings-secrets dialog[data-add-connection=\"1\"]')?.close()")?;
-            // Also open the `several-work` detail sheet and confirm it shows Review state and Approve again.
+            // Also open the `several-work` sheet, whose account was disconnected: it says so and where to connect it.
             b.eval(&page, "document.querySelector('#settings-secrets [data-secret=\"several-work\"] [data-action=\"open\"]')?.click()")?;
-            let review_open = b.until(&page, "document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]')?.open === true", wait);
-            let review_sheet = b.eval(
+            let gone_open = b.until(&page, "document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]')?.open === true", wait);
+            let gone_sheet = b.eval(
                 &page,
-                "(() => { const d = document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]'); return d ? { hasApprove: !!d.querySelector('[data-action=\"approve-connection\"]'), text: d.textContent } : null; })()",
+                "(() => { const d = document.querySelector('#settings-secrets [data-secret-sheet=\"several-work\"]'); return d ? { hasApprove: !!d.querySelector('[data-action=\"approve-connection\"]'), hasRemove: !!d.querySelector('[data-action=\"remove-secret\"]'), text: d.textContent } : null; })()",
             )?;
             if let Ok(dir) = std::env::var("FRAGMENT_FIN1101_SHOTS") {
                 let dir = std::path::PathBuf::from(dir);
                 std::fs::create_dir_all(&dir)?;
+                for (name, w, h, mobile) in [("vault-sheet-not-connected-1280-light.png", 1280, 900, false), ("vault-sheet-not-connected-390-light.png", 390, 844, true)] {
+                    b.viewport(&page, w, h, mobile)?;
+                    b.color_scheme(&page, "light")?;
+                    let _ = b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+                    b.screenshot(&page, &dir.join(name))?;
+                }
                 b.viewport(&page, 1280, 900, false)?;
-                b.color_scheme(&page, "light")?;
-                let _ = b.eval(&page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
-                b.screenshot(&page, &dir.join("vault-review-sheet-1280-light.png"))?;
             }
             s.ok(
-                "Settings -> Secrets renders connected account cards, Review state, and Lend connected account dialog with no preselected app at desktop and mobile widths",
+                "Settings -> Secrets renders connected account cards, one whose account is gone, and Lend connected account dialog with no preselected app at desktop and mobile widths",
                 dialog_open
-                    && review_open
+                    && gone_open
                     && cards["hasAddConn"] == true
                     && cards["oauth"].as_str().is_some_and(|t| t.contains("renamed-ada@oauth.test") && !t.contains("undefined"))
                     && cards["home"].as_str().is_some_and(|t| t.contains("home-cal@oauth.test") && !t.contains("undefined"))
-                    && cards["work"].as_str().is_some_and(|t| t.contains("Review account access") && !t.contains("undefined"))
-                    && review_sheet["hasApprove"] == true
+                    && cards["work"].as_str().is_some_and(|t| t.contains("Not connected") && !t.contains("undefined"))
+                    && gone_sheet["hasApprove"] == false
+                    && gone_sheet["hasRemove"] == true
+                    && gone_sheet["text"].as_str().is_some_and(|t| t.contains("in Settings → Connections"))
                     && dialog_desktop["app"] == ""
                     && dialog_desktop["disabled"] == true
                     && dialog_desktop["fits"] == true
                     && dialog_mobile["fits"] == true,
-                json!({ "cards": cards, "desktop": dialog_desktop, "mobile": dialog_mobile, "review": review_sheet }),
+                json!({ "cards": cards, "desktop": dialog_desktop, "mobile": dialog_mobile, "gone": gone_sheet }),
             );
         } else {
             s.ok("Settings -> Secrets shows connected account cards in real browser", false, "card never rendered");
@@ -495,161 +430,9 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
         b.close(page)?;
     }
 
-    // Two-app stale-consent isolation: adding or renewing one app while the entry
-    // awaits review is refused (409) so existing apps are never silently approved,
-    // while removing an app stays allowed and returns its kept `review` status.
-    let oa_rev = vault_entry(api, &ada, "oauth-cal")?.and_then(|e| e["revision"].as_str().map(str::to_string)).context("oa rev")?;
-    let _ = api.signed(&ada, "DELETE", "/api/vault/life-oauth", None)?;
-    let bind_two = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [{ "app": cal, "key": "API_KEY" }, { "app": life_app, "key": "API_KEY" }],
-            "held": oa_rev
-        })),
-    )?;
-    anyhow::ensure!(bind_two.status == 200, "bind two apps: {bind_two}");
-    // Recreate `life_app` (new life) and replace PROVIDER -> entry enters `review`.
-    let del_life2 = api.signed(&ada, "DELETE", &format!("/api/f/{life_app}"), None)?;
-    anyhow::ensure!(del_life2.status == 200, "del life2: {del_life2}");
-    let remade2 = s.create(api, &ada, &life_app)?;
-    ship(s, &remade2, JOBS_APP, JOBS_JSON);
-    make_members_only(api, &ada, &life_app)?;
-    let (url_rep2, cookie_rep2, _) = granting_at(api, &ada_session, PROVIDER, "review-two-apps", None, "read")?;
-    let switched2 = back(api, &url_rep2, Some(&ada_session), Some(&cookie_rep2))?;
-    anyhow::ensure!(switched2.status == 200, "switch2: {switched2}");
-    let stale_entry = vault_entry(api, &ada, "oauth-cal")?.context("stale oauth-cal")?;
-    let stale_rev = stale_entry["revision"].as_str().context("stale rev")?.to_string();
-    // 1) Adding a third app while awaiting review -> 409 Conflict, `cal` still refused.
-    let add_while_stale = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [
-                { "app": cal, "key": "API_KEY" },
-                { "app": life_app, "key": "API_KEY" },
-                { "app": cli_app, "key": "API_KEY" }
-            ],
-            "held": stale_rev
-        })),
-    )?;
-    // 2) Renewing `life_app` while awaiting review -> 409 Conflict, `cal` still refused.
-    let renew_while_stale = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [{ "app": cal, "key": "API_KEY" }, { "app": life_app, "key": "API_KEY" }],
-            "renew": [life_app],
-            "held": stale_rev
-        })),
-    )?;
-    let cal_still_blocked = spell(api, &ada, &cal, "cl-two-blocked", "https://oauth.test/v1/me")?;
-    // 3) Pure removal of `life_app` while awaiting review -> 200, returns `review` (not `active`), `cal` still refused.
-    let rm_one_stale = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [{ "app": cal, "key": "API_KEY" }],
-            "held": stale_rev
-        })),
-    )?;
-    let cal_after_rm_one = spell(api, &ada, &cal, "cl-two-after-rm", "https://oauth.test/v1/me")?;
-    // 4) Explicit re-approval of remaining `[cal]` -> 200 `active` and `cal` succeeds again.
-    let after_rm_rev = rm_one_stale.body["revision"].as_str().context("after rm rev")?.to_string();
-    let explicit_approve = api.signed(
-        &ada,
-        "PUT",
-        "/api/vault/oauth-cal",
-        Some(&json!({
-            "connection": { "provider": PROVIDER },
-            "apps": [{ "app": cal, "key": "API_KEY" }],
-            "held": after_rm_rev
-        })),
-    )?;
-    let cal_after_approve = spell(api, &ada, &cal, "cl-two-approved", "https://oauth.test/v1/me")?;
-    s.ok(
-        "adding or renewing an app while awaiting review is refused (409); pure removal succeeds returning kept review status without approving remaining apps",
-        stale_entry["connectionState"] == "review"
-            && add_while_stale.status == 409
-            && renew_while_stale.status == 409
-            && cal_still_blocked["status"] == "held"
-            && rm_one_stale.status == 200
-            && rm_one_stale.body["connectionState"] == "review"
-            && cal_after_rm_one["status"] == "held"
-            && explicit_approve.status == 200
-            && explicit_approve.body["connectionState"] == "active"
-            && cal_after_approve["status"] == "succeeded",
-        json!({
-            "add": [add_while_stale.status, add_while_stale.body],
-            "renew": [renew_while_stale.status, renew_while_stale.body],
-            "blocked": cal_still_blocked,
-            "rmOne": [rm_one_stale.status, rm_one_stale.body],
-            "afterRmOne": cal_after_rm_one,
-            "approve": [explicit_approve.status, explicit_approve.body],
-            "afterApprove": cal_after_approve
-        }),
-    );
-
-    // Lost import reply + Registry restart + expired IMPORT_HELD hold on BOTH
-    // single-account replacement AND unverified multi-account reauthorization:
-    // durable pre-import invalidation keeps old grants in `review` and blocked.
-    let (lost_single_url, lost_single_cookie, _) = granting_at(api, &ada_session, PROVIDER, "lost-reply-single", None, "read")?;
-    s.workos.defer_next_import();
-    let lost_single_cb = back(api, &lost_single_url, Some(&ada_session), Some(&lost_single_cookie))?;
-    let landed_single = s.workos.land_deferred_import();
-    // Restart node (drops all in-memory Registry state) and expire `connection_imports`.
-    s.stop()?;
-    let api = s.start(false)?;
-    let forget1 = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "forgetUncertainImports" })))?;
-    anyhow::ensure!(forget1.status == 200, "forget uncertain 1: {forget1}");
-    let after_lost_single = vault_entry(&api, &ada, "oauth-cal")?;
-    let run_lost_single = spell(&api, &ada, &cal, "cl-lost-single", "https://oauth.test/v1/me")?;
-    s.ok(
-        "single-account replacement whose import reply is lost stays in review and refuses fetches after restart and hold expiry",
-        lost_single_cb.status != 200
-            && landed_single
-            && after_lost_single.as_ref().is_some_and(|e| e["connectionState"] == "review")
-            && run_lost_single["status"] == "held",
-        json!({ "cb": lost_single_cb.status, "landed": landed_single, "vault": after_lost_single, "run": run_lost_single }),
-    );
-
-    // Unverified multi-account reauthorization (no ID token / missing sub) whose
-    // import reply is lost: pre-import invalidation survives hold expiry.
-    s.workos.omit_next_id_token();
-    let auth_unverified = shell_with(&api, &ada_session, "POST", &format!("/api/connections/{SEVERAL}/authorize"), Some(&json!({ "access": "write", "account": home_id })))?;
-    anyhow::ensure!(auth_unverified.status == 200, "authorize unverified {SEVERAL}: {auth_unverified}");
-    let unv_cookie = auth_unverified.cookies().into_iter().find(|c| c.starts_with("fragment_connection=")).context("unv cookie")?;
-    let mut unv_to = reqwest::Url::parse(auth_unverified.body["url"].as_str().context("unv authorize url")?)?;
-    unv_to.query_pairs_mut().append_pair("account", "home-unverified");
-    let unv_consent = api.external(unv_to.as_str())?;
-    anyhow::ensure!(unv_consent.status == 302, "unv consent: {unv_consent}");
-    s.workos.defer_next_import();
-    let unv_cb = back(&api, &unv_consent.header("location"), Some(&ada_session), Some(&unv_cookie))?;
-    let landed_unv = s.workos.land_deferred_import();
-    let forget2 = api.unsigned("POST", "/api/test/registry", Some(&json!({ "signins": "forgetUncertainImports" })))?;
-    anyhow::ensure!(forget2.status == 200, "forget uncertain 2: {forget2}");
-    let after_lost_unv = vault_entry(&api, &ada, "several-home")?;
-    let run_lost_unv = spell(&api, &ada, &home_app, "cl-lost-unv", &url_several)?;
-    s.ok(
-        "unverified multi-account reauthorization whose import reply is lost stays in review and refuses fetches after hold expiry",
-        unv_cb.status != 200
-            && landed_unv
-            && after_lost_unv.as_ref().is_some_and(|e| e["connectionState"] == "review")
-            && run_lost_unv["status"] == "held",
-        json!({ "cb": unv_cb.status, "landed": landed_unv, "vault": after_lost_unv, "run": run_lost_unv }),
-    );
-
     // Cleanup remaining Vault entries cleanly.
     let rm = api.signed(&ada, "DELETE", "/api/vault/oauth-cal", None)?;
-    let after_rm = spell(&api, &ada, &cal, "cl-after-rm", "https://oauth.test/v1/me")?;
+    let after_rm = spell(api, &ada, &cal, "cl-after-rm", "https://oauth.test/v1/me")?;
     s.ok(
         "removing the Vault connection entry stops app access immediately",
         rm.status == 200 && rm.body["removed"] == true && after_rm["status"] == "held",
