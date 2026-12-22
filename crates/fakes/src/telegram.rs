@@ -329,11 +329,11 @@ mod tests {
         assert_eq!(send("sendAudio", &body, "multipart/form-data; boundary=fragment-1"), 400, "an audio file's field is `audio`");
         assert_eq!(send("sendDocument", b"{\"chat_id\":42}", "application/json"), 400, "an upload is a form");
         assert_eq!(tg.uploads().len(), 1);
-        let voice = form("fragment-2", &[Field { name: "chat_id", filename: None, content_type: None, data: b"42" }, Field { name: "voice", filename: Some("speech.mp3"), content_type: Some("audio/mpeg"), data: b"ID3" }]).unwrap();
+        let voice = form("fragment-2", &[Field { name: "chat_id", filename: None, content_type: None, data: b"42" }, Field { name: "voice", filename: Some("speech.ogg"), content_type: Some("audio/ogg"), data: b"OggS" }]).unwrap();
         assert_eq!(send("sendVoice", &voice, "multipart/form-data; boundary=fragment-2"), 200);
         assert_eq!(send("sendAudio", &voice, "multipart/form-data; boundary=fragment-2"), 400, "an audio file's field is `audio`, not `voice`");
         let up = tg.uploads().pop().unwrap();
-        assert_eq!((up.method.as_str(), up.field.as_str(), up.name.as_deref(), up.content_type.as_deref(), up.bytes.as_slice()), ("sendVoice", "voice", Some("speech.mp3"), Some("audio/mpeg"), b"ID3".as_slice()));
+        assert_eq!((up.method.as_str(), up.field.as_str(), up.name.as_deref(), up.content_type.as_deref(), up.bytes.as_slice()), ("sendVoice", "voice", Some("speech.ogg"), Some("audio/ogg"), b"OggS".as_slice()));
         assert_eq!(tg.uploads().len(), 2);
     }
 

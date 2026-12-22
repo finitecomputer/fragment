@@ -3018,8 +3018,9 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
             && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
         json!({ "sent": tg.sent(), "upload": up.map(|u| json!({ "method": u.method, "chat_id": u.chat_id, "field": u.field, "name": u.name, "type": u.content_type, "bytes": String::from_utf8_lossy(&u.bytes), "with_length": u.with_length })), "reply": drawn, "blob": blob.status }),
     );
-    // a reply's voice (an MP3, as an agent's `text_to_speech` makes one)
-    // goes as a voice message (FIN-1293)
+    // a reply's spoken MP3 (Hermes' `text_to_speech` default) goes as
+    // audio, as Hermes' own Telegram adapter sends it; only Ogg Opus is a
+    // voice message (FIN-1293)
     deliver(Telegram::message(19, PAUL, "Paul", "speak to me"), Some(HOOK))?;
     let speech = || tg.uploads().into_iter().find(|u| u.name.as_deref() == Some("speech.mp3"));
     let spoken = s.eventually(wake, || speech().is_some());
@@ -3027,10 +3028,10 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     let blob = api.signed(c.owner, "GET", &format!("/api/f/{name}/blobs/{}", said["body"]["attachments"][0]["sha256"].as_str().unwrap_or("")), None)?;
     let up = speech();
     s.ok(
-        "its agent's voice reply reaches Telegram as a voice message (`sendVoice`), its MP3 the chat's blob, sent with its length (FIN-1293)",
+        "its agent's spoken MP3 reaches Telegram as audio (`sendAudio`, as Hermes sends an MP3), its bytes the chat's blob, sent with its length (FIN-1293)",
         spoken
             && blob.status == 200
-            && up.as_ref().is_some_and(|u| u.method == "sendVoice" && u.chat_id == PAUL.to_string() && u.field == "voice" && u.content_type.as_deref() == Some("audio/mpeg") && u.bytes == blob.bytes && u.with_length)
+            && up.as_ref().is_some_and(|u| u.method == "sendAudio" && u.chat_id == PAUL.to_string() && u.field == "audio" && u.content_type.as_deref() == Some("audio/mpeg") && u.bytes == blob.bytes && u.with_length)
             && sent("speak to me").is_some(),
         json!({ "upload": up.map(|u| json!({ "method": u.method, "field": u.field, "name": u.name, "type": u.content_type, "bytes": u.bytes.len(), "with_length": u.with_length })), "blob": blob.status, "reply": said }),
     );

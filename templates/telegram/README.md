@@ -123,9 +123,10 @@ where that frame can't sign in, in a tab.
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
   image up to 10 MB as a photo (`sendPhoto`, which Telegram compresses
-  as it shows it), an Ogg Opus, MP3 or M4A file as a voice message
-  (`sendVoice`: an agent's `text_to_speech` reply plays in the chat),
-  other audio as an audio file (`sendAudio`), and anything else, or a
+  as it shows it), an Ogg Opus file as a voice message (`sendVoice`,
+  played in the chat), MP3, M4A and other audio as an audio file
+  (`sendAudio`), as Hermes' own Telegram adapter sends them, and
+  anything else, or a
   file Telegram will not take as its kind (an image too wide for a
   photo, a voice message from an account that takes none from bots), as
   a document with its name and type (`sendDocument`). At most
