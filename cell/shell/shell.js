@@ -31,7 +31,7 @@ import { createChatList, newestChat } from "./chat-list.js";
 import { createSessionArchive } from "./session-archive.js";
 import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
-import { createOnboarding } from "./onboarding.js";
+import { createOnboarding, signInHref } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { EMBEDDED, framedNotice } from "./embedded.js";
 import { createNotifications, openChangelog } from "./notifications.js";
@@ -2509,7 +2509,7 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, p
   notices: () => state.notices, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); viewTaken(c); }, computerIs, reopenSettings, openScreen, markOffer,
-  reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
+  reads: () => reads, load, signInHref, openPage: (url) => openPage(url), openNoticeLink,
   onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
   // the open chat, its agents and where it keeps room, for a notice about
@@ -3081,7 +3081,7 @@ const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirst
 // Retry only a confirmed release mismatch, at 3, 6, 12, 24, then 30s,
 // bounded by eight minutes; other failures keep their usual Try again.
 const READ_DEPLOY_WAIT_MS = 8 * 60_000;
-const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
+const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false, signedOut: false };
 async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
@@ -3154,6 +3154,7 @@ async function load(changed = false) {
   if (listRead.error && !listRead.deploying) {
     reads.updating = false;
     reads.listFailed = true;
+    signedOutIs(listRead.error.status === 401);
     renderComputer();
     throw listRead.error;
   }
@@ -3163,6 +3164,7 @@ async function load(changed = false) {
   const left = deploying ? READ_DEPLOY_WAIT_MS - (Date.now() - reads.since) : 0;
   reads.updating = left > 0 && ![listRead, computerRead, noticesRead].some((r) => r.error && !r.deploying);
   reads.listFailed = !!listRead.error;
+  signedOutIs(false);
   if (reads.updating) {
     reads.timer = setTimeout(() => load().catch(() => {}), Math.min(reads.wait, left));
     reads.wait = Math.min(reads.wait * 2, 30_000);
@@ -3272,14 +3274,39 @@ function watchOn(watching, placeOf) {
     socketOn(watching, ws, placeOf);
   }, () => {
     watching.socket = null;
+    if (reads.signedOut) return;
     watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   });
 }
+// Whether no one is signed in here any more (their session ran out, or
+// ended in another tab): each read of the list says (`load`), and nothing
+// else. Then no wait brings a live list back, so none is waited for, and
+// the band says so with Sign in (computer.js `pageRow`). The page stays as
+// it is, for an app's window may hold words this page can't see. Looked at
+// again, it reads the list again, and once that answers its live lists
+// open again.
+function signedOutIs(on) {
+  const before = reads.signedOut;
+  reads.signedOut = on;
+  if (on) for (const w of [watching, watchingThere]) clearTimeout(w.timer);
+  else if (before) watchAgain();
+}
+// each live list that is shut opens again now
+function watchAgain() {
+  if (watching.on && !watching.socket) watchList();
+  if (watchingThere.on && !watchingThere.socket) watchThere();
+}
+// A browser hides why an upgrade was refused, so a socket that shut before
+// it opened asks who is signed in, as the fragment library's does
+// (cell/client.mjs, `checkedFrameCookie`): no one, and the list is read again.
+const askWho = () => api("GET", "/api/identities/me").catch((e) => { if (e.status === 401) listChanged(); });
 function socketOn(watching, ws, placeOf) {
   watching.socket = ws;
+  let opened = false;
   const opening = setTimeout(() => ws.close(), LIST_OPEN_WAIT_MS + watching.wait);
   ws.onopen = () => {
+    opened = true;
     clearTimeout(opening);
     watching.wait = 1000;
     listChanged();
@@ -3302,14 +3329,18 @@ function socketOn(watching, ws, placeOf) {
       watching.on = false;
       return;
     }
+    if (reads.signedOut) return;
+    // (the platform's own, at a private home, is refused by its key's: home-place.ts)
+    if (!opened && placeOf() === places.here) askWho();
     watching.timer = setTimeout(() => watchOn(watching, placeOf), watching.wait * (0.5 + Math.random()));
     watching.wait = Math.min(watching.wait * 2, 30_000);
   };
 }
 // back on the page, a socket waiting to open again opens now
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && watching.on && !watching.socket) watchList();
-  if (!document.hidden && watchingThere.on && !watchingThere.socket) watchThere();
+  if (document.hidden) return;
+  if (reads.signedOut) listChanged();
+  else watchAgain();
 });
 
 const refresh = createSessionRefresh({

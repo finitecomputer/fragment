@@ -2,6 +2,11 @@ import { seatOffer } from "./billing.js";
 import { ownComputer } from "./agent-runtimes.js";
 import { PHASE } from "./computer.js";
 
+// Sign In, back to this view with what its address carries. It is a
+// sign-in, not a switch: one WorkOS answers from a session it holds in the
+// browser comes back here too, as that account.
+export const signInHref = () => `/auth/login?screen_hint=sign-in&return=${encodeURIComponent(location.pathname + location.search)}`;
+
 export function createOnboarding({ api, ui, account, fragments, computer, navigation, reads, load, skillsFragment, rosterChanged, platformHosted = () => {} }) {
   const { $, el, notice } = ui;
   const { person, isGuest, setGuest, told } = account;
@@ -164,14 +169,12 @@ export function createOnboarding({ api, ui, account, fragments, computer, naviga
   const SUBTITLE = "Superintelligent agents for you and your organization";
   function signIn() {
     // back to this view, with what its address carries (a mailed trial's
-    // code), whichever screen of AuthKit's each opens on. Sign In is a
-    // sign-in, not a switch: one WorkOS answers from a session it holds in
-    // the browser comes back here too, as that account.
+    // code), whichever screen of AuthKit's each opens on
     const back = location.pathname + location.search;
     const go = el("a", "primary", "Sign Up");
     go.href = `/auth/login?screen_hint=sign-up&return=${encodeURIComponent(back)}`;
     const other = el("a", "secondary splash-secondary", "Sign In");
-    other.href = `/auth/login?screen_hint=sign-in&return=${encodeURIComponent(back)}`;
+    other.href = signInHref();
     firstRun(el("h1", null, PITCH), el("p", null, SUBTITLE), go, other);
   }
   // "Use another account" (`POST /auth/switch`, docs/api.md, Sign-in), back
