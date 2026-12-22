@@ -527,6 +527,12 @@ pub struct Turn {
     pub before: Option<String>,
     #[serde(skip)]
     pub open: Option<OpenReply>,
+    /// The door its chat is of its agent when it was admitted
+    /// (`ChatView::door`; `TurnStart::door`), kept so its continuation
+    /// after a restart, before the chat's members are read again, is the
+    /// same chat to its runtime. A state from before holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub door: Option<String>,
 }
 
 /// What a turn is asked (`Engine::admit`).
@@ -1517,9 +1523,10 @@ impl Engine {
                 let turn = running.filter(|_| item.how == How::Steer);
                 crate::ev!("command.aside", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "turn": turn });
                 let simplex = self.mirror(&agent.fragment) == Some(fragment);
+                let door = self.views.get(fragment).and_then(|v| v.door.clone());
                 // its agent's runtime, whose menu it is on
                 let runtime = self.runtime_of(&agent.fragment);
-                self.out.push(Effect::Runtime { runtime, command: Command::Aside { agent: agent.fragment.clone(), fragment: fragment.to_string(), chat_name: label(fragment).to_string(), simplex, turn, id, by: record.principal.clone(), by_name: asker_name, text } });
+                self.out.push(Effect::Runtime { runtime, command: Command::Aside { agent: agent.fragment.clone(), fragment: fragment.to_string(), chat_name: label(fragment).to_string(), simplex, door, turn, id, by: record.principal.clone(), by_name: asker_name, text } });
             }
             _ => self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &as_command, 0, Ask::Command),
         }
@@ -1769,6 +1776,7 @@ impl Engine {
             place: None,
             before: None,
             open: None,
+            door: self.views.get(fragment).and_then(|v| v.door.clone()),
         };
         self.dirty = true;
         if let Some(why) = refusal {
@@ -2042,6 +2050,7 @@ impl Engine {
             place: cut.place,
             before: cut.before,
             open: None,
+            door: cut.door,
         };
         self.state.turns.insert(id, turn);
         self.dirty = true;
@@ -2275,6 +2284,7 @@ impl Engine {
                 Some(before) => format!("{line}\n{before}"),
                 None => line.clone(),
             }),
+            door: t.door.clone(),
         };
         crate::ev!("turn.handed", { "turn": id, "agent": agent, "fragment": t.fragment, "command": t.command, "runtime": runtime });
         self.handed.insert(id.to_string(), runtime.clone());

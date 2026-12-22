@@ -3,8 +3,12 @@
 //! `crates/fakes/src/relay_gateway.rs`, tag `celld-final`, and brought to
 //! the ops the release actually sends: `draft`, `prompt`, `send_media`):
 //!
-//! - dials `<url>/relay` with its token, says `hello`, reads the descriptor,
-//!   and dials again (with backoff) whenever the socket ends, unless away;
+//! - dials `<url>/relay` with its token, says a `hello` for each platform it
+//!   fronts (`relay`, `telegram`: the image's `GATEWAY_RELAY_PLATFORMS`),
+//!   keeps the descriptors by platform, and dials again (with backoff)
+//!   whenever the socket ends, unless away; an inbound of a platform with no
+//!   descriptor yet is acked and refused, as Hermes' admission refuses it
+//!   (`permission_denied`), with no turn;
 //! - each inbound is acked, then its turn runs concurrently with other
 //!   chats': first an empty bracket (`👀`, off, `✅`: the real one's for a
 //!   message it took while its gateway was starting, sent here before
@@ -18,7 +22,8 @@
 //!   edit fails, and the turn goes on without the command; its reply as
 //!   `draft` frames, then one `send` answering the
 //!   message; `👀` off; `✅`. An `interrupt_inbound` mid-turn stops it: `👀`
-//!   off only;
+//!   off only. A turn whose event says `telegram` (a Telegram door's chat)
+//!   ends `👍`, or `👎` where others end `❌`, as Hermes' adapter acks one;
 //! - `clarify` asks as Hermes' clarify with choices does: a `prompt` of
 //!   `prompt_kind: "clarify"` (`❓ Which color?`: `c0` red, `c1` blue,
 //!   `other`); a choice is acked `✅ <choice>`, `other` asks `✏️ Type your
@@ -111,6 +116,11 @@ pub struct Seen {
     pub interrupted: u64,
     /// Every `interrupt_inbound` heard, a turn running for it or not.
     pub interrupts_heard: u64,
+    /// The session key each named, in order.
+    pub interrupt_keys: Vec<String>,
+    /// The inbounds refused, a platform's with no descriptor (their message
+    /// ids).
+    pub refused: Vec<String>,
     /// Ops it sent, in order.
     pub ops: Vec<String>,
     /// While away it does not dial.
@@ -319,7 +329,11 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
         }
         let _ = sink.close().await;
     });
-    gw.send(json!({ "type": "hello", "platform": "relay", "botId": "" }));
+    for platform in wire::PLATFORMS {
+        gw.send(json!({ "type": "hello", "platform": platform, "botId": "" }));
+    }
+    // the descriptors this dial heard, by platform
+    let mut described = std::collections::BTreeSet::new();
     // bounded by the socket
     loop {
         let m = tokio::select! {
@@ -344,13 +358,19 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
         for line in text.split('\n').filter(|l| !l.trim().is_empty()) {
             let Ok(f) = serde_json::from_str::<Value>(line) else { continue };
             match f["type"].as_str() {
+                Some("descriptor") => {
+                    described.insert(f["descriptor"]["platform"].as_str().unwrap_or("").to_string());
+                }
                 Some("outbound_result") => {
                     if let Some(tx) = gw.pending.lock().unwrap().remove(f["requestId"].as_str().unwrap_or("")) {
                         let _ = tx.send(f["result"].clone());
                     }
                 }
                 Some("interrupt_inbound") => {
-                    seen.lock().unwrap().interrupts_heard += 1;
+                    seen.lock().map(|mut s| {
+                        s.interrupts_heard += 1;
+                        s.interrupt_keys.push(f["session_key"].as_str().unwrap_or("").to_string());
+                    }).unwrap();
                     let chat = f["chat_id"].as_str().unwrap_or("").to_string();
                     if let Some(tx) = gw.turns.lock().unwrap().get(&chat) {
                         let _ = tx.send(Heard::Interrupt);
@@ -364,6 +384,15 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
                         continue;
                     }
                     let event = f["event"].clone();
+                    if !described.contains(event["source"]["platform"].as_str().unwrap_or("")) {
+                        // `relay inbound refused (permission_denied) …;
+                        // acknowledged, not replayed`
+                        seen.lock().unwrap().refused.push(event["message_id"].as_str().unwrap_or("").to_string());
+                        if let Some(b) = f["bufferId"].as_str() {
+                            gw.send(json!({ "type": "inbound_ack", "bufferId": b }));
+                        }
+                        continue;
+                    }
                     seen.lock().unwrap().heard.push(event.clone());
                     if let Some(b) = f["bufferId"].as_str() {
                         gw.send(json!({ "type": "inbound_ack", "bufferId": b }));
@@ -439,6 +468,13 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
     let chat = event["source"]["chat_id"].as_str().unwrap_or("").to_string();
     let mid = event["message_id"].as_str().unwrap_or("").to_string();
     let react = |emoji: &str, remove: bool| json!({ "op": "react", "chat_id": chat, "message_id": mid, "emoji": emoji, "remove": remove });
+    // its outcome's reaction by the event's platform, as Hermes' Relay
+    // adapter picks them (`_ack_emoji`: Telegram's `👍`/`👎`, every other
+    // platform's `✅`/`❌`)
+    let (ok, failed) = match event["source"]["platform"].as_str() {
+        Some("telegram") => ("👍", "👎"),
+        _ => ("✅", "❌"),
+    };
     // A message Hermes takes while its gateway starts is bracketed once,
     // with nothing inside, as its startup restore queues it, before the
     // turn's own bracket when it runs (v0.21.5's `_handle_message` and
@@ -447,7 +483,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
     // every turn has it, so every test passes the rule that ends a turn.
     gw.act(react("👀", false)).await;
     gw.act(react("👀", true)).await;
-    gw.act(react("✅", false)).await;
+    gw.act(react(ok, false)).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     gw.act(react("👀", false)).await;
     gw.seen.lock().unwrap().begun.push(mid.clone());
@@ -480,7 +516,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
         }
         gw.act(send("the final answer")).await;
         gw.act(react("👀", true)).await;
-        gw.act(react("✅", false)).await;
+        gw.act(react(ok, false)).await;
         return;
     }
     if message.contains("fail") {
@@ -488,7 +524,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
         // `❌` with nothing said, then its notice as a send answering nothing
         // (`_notify_turn_error`)
         gw.act(react("👀", true)).await;
-        gw.act(react("❌", false)).await;
+        gw.act(react(failed, false)).await;
         gw.act(json!({ "op": "send", "chat_id": chat, "content": FAILURE, "reply_to": null, "metadata": {} })).await;
         return;
     }
@@ -570,7 +606,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
         }
         if text.contains("only") {
             gw.act(react("👀", true)).await;
-            gw.act(react("✅", false)).await;
+            gw.act(react(ok, false)).await;
             return;
         }
     }
@@ -715,7 +751,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
         gw.act(json!({ "op": "send", "chat_id": chat, "content": wire::UNEXPECTED_SILENCE, "reply_to": mid, "metadata": { "reply_to_message_id": mid, "notify": true } })).await;
         done();
         gw.act(react("👀", true)).await;
-        gw.act(react("✅", false)).await;
+        gw.act(react(ok, false)).await;
         return;
     }
     if let Some(url) = text.split_whitespace().find_map(|w| w.strip_prefix("picture:")) {
@@ -742,7 +778,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
     let outside = text.contains("outside turn");
     if outside {
         gw.act(react("👀", true)).await;
-        gw.act(react("✅", false)).await;
+        gw.act(react(ok, false)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     if text.contains("send a film") {
@@ -765,7 +801,7 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
     }
     if !outside {
         gw.act(react("👀", true)).await;
-        gw.act(react("✅", false)).await;
+        gw.act(react(ok, false)).await;
     }
     if text.contains("notice") {
         gw.act(json!({ "op": "send", "chat_id": chat, "content": REVIEWED, "reply_to": null, "metadata": {} })).await;

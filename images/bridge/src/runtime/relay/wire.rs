@@ -16,9 +16,34 @@ use crate::records::{valid_post_id, Call, Category, NoticeCategory, PromptOption
 
 /// The contract this connector speaks.
 pub const CONTRACT_VERSION: u64 = 1;
-/// The platform the descriptor names: Hermes' own generic `relay`, so none
-/// of its per-platform branches (Slack's threads, Telegram's emoji) apply.
+/// The default platform: Hermes' own generic `relay`, so none of its
+/// per-platform branches (Slack's threads, Telegram's emoji) apply, and
+/// the first descriptor's (the session default Hermes keeps). Every chat's
+/// inbound says it but a Telegram door's (`platform`).
 pub const PLATFORM: &str = "relay";
+/// The platform a chat that is its agent's Telegram door says it is
+/// (`TurnStart::door`; FIN-1293). Hermes then treats it as its own
+/// Telegram does: its `text_to_speech` makes Ogg Opus, which the
+/// connector sends as a voice bubble (`OPUS_VOICE_PLATFORMS`), its turns
+/// end at `👍` or `👎` (`acks`), and its session is keyed by it
+/// (`session_key`).
+pub const TELEGRAM: &str = "telegram";
+/// Every platform this connector's chats say they are, the default first:
+/// what the gateway is told it fronts (`GATEWAY_RELAY_PLATFORMS`, so a
+/// session restored after a restart still answers through this socket:
+/// Hermes' `fronts_platform`), a descriptor for each (`descriptors`), and
+/// what the image configures for each (hermes-boot's `profile_config`).
+pub const PLATFORMS: [&str; 2] = [PLATFORM, TELEGRAM];
+
+/// The platform a chat says it is to Hermes, by the door it is of its agent:
+/// a Telegram door's is `telegram`; every other chat's `relay`, whichever
+/// door (a Slack door's rooms are chats of their own: `chat_id`).
+pub fn platform(door: Option<&str>) -> &'static str {
+    match door {
+        Some(TELEGRAM) => TELEGRAM,
+        _ => PLATFORM,
+    }
+}
 /// A dial's token is good this much past its `exp` (the guest's own clock,
 /// so this is only a safety margin).
 pub const TOKEN_SKEW_S: i64 = 120;
@@ -34,6 +59,16 @@ pub const CURSOR: &str = " ▉";
 pub const STARTED: &str = "👀";
 pub const DONE: &str = "✅";
 pub const FAILED: &str = "❌";
+
+/// The reactions that end a turn on `platform`, as Hermes' Relay adapter
+/// picks them by its event's platform (`_ACK_EMOJI_BY_PLATFORM`): done and
+/// failed, Telegram's `👍` and `👎`, every other's `DONE` and `FAILED`.
+pub fn acks(platform: &str) -> (&'static str, &'static str) {
+    match platform {
+        TELEGRAM => ("👍", "👎"),
+        _ => (DONE, FAILED),
+    }
+}
 
 /// The ops this connector takes (the descriptor's `supported_ops`). Of
 /// decision 21's list, `task_card` exists in v0.21.5 but Hermes sends it
@@ -110,7 +145,7 @@ pub fn verify(header: Option<&str>, gateway_id: &str, secret: &str, now_s: i64) 
 /// A frame from the gateway.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FromGateway {
-    /// One per fronted identity on each dial: answer with a descriptor.
+    /// One per fronted identity on each dial: answer with the descriptors.
     Hello,
     /// An action, answered by `outbound_result` under the same id (Hermes
     /// waits 30 s for it).
@@ -230,13 +265,18 @@ fn line(v: Value) -> String {
     out
 }
 
-/// The answer to each `hello`: the gateway's required keys and the ops
-/// this connector takes. Draft streaming on, so a reply streams as `draft`
-/// frames and its final arrives as one `send`.
-pub fn descriptor() -> String {
-    line(json!({ "type": "descriptor", "descriptor": {
+/// The answer to each `hello`: a descriptor for every platform this
+/// connector's chats are (`PLATFORMS`, the default first), each the
+/// gateway's required keys and the ops this connector takes, the same for
+/// each. Hermes keeps one per platform, and refuses a chat's message until
+/// its platform's has come (`permission_denied`: its `_relay_connector`),
+/// so all of them go at a dial's first `hello`, before any message is
+/// handed again. Draft streaming on, so a reply streams as `draft` frames
+/// and its final arrives as one `send`.
+pub fn descriptors() -> Vec<String> {
+    PLATFORMS.iter().map(|platform| line(json!({ "type": "descriptor", "descriptor": {
         "contract_version": CONTRACT_VERSION,
-        "platform": PLATFORM,
+        "platform": platform,
         "label": "Fragment",
         "max_message_length": MESSAGE_MAX_CHARS,
         "supports_draft_streaming": true,
@@ -245,7 +285,7 @@ pub fn descriptor() -> String {
         "markdown_dialect": "markdown",
         "len_unit": "chars",
         "supported_ops": SUPPORTED_OPS,
-    } }))
+    } }))).collect()
 }
 
 pub fn result(request_id: &str, result: Value) -> String {
@@ -316,20 +356,21 @@ pub fn room_of_chat_id(chat: &str) -> Option<&str> {
 
 /// The session Hermes keeps for one agent's chat: one per chat, shared by
 /// everyone in it (`group_sessions_per_user: false`), in its profile's
-/// namespace (Hermes' `build_session_key`).
-pub fn session_key(profile: &str, chat: &str) -> String {
+/// namespace, keyed by the platform its inbound says (`platform`; Hermes'
+/// `build_session_key`).
+pub fn session_key(profile: &str, platform: &str, chat: &str) -> String {
     let ns = match profile {
         "" | "default" => "main".to_string(),
         "main" => "main~".to_string(),
         p => p.to_string(),
     };
-    format!("agent:{ns}:{PLATFORM}:group:{chat}")
+    format!("agent:{ns}:{platform}:group:{chat}")
 }
 
 /// Stops a chat's running turn (never a `/stop` message: one while the
 /// session is busy stalls Hermes' reader).
-pub fn interrupt(profile: &str, chat: &str) -> String {
-    line(json!({ "type": "interrupt_inbound", "session_key": session_key(profile, chat), "chat_id": chat }))
+pub fn interrupt(profile: &str, platform: &str, chat: &str) -> String {
+    line(json!({ "type": "interrupt_inbound", "session_key": session_key(profile, platform, chat), "chat_id": chat }))
 }
 
 /// A message of a chat's, as Hermes reads it.
@@ -337,6 +378,8 @@ pub fn interrupt(profile: &str, chat: &str) -> String {
 pub struct Inbound<'a> {
     pub chat: &'a str,
     pub chat_name: &'a str,
+    /// The platform its chat says it is (`platform`).
+    pub platform: &'a str,
     /// The profile that answers it (Hermes' multiplexed gateway routes on it).
     pub profile: &'a str,
     /// Its id to Hermes, who drops one delivered twice by it.
@@ -421,7 +464,7 @@ fn event(m: &Inbound, buffer_id: &str, text: &str, prompt_response: Option<Value
         "text": text,
         "message_id": m.message_id,
         "source": {
-            "platform": PLATFORM,
+            "platform": m.platform,
             "chat_id": m.chat,
             "chat_type": "group",
             "chat_name": m.chat_name,
@@ -939,15 +982,20 @@ mod tests {
 
     #[test]
     fn what_is_sent_is_one_frame_a_line() {
-        let d = descriptor();
-        assert!(d.ends_with('\n'));
-        let v: Value = serde_json::from_str(d.trim_end()).unwrap();
-        for k in ["contract_version", "platform", "label", "max_message_length", "supports_draft_streaming", "supports_edit", "supports_threads", "markdown_dialect", "len_unit"] {
-            assert!(!v["descriptor"][k].is_null(), "the gateway requires {k}");
+        let ds = descriptors();
+        let named: Vec<Value> = ds.iter().map(|d| serde_json::from_str::<Value>(d.trim_end()).unwrap()["descriptor"]["platform"].clone()).collect();
+        assert_eq!(named, vec![json!(PLATFORM), json!(TELEGRAM)], "one for each platform, the default first");
+        for d in &ds {
+            assert!(d.ends_with('\n') && d.matches('\n').count() == 1);
+            let v: Value = serde_json::from_str(d.trim_end()).unwrap();
+            for k in ["contract_version", "platform", "label", "max_message_length", "supports_draft_streaming", "supports_edit", "supports_threads", "markdown_dialect", "len_unit"] {
+                assert!(!v["descriptor"][k].is_null(), "the gateway requires {k}");
+            }
+            assert_eq!(v["descriptor"]["supported_ops"], json!(SUPPORTED_OPS));
+            assert_eq!(v["descriptor"]["max_message_length"], json!(MESSAGE_MAX_CHARS), "ours, on every platform");
         }
-        assert_eq!(v["descriptor"]["supported_ops"], json!(SUPPORTED_OPS));
         let media = vec![("http://127.0.0.1:1/relay/media/m1".to_string(), "image/png".to_string())];
-        let m = Inbound { chat: "talk--k3x9/juniper--k3x9", chat_name: "talk", profile: "juniper--k3x9", message_id: "12", user_id: "npub1bob", user_name: "bob", text: "/new please", media: &media, context: None, command: false, quote: None, topic: None };
+        let m = Inbound { chat: "talk--k3x9/juniper--k3x9", chat_name: "talk", platform: PLATFORM, profile: "juniper--k3x9", message_id: "12", user_id: "npub1bob", user_name: "bob", text: "/new please", media: &media, context: None, command: false, quote: None, topic: None };
         let i: Value = serde_json::from_str(inbound(&m, "b4").trim_end()).unwrap();
         assert_eq!(i["bufferId"], "b4");
         assert_eq!(i["event"]["message_id"], "12");
@@ -962,10 +1010,16 @@ mod tests {
         let a: Value = serde_json::from_str(prompt_answer(&Inbound { media: &[], ..m.clone() }, "a1", "ab.12", "once").trim_end()).unwrap();
         assert_eq!(a["event"]["prompt_response"], json!({ "prompt_id": "ab.12", "option_id": "once" }));
         assert_eq!(a["event"]["text"], "/once");
-        let s: Value = serde_json::from_str(interrupt("juniper--k3x9", "talk--k3x9/juniper--k3x9").trim_end()).unwrap();
+        let s: Value = serde_json::from_str(interrupt("juniper--k3x9", PLATFORM, "talk--k3x9/juniper--k3x9").trim_end()).unwrap();
         assert_eq!(s, json!({ "type": "interrupt_inbound", "session_key": "agent:juniper--k3x9:relay:group:talk--k3x9/juniper--k3x9", "chat_id": "talk--k3x9/juniper--k3x9" }));
-        assert_eq!(session_key("default", "c"), "agent:main:relay:group:c");
-        assert_eq!(session_key("main", "c"), "agent:main~:relay:group:c");
+        assert_eq!(session_key("default", PLATFORM, "c"), "agent:main:relay:group:c");
+        assert_eq!(session_key("main", PLATFORM, "c"), "agent:main~:relay:group:c");
+        // a Telegram door's chat: its inbound, its session and its Stop say telegram
+        let tg: Value = serde_json::from_str(inbound(&Inbound { platform: platform(Some("telegram")), media: &[], ..m.clone() }, "b8").trim_end()).unwrap();
+        assert_eq!(tg["event"]["source"]["platform"], "telegram");
+        assert_eq!(i["event"]["source"]["platform"], "relay", "any other chat's: relay");
+        let s: Value = serde_json::from_str(interrupt("juniper--k3x9", TELEGRAM, "telegram--k3x9/juniper--k3x9").trim_end()).unwrap();
+        assert_eq!(s["session_key"], "agent:juniper--k3x9:telegram:group:telegram--k3x9/juniper--k3x9");
         // a command of the menu, sent as one by the agent's owner, is said as it is
         let cmd: Value = serde_json::from_str(inbound(&Inbound { text: "/usage", command: true, media: &[], ..m.clone() }, "b6").trim_end()).unwrap();
         assert_eq!(cmd["event"]["text"], "/usage");
@@ -985,7 +1039,7 @@ mod tests {
     fn its_owners_simplex_chat_says_so_as_its_topic() {
         assert_eq!(topic(true), Some(SIMPLEX_TOPIC));
         assert_eq!(topic(false), None);
-        let m = Inbound { chat: "c", chat_name: "juniper-simplex", profile: "juniper--k3x9", message_id: "12", user_id: "npub1paul", user_name: "paul", text: "water the basil", media: &[], context: None, command: false, quote: None, topic: topic(true) };
+        let m = Inbound { chat: "c", chat_name: "juniper-simplex", platform: PLATFORM, profile: "juniper--k3x9", message_id: "12", user_id: "npub1paul", user_name: "paul", text: "water the basil", media: &[], context: None, command: false, quote: None, topic: topic(true) };
         let i: Value = serde_json::from_str(inbound(&m, "b1").trim_end()).unwrap();
         assert_eq!((&i["event"]["source"]["chat_topic"], &i["event"]["source"]["user_name"], &i["event"]["text"]), (&json!(SIMPLEX_TOPIC), &json!("paul"), &json!("water the basil")));
         assert!(i["event"].get("context").is_none(), "nothing beside the message: a voice memo's transcript reads as its message");
@@ -999,6 +1053,21 @@ mod tests {
     /// A side question's answer is read by its glyph line, in every
     /// locale of v0.21.6 (`💬 /btw: "…"`, `💬 /btw : « … »`, `💬 /btw:「…」`);
     /// its start (`💬 Side question: …`) answers the question's own message.
+    /// Goal (FIN-1293): a Telegram door's chat is Telegram to Hermes, and
+    /// ends at Telegram's reactions; any other door's chat, or a chat that is
+    /// no door, is `relay`, ending at its own.
+    #[test]
+    fn a_telegram_doors_chat_is_telegram_to_hermes() {
+        assert_eq!(platform(Some("telegram")), TELEGRAM);
+        for door in [None, Some("slack"), Some("simplex"), Some("Telegram"), Some("")] {
+            assert_eq!(platform(door), PLATFORM, "{door:?}");
+        }
+        assert_eq!(acks(TELEGRAM), ("👍", "👎"));
+        assert_eq!(acks(PLATFORM), (DONE, FAILED));
+        assert_eq!(PLATFORMS[0], PLATFORM, "the default first: the descriptor's, and the first hello's");
+        assert!(PLATFORMS.contains(&TELEGRAM));
+    }
+
     #[test]
     fn a_side_questions_answer() {
         for yes in ["💬 /btw: \"which file?\"\n\nmain.rs", "💬 /btw : « quel fichier »\n\nmain.rs", "  💬 /btw:「どの」\n\nmain.rs", "❌ /btw failed: \"x\"\nno model", "❌ A /btw sikertelen: \"x\"\nno"] {
@@ -1023,8 +1092,8 @@ mod tests {
         // a room's: a session of its own, in the same chat of the same agent
         assert_eq!(chat_id("slack--k3x9", "juniper--k3x9", Some("C0123")), "slack--k3x9/juniper--k3x9/C0123");
         assert_eq!(split_chat_id(&chat_id("slack--k3x9", "juniper--k3x9", Some("C0123"))), Some(("slack--k3x9", "juniper--k3x9")));
-        assert_ne!(session_key("juniper--k3x9", &chat_id("slack--k3x9", "juniper--k3x9", Some("C0123"))), session_key("juniper--k3x9", &chat_id("slack--k3x9", "juniper--k3x9", Some("D0456"))));
-        assert_ne!(session_key("juniper--k3x9", &chat_id("slack--k3x9", "juniper--k3x9", Some("C0123"))), session_key("juniper--k3x9", &chat_id("slack--k3x9", "juniper--k3x9", None)));
+        assert_ne!(session_key("juniper--k3x9", PLATFORM, &chat_id("slack--k3x9", "juniper--k3x9", Some("C0123"))), session_key("juniper--k3x9", PLATFORM, &chat_id("slack--k3x9", "juniper--k3x9", Some("D0456"))));
+        assert_ne!(session_key("juniper--k3x9", PLATFORM, &chat_id("slack--k3x9", "juniper--k3x9", Some("C0123"))), session_key("juniper--k3x9", PLATFORM, &chat_id("slack--k3x9", "juniper--k3x9", None)));
         assert_eq!(room_of_chat_id(&chat_id("slack--k3x9", "juniper--k3x9", Some("C0123"))), Some("C0123"));
         assert_eq!(room_of_chat_id(&chat_id("slack--k3x9", "juniper--k3x9", None)), None);
         assert_eq!(room_of_chat_id("slack--k3x9/juniper--k3x9/../x"), None);

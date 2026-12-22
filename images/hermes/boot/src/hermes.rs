@@ -440,7 +440,12 @@ pub fn managed_config(disabled_plugins: &[String], card_timeout_s: u64) -> Strin
     // the profile's config with this overlay merged over it (its
     // `_load_gateway_config`, under the profile's scope).
     y.push_str("display:\n  busy_input_mode: \"queue\"\n  tool_progress: \"off\"\n  long_running_notifications: false\n  interim_assistant_messages: false\n");
-    y.push_str("platforms:\n  relay:\n    gateway_restart_notification: false\n");
+    // A Telegram door's chat is `telegram` to Hermes (`wire::PLATFORMS`), and
+    // Hermes reads these per platform: no restart notice there either, and
+    // no native Telegram of Hermes' own (the Relay delivers it: Hermes'
+    // `resolve_delivery_transport` lets an enabled Relay take a platform
+    // whose native adapter is off).
+    y.push_str("platforms:\n  relay:\n    gateway_restart_notification: false\n  telegram:\n    enabled: false\n    gateway_restart_notification: false\n");
     // No technical approvals (Paul, 2026-10-14: its people are not technical,
     // and a question about a command makes no sense to them; finite-mono ran
     // Hermes so). `off` is Hermes' own switch past its approval gate: a
@@ -467,7 +472,13 @@ pub fn managed_config(disabled_plugins: &[String], card_timeout_s: u64) -> Strin
     // (`ASKING`), knows the files they attach are on its computer
     // (`FILES`), and that a voice memo's words are already in its message
     // (`VOICE`).
-    y.push_str(&format!("platform_hints:\n  relay:\n    append: {}\n", q(&relay_hint())));
+    // Each platform our chats say they are (`wire::PLATFORMS`) is told the
+    // same, and only this: Hermes' own Telegram hint is not among them (its
+    // Telegram plugin is left out, `lean_plugins`).
+    y.push_str("platform_hints:\n");
+    for platform in wire::PLATFORMS {
+        y.push_str(&format!("  {platform}:\n    append: {}\n", q(&relay_hint())));
+    }
     // A voice memo's transcript is no message of its own: the agent hears it
     // and answers once (one reply a turn, #160). The gateway reads this from
     // its own home's config, with this overlay merged over it; each profile
@@ -1247,7 +1258,20 @@ pub fn gateway_env(listen: &str, gateway_id: &str, secret: &str) -> String {
     // Computer DO already paces a computer's restarts.
     // HERMES_STREAM_RETRIES: `STREAM_RETRIES`, so a stalled call reaches its
     // fallback after two stale timeouts (`profile_config`).
-    format!("GATEWAY_RELAY_URL=http://{listen}\nGATEWAY_RELAY_ID={gateway_id}\nGATEWAY_RELAY_SECRET={secret}\nHERMES_GATEWAY_BUSY_INPUT_MODE=queue\nHERMES_GATEWAY_NO_SUPERVISE=1\nGATEWAY_MULTIPLEX_PROFILES=true\nRELAY_HOME_CHANNEL=none\nHERMES_AUTO_CONTINUE_FRESHNESS=1\nHERMES_GATEWAY_MAX_STARTS=0\nHERMES_STREAM_RETRIES={STREAM_RETRIES}\n")
+    // GATEWAY_RELAY_PLATFORMS: every platform the bridge's chats say they are
+    // (`wire::PLATFORMS`, `relay` first, the descriptor's): a Telegram door's
+    // chat is `telegram` to Hermes (FIN-1293), and a session of it restored
+    // after a restart answers through the Relay only when the Relay says it
+    // fronts that platform (Hermes' `fronts_platform`).
+    let platforms = relay_platforms();
+    format!("GATEWAY_RELAY_URL=http://{listen}\nGATEWAY_RELAY_ID={gateway_id}\nGATEWAY_RELAY_SECRET={secret}\nGATEWAY_RELAY_PLATFORMS={platforms}\nHERMES_GATEWAY_BUSY_INPUT_MODE=queue\nHERMES_GATEWAY_NO_SUPERVISE=1\nGATEWAY_MULTIPLEX_PROFILES=true\nRELAY_HOME_CHANNEL=none\nHERMES_AUTO_CONTINUE_FRESHNESS=1\nHERMES_GATEWAY_MAX_STARTS=0\nHERMES_STREAM_RETRIES={STREAM_RETRIES}\n")
+}
+
+/// The platforms the Relay fronts, as `GATEWAY_RELAY_PLATFORMS` says them
+/// (`wire::PLATFORMS`): the gateway's, and the boot's sweep of cut turns'
+/// (`SETTLE_CUT_TURNS`, which reads them as Hermes does).
+pub fn relay_platforms() -> String {
+    wire::PLATFORMS.join(",")
 }
 
 /// A profile's directory, under the Hermes home: the bridge's, which
@@ -1306,7 +1330,10 @@ for p in sys.argv[1:]:
         epoch = begin_runtime_epoch(db, instance_id="fragment-boot")
         recover_session_inputs(db, epoch=epoch)
         roots = []
-        for s in db.list_gateway_sessions(platform="relay", active_only=False):
+        # every platform the Relay fronts (GATEWAY_RELAY_PLATFORMS: relay, and a Telegram door's telegram)
+        from gateway.relay import relay_platform_identities
+        sessions = [s for platform, _ in relay_platform_identities() for s in db.list_gateway_sessions(platform=platform, active_only=False)]
+        for s in sessions:
             lineage = db.get_compression_lineage(s["id"])
             root = lineage[0] if lineage else s["id"]
             if root not in roots:
@@ -1507,7 +1534,7 @@ mod tests {
             assert!(cut_turns_settled(bad).is_err(), "{bad:?}");
         }
         // only Hermes' own runtime and session code writes, as its /discard does
-        for uses in ["from hermes_state import SessionDB", "begin_runtime_epoch(", "recover_session_inputs(", "resolve_unknown_session_input(", "close_discarded_turn(", "cancel_session_input(", "is_unattended(row)", "list_gateway_sessions(platform=\"relay\"", "get_compression_lineage(", "list_session_admissions(db, session_id=root)", "{\"target_session_id\": root}"] {
+        for uses in ["from hermes_state import SessionDB", "begin_runtime_epoch(", "recover_session_inputs(", "resolve_unknown_session_input(", "close_discarded_turn(", "cancel_session_input(", "is_unattended(row)", "from gateway.relay import relay_platform_identities", "for platform, _ in relay_platform_identities() for s in db.list_gateway_sessions(platform=platform, active_only=False)", "get_compression_lineage(", "list_session_admissions(db, session_id=root)", "{\"target_session_id\": root}"] {
             assert!(SETTLE_CUT_TURNS.contains(uses), "{uses}");
         }
         for never in ["sqlite3", "execute(", "SELECT", "DELETE", "UPDATE", "INSERT"] {
@@ -1935,6 +1962,7 @@ mod tests {
         assert!(!e.contains("KEY") && !e.contains("TOKEN"), "no credential, and none held: {e}");
         let env = gateway_env("127.0.0.1:8650", "computer", &"s".repeat(32));
         assert!(env.contains("GATEWAY_RELAY_URL=http://127.0.0.1:8650\n"));
+        assert!(env.contains("\nGATEWAY_RELAY_PLATFORMS=relay,telegram\n") && relay_platforms() == "relay,telegram", "the Relay fronts a Telegram door's chats, `relay` first (the descriptor's): {env}");
         assert!(env.contains("HERMES_GATEWAY_BUSY_INPUT_MODE=queue"));
         assert!(env.contains("HERMES_AUTO_CONTINUE_FRESHNESS=1\n"), "a turn a restart cut short is never auto-continued");
         assert!(env.contains("HERMES_GATEWAY_MAX_STARTS=0\n"), "no start is slept for the starts before it");
@@ -2110,7 +2138,8 @@ mod tests {
         assert!(m.contains("\napprovals:\n  mode: \"off\"\n  timeout: 3600\n  destructive_slash_confirm: false\n"), "{m}");
         assert!(m.contains("\nsecurity:\n  allow_lazy_installs: false\n  protected_instruction_files: false\n"), "{m}");
         assert!(!m.contains("smart") && !m.contains("yolo") && !m.contains("command_allowlist"), "{m}");
-        assert!(m.contains(&format!("\nplatform_hints:\n  relay:\n    append: {}\n", q(&relay_hint()))) && relay_hint().starts_with(ASKING), "every agent in our chats is told how to ask: {m}");
+        assert!(m.contains(&format!("\nplatform_hints:\n  relay:\n    append: {0}\n  telegram:\n    append: {0}\n", q(&relay_hint()))) && relay_hint().starts_with(ASKING), "every agent in our chats, a Telegram door's too, is told how to ask: {m}");
+        assert!(m.contains("\nplatforms:\n  relay:\n    gateway_restart_notification: false\n  telegram:\n    enabled: false\n    gateway_restart_notification: false\n"), "no restart notice in any chat of ours, and no Telegram of Hermes' own: {m}");
         for said in ["not technical", "Never ask them to approve a command, a file, a path or code", "in plain words", "the clarify tool and its choices", "public", "someone new", "an email", "spend their money"] {
             assert!(ASKING.contains(said), "{said}: {ASKING}");
         }

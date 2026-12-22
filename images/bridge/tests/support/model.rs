@@ -50,6 +50,9 @@
 //! - of a message with channel context before it (`[Recent channel
 //!   messages]\n…\n\n[New message]\n…`, the platform's note after a cut
 //!   turn), only the message after `[New message]` is acted on;
+//! - `say aloud: <words>` is a `text_to_speech` call that speaks them,
+//!   and its answer attaches what the tool made, as its `media_tag` says
+//!   it (`[[audio_as_voice]]` where Hermes marks it a voice message);
 //! - a last user message saying `stall` is held `STALL_S` before any of
 //!   its answer is sent (a model that streams nothing, as Workers AI's
 //!   DeepSeek did on 2026-10-09), on any model but the route's `fallback`,
@@ -67,7 +70,10 @@
 //! `{"text": …}`. As the intercept does, it refuses one that names no agent,
 //! by `x-fragment-agent` or by its key (`Authorization: Bearer
 //! agent:<name>`), and records the key, the form's fields and the audio's
-//! size.
+//! size. And speech, `POST /v1/audio/speech` in OpenAI's shape (Hermes'
+//! `openai` speech, which asks for Opus where its chat's platform wants
+//! voice messages): `SPOKEN_OGG` for `opus`, `SPOKEN_MP3` for any other
+//! format, each request recorded.
 
 #![allow(dead_code)]
 
@@ -274,6 +280,18 @@ pub const SLOW_IMAGE: Duration = Duration::from_secs(6);
 /// The image the model's server serves at `/generated/…png`: a 1×1 PNG,
 /// one pixel of the agents' violet.
 pub const IMAGE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\x58\xd1\xfd\xea\x3f\x00\x07\x19\x03\x1d\x5b\xc5\x9f\x97\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+/// The speech the model's server says, by the format asked: an Ogg's
+/// first page for `opus`, an MP3's head for any other (test bytes, not a
+/// recording: Hermes reads only their container's mark).
+pub const SPOKEN_OGG: &[u8] = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00OpusHead scripted speech";
+pub const SPOKEN_MP3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00 scripted speech";
+
+/// Speech, answered as OpenAI's `/v1/audio/speech` answers it.
+fn speech(body: &Value) -> Response<Body> {
+    let (media_type, bytes) = if body["response_format"] == "opus" { ("audio/ogg", SPOKEN_OGG) } else { ("audio/mpeg", SPOKEN_MP3) };
+    Response::builder().status(StatusCode::OK).header("content-type", media_type).body(http_body_util::Full::new(bytes::Bytes::from_static(bytes))).unwrap()
+}
+
 /// What Hermes' memory review saves (its `memory` tool, `add`).
 pub const REMEMBERED: &str = "Paul tests the bridge in Docker.";
 
@@ -450,6 +468,8 @@ pub fn answer(body: &Value) -> (String, Option<Value>) {
     let write = last_user.lines().find_map(|l| l.split_once("write: ").map(|(_, p)| p.trim().to_string())).filter(|p| !p.is_empty());
     // `code: <python>`: Hermes' execute_code runs that line
     let code = last_user.lines().find_map(|l| l.split_once("code: ").map(|(_, p)| p.trim().to_string())).filter(|p| !p.is_empty());
+    // `say aloud: <words>`: Hermes' text_to_speech speaks them
+    let aloud = last_user.lines().find_map(|l| l.split_once("say aloud: ").map(|(_, w)| w.trim().to_string())).filter(|w| !w.is_empty());
     // `clarify: <question> | <choice> | …`: Hermes' clarify asks it, with those choices
     let clarify = last_user.lines().find_map(|l| l.split_once("clarify: ").map(|(_, q)| q.split('|').map(|p| p.trim().to_string()).collect::<Vec<_>>())).filter(|q| !q[0].is_empty());
     // `ask: <teammate>: <question>`: the image's fragment_ask asks it
@@ -464,6 +484,12 @@ pub fn answer(body: &Value) -> (String, Option<Value>) {
         rest.split(['\n', '"']).next().unwrap_or(rest).trim_end_matches('\\').to_string()
     });
     if let Some(result) = tool_result {
+        if aloud.is_some() {
+            // what the tool made, attached as its media tag says (a voice
+            // message's mark and all)
+            let tag = serde_json::from_str::<Value>(&result).ok().and_then(|r| r["media_tag"].as_str().map(str::to_string));
+            return (tag.map_or_else(|| format!("scripted: the speech tool said: {result}"), |tag| format!("scripted: spoke\n{tag}")), None);
+        }
         if send.is_some() {
             let made: String = result.split_once("made=").map(|(_, rest)| rest.chars().take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\\' | ',')).collect()).unwrap_or_default();
             return (format!("scripted: sent\nMEDIA:{made}"), None);
@@ -570,6 +596,16 @@ pub fn answer(body: &Value) -> (String, Option<Value>) {
             ("scripted: no write_file among my tools".into(), None)
         };
     }
+    if let Some(words) = aloud {
+        let args = json!({ "text": words });
+        return if offered("text_to_speech") {
+            (String::new(), Some(call("text_to_speech", args)))
+        } else if deferred("text_to_speech") {
+            (String::new(), Some(call("tool_call", json!({ "calls": [{ "name": "text_to_speech", "arguments": args }] }))))
+        } else {
+            ("scripted: no text_to_speech among my tools".into(), None)
+        };
+    }
     if let Some(q) = clarify {
         let args = json!({ "questions": [{ "question": q[0], "choices": q[1..] }] });
         return if offered("clarify") { (String::new(), Some(call("clarify", args))) } else { ("scripted: no clarify among my tools".into(), None) };
@@ -637,6 +673,10 @@ async fn handle(req: Request<Incoming>, calls: Arc<Mutex<Vec<Call>>>, refused: A
         return answer;
     }
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if path.ends_with("/audio/speech") {
+        calls.lock().unwrap().push(Call { path, model: v["model"].as_str().unwrap_or("").into(), agent, tier, stream: false, body: v.clone(), authorization, at: fragment_bridge::log::now_ms() });
+        return speech(&v);
+    }
     if path.ends_with("/chat/completions") && deploying_until.lock().unwrap().is_some_and(|until| Instant::now() < until) {
         refused.fetch_add(1, Ordering::SeqCst);
         let mut response = net::refusal(StatusCode::SERVICE_UNAVAILABLE, "deploying", "a deploy is going out");
@@ -717,6 +757,21 @@ fn a_memo_is_transcribed_as_the_route_would() {
     let (_, r) = transcription("multipart/form-data; boundary=xx", &form(&[("model", "whisper-1")]), &None, &key);
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     assert_eq!(said_in(&memo).as_deref(), Some("hello from a voice memo"));
+}
+
+#[test]
+fn speech_is_said_and_attached() {
+    let tools = json!([{ "type": "function", "function": { "name": "text_to_speech" } }]);
+    let (_, call) = answer(&json!({ "messages": [{ "role": "user", "content": "[paul] say aloud: the basil is watered" }], "tools": tools }));
+    let call = call.expect("a call");
+    assert_eq!((call["function"]["name"].as_str(), call["function"]["arguments"].as_str()), (Some("text_to_speech"), Some(json!({ "text": "the basil is watered" }).to_string().as_str())));
+    let made = json!({ "success": true, "file_path": "/t/s.ogg", "media_tag": "[[audio_as_voice]]\nMEDIA:/t/s.ogg", "voice_compatible": true }).to_string();
+    let (t, call) = answer(&json!({ "messages": [{ "role": "user", "content": "[paul] say aloud: the basil is watered" }, { "role": "assistant", "tool_calls": [] }, { "role": "tool", "content": made }], "tools": tools }));
+    assert_eq!((t.as_str(), call), ("scripted: spoke\n[[audio_as_voice]]\nMEDIA:/t/s.ogg", None));
+    let (t, _) = answer(&json!({ "messages": [{ "role": "user", "content": "[paul] say aloud: hi" }] }));
+    assert_eq!(t, "scripted: no text_to_speech among my tools");
+    let format = |f: &str| speech(&json!({ "model": "speech", "input": "hi", "response_format": f })).headers()["content-type"].to_str().unwrap().to_string();
+    assert_eq!((format("opus"), format("mp3")), ("audio/ogg".to_string(), "audio/mpeg".to_string()));
 }
 
 #[test]

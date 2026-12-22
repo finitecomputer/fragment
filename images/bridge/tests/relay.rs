@@ -130,6 +130,73 @@ async fn each_room_of_a_door_is_a_chat_of_its_own_to_hermes() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1293, voice bubbles): a chat that is its agent's Telegram door
+/// is a Telegram chat to Hermes. Every inbound there says `source.platform`
+/// `telegram`: its owner's words the door relays, and theirs on the chat's
+/// page, so the chat is one session. Hermes' own `text_to_speech` then makes
+/// a voice bubble's Ogg Opus there (`OPUS_VOICE_PLATFORMS`). Its turns end at
+/// Hermes' Telegram reactions (`👍`, or `👎` for a failed one), and a Stop
+/// there names its Telegram session. Any other chat stays `relay`, its turns
+/// ending at `✅`.
+#[tokio::test]
+async fn a_telegram_door_chat_is_a_telegram_chat_to_hermes() {
+    let (fake, bridge, hermes, _dir) = setup("relay-telegram", &["juniper"]).await;
+    hermes.with(|s| s.turn_ms = 200);
+    let door = fake.connector("telegram", "juniper", Some("telegram"));
+    let plain = fake.chat("talk", &["juniper"]);
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 3).await;
+    let relayed = |text: &str| json!({ "text": text, "to": ["npub1juniper"], "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } });
+    let turn = |chat: &str, said: &Value| records::turn_id("juniper--k3x9", chat, "chat", said["seq"].as_u64().unwrap());
+    let end = |w: &World, chat: &str, t: &str| w.bodies(chat, "work", "turn.end").into_iter().find(|e| e["turn"] == t);
+    let a = turn(&door, &fake.say_as_door(&door, "npub1telegram", relayed("hello from telegram")));
+    fake.until(WAIT, "the relayed message's turn", |w| end(w, &door, &a).is_some()).await;
+    let b = turn(&door, &fake.say(&door, "npub1paul", json!({ "text": "from the page" })));
+    fake.until(WAIT, "the page's turn", |w| end(w, &door, &b).is_some()).await;
+    let c = turn(&door, &fake.say_as_door(&door, "npub1telegram", relayed("fail please")));
+    fake.until(WAIT, "the failed turn", |w| end(w, &door, &c).is_some()).await;
+    let d = turn(&plain, &fake.say(&plain, &person("paul"), json!({ "text": "hello from the web" })));
+    fake.until(WAIT, "the plain chat's turn", |w| end(w, &plain, &d).is_some()).await;
+    let slow = turn(&door, &fake.say_as_door(&door, "npub1telegram", relayed("slow please")));
+    fake.until(WAIT, "a draft", |w| w.drafts.iter().any(|x| x.2 == slow)).await;
+    fake.say(&door, "npub1paul", json!({ "kind": "stop", "turn": slow }));
+    fake.until(WAIT, "the stopped turn's end", |w| end(w, &door, &slow).is_some()).await;
+    fake.with(|w| {
+        assert_eq!(end(w, &door, &a).unwrap()["outcome"], "idle", "its turn ends at 👍");
+        assert_eq!(replies(w, &door).iter().find(|r| r["turn"] == a).map(|r| r["text"].clone()), Some(json!("echo: [paul] hello from telegram")));
+        assert_eq!(end(w, &door, &b).unwrap()["outcome"], "idle");
+        assert_eq!(end(w, &door, &c).unwrap()["outcome"], "error", "a failed one at 👎");
+        assert_eq!(end(w, &plain, &d).unwrap()["outcome"], "idle", "another chat's at ✅");
+        assert_eq!(end(w, &door, &slow).unwrap()["outcome"], "stopped");
+    });
+    hermes.with(|s| {
+        let of = |t: &str| s.heard.iter().find(|e| e["message_id"] == t).cloned().unwrap_or_else(|| panic!("Hermes heard {t}: {:?}", s.heard));
+        for t in [&a, &b, &c, &slow] {
+            assert_eq!(of(t)["source"]["platform"], wire::TELEGRAM, "the Telegram door's chat: {}", of(t));
+            assert_eq!(of(t)["source"]["chat_id"], wire::chat_id(&door, "juniper--k3x9", None));
+        }
+        assert_eq!(of(&d)["source"]["platform"], wire::PLATFORM, "any other chat: {}", of(&d));
+        assert_eq!(s.interrupt_keys, vec![wire::session_key("juniper--k3x9", wire::TELEGRAM, &wire::chat_id(&door, "juniper--k3x9", None))], "the Stop names its Telegram session");
+        assert_eq!(s.interrupt_keys[0], format!("agent:juniper--k3x9:telegram:group:{}", wire::chat_id(&door, "juniper--k3x9", None)));
+        assert_eq!(s.interrupted, 1);
+        assert!(s.refused.is_empty(), "none refused: {:?}", s.refused);
+    });
+    // said while Hermes is away: handed at its next dial, after both
+    // platforms' descriptors, and let in
+    let dials = hermes.with(|s| {
+        s.away = true;
+        s.dials
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let later = turn(&door, &fake.say_as_door(&door, "npub1telegram", relayed("while you were away")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hermes.with(|s| s.away = false);
+    support::until(WAIT, "Hermes dialed again", || hermes.with(|s| s.dials > dials)).await;
+    fake.until(WAIT, "the turn said while it was away", |w| end(w, &door, &later).is_some()).await;
+    fake.with(|w| assert_eq!(end(w, &door, &later).unwrap()["outcome"], "idle", "let in at the dial: {:?}", hermes.with(|s| s.refused.clone())));
+    hermes.with(|s| assert!(s.refused.is_empty(), "none refused: {:?}", s.refused));
+    bridge.stop().await;
+}
+
 /// Goal: a turn ends at its `❌` though it said nothing (only a `✅`
 /// waits for something said: the startup gate's empty bracket's), with no
 /// clock; Hermes' notice after it is no step of the failed turn's but a

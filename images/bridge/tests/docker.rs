@@ -5738,6 +5738,166 @@ async fn a_voice_memo_is_transcribed_through_the_route() {
     assert_eq!(c.exec_out(&["sh", "-c", "find /data -iname '*faster_whisper*' -o -iname 'ctranslate2*' | head -3"]).trim(), "", "no local Whisper installed for it");
 }
 
+// ---- a Telegram door's chat (FIN-1293): a Telegram chat to Hermes ----
+
+/// Hermes' speech delivery, as its text_to_speech ends: Edge's MP3 (its
+/// default speech) in a chat that wants voice messages, and in one that
+/// does not.
+const EDGE_TO_VOICE: &str = r#"import json, os, subprocess, tempfile
+os.chdir('/opt/hermes')
+from tools.tts_tool import _finalize_voice_delivery
+d = tempfile.mkdtemp()
+def mp3(name):
+    p = os.path.join(d, name)
+    subprocess.run(['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-ac', '1', '-y', p], check=True)
+    return p
+voice, as_voice = _finalize_voice_delivery(mp3('telegram.mp3'), 'edge', None, True)
+plain, plain_voice = _finalize_voice_delivery(mp3('relay.mp3'), 'edge', None, False)
+head = open(voice, 'rb').read(64)
+print(json.dumps({'voice': voice, 'as_voice': as_voice, 'ogg': head[:4] == b'OggS', 'opus': b'OpusHead' in head, 'plain': plain, 'plain_voice': plain_voice}))"#;
+
+/// Goal (FIN-1293; Paul, 2026-12-22: a spoken reply to a Telegram door is
+/// Telegram's voice bubble, made by Hermes' own speech): a Telegram door's
+/// chat is a Telegram chat to real Hermes, and every other chat is what it
+/// was. Its relayed message is let in, answered, and its turn ends (at
+/// Hermes' Telegram `👍`), with the plain chat's tools and our hint alone.
+/// Its agent's speech is asked for as Opus and comes back an Ogg marked a
+/// voice message (`[[audio_as_voice]]`), its reply's attachment
+/// `audio/ogg`, where the plain chat's is an MP3 with no mark,
+/// `audio/mpeg`; Hermes' default speech (Edge's MP3) becomes a real Ogg
+/// Opus with the image's ffmpeg. A Stop stops its turn. And a crash
+/// (SIGKILL) or a deploy (SIGTERM) that cuts its turn, the same `/data`,
+/// never wedges it: the cut turn is settled in its Telegram session (a
+/// crash's by the boot's sweep alone), no notice says Hermes went away or
+/// came back, and its next message is answered in the same conversation. Method: the scripted model speaks `say aloud:
+/// <words>` with Hermes' text_to_speech, its `openai` provider pointed at
+/// the model's server for the first life (the managed overlay, which the
+/// boot writes again at each start); Edge's delivery run in Hermes' own
+/// Python.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_telegram_doors_chat_is_a_telegram_chat_to_hermes() {
+    let (fake, model, chat, c) = hermes_running().await;
+    let door = fake.connector("telegram", "juniper", Some("telegram"));
+    // announced on the agent's `tasks`, as the platform does a chat it joins
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", json!({ "kind": "joined", "fragment": door })));
+    within(&fake, &chat, &c, 120_000, "the bridge follows the door's chat", |w| w.follows() >= 3).await;
+    let speech = format!("tts:\n  provider: \"openai\"\n  openai:\n    base_url: \"http://model.fragment.internal:{}/v1\"\n    api_key: \"agent:juniper--k3x9\"\n    model: \"speech\"\n", model.addr.port());
+    assert!(c.exec(&["sh", "-c", &format!("printf '%s' '{speech}' >> /etc/hermes/config.yaml")]), "speech through the model's server");
+    let relayed = |text: &str| json!({ "text": text, "to": ["npub1juniper"], "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } });
+    let turn_of = |chat: &str, said: serde_json::Value| fragment_bridge::records::turn_id("juniper--k3x9", chat, "chat", said["seq"].as_u64().unwrap());
+    let by_telegram = |text: &str| turn_of(&door, fake.say_as_door(&door, "npub1telegram", relayed(text)));
+    let ends = |w: &support::fake::World, chat: &str, turn: &str| w.bodies(chat, "work", "turn.end").into_iter().filter(|e| e["turn"] == turn).collect::<Vec<_>>();
+    let replies = |w: &support::fake::World, chat: &str, turn: &str| w.bodies(chat, "chat", "reply").into_iter().filter(|r| r["turn"] == turn).collect::<Vec<_>>();
+    let attached = |w: &support::fake::World, chat: &str, turn: &str| replies(w, chat, turn).into_iter().filter_map(|r| r["attachments"].as_array().cloned()).flatten().collect::<Vec<_>>();
+    let completions = |from: usize| model.calls.lock().unwrap()[from..].iter().filter(|c| c.path.ends_with("/chat/completions")).cloned().collect::<Vec<_>>();
+    // the request whose last user message says `words`
+    let request = |calls: &[support::model::Call], words: &str| calls.iter().find(|c| c.body["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "user")).is_some_and(|m| content_text(m).contains(words))).map(|c| c.body.clone()).unwrap_or_else(|| panic!("a model request for {words:?}"));
+
+    // let in, answered, ended
+    let hello = by_telegram("hello from telegram");
+    within(&fake, &door, &c, 180_000, "the Telegram turn's end", |w| !ends(w, &door, &hello).is_empty()).await;
+    fake.with(|w| {
+        assert_eq!(ends(w, &door, &hello)[0]["outcome"], "idle", "it ends at Hermes' Telegram 👍: {:?}", ends(w, &door, &hello));
+        assert!(replies(w, &door, &hello).iter().any(|r| r["text"].as_str().is_some_and(|t| t.contains("hello from telegram"))), "answered: {:?}", replies(w, &door, &hello));
+    });
+
+    // speech: Opus asked for, an Ogg marked a voice message, attached as one;
+    // the plain chat's as it was
+    let calls_before = model.calls.lock().unwrap().len();
+    let spoken = by_telegram("say aloud: the basil is watered");
+    within(&fake, &door, &c, 180_000, "the spoken turn's end", |w| !ends(w, &door, &spoken).is_empty()).await;
+    let plain = turn_of(&chat, fake.say(&chat, &person("paul"), json!({ "text": "say aloud: the tomatoes are ripe" })));
+    within(&fake, &chat, &c, 180_000, "the plain chat's spoken turn's end", |w| !ends(w, &chat, &plain).is_empty()).await;
+    let spoke: Vec<serde_json::Value> = model.calls.lock().unwrap()[calls_before..].iter().filter(|c| c.path.ends_with("/audio/speech")).map(|c| c.body.clone()).collect();
+    eprintln!("telegram: speech asked {spoke:?}");
+    let format_of = |words: &str| spoke.iter().find(|b| b["input"].as_str().is_some_and(|i| i.contains(words))).map(|b| b["response_format"].clone());
+    assert_eq!(format_of("the basil is watered"), Some(json!("opus")), "the Telegram chat's speech is asked for as Opus: {spoke:?}");
+    assert_eq!(format_of("the tomatoes are ripe"), Some(json!("mp3")), "the plain chat's as MP3: {spoke:?}");
+    let calls = completions(calls_before);
+    // what the speech tool told the model, in the turn that asked for `words`
+    let made = |words: &str| -> serde_json::Value {
+        calls.iter().filter_map(|c| c.body["messages"].as_array()).filter(|m| m.iter().any(|m| m["role"] == "user" && content_text(m).contains(words))).find_map(|m| m.iter().rev().filter(|m| m["role"] == "tool").map(content_text).find(|t| t.contains("media_tag"))).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| panic!("the speech tool's result in {words:?}'s turn"))
+    };
+    let (voice, mp3) = (made("the basil is watered"), made("the tomatoes are ripe"));
+    eprintln!("telegram: the speech tool made {voice} and, in the plain chat, {mp3}");
+    assert!(voice["voice_compatible"] == true && voice["file_path"].as_str().is_some_and(|p| p.ends_with(".ogg")), "an Ogg, a voice message: {voice}");
+    assert!(voice["media_tag"].as_str().is_some_and(|t| t.starts_with("[[audio_as_voice]]\nMEDIA:")), "marked a voice message: {voice}");
+    assert!(mp3["voice_compatible"] == false && mp3["file_path"].as_str().is_some_and(|p| p.ends_with(".mp3")), "the plain chat's an MP3: {mp3}");
+    assert!(mp3["media_tag"].as_str().is_some_and(|t| t.starts_with("MEDIA:")), "and no voice message: {mp3}");
+    fake.with(|w| {
+        assert_eq!(ends(w, &door, &spoken)[0]["outcome"], "idle", "{:?}", ends(w, &door, &spoken));
+        let steps: Vec<serde_json::Value> = w.bodies(&door, "work", "turn.step").into_iter().filter(|s| s["turn"] == spoken).collect();
+        assert!(steps.iter().any(|s| s["tool"] == "text_to_speech" && s["status"] == "completed"), "its step shown, as the image's plugin observes it: {steps:?}");
+        let files = attached(w, &door, &spoken);
+        assert!(files.len() == 1 && files[0]["type"] == "audio/ogg" && files[0]["name"].as_str().is_some_and(|n| n.ends_with(".ogg")) && files[0]["size"] == json!(support::model::SPOKEN_OGG.len()), "its reply attaches the Ogg, whole: {files:?}");
+        let files = attached(w, &chat, &plain);
+        assert!(files.len() == 1 && files[0]["type"] == "audio/mpeg" && files[0]["name"].as_str().is_some_and(|n| n.ends_with(".mp3")), "the plain chat's attaches the MP3: {files:?}");
+    });
+    // the plain chat's hint, ours alone (the image leaves Hermes' Telegram
+    // plugin out, its hint with it: `lean_plugins`), and its tools
+    let (tg, web) = (request(&calls, "say aloud: the basil is watered"), request(&calls, "say aloud: the tomatoes are ripe"));
+    let system = |b: &serde_json::Value| b["messages"].as_array().and_then(|m| m.first()).filter(|m| m["role"] == "system").map(content_text).unwrap_or_default();
+    let tools = |b: &serde_json::Value| b["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect::<std::collections::BTreeSet<_>>();
+    let (told_tg, told_web) = (system(&tg), system(&web));
+    for (chat, told) in [("Telegram", &told_tg), ("plain", &told_web)] {
+        let (theirs, ours) = (told.find("You are on Telegram"), told.find("with the clarify tool and its choices"));
+        assert!(theirs.is_none() && ours.is_some(), "the {chat} chat's hint is ours alone ({theirs:?}, {ours:?}): …{}", told.chars().rev().take(3000).collect::<Vec<_>>().into_iter().rev().collect::<String>());
+    }
+    assert_eq!(tools(&tg), tools(&web), "the same tools in both");
+    // Hermes' default speech, Edge's MP3: a real Ogg Opus where its chat
+    // wants a voice message (the image's ffmpeg), as it was elsewhere
+    let edge = hermes_python(&c, &[], EDGE_TO_VOICE);
+    eprintln!("telegram: Edge's speech {edge}");
+    assert!(edge["as_voice"] == true && edge["ogg"] == true && edge["opus"] == true && edge["voice"].as_str().is_some_and(|p| p.ends_with(".ogg")), "Edge's MP3 made an Ogg Opus voice message: {edge}");
+    assert!(edge["plain_voice"] == false && edge["plain"].as_str().is_some_and(|p| p.ends_with(".mp3")), "and left an MP3 where no voice message is wanted: {edge}");
+
+    // a Stop stops its turn
+    let slow = by_telegram("run: sleep 120 # stop me");
+    within(&fake, &door, &c, 120_000, "the slow command runs", |_| c.exec(&["pgrep", "-f", "^sleep 120$"])).await;
+    let t0 = Instant::now();
+    fake.say(&door, "npub1paul", json!({ "kind": "stop", "turn": slow }));
+    within(&fake, &door, &c, 60_000, "the stopped turn's end", |w| !ends(w, &door, &slow).is_empty()).await;
+    eprintln!("telegram: stopped {} ms after its Stop", t0.elapsed().as_millis());
+    fake.with(|w| assert_eq!(ends(w, &door, &slow)[0]["outcome"], "stopped", "{:?}", ends(w, &door, &slow)));
+
+    // a crash, then a deploy, cuts a turn: settled (a crash's only by the
+    // boot's sweep, which reads the Telegram session too), and the next
+    // message answered in the same conversation, with no notice
+    for (how, signal) in [("crash", "KILL"), ("deploy", "TERM")] {
+        let cut = by_telegram(&format!("run: sleep 300 # {how}"));
+        within(&fake, &door, &c, 120_000, "the long command runs", |_| c.exec(&["pgrep", "-f", "^sleep 300$"])).await;
+        let calls_before = model.calls.lock().unwrap().len();
+        assert!(Command::new(docker()).args(["kill", "--signal", signal, &c.id]).output().expect("docker runs").status.success());
+        let _ = Command::new(docker()).args(["wait", &c.id]).output();
+        fake.until(30_000, "its sockets closed", |w| w.follows() == 0).await;
+        c.start();
+        let morning = format!("good morning after the {how}");
+        let next = by_telegram(&morning);
+        within(&fake, &door, &c, 240_000, "the next message's turn to end", |w| !ends(w, &door, &next).is_empty()).await;
+        let calls = completions(calls_before);
+        let settled = c.logs().lines().rev().find(|l| l.contains("boot.cut_turns_settled") || l.contains("boot.cut_turns_failed")).unwrap_or("no word from the boot's settler").to_string();
+        eprintln!("telegram {how}: {settled}");
+        assert!(settled.contains("boot.cut_turns_settled"), "{how}: the boot settled its cut turns: {settled}");
+        if how == "crash" {
+            assert!(settled.contains("\"lost\":1"), "the crash's cut Telegram turn is the sweep's to settle: {settled}");
+        }
+        fake.with(|w| {
+            assert_eq!(ends(w, &door, &cut).len(), 1, "{how}: the cut turn ends once");
+            assert_eq!(ends(w, &door, &cut)[0]["error"], "lost when the computer restarted", "{how}");
+            assert_eq!(ends(w, &door, &next)[0]["outcome"], "idle", "{how}: {:?}", ends(w, &door, &next));
+            assert!(replies(w, &door, &next).iter().any(|r| r["text"].as_str().is_some_and(|t| t.contains(&morning))), "{how}: answered after the restart: {:?}", replies(w, &door, &next));
+            let said: Vec<String> = w.bodies(&door, "chat", "reply").iter().map(|r| r["text"].as_str().unwrap_or("").to_string()).collect();
+            let notices = ["paused", "/discard", "Hermes is restarting", "Hermes is shutting down", "Gateway restarted", "Gateway online"];
+            assert!(!said.iter().any(|t| notices.iter().any(|n| t.contains(n))), "{how}: no notice of Hermes going or coming back, nor a paused chat: {said:?}");
+        });
+        let (asked, (before_role, before)) = asked_with(&calls, &morning).unwrap_or_else(|| panic!("{how}: a model request for the message after it"));
+        assert_eq!(before_role, "assistant", "{how}: the cut turn closed before it in its Telegram session (Hermes' failed-turn boundary): {before:?}");
+        let held = request(&calls, &morning)["messages"].to_string();
+        assert!(held.contains("hello from telegram") && !held.contains("say aloud: the tomatoes are ripe"), "{how}: its own conversation, after the restart: {asked:?}");
+    }
+}
+
 /// Goal (Austin, 2026-11-17: `VOICE` would reach only new chats, as every
 /// hint before it did): a chat open before an image whose relay hint
 /// changed gets the new hint at its next turn after the computer starts on

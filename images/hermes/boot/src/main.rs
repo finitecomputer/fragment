@@ -1658,7 +1658,7 @@ for p in sys.argv[1:]:
     }
     // after the leases: a write Hermes guards with them
     let t = Instant::now();
-    let out = Command::new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/python", "-c", hermes::SETTLE_CUT_TURNS]).args(&dbs).env("HOME", home).env("HERMES_HOME", home).current_dir("/").output();
+    let out = Command::new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/python", "-c", hermes::SETTLE_CUT_TURNS]).args(&dbs).env("HOME", home).env("HERMES_HOME", home).env("GATEWAY_RELAY_PLATFORMS", hermes::relay_platforms()).current_dir("/").output();
     let ms = t.elapsed().as_millis() as u64;
     match out {
         Ok(o) if o.status.success() => match hermes::cut_turns_settled(&String::from_utf8_lossy(&o.stdout)) {

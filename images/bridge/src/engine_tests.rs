@@ -1390,6 +1390,43 @@ fn a_restart_starts_nothing_twice() {
     assert_eq!(e2.state().boot, 2);
 }
 
+/// Goal (FIN-1293): a turn in a chat that is its agent's Telegram door is
+/// handed as that door's (`TurnStart::door`), whoever started it: the
+/// owner's words the door relayed, or theirs on the chat's page. Its runtime
+/// keeps one conversation for the chat (Relay: `wire::platform`). The door
+/// is kept with each turn, so after a restart, before the chat's members
+/// are read again, the cut turn's continuation and a turn queued across it
+/// are the same chat's. A turn in any other chat is no door's.
+#[test]
+fn a_telegram_doors_turns_say_so_across_a_restart() {
+    let a = agent("juniper");
+    let v = view(&[&a]);
+    let connector = ChatView { door: Some("telegram".into()), ..v.clone() };
+    let mut e = engine(std::slice::from_ref(&a));
+    let mut relayed = records::relayed_message("from telegram", &a, records::VIA_SIMPLEX, &[]);
+    relayed["relayed"]["via"] = json!("telegram");
+    let first = started(&said(&mut e, &a, &connector, 1, "npub1telegramconnector", relayed, T0)).expect("its owner's message, relayed: a turn");
+    assert_eq!(first.door.as_deref(), Some("telegram"), "the door's chat");
+    said(&mut e, &a, &connector, 2, "npub1paul", json!({ "text": "from the page" }), T0);
+    // the state as persisted, read back: the next life knows no view yet
+    let saved = serde_json::to_string(e.state()).expect("serializes");
+    let state: State = serde_json::from_str(&saved).expect("deserializes");
+    let next_life = "fedcba9876543210fedcba9876543210";
+    let mut e2 = Engine::new(state, Settings::default(), next_life).expect("whole").with_runtime(crate::runtime::DEFAULT, &[]);
+    e2.step(Input::Agents(vec![a.clone()]), T0 + 10);
+    e2.recover(T0 + 10);
+    e2.step(heard(Event::Connected(true)), T0 + 10);
+    let landed = e2.step(Input::Posted { turn: first.turn.clone(), id: records::work_id(&first.turn, "end"), kept: true }, T0 + 10);
+    let cont = started(&answered(&mut e2, landed, T0 + 10)).expect("the continuation runs");
+    assert_eq!((cont.continues.as_deref(), cont.door.as_deref()), (Some(first.turn.as_str()), Some("telegram")), "the cut turn's continuation: the same door's chat");
+    let page = started(&ev(&mut e2, Event::End { turn: cont.turn, outcome: Outcome::Idle }, T0 + 10)).expect("then the queued one");
+    assert_eq!((page.text.as_str(), page.door.as_deref()), ("from the page", Some("telegram")), "its owner's words on the page: the same chat's");
+    // a chat that is no door's
+    let mut e = engine(std::slice::from_ref(&a));
+    let plain = started(&said(&mut e, &a, &v, 1, "npub1paul", json!({ "text": "hello" }), T0)).expect("a turn");
+    assert_eq!(plain.door, None);
+}
+
 /// Invalid state: a turn past its channel's cursor, or a wrong id, is
 /// refused at load rather than trusted.
 #[test]
@@ -2148,7 +2185,7 @@ fn steer_queue_and_btw() {
     let running = started(&said(&mut e, &a, &v, 1, "npub1skyler", json!({ "text": "long" }), T0)).expect("started").turn;
     let s = said(&mut e, &a, &v, 2, "npub1paul", cmd("steer", "use blue"), T0 + 1);
     let id = records::turn_id(&a.fragment, "talk--k3x9", "chat", 2);
-    let aside = |turn: Option<String>, id: &str, text: &str| Command::Aside { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), chat_name: "talk--k3x9".into(), simplex: false, turn, id: id.to_string(), by: "npub1paul".into(), by_name: "paul".into(), text: text.into() };
+    let aside = |turn: Option<String>, id: &str, text: &str| Command::Aside { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), chat_name: "talk--k3x9".into(), simplex: false, door: None, turn, id: id.to_string(), by: "npub1paul".into(), by_name: "paul".into(), text: text.into() };
     assert_eq!(commands(&s), vec![aside(Some(running.clone()), &id, "/steer use blue")]);
     assert!(posts(&s).is_empty() && !e.state().turns.contains_key(&id), "no turn of its own");
     let s = said(&mut e, &a, &v, 3, "npub1paul", cmd("btw", "which file?"), T0 + 2);

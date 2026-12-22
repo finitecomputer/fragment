@@ -453,6 +453,12 @@ pub struct TurnStart {
     /// words they are, and what was said there just before. The driver
     /// puts it in `note`, before the journal's.
     pub place: Option<String>,
+    /// The door its chat is of its agent, as the agent's own row of the
+    /// chat's members said when the turn was admitted (`ChatView::door`):
+    /// `telegram`, …; None for any other chat. A runtime that keeps a
+    /// conversation per chat names a door's chat as that door's (Relay:
+    /// `wire::platform`), the same for every turn of the chat.
+    pub door: Option<String>,
 }
 
 impl TurnStart {
@@ -503,8 +509,9 @@ pub enum Command {
     /// record's (a turn id, as if it were one). What the runtime answers it
     /// with is a message of its own (`Event::Say`).
     /// `simplex`: its chat is its owner's SimpleX chat, as a turn's is
-    /// (`TurnStart::simplex`).
-    Aside { agent: String, fragment: String, chat_name: String, simplex: bool, turn: Option<String>, id: String, by: String, by_name: String, text: String },
+    /// (`TurnStart::simplex`); `door`: the door its chat is of the agent,
+    /// as a turn's (`TurnStart::door`).
+    Aside { agent: String, fragment: String, chat_name: String, simplex: bool, door: Option<String>, turn: Option<String>, id: String, by: String, by_name: String, text: String },
 }
 
 /// What a runtime tells the bridge. Every event but `Connected`, `Say`,

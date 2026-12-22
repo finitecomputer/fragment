@@ -53,7 +53,9 @@
 //!   gateway was starting is bracketed twice, first empty (queued behind
 //!   its startup restore, then run): that `✅` ends nothing, and Hermes
 //!   ends no person's turn without saying something. No clock: a bracket
-//!   that never ends is the engine's idle bound's;
+//!   that never ends is the engine's idle bound's. A Telegram door's chat
+//!   (`wire::TELEGRAM`: its turns' `TurnStart::door`) ends at Hermes'
+//!   Telegram reactions, `👍` and `👎`, in their place (`wire::acks`);
 //! - a routine whose model answers exactly `[SILENT]` (nothing to tell)
 //!   says nothing: Hermes' warning in its place (`wire::UNEXPECTED_SILENCE`,
 //!   sent for every Relay message, as none says it needs no reply) is
@@ -312,13 +314,23 @@ impl Inflight {
         self.taken.push(id);
     }
 
-    /// The end a reaction on its message says (the module's doc): `❌`;
-    /// `✅` once it said something; once stopped, its `👀` off or either.
+    /// The platform its chat says it is to Hermes (`wire::platform`): its
+    /// inbounds', its session's (its Stop names it) and its reactions'.
+    fn platform(&self) -> &'static str {
+        wire::platform(self.start.door.as_deref())
+    }
+
+    /// The end a reaction on its message says (the module's doc), in its
+    /// platform's reactions (`wire::acks`: Telegram's `👍`/`👎`, every
+    /// other's `✅`/`❌`): failed; done once it said something; once
+    /// stopped, its `👀` off or either.
     fn ended_by(&self, emoji: &str, remove: bool) -> Option<Outcome> {
+        let (done, failed) = wire::acks(self.platform());
         match (emoji, remove) {
-            (wire::STARTED, true) | (wire::DONE | wire::FAILED, false) if self.stopped => Some(Outcome::Stopped),
-            (wire::FAILED, false) => Some(Outcome::Error("Hermes' turn failed".into())),
-            (wire::DONE, false) if self.said => Some(Outcome::Idle),
+            (wire::STARTED, true) if self.stopped => Some(Outcome::Stopped),
+            (e, false) if self.stopped && (e == done || e == failed) => Some(Outcome::Stopped),
+            (e, false) if e == failed => Some(Outcome::Error("Hermes' turn failed".into())),
+            (e, false) if e == done && self.said => Some(Outcome::Idle),
             _ => None,
         }
     }
@@ -678,7 +690,7 @@ impl Loop {
                     // Hermes has it (or may): interrupt it now, and again at
                     // its ack or the next dial, should this one be lost.
                     f.stopped = true;
-                    let frame = wire::interrupt(&f.profile, &f.chat);
+                    let frame = wire::interrupt(&f.profile, f.platform(), &f.chat);
                     // a clarify waiting on the person (their words, or its
                     // card) never sees the interrupt: words let it go, and
                     // the turn stops
@@ -705,7 +717,7 @@ impl Loop {
                 // prompt TTL) times out with the card.
                 let (Some(option), Some(f)) = (option, self.inflight.get_mut(&turn)) else { return };
                 let message_id = format!("{turn}-a{seq}");
-                let m = wire::Inbound { chat: &f.chat, chat_name: &f.start.chat_name, profile: &f.profile, message_id: &message_id, user_id: &by, user_name: "owner", text: "", media: &[], context: None, command: false, quote: None, topic: wire::topic(f.start.simplex) };
+                let m = wire::Inbound { chat: &f.chat, chat_name: &f.start.chat_name, platform: f.platform(), profile: &f.profile, message_id: &message_id, user_id: &by, user_name: "owner", text: "", media: &[], context: None, command: false, quote: None, topic: wire::topic(f.start.simplex) };
                 let buffer = format!("a-{turn}-{seq}");
                 let frame = wire::prompt_answer(&m, &buffer, &prompt, &option);
                 // "Other" answered in words: Hermes takes the answer (and
@@ -722,7 +734,7 @@ impl Loop {
                 }
             }
             Command::Tell { turn, seq, by, by_name, text, files, voice, .. } => self.tell(&turn, seq, &by, &by_name, &text, if voice { &files } else { &[] }),
-            Command::Aside { agent, fragment, chat_name, simplex, turn, id, by, by_name, text } => {
+            Command::Aside { agent, fragment, chat_name, simplex, door, turn, id, by, by_name, text } => {
                 // in the agent's chat, as it is, kept until Hermes acks it:
                 // Hermes takes a command mid-turn (`/steer` lands in the
                 // running turn after its next tool call) or beside none
@@ -730,7 +742,7 @@ impl Loop {
                 let running = turn.as_ref().and_then(|t| self.inflight.get(t)).map(|f| f.chat.clone());
                 let chat = running.unwrap_or_else(|| wire::chat_id(&fragment, &agent, None));
                 let profile = wire::profile(&agent);
-                let m = wire::Inbound { chat: &chat, chat_name: &chat_name, profile: &profile, message_id: &id, user_id: &by, user_name: &by_name, text: &text, media: &[], context: None, command: true, quote: None, topic: wire::topic(simplex) };
+                let m = wire::Inbound { chat: &chat, chat_name: &chat_name, platform: wire::platform(door.as_deref()), profile: &profile, message_id: &id, user_id: &by, user_name: &by_name, text: &text, media: &[], context: None, command: true, quote: None, topic: wire::topic(simplex) };
                 let buffer = format!("x-{id}");
                 let frame = wire::inbound(&m, &buffer);
                 crate::ev!("relay.aside", { "id": id, "turn": turn, "running": turn.as_ref().is_some_and(|t| self.inflight.contains_key(t)) });
@@ -774,7 +786,7 @@ impl Loop {
         f.hearing = !hosted.is_empty();
         f.asking = f.hearing;
         let message_id = format!("{turn}-t{seq}");
-        let m = wire::Inbound { chat: &f.chat, chat_name: &f.start.chat_name, profile: &f.profile, message_id: &message_id, user_id: by, user_name: by_name, text, media: &hosted, context: None, command: false, quote: None, topic: wire::topic(f.start.simplex) };
+        let m = wire::Inbound { chat: &f.chat, chat_name: &f.start.chat_name, platform: f.platform(), profile: &f.profile, message_id: &message_id, user_id: by, user_name: by_name, text, media: &hosted, context: None, command: false, quote: None, topic: wire::topic(f.start.simplex) };
         let buffer = format!("t-{turn}-{seq}");
         let frame = wire::inbound(&m, &buffer);
         crate::ev!("relay.told", { "turn": turn, "seq": seq, "media": hosted.len() });
@@ -828,7 +840,7 @@ impl Loop {
         } else {
             (super::with_files(&ts.text, &ts.asker_name, ts.attachments.len(), &ts.files), ts.note.clone().unwrap_or_default())
         };
-        let m = wire::Inbound { chat: &chat, chat_name: &ts.chat_name, profile: &profile, message_id: &ts.turn, user_id: &ts.asker, user_name: &ts.asker_name, text: &text, media: &hosted, context: Some(&context), command: ts.command, quote: ts.quote.as_ref(), topic: wire::topic(ts.simplex) };
+        let m = wire::Inbound { chat: &chat, chat_name: &ts.chat_name, platform: wire::platform(ts.door.as_deref()), profile: &profile, message_id: &ts.turn, user_id: &ts.asker, user_name: &ts.asker_name, text: &text, media: &hosted, context: Some(&context), command: ts.command, quote: ts.quote.as_ref(), topic: wire::topic(ts.simplex) };
         let frame = wire::inbound(&m, &ts.turn);
         self.next_order += 1;
         let turn = ts.turn.clone();
@@ -903,16 +915,24 @@ impl Loop {
     async fn frame(&mut self, f: FromGateway) {
         match f {
             FromGateway::Hello => {
-                self.greet(true).await;
+                // every platform's, before any message (`wire::descriptors`)
                 if let Some((_, tx)) = &self.conn {
-                    let _ = tx.try_send(Message::text(wire::descriptor()));
+                    for d in wire::descriptors() {
+                        let _ = tx.try_send(Message::text(d));
+                    }
                 }
+                // A dial says a hello for each platform it fronts: what is
+                // handed again goes once, at its first.
+                if self.greeted {
+                    return;
+                }
+                self.greet(true).await;
                 // A stopped turn Hermes never took is never handed again:
                 // its proof may be closed, and another's open (FIN-720). It
                 // ends here, its chat interrupted should Hermes have taken
                 // it and its ack been lost (no other turn of ours is in that
                 // chat: `start` replaces one).
-                let stopped: Vec<(String, String)> = self.inflight.iter().filter(|(_, f)| f.stopped && !f.acked).map(|(id, f)| (id.clone(), wire::interrupt(&f.profile, &f.chat))).collect();
+                let stopped: Vec<(String, String)> = self.inflight.iter().filter(|(_, f)| f.stopped && !f.acked).map(|(id, f)| (id.clone(), wire::interrupt(&f.profile, f.platform(), &f.chat))).collect();
                 for (turn, interrupt) in stopped {
                     let _ = self.send(interrupt);
                     self.forget(&turn);
@@ -935,7 +955,7 @@ impl Loop {
                 for a in &self.answers {
                     let _ = self.send(a.frame.clone());
                 }
-                let stops: Vec<String> = self.inflight.values().filter(|f| f.stopped && f.acked).map(|f| wire::interrupt(&f.profile, &f.chat)).collect();
+                let stops: Vec<String> = self.inflight.values().filter(|f| f.stopped && f.acked).map(|f| wire::interrupt(&f.profile, f.platform(), &f.chat)).collect();
                 for frame in stops {
                     let _ = self.send(frame);
                 }
@@ -945,7 +965,7 @@ impl Loop {
                     if !f.acked {
                         f.acked = true;
                         // Stopped before Hermes took it: tell it now.
-                        let stop = f.stopped.then(|| wire::interrupt(&f.profile, &f.chat));
+                        let stop = f.stopped.then(|| wire::interrupt(&f.profile, f.platform(), &f.chat));
                         if let Some(frame) = stop {
                             let _ = self.send(frame);
                         }

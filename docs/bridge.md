@@ -994,7 +994,13 @@ experimental: a Hermes upgrade reads it again, and the real-Hermes lane
   `MEDIA_MAX_BYTES`).
 - Hermes `hello {platform, botId}` → the connector's `descriptor`: the
   keys Hermes requires, and `supported_ops`. Draft streaming needs both
-  `supports_draft_streaming` and `draft`.
+  `supports_draft_streaming` and `draft`. Hermes says one `hello` for each
+  platform `GATEWAY_RELAY_PLATFORMS` names, keeps a descriptor per
+  platform, and refuses a chat's message until its platform's has come
+  (`permission_denied`, acked and never replayed). So the bridge answers
+  every `hello` with a descriptor for each platform its chats are (`relay`
+  first, the session default, then `telegram`), all before any message,
+  and hands what was unacked again once a dial, at its first `hello`.
 - The connector's `inbound {event, bufferId}` → Hermes' `inbound_ack
   {bufferId}`, once its handler took the event. The event is `{text,
   message_id, source: {platform, chat_id, chat_type, chat_name,
@@ -1035,18 +1041,18 @@ experimental: a Hermes upgrade reads it again, and the real-Hermes lane
   clarify waiting on its person never sees an interrupt; the word `skip`
   lets it go.
 - The connector's `interrupt_inbound {session_key, chat_id}` is Stop, for
-  the session key `agent:<profile>:relay:group:<chat_id>`. Stop is never
+  the session key `agent:<profile>:<platform>:group:<chat_id>`. Stop is never
   sent as a `/stop` message: one sent while a session is busy stalls
   Hermes' reader.
 - Hermes' `going_idle` → the connector's `going_idle_ack`.
 - **A turn's only end is its reactions**: `react` `👀` on as it starts,
-  off as it ends, then `✅` or `❌` (a cancelled turn gets neither). A
-  message taken while the gateway starts is bracketed twice, the first
-  time empty. Hermes ends no person's turn without saying something.
-  Relay carries a question in words only as text (`❓ …`, or `✏️ Type
-  your answer:` after "Other"), a notice only as a `send` answering
-  nothing that starts with a glyph (`wire::NOTICES`), and a tool step not
-  at all: our image's plugin observes it (above).
+  off as it ends, then `✅` or `❌` (`👍` or `👎` on Telegram; a cancelled
+  turn gets neither). A message taken while the gateway starts is
+  bracketed twice, the first time empty. Hermes ends no person's turn
+  without saying something. Relay carries a question in words only as
+  text (`❓ …`, or `✏️ Type your answer:` after "Other"), a notice only as
+  a `send` answering nothing that starts with a glyph (`wire::NOTICES`),
+  and a tool step not at all: our image's plugin observes it (above).
 
 How the bridge uses it is `runtime/relay/mod.rs`'s header. Its choices:
 the bridge serves `/relay`, `/relay/media` and `/relay/activity` on
@@ -1054,10 +1060,19 @@ the bridge serves `/relay`, `/relay/media` and `/relay/activity` on
 `<chat fragment>/<agent fragment>`, so two agents in one chat are two
 chats to Hermes, and `/<room>` after it for a turn said in a room of the
 agent's door (docs/chat-records.md, "A message heard in a room"): a
-session of its own each. A `/steer` goes into its running turn's,
-a room's too: the owner steers what runs, wherever it runs. What Hermes
-sends from a room's session with no turn running (a background file) is
-a reply in that room. Its message id is the turn's id. A message's files are
+session of its own each. Its platform (`source.platform`) is `relay`,
+but `telegram` in a Telegram door's chat (`ChatView::door`, kept with
+each turn), so Hermes runs that chat as its own Telegram (FIN-1293): its
+speech comes as Ogg Opus marked a voice message, and its turns end at
+`👍` or `👎` (no Telegram hint of Hermes': the image leaves its Telegram
+plugin out, as every messaging platform's). The image names both in
+`GATEWAY_RELAY_PLATFORMS` (`wire::PLATFORMS`), so a session restored
+after a restart still answers through the Relay, and gives both the same
+settings (no restart notice, our hint, the boot's settling of a cut
+turn). A `/steer` goes into its running turn's, a room's too: the owner
+steers what runs, wherever it runs. What Hermes sends from a room's
+session with no turn running (a background file) is a reply in that
+room. Its message id is the turn's id. A message's files are
 downloaded first to `<BRIDGE_MEDIA_DIR>/<sha256>`, a scratch no save
 keeps, and named after its words (name, type, path); no name from a
 record becomes a path. Only those within Hermes' 25 MiB are also hosted

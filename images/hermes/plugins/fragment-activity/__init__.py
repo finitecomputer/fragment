@@ -191,13 +191,17 @@ def _hold():
 
 
 def turn_started(*, turn_id=None, **kwargs):
-    # The run Hermes starts for a person's Relay message. Its memory review's
-    # fork starts none (it persists nothing, so Hermes skips this hook), and
-    # a delegated child's run is its own: their tool calls are no steps.
+    # The run Hermes starts for a person's Relay message: a session of a
+    # platform the Relay fronts (GATEWAY_RELAY_PLATFORMS: `relay`, and a
+    # Telegram door's chat's `telegram`). Its memory review's fork starts
+    # none (it persists nothing, so Hermes skips this hook), and a delegated
+    # child's run is its own: their tool calls are no steps.
     from agent.delegation_context import is_delegated_child_context
+    from gateway.relay import relay_platform_identities
     from gateway.session_context import get_session_env
     turn = get_session_env("HERMES_SESSION_MESSAGE_ID", "")
-    if not turn_id or not turn or is_delegated_child_context() or get_session_env("HERMES_SESSION_PLATFORM", "") != "relay":
+    relayed = get_session_env("HERMES_SESSION_PLATFORM", "") in {platform for platform, _ in relay_platform_identities()}
+    if not turn_id or not turn or is_delegated_child_context() or not relayed:
         return
     with _condition:
         _turns[turn_id] = [turn, None]

@@ -729,6 +729,7 @@ async fn an_agents_model_and_effort_are_its_sessions_flags() {
             disk: None,
             room: None,
             place: None,
+            door: None,
         };
         to_runtime.send(Command::Start(Box::new(ts))).await.expect("the runtime runs");
         // bounded by `wait()`: its events until its end
@@ -1133,6 +1134,7 @@ async fn past_its_sessions_a_room_stops_an_idle_one_and_resumes_after() {
             disk: None,
             room: Some(format!("C{room:04}")),
             place: None,
+            door: None,
         };
         to_runtime.send(Command::Start(Box::new(ts))).await.expect("the runtime runs");
         // bounded by `wait()`: its events until its end
@@ -1271,6 +1273,7 @@ async fn failed_catalog_refresh_stops_stale_session_and_recovers_on_retry() {
         disk: None,
         room: None,
         place: None,
+        door: None,
     };
     let run_turn = |ts: TurnStart| {
         let id = ts.turn.clone();
