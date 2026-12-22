@@ -1296,6 +1296,11 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
   // each read connector's door by its name ({door, agent}, or null), as the
   // latest read says; null while it has not answered whole
   let doors = null;
+  // each bound connector's health by its name, as the latest read says
+  // (`healthOf`); one not read has none
+  let health = new Map();
+  // each Resume under way: its connector
+  const resuming = new Set();
   let reads = 0;
   const bound = new Set();
   // the chats with reach the last read asked about
@@ -1314,14 +1319,53 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     }
     const names = reaching();
     asked = JSON.stringify(names);
-    // a connector deleted since binds nothing
-    const answers = await Promise.all(names.map((name) => api("GET", `/api/f/${seg(name)}/door`).then((r) => [name, r.bound ?? null], (e) => [name, e.status === 404 ? null : undefined])));
+    // a connector deleted since binds nothing; one bound, its health read beside
+    const answers = await Promise.all(names.map((name) => api("GET", `/api/f/${seg(name)}/door`).then(async (r) => [name, r.bound ?? null, r.bound ? await healthOf(name) : null], (e) => [name, e.status === 404 ? null : undefined, null])));
     if (mine !== reads) return false;
     const whole = answers.every(([, b]) => b !== undefined);
-    doors = whole ? new Map(answers) : null;
+    doors = whole ? new Map(answers.map(([name, b]) => [name, b])) : null;
+    health = new Map(answers.filter(([, , h]) => h).map(([name, , h]) => [name, h]));
     // what reads a binding (an agent's SimpleX home) reads it again
     doorsRead();
     return whole;
+  }
+  // A bound connector's health (FIN-1294, B2): the operations of its whose
+  // triggers the platform paused (five held runs in ten minutes, or its
+  // owner, `POST …/pause`), which start no runs until resumed; and its
+  // door's trouble, the refusal its platform gave it last that no retry
+  // mends, in its owner's words, as it keeps it (`state().refused`,
+  // templates/telegram/applib/refusals.mjs; none for a connector that
+  // meets none). A read that fails says neither.
+  async function healthOf(name) {
+    const at = `/api/f/${seg(name)}`;
+    const id = `health-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const [t, s] = await Promise.allSettled([api("GET", `${at}/triggers`), api("POST", `${at}/ops/state`, { id, input: {} })]);
+    const paused = t.status === "fulfilled" && Array.isArray(t.value?.paused) ? t.value.paused.filter((op) => typeof op === "string") : [];
+    const refused = s.status === "fulfilled" && typeof s.value?.result?.refused === "string" ? s.value.result.refused : null;
+    return { paused, refused };
+  }
+  // Its paused operations resumed, their triggers starting runs again (its
+  // owner's, an editor's `POST …/pause`): its Resume, and a Set up of a
+  // connector paused, as connecting it again is their word to start it
+  // again. The way out of every pause, its owner's or the platform's.
+  // Whether it had any to resume.
+  async function resume(name) {
+    const paused = health.get(name)?.paused ?? [];
+    for (const op of paused) await api("POST", `/api/f/${seg(name)}/pause`, { op, paused: false });
+    return paused.length > 0;
+  }
+  async function resumeNow(kind, name) {
+    if (resuming.has(name)) return;
+    resuming.add(name);
+    refreshConnectors();
+    try {
+      await resume(name);
+    } catch (e) {
+      notice(`${kind.title} was not resumed`, e.message);
+    } finally {
+      resuming.delete(name);
+      await refreshConnectors(true);
+    }
   }
   // the connector bound as `agent`'s `door`, if any
   const boundOf = (door, agent) => [...(doors ?? [])].find(([, b]) => b?.door === door && b.agent === agent)?.[0] ?? null;
@@ -1391,6 +1435,8 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     const pressed = pressSetup();
     refreshConnectors();
     let made = null;
+    // its health read again after, a pause it lifted (or tried to) gone
+    let resumed = false;
     try {
       // the list read anew, then its doors: a connector another tab made is
       // found, whatever this page's list said (a list that fails, none made)
@@ -1398,6 +1444,8 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       if (!(await readDoors())) throw new Error(`Couldn't read your ${kind.title} chats. Try again.`);
       const connector = boundOf(kind.door, agent);
       if (connector) {
+        // its setup opens whatever the resume said (Resume says it again)
+        resumed = await resume(connector).catch(() => true);
         await openConnector(kind, pressed, connector, agent);
         return;
       }
@@ -1418,7 +1466,7 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       notice(`${kind.title} was not set up`, e.message);
     } finally {
       making.delete(key);
-      await refreshConnectors();
+      await refreshConnectors(resumed);
     }
   }
   // Try again: the list first when it was not read, then the doors
@@ -1435,7 +1483,7 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
     fill(kind, s);
     return s;
   }
-  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making], kind === SIMPLEX ? computerKey() : ""]);
+  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...health], [...making], [...resuming], kind === SIMPLEX ? computerKey() : ""]);
   function fill(kind, s) {
     s.replaceChildren(...s.querySelectorAll(":scope > h2"));
     s.dataset.key = keyOf(kind);
@@ -1462,14 +1510,32 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       go.dataset[`${kind.door}For`] = a.fragment;
       go.onclick = () => (doors ? setUp(kind, a.fragment) : again());
       const actions = [go];
+      // its door's health, said under its agent's name: its trouble, and a
+      // pause with its Resume
+      const said = [];
       if (connector) {
         const open = el("button", "row", "Open");
         open.type = "button";
         open.dataset[`${kind.door}Open`] = connector;
         open.onclick = () => openChat(connector);
         actions.unshift(open);
+        const h = health.get(connector);
+        if (h?.refused) said.push(el("span", "connector-health", h.refused));
+        if (h?.paused.length) {
+          said.push(el("span", "connector-health", "Paused: nothing is relayed until you resume it."));
+          const again = resuming.has(connector);
+          const resumeIt = el("button", "row", again ? "Resuming…" : "Resume");
+          resumeIt.type = "button";
+          resumeIt.disabled = again;
+          resumeIt.dataset[`${kind.door}Resume`] = connector;
+          resumeIt.onclick = () => resumeNow(kind, connector);
+          actions.unshift(resumeIt);
+        }
       }
-      return markOffer(actionLine(named(el("span"), a.fragment), ...actions), a.fragment, "doors");
+      const who = named(el("span"), a.fragment);
+      const label = said.length ? el("span", "connector-who") : who;
+      if (said.length) label.append(who, ...said);
+      return markOffer(actionLine(label, ...actions), a.fragment, "doors");
     });
     s.append(...rows);
     s.hidden = !rows.some((r) => !r.hidden);

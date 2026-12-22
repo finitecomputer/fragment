@@ -270,7 +270,9 @@ Not built either:
   row naming it, the newest three readable ones kept; a save that will
   not restore is never given again, and a door with saves never starts as
   a new one over them). A deployment runs doors only when its config names
-  their image (`doors`), and a local stack only for the e2e's
+  their image (`doors`), a self-hosted box when its release does
+  (`door_image`, the image images.yml publishes for both architectures),
+  and a local stack only for the e2e's
   `simplex-door` lane (with `simplex-link`, its doors reach SimpleX's
   servers for a real link). Its connector (templates/simplex, a hosted door as
   Telegram's is) starts it and is its only caller of the two: its jobs

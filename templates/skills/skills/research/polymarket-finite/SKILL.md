@@ -1,35 +1,19 @@
 ---
 name: polymarket-finite
-description: "Fetch public Polymarket market data with the bundled deterministic Python helper: prices, books, outcome-token history and trades. Read-only; no wallet execution."
+description: "Read-only Polymarket quotes, prices, history and trades"
 version: 1.2.0
 author: Hermes Agent + Teknium
 tags: [polymarket, prediction-markets, market-data, trading]
 ---
 
-## Deployment prerequisites
-
-The bundled helper uses Python's standard library; no SDK or CLI package is installed. Public reads need **no API key**. Authenticated wallet/trading operations would require operator signing credentials that the deployment may not have; say so plainly if requested, and do not pretend this read-only helper supports them. Hermes' optional Polymarket skill and general research tools cover broader research; this skill owns the tested direct-data helper. [Current upstream data contract](https://github.com/Polymarket/agent-skills/blob/main/market-data.md).
-
-Fragment names are `<label>--<suffix>`; people are email addresses. Provider handles, wallet addresses and Nostr pubkeys are separate identities. Never interpret them as Fragment names or people.
-
-
 # Polymarket
 
-Use the bundled helper script instead of hand-assembling curl requests.
+Use the bundled Python helper for public reads. It needs no API key and cannot sign orders, trade or access a wallet. [Data contract](https://github.com/Polymarket/agent-skills/blob/main/market-data.md).
 
-No API key is needed for these public reads. History takes a **CLOB outcome token ID**, not a condition ID; `1m` means one month, and `--fidelity` is minutes between samples.
-
-Script path:
-
-```bash
-python3 ${HERMES_SKILL_DIR}/scripts/polymarket.py --help
-```
-
-## Workflow
-
-1. `search` when the user asks about a topic or event
-2. `event` or `market` once you have a slug
-3. `price`, `book`, `history`, or `trades` for deeper market inspection
+1. Search by topic. Check the full question, date, active and closed flags. Use the exact market slug inside the event.
+2. Match each outcome to its price and CLOB token by the same array index. The order can vary. Keep token IDs as strings. History needs the outcome token, while trades take the condition ID.
+3. Label the measure. A Gamma market snapshot and a CLOB buy or sell quote can differ at the same instant. Report the gap as points above or below the snapshot. Only describe movement using comparable readings over time.
+4. For history, give the first and last available samples and compute (last − first) × 100 percentage points from fractional prices. Interval `1m` means one month. Fidelity is minutes between samples.
 
 ## Commands
 
@@ -65,7 +49,7 @@ python3 ${HERMES_SKILL_DIR}/scripts/polymarket.py market \
 Token price and orderbook:
 
 ```bash
-python3 ${HERMES_SKILL_DIR}/scripts/polymarket.py price \
+python3 ${HERMES_SKILL_DIR}/scripts/polymarket.py price --side buy \
   --token-id "TOKEN_ID"
 
 python3 ${HERMES_SKILL_DIR}/scripts/polymarket.py book \
@@ -99,5 +83,7 @@ python3 ${HERMES_SKILL_DIR}/scripts/polymarket.py search \
 - Gamma API is best for discovery and slugs.
 - CLOB API is best for prices, orderbooks, and history.
 - Data API is best for recent trades.
-- Prices are probabilities: `0.65` means `65%`.
+- A price of `0.65` implies 65%.
 - Gamma returns `outcomes`, `outcomePrices`, and `clobTokenIds` as JSON strings inside JSON; the helper script normalizes those for you.
+
+Fragment names are `<label>--<suffix>`; people are email addresses. Provider handles, wallet addresses and Nostr pubkeys are separate identities. Never interpret them as Fragment names or people.

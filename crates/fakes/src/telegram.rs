@@ -7,9 +7,11 @@
 //! at `/bot<token>/<method>`, and a file's bytes at
 //! `/file/bot<token>/<path>`, each refused (401) for any token but its bot's. It keeps the webhook its
 //! bot was given (its URL and `secret_token`: a lane delivers updates there
-//! as Telegram would, the secret in its header), and records each message
-//! the bot sent and each chat action, with how many messages it had sent
-//! before it. A lane gives it files (`file`), which `getFile` names by
+//! as Telegram would, the secret in its header; and the updates it asked
+//! for, `allowed_updates`), and records each message the bot sent, with
+//! the id Telegram gave it (from `SENT_IDS`, apart from the ids of the
+//! messages a lane delivers, as one chat's ids are), and each chat action,
+//! with how many messages it had sent before it. A lane gives it files (`file`), which `getFile` names by
 //! their path and the file route serves as Telegram does, every one
 //! `application/octet-stream`; one too big for a bot (`too_big`) `getFile`
 //! refuses as Telegram does past its 20 MB. It counts what was asked of
@@ -29,6 +31,10 @@ use crate::http::{Handler, Request, Response, Server};
 pub const BOT_ID: i64 = 7_001_000;
 pub const BOT_USERNAME: &str = "e2e_fragment_bot";
 
+/// The first id of a message the bot sends: a chat's messages share one
+/// count in Telegram, so the bot's never take an id a lane's update does.
+pub const SENT_IDS: i64 = 20_000;
+
 #[derive(Default)]
 struct World {
     /// The webhook's URL and `secret_token`, as `setWebhook` set them last.
@@ -44,7 +50,8 @@ struct World {
     /// Keyboards taken off (`editMessageReplyMarkup`): `{chat_id,
     /// message_id, reply_markup}`.
     unbuttoned: Vec<Value>,
-    /// What the bot sent: `{chat_id, text}`.
+    /// What the bot sent: `{chat_id, text, message_id}`, and its
+    /// `reply_markup` if it had one.
     sent: Vec<Value>,
     /// Its chat actions: `{chat_id, action, after}`, `after` how many
     /// messages it had sent before it.
@@ -149,20 +156,21 @@ impl Telegram {
                     answer(info)
                 }
                 "sendMessage" => {
-                    let mut sent = json!({ "chat_id": body["chat_id"], "text": body["text"] });
+                    let mut world = w.lock().expect("telegram");
+                    let id = SENT_IDS + world.sent.len() as i64;
+                    let mut sent = json!({ "chat_id": body["chat_id"], "text": body["text"], "message_id": id });
                     if !body["reply_markup"].is_null() {
                         sent["reply_markup"] = body["reply_markup"].clone();
                     }
-                    let mut world = w.lock().expect("telegram");
                     world.sent.push(sent);
-                    answer(json!({ "message_id": world.sent.len() }))
+                    answer(json!({ "message_id": id }))
                 }
                 "sendRichMessage" => {
                     let text = body["rich_message"]["markdown"].clone();
-                    let sent = json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"] });
                     let mut world = w.lock().expect("telegram");
-                    world.sent.push(sent);
-                    answer(json!({ "message_id": world.sent.len() }))
+                    let id = SENT_IDS + world.sent.len() as i64;
+                    world.sent.push(json!({ "chat_id": body["chat_id"], "text": text, "rich_message": body["rich_message"], "message_id": id }));
+                    answer(json!({ "message_id": id }))
                 }
                 "getFile" => {
                     let id = param("file_id").unwrap_or_default();
@@ -200,7 +208,7 @@ impl Telegram {
                 }
                 "editMessageReplyMarkup" => {
                     let mut world = w.lock().expect("telegram");
-                    if !(1..=world.sent.len() as i64).contains(&body["message_id"].as_i64().unwrap_or(0)) {
+                    if !world.sent.iter().any(|m| m["message_id"] == body["message_id"]) {
                         return Response::json(400, &json!({ "ok": false, "error_code": 400, "description": "Bad Request: message to edit not found" }));
                     }
                     world.unbuttoned.push(json!({ "chat_id": body["chat_id"], "message_id": body["message_id"], "reply_markup": body["reply_markup"] }));
@@ -301,6 +309,17 @@ impl Telegram {
         } })
     }
 
+    /// Its sender's edit of their direct message `message_id`, as an
+    /// update (`edited_message`): its text now `text`.
+    pub fn edited(update_id: i64, from: i64, name: &str, message_id: i64, text: &str) -> Value {
+        json!({ "update_id": update_id, "edited_message": {
+            "message_id": message_id, "date": 1_790_000_000, "edit_date": 1_790_000_060,
+            "from": { "id": from, "is_bot": false, "first_name": name },
+            "chat": { "id": from, "type": "private", "first_name": name },
+            "text": text,
+        } })
+    }
+
     /// A tap on a button of the bot's message `message`, as an update:
     /// from user `from`, in its private chat with the bot, its button's
     /// `callback_data` `data`.
@@ -373,15 +392,15 @@ mod tests {
         let keyboard = json!({ "inline_keyboard": [[{ "text": "Allow once", "callback_data": "q:1:0" }]] });
         assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "Run it?", "reply_markup": keyboard })), 200);
         assert_eq!(send("sendMessage", json!({ "chat_id": 42, "text": "plain" })), 200);
-        assert_eq!(tg.sent(), [json!({ "chat_id": 42, "text": "Run it?", "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "plain" })]);
+        assert_eq!(tg.sent(), [json!({ "chat_id": 42, "text": "Run it?", "message_id": SENT_IDS, "reply_markup": keyboard }), json!({ "chat_id": 42, "text": "plain", "message_id": SENT_IDS + 1 })]);
         assert_eq!(send("setMyCommands", json!({ "commands": [{ "command": "usage", "description": "Usage" }] })), 200);
         assert_eq!(tg.commands(), Some(json!([{ "command": "usage", "description": "Usage" }])));
         assert_eq!(send("answerCallbackQuery", json!({ "callback_query_id": "cq-1", "text": "Sent" })), 200);
         assert_eq!(tg.answers(), [json!({ "callback_query_id": "cq-1", "text": "Sent" })]);
         let off = json!({ "inline_keyboard": [] });
-        assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": 1, "reply_markup": off })), 200);
+        assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": SENT_IDS, "reply_markup": off })), 200);
         assert_eq!(send("editMessageReplyMarkup", json!({ "chat_id": 42, "message_id": 9, "reply_markup": off })), 400);
-        assert_eq!(tg.unbuttoned(), [json!({ "chat_id": 42, "message_id": 1, "reply_markup": off })]);
+        assert_eq!(tg.unbuttoned(), [json!({ "chat_id": 42, "message_id": SENT_IDS, "reply_markup": off })]);
         assert_eq!(Telegram::tap(5, 42, "Paul", 1, "q:1:0")["callback_query"]["data"], "q:1:0");
     }
 

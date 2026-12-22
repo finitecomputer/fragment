@@ -283,9 +283,19 @@ def cmd_conversation(args: argparse.Namespace) -> None:
             "media.fields": DEFAULT_MEDIA_FIELDS,
         },
     )
-    if requested < api_limit and isinstance(payload.get("data"), list):
+    heading = f"X Conversation: {conversation_id}"
+    if args.direct:
+        heading = f"X Direct Replies to {tweet_id}"
+        payload["data"] = [
+            post for post in payload.get("data") or []
+            if any(
+                ref.get("type") == "replied_to" and ref.get("id") == tweet_id
+                for ref in post.get("referenced_tweets") or []
+            )
+        ]
+    if isinstance(payload.get("data"), list):
         payload["data"] = payload["data"][:requested]
-    print_tweets(payload, f"X Conversation: {conversation_id}")
+    print_tweets(payload, heading)
 
 
 def cmd_user(args: argparse.Namespace) -> None:
@@ -358,6 +368,11 @@ def build_parser() -> argparse.ArgumentParser:
     conversation.add_argument("item", help="X/Twitter status URL or numeric status ID.")
     conversation.add_argument(
         "--limit", type=int, default=10, help="Number of posts to print."
+    )
+    conversation.add_argument(
+        "--direct",
+        action="store_true",
+        help="Show only posts replying directly to the supplied post in the recent results.",
     )
     conversation.set_defaults(func=cmd_conversation)
 

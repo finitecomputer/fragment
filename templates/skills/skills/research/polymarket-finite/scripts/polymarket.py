@@ -69,7 +69,7 @@ def render_market(market: dict[str, Any], *, prefix: str = "") -> list[str]:
             label = outcomes[index] if index < len(outcomes) else f"Outcome {index + 1}"
             formatted.append(f"{label}: {fmt_pct(price)}")
         if formatted:
-            lines.append(f"{prefix}  {' / '.join(formatted)}")
+            lines.append(f"{prefix}  Market snapshot: {' / '.join(formatted)}")
     lines.append(
         f"{prefix}  volume={fmt_volume(market.get('volume', 0))} active={market.get('active', '?')} closed={market.get('closed', '?')}"
     )
@@ -166,7 +166,8 @@ def cmd_price(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
     print(f"{args.token_id}")
-    print(f"{args.side} price: {fmt_pct(payload.get('price'))}")
+    print(f"{args.side} quote: {fmt_pct(payload.get('price'))}")
+    print("A gap to the market snapshot compares different measures. Only comparable quotes over time show movement.")
     return 0
 
 
