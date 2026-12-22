@@ -207,6 +207,17 @@ pub enum Task {
     Other,
 }
 
+impl Task {
+    /// The chat whose turn it starts (a routine's, an answer's), when it
+    /// names one.
+    pub fn chat(&self) -> Option<&str> {
+        match self {
+            Task::Routine { chat, .. } | Task::Answer { chat, .. } => Some(chat.as_str()).filter(|c| !c.is_empty()),
+            Task::Joined { .. } | Task::Other => None,
+        }
+    }
+}
+
 fn text_field(o: &Map<String, Value>, key: &str) -> Option<String> {
     match o.get(key) {
         Some(Value::String(s)) => Some(s.clone()),

@@ -53,9 +53,11 @@
 //!   gateway was starting is bracketed twice, first empty (queued behind
 //!   its startup restore, then run): that `✅` ends nothing, and Hermes
 //!   ends no person's turn without saying something. No clock: a bracket
-//!   that never ends is the engine's idle bound's. A Telegram door's chat
-//!   (`wire::TELEGRAM`: its turns' `TurnStart::door`) ends at Hermes'
-//!   Telegram reactions, `👍` and `👎`, in their place (`wire::acks`);
+//!   that never ends is the engine's idle bound's. Hermes' Telegram
+//!   reactions, `👍` and `👎`, end a turn as `✅` and `❌` do, in any chat
+//!   (`wire::done`, `wire::failed`: a Telegram door's chat says
+//!   `wire::TELEGRAM`, and Hermes keeps saying them in a chat it heard say
+//!   it);
 //! - a routine whose model answers exactly `[SILENT]` (nothing to tell)
 //!   says nothing: Hermes' warning in its place (`wire::UNEXPECTED_SILENCE`,
 //!   sent for every Relay message, as none says it needs no reply) is
@@ -315,22 +317,21 @@ impl Inflight {
     }
 
     /// The platform its chat says it is to Hermes (`wire::platform`): its
-    /// inbounds', its session's (its Stop names it) and its reactions'.
+    /// inbounds' and its session's (its Stop and a `/steer` into it name
+    /// it).
     fn platform(&self) -> &'static str {
         wire::platform(self.start.door.as_deref())
     }
 
-    /// The end a reaction on its message says (the module's doc), in its
-    /// platform's reactions (`wire::acks`: Telegram's `👍`/`👎`, every
-    /// other's `✅`/`❌`): failed; done once it said something; once
-    /// stopped, its `👀` off or either.
+    /// The end a reaction on its message says (the module's doc), in
+    /// either set (`wire::done`, `wire::failed`): failed; done once it said
+    /// something; once stopped, its `👀` off or either.
     fn ended_by(&self, emoji: &str, remove: bool) -> Option<Outcome> {
-        let (done, failed) = wire::acks(self.platform());
         match (emoji, remove) {
             (wire::STARTED, true) if self.stopped => Some(Outcome::Stopped),
-            (e, false) if self.stopped && (e == done || e == failed) => Some(Outcome::Stopped),
-            (e, false) if e == failed => Some(Outcome::Error("Hermes' turn failed".into())),
-            (e, false) if e == done && self.said => Some(Outcome::Idle),
+            (e, false) if self.stopped && (wire::done(e) || wire::failed(e)) => Some(Outcome::Stopped),
+            (e, false) if wire::failed(e) => Some(Outcome::Error("Hermes' turn failed".into())),
+            (e, false) if wire::done(e) && self.said => Some(Outcome::Idle),
             _ => None,
         }
     }
@@ -739,10 +740,12 @@ impl Loop {
                 // Hermes takes a command mid-turn (`/steer` lands in the
                 // running turn after its next tool call) or beside none
                 // into the running turn's own conversation (a room's, too)
-                let running = turn.as_ref().and_then(|t| self.inflight.get(t)).map(|f| f.chat.clone());
-                let chat = running.unwrap_or_else(|| wire::chat_id(&fragment, &agent, None));
+                // into the running turn's session (its chat and platform, as
+                // it started, whatever the chat's door says since)
+                let running = turn.as_ref().and_then(|t| self.inflight.get(t)).map(|f| (f.chat.clone(), f.platform()));
+                let (chat, platform) = running.unwrap_or_else(|| (wire::chat_id(&fragment, &agent, None), wire::platform(door.as_deref())));
                 let profile = wire::profile(&agent);
-                let m = wire::Inbound { chat: &chat, chat_name: &chat_name, platform: wire::platform(door.as_deref()), profile: &profile, message_id: &id, user_id: &by, user_name: &by_name, text: &text, media: &[], context: None, command: true, quote: None, topic: wire::topic(simplex) };
+                let m = wire::Inbound { chat: &chat, chat_name: &chat_name, platform, profile: &profile, message_id: &id, user_id: &by, user_name: &by_name, text: &text, media: &[], context: None, command: true, quote: None, topic: wire::topic(simplex) };
                 let buffer = format!("x-{id}");
                 let frame = wire::inbound(&m, &buffer);
                 crate::ev!("relay.aside", { "id": id, "turn": turn, "running": turn.as_ref().is_some_and(|t| self.inflight.contains_key(t)) });

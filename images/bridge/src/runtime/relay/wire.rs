@@ -25,7 +25,7 @@ pub const PLATFORM: &str = "relay";
 /// (`TurnStart::door`; FIN-1293). Hermes then treats it as its own
 /// Telegram does: its `text_to_speech` makes Ogg Opus, which the
 /// connector sends as a voice bubble (`OPUS_VOICE_PLATFORMS`), its turns
-/// end at `👍` or `👎` (`acks`), and its session is keyed by it
+/// end at `👍` or `👎` (`done`, `failed`), and its session is keyed by it
 /// (`session_key`).
 pub const TELEGRAM: &str = "telegram";
 /// Every platform this connector's chats say they are, the default first:
@@ -59,15 +59,22 @@ pub const CURSOR: &str = " ▉";
 pub const STARTED: &str = "👀";
 pub const DONE: &str = "✅";
 pub const FAILED: &str = "❌";
+/// Telegram's in their place (`_ACK_EMOJI_BY_PLATFORM`).
+pub const TELEGRAM_DONE: &str = "👍";
+pub const TELEGRAM_FAILED: &str = "👎";
 
-/// The reactions that end a turn on `platform`, as Hermes' Relay adapter
-/// picks them by its event's platform (`_ACK_EMOJI_BY_PLATFORM`): done and
-/// failed, Telegram's `👍` and `👎`, every other's `DONE` and `FAILED`.
-pub fn acks(platform: &str) -> (&'static str, &'static str) {
-    match platform {
-        TELEGRAM => ("👍", "👎"),
-        _ => (DONE, FAILED),
-    }
+/// Whether a reaction ends a turn done (`DONE`, `TELEGRAM_DONE`), and
+/// failed (`FAILED`, `TELEGRAM_FAILED`), in any chat: Hermes picks the set
+/// by its event's platform, else by the one it last heard the chat say
+/// (`_ack_emoji`, its `_platform_by_chat`), so a chat whose Telegram door
+/// was unlinked, `relay` since, may still end at `👍` until Hermes
+/// restarts. These are the only reactions it sends through the Relay.
+pub fn done(emoji: &str) -> bool {
+    emoji == DONE || emoji == TELEGRAM_DONE
+}
+
+pub fn failed(emoji: &str) -> bool {
+    emoji == FAILED || emoji == TELEGRAM_FAILED
 }
 
 /// The ops this connector takes (the descriptor's `supported_ops`). Of
@@ -1053,17 +1060,22 @@ mod tests {
     /// A side question's answer is read by its glyph line, in every
     /// locale of v0.21.6 (`💬 /btw: "…"`, `💬 /btw : « … »`, `💬 /btw:「…」`);
     /// its start (`💬 Side question: …`) answers the question's own message.
-    /// Goal (FIN-1293): a Telegram door's chat is Telegram to Hermes, and
-    /// ends at Telegram's reactions; any other door's chat, or a chat that is
-    /// no door, is `relay`, ending at its own.
+    /// Goal (FIN-1293): a Telegram door's chat is Telegram to Hermes; any
+    /// other door's chat, or a chat that is no door, is `relay`. Either's
+    /// turn ends at either set of reactions.
     #[test]
     fn a_telegram_doors_chat_is_telegram_to_hermes() {
         assert_eq!(platform(Some("telegram")), TELEGRAM);
         for door in [None, Some("slack"), Some("simplex"), Some("Telegram"), Some("")] {
             assert_eq!(platform(door), PLATFORM, "{door:?}");
         }
-        assert_eq!(acks(TELEGRAM), ("👍", "👎"));
-        assert_eq!(acks(PLATFORM), (DONE, FAILED));
+        // either set ends any chat's turn (Hermes may say Telegram's in a
+        // chat it once heard say telegram)
+        assert!(done(DONE) && done(TELEGRAM_DONE) && failed(FAILED) && failed(TELEGRAM_FAILED));
+        for neither in [STARTED, "❓", "✔️", "👌", ""] {
+            assert!(!done(neither) && !failed(neither), "{neither:?}");
+        }
+        assert!(!done(FAILED) && !done(TELEGRAM_FAILED) && !failed(DONE) && !failed(TELEGRAM_DONE));
         assert_eq!(PLATFORMS[0], PLATFORM, "the default first: the descriptor's, and the first hello's");
         assert!(PLATFORMS.contains(&TELEGRAM));
     }

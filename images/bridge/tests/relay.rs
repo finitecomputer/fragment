@@ -197,6 +197,78 @@ async fn a_telegram_door_chat_is_a_telegram_chat_to_hermes() {
     bridge.stop().await;
 }
 
+/// Goal (FIN-1293): a Telegram door unlinked while its chat's turn runs
+/// (its agent still in the chat, its owner too). A `/steer` goes into the
+/// running turn's own Telegram session; the chat is `relay` after it, and
+/// its turns still end, though Hermes, which heard the chat say `telegram`
+/// this life, ends them at Telegram's `👍` (its `_ack_emoji`).
+#[tokio::test]
+async fn an_unlinked_telegram_doors_chat_is_relay_and_its_turns_still_end() {
+    let (fake, bridge, hermes, _dir) = setup("relay-telegram-unlinked", &["juniper"]).await;
+    hermes.with(|s| s.turn_ms = 300);
+    let door = fake.connector("telegram", "juniper", Some("telegram"));
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 2).await;
+    let relayed = json!({ "text": "slow please", "to": ["npub1juniper"], "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } });
+    let turn = |said: &Value| records::turn_id("juniper--k3x9", &door, "chat", said["seq"].as_u64().unwrap());
+    let end = |w: &World, t: &str| w.bodies(&door, "work", "turn.end").into_iter().find(|e| e["turn"] == t);
+    let slow = turn(&fake.say_as_door(&door, "npub1telegram", relayed));
+    fake.until(WAIT, "a draft", |w| w.drafts.iter().any(|x| x.2 == slow)).await;
+    // unlinked: the door gone from the agent's row; a join makes the chat's
+    // view stale (`Reader::look_again`), so its next record reads it again
+    fake.with(|w| w.fragments.get_mut(&door).expect("the door's chat").members.iter_mut().filter(|m| m.principal == "npub1juniper").for_each(|m| m.door = None));
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "joined", "fragment": door })));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fake.say(&door, "npub1paul", json!({ "kind": "command", "command": "steer", "args": "use blue" }));
+    support::until(WAIT, "the steer heard", || hermes.with(|s| !s.steered.is_empty())).await;
+    fake.until(WAIT, "the slow turn's end", |w| end(w, &slow).is_some()).await;
+    let after = turn(&fake.say(&door, "npub1paul", json!({ "text": "after the unlink" })));
+    fake.until(WAIT, "the turn after the unlink", |w| end(w, &after).is_some()).await;
+    fake.with(|w| {
+        assert_eq!(end(w, &slow).unwrap()["outcome"], "idle", "{:?}", end(w, &slow));
+        assert_eq!(end(w, &after).unwrap()["outcome"], "idle", "it ends at Hermes' 👍 though its chat says relay: {:?}", end(w, &after));
+    });
+    hermes.with(|s| {
+        let chat = wire::chat_id(&door, "juniper--k3x9", None);
+        let steer = s.heard.iter().find(|e| e["text"].as_str().is_some_and(|t| t.starts_with("/steer "))).cloned().expect("the steer heard");
+        assert_eq!((&steer["source"]["platform"], &steer["source"]["chat_id"]), (&json!(wire::TELEGRAM), &json!(chat)), "into the running turn's Telegram session: {steer}");
+        let next = s.heard.iter().find(|e| e["message_id"] == after.as_str()).cloned().expect("the turn after heard");
+        assert_eq!(next["source"]["platform"], wire::PLATFORM, "its chat is relay once its door is gone: {next}");
+        assert_eq!(s.platform_by_chat.get(&chat).map(String::as_str), Some(wire::TELEGRAM), "Hermes still takes the chat for a Telegram one, and acks it so");
+        assert_eq!(s.steered, vec!["use blue".to_string()]);
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-1293): a routine that fires in a Telegram door's chat before
+/// anything was said there this life (a computer its routine woke) runs in
+/// that chat's Telegram session, as the chat's members say (the driver
+/// reads the chat a task names); a routine in any other chat is `relay`.
+#[tokio::test]
+async fn a_routine_in_a_telegram_doors_chat_is_telegram() {
+    let (fake, bridge, hermes, _dir) = setup("relay-telegram-routine", &["juniper"]).await;
+    let door = fake.connector("telegram", "juniper", Some("telegram"));
+    let plain = fake.chat("talk", &["juniper"]);
+    fake.until(WAIT, "the bridge to follow", |w| w.follows() >= 3).await;
+    let routine = |chat: &str, text: &str| {
+        let fired = fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": text, "chat": chat })));
+        records::turn_id("juniper--k3x9", "juniper--k3x9", "tasks", fired["seq"].as_u64().unwrap())
+    };
+    let end = |w: &World, chat: &str, t: &str| w.bodies(chat, "work", "turn.end").into_iter().find(|e| e["turn"] == t);
+    let tg = routine(&door, "water the plants");
+    let web = routine(&plain, "feed the cat");
+    fake.until(WAIT, "both routines' ends", |w| end(w, &door, &tg).is_some() && end(w, &plain, &web).is_some()).await;
+    fake.with(|w| {
+        assert_eq!(end(w, &door, &tg).unwrap()["outcome"], "idle", "{:?}", end(w, &door, &tg));
+        assert_eq!(end(w, &plain, &web).unwrap()["outcome"], "idle", "{:?}", end(w, &plain, &web));
+    });
+    hermes.with(|s| {
+        let of = |t: &str| s.heard.iter().find(|e| e["message_id"] == t).cloned().unwrap_or_else(|| panic!("Hermes heard {t}: {:?}", s.heard));
+        assert_eq!((&of(&tg)["source"]["platform"], &of(&tg)["source"]["chat_id"]), (&json!(wire::TELEGRAM), &json!(wire::chat_id(&door, "juniper--k3x9", None))), "the Telegram door's routine: {}", of(&tg));
+        assert_eq!(of(&web)["source"]["platform"], wire::PLATFORM, "any other chat's: {}", of(&web));
+    });
+    bridge.stop().await;
+}
+
 /// Goal: a turn ends at its `❌` though it said nothing (only a `✅`
 /// waits for something said: the startup gate's empty bracket's), with no
 /// clock; Hermes' notice after it is no step of the failed turn's but a

@@ -22,8 +22,9 @@
 //!   edit fails, and the turn goes on without the command; its reply as
 //!   `draft` frames, then one `send` answering the
 //!   message; `👀` off; `✅`. An `interrupt_inbound` mid-turn stops it: `👀`
-//!   off only. A turn whose event says `telegram` (a Telegram door's chat)
-//!   ends `👍`, or `👎` where others end `❌`, as Hermes' adapter acks one;
+//!   off only. A turn whose event says `telegram` (a Telegram door's chat),
+//!   or whose chat said it before in this life, ends `👍`, or `👎` where
+//!   others end `❌`, as Hermes' adapter acks one (`_ack_emoji`);
 //! - `clarify` asks as Hermes' clarify with choices does: a `prompt` of
 //!   `prompt_kind: "clarify"` (`❓ Which color?`: `c0` red, `c1` blue,
 //!   `other`); a choice is acked `✅ <choice>`, `other` asks `✏️ Type your
@@ -121,6 +122,9 @@ pub struct Seen {
     /// The inbounds refused, a platform's with no descriptor (their message
     /// ids).
     pub refused: Vec<String>,
+    /// The platform each chat last said that is not `relay`, for this life,
+    /// as Hermes' Relay adapter keeps it (`_platform_by_chat`).
+    pub platform_by_chat: HashMap<String, String>,
     /// Ops it sent, in order.
     pub ops: Vec<String>,
     /// While away it does not dial.
@@ -398,6 +402,16 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
                         gw.send(json!({ "type": "inbound_ack", "bufferId": b }));
                     }
                     let chat = event["source"]["chat_id"].as_str().unwrap_or("").to_string();
+                    // the lane its acks are picked by (`_ack_emoji`): the
+                    // event's platform, else the one the chat last said
+                    let lane = {
+                        let mut s = seen.lock().unwrap();
+                        let said = event["source"]["platform"].as_str().unwrap_or("").to_string();
+                        if !said.is_empty() && said != wire::PLATFORM {
+                            s.platform_by_chat.insert(chat.clone(), said.clone());
+                        }
+                        s.platform_by_chat.get(&chat).cloned().unwrap_or(said)
+                    };
                     if let Some(pr) = event.get("prompt_response").filter(|p| p.is_object()) {
                         // a structured answer: resolved mid-turn, never chat
                         if let Some(tx) = gw.turns.lock().unwrap().get(&chat) {
@@ -445,7 +459,7 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
                     gw.turns.lock().unwrap().insert(chat.clone(), tx);
                     let gw = gw.clone();
                     tokio::spawn(async move {
-                        turn(&gw, event, rx).await;
+                        turn(&gw, event, &lane, rx).await;
                         gw.turns.lock().unwrap().remove(&chat);
                     });
                 }
@@ -464,16 +478,16 @@ async fn wait(ms: u64, rx: &mut mpsc::UnboundedReceiver<Heard>) -> bool {
     }
 }
 
-async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>) {
+async fn turn(gw: &Gateway, event: Value, lane: &str, mut rx: mpsc::UnboundedReceiver<Heard>) {
     let chat = event["source"]["chat_id"].as_str().unwrap_or("").to_string();
     let mid = event["message_id"].as_str().unwrap_or("").to_string();
     let react = |emoji: &str, remove: bool| json!({ "op": "react", "chat_id": chat, "message_id": mid, "emoji": emoji, "remove": remove });
-    // its outcome's reaction by the event's platform, as Hermes' Relay
-    // adapter picks them (`_ack_emoji`: Telegram's `👍`/`👎`, every other
-    // platform's `✅`/`❌`)
-    let (ok, failed) = match event["source"]["platform"].as_str() {
-        Some("telegram") => ("👍", "👎"),
-        _ => ("✅", "❌"),
+    // its outcome's reaction by its lane, as Hermes' Relay adapter picks
+    // them (`_ack_emoji`: Telegram's `👍`/`👎`, every other platform's
+    // `✅`/`❌`)
+    let (ok, failed) = match lane {
+        wire::TELEGRAM => (wire::TELEGRAM_DONE, wire::TELEGRAM_FAILED),
+        _ => (wire::DONE, wire::FAILED),
     };
     // A message Hermes takes while its gateway starts is bracketed once,
     // with nothing inside, as its startup restore queues it, before the

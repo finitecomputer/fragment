@@ -1470,6 +1470,27 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
     } else {
         record
     };
+    // A routine's or an answer's turn runs in the chat it names, as that
+    // chat's members say now (its door: the platform the runtime is told,
+    // `ChatView::door`), read here: that chat's own reader may have read
+    // none this life (a computer its routine woke). A read that failed in a
+    // way asking again may pass ends the follow, which reads the task again
+    // from the cursor, so a blip never runs it in the wrong conversation.
+    let task = records::task(&record.body);
+    let input_view = match task.chat().filter(|c| tasks && !code_task && record.at >= since && *c != agent.fragment) {
+        Some(chat) => {
+            let mut of = ViewCache::new();
+            match of.read(api, agent, chat, None).await {
+                Ok(()) => Some(of.view),
+                Err(e) if e.retryable() => return Some(Ended::Again(format!("the chat a task names did not read (seq {}): {e}", record.seq))),
+                Err(e) => {
+                    crate::ev!("view.unread", { "fragment": chat, "error": e.to_string() });
+                    None
+                }
+            }
+        }
+        None => input_view,
+    };
     // an owner's answer to a card of the agent's (posted as them, or
     // relayed through its door: `ChatView::owners`) that no running turn
     // of this life holds is a late one, read against the journal first

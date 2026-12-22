@@ -1235,7 +1235,12 @@ impl Engine {
         self.state.cursors.insert(key, record.seq);
         self.dirty = true;
         if let Some(v) = view {
-            self.views.insert(fragment.to_string(), v);
+            // a task's is the chat it names (the driver read it: `feed`),
+            // every other record's its own chat's
+            let of = if record.channel == records::TASKS { records::task(&record.body).chat().map(str::to_string) } else { Some(fragment.to_string()) };
+            if let Some(of) = of {
+                self.views.insert(of, v);
+            }
         }
         if record.at < since {
             // Said before the agent joined: not for it.
