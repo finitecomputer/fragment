@@ -338,29 +338,41 @@ mod tests {
         assert!(CONNECTORS.iter().all(|c| fragment_proto::Visibility::made_from(Some(c)) == fragment_proto::Visibility::Members), "{CONNECTORS:?}");
     }
 
-    /// Goal (FIN-747): every door shows its agent's questions one way, as
-    /// the computer's own SimpleX shows one. Method: every connector
-    /// carries the one question module (the same bytes: Telegram's is a
-    /// link to SimpleX's), imports it, and runs its mirror on its agent's
-    /// questions on `work` alone (`kinds`), not each step of its turns: a
-    /// door that shows buttons (Telegram) on their closures too, which take
-    /// its buttons off, and on its agent's menu (FIN-1294).
+    /// Goal (FIN-747, FIN-489): every door tells its owner's app of its
+    /// agent's turns one way, as the computer's own SimpleX shows a
+    /// question: its questions, how a turn ended, and the platform's own
+    /// card. Method: every connector carries the one turn-status module and
+    /// the question module it words questions with (the same bytes:
+    /// Telegram's and Slack's are links to SimpleX's), imports it, and runs
+    /// its mirror on those kinds of `work` alone (`kinds`), not each step
+    /// of its turns, from no kind of member (`from`), since the platform's
+    /// card is written as the fragment itself: a door that shows buttons
+    /// (Telegram) on their closures too, which take its buttons off, and on
+    /// its agent's menu (FIN-1294).
     #[test]
-    fn every_connector_asks_one_way() {
-        let question = |c: &str| {
+    fn every_connector_tells_one_way() {
+        let module = |c: &str, path: &str| {
             let t = template(c).unwrap();
-            bytes_of(t, t.file("applib/question.mjs").unwrap_or_else(|| panic!("{c} carries the question module")))
+            bytes_of(t, t.file(path).unwrap_or_else(|| panic!("{c} carries {path}")))
         };
         for c in CONNECTORS {
-            assert_eq!(question(c), question(CONNECTORS[0]), "{c}'s question module is the one");
+            for path in ["applib/question.mjs", "applib/turn-status.mjs"] {
+                assert_eq!(module(c, path), module(CONNECTORS[0], path), "{c}'s {path} is the one");
+            }
             let t = template(c).unwrap();
             let app = String::from_utf8(bytes_of(t, t.file("app.mjs").unwrap())).unwrap();
-            assert!(app.contains(r#"import { asked } from "./applib/question.mjs";"#) || app.contains(r#"import { asked, buttoned } from "./applib/question.mjs";"#), "{c} words its questions with it");
+            assert!(app.contains("onWork") && app.contains(r#"} from "./applib/turn-status.mjs";"#), "{c} takes its turns' records with it");
             let m = manifest(c, &bytes_of(t, manifest_file(c).unwrap())).unwrap();
-            let asks: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
-            assert_eq!(asks.len(), 1, "{c} has one trigger on work");
-            let kinds: &[&str] = if *c == "telegram" { &["turn.prompt", "turn.prompt.closed", "commands"] } else { &["turn.prompt"] };
-            assert_eq!((asks[0].run.as_str(), asks[0].from, asks[0].kinds.as_slice()), ("mirror", Some(fragment_proto::IdentityKind::Agent), &kinds.iter().map(|k| k.to_string()).collect::<Vec<_>>()[..]), "{c}'s mirror runs on its agent's questions alone");
+            let on_work: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
+            assert_eq!(on_work.len(), 1, "{c} has one trigger on work");
+            let (run, from, kinds) = (on_work[0].run.as_str(), on_work[0].from, &on_work[0].kinds);
+            assert_eq!((run, from), ("mirror", None), "{c}'s mirror runs on work, whoever wrote the record");
+            let buttons: &[&str] = if *c == "telegram" { &["turn.prompt.closed", "commands"] } else { &[] };
+            for k in ["turn.prompt", "turn.end", "ask"].iter().chain(buttons) {
+                assert!(kinds.iter().any(|x| x == k), "{c}'s mirror runs on {k}");
+            }
+            // one run a turn, never one a step
+            assert!(!kinds.iter().any(|k| k == "turn.step"), "{c}'s mirror runs on no step of its turns: {kinds:?}");
         }
     }
 
@@ -421,6 +433,9 @@ mod tests {
             assert!(!f.path.contains("__pycache__") && !f.path.ends_with(".pyc") && !f.path.ends_with(".DS_Store"), "generated: {}", f.path);
             assert_eq!(data_file("skills", f.path), Some(f));
             let bytes = bytes_of(skills, f);
+            if f.path.ends_with("/fragment.json") {
+                fragment_core::manifest::parse(&bytes).unwrap_or_else(|e| panic!("{}: {e}", f.path));
+            }
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 // the repo is MIT, and the release hands this to every person
                 assert!(!text.contains("All rights reserved"), "{} is not ours to redistribute", f.path);
@@ -448,8 +463,12 @@ mod tests {
             assert!(names.contains(rewritten), "{rewritten}");
         }
         // Hermes clips indexed skill descriptions at 60 chars (skill_utils.py SKILL_PROMPT_DESC_LIMIT);
-        // keep the Firecrawl research and local OCR skills unclipped and their canonical Alexandria helper in lockstep.
+        // keep these task descriptions visible in full.
         for short_desc_path in [
+            "skills/software-development/git-finite/SKILL.md",
+            "skills/productivity/chat-attachments-finite/SKILL.md",
+            "skills/productivity/google-workspace-finite/SKILL.md",
+            "skills/productivity/slack-finite/SKILL.md",
             "skills/research/official-records-finite/SKILL.md",
             "skills/research/people-and-companies-finite/SKILL.md",
             "skills/research/deep-web-research-finite/SKILL.md",

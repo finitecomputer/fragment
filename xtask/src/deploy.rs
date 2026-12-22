@@ -1951,6 +1951,11 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
+    // no door's container deployed (`worker_config`), so the cell offers no
+    // SimpleX (cell/src/config.rs `doors`)
+    if d.doors.is_none() {
+        v.insert("FRAGMENT_DOORS".into(), json!("off"));
+    }
     if let Some(h) = &d.private_homes {
         let listed = serde_json::to_string(&h.homes)?;
         fragment_core::private_home::parse_homes(&listed).map_err(|e| anyhow::anyhow!("private_homes.homes: {e}"))?;
@@ -3322,10 +3327,12 @@ mod tests {
         let classes = container_classes;
         let plain = worker_config(&deployment(None, None), &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
         assert!(classes(&plain).is_empty(), "no computers and no doors: no container");
+        assert_eq!(plain["vars"]["FRAGMENT_DOORS"], "off", "and the cell told it runs none, so it offers no SimpleX");
         let mut d = deployment(None, None);
         d.doors = Some(Doors { image: Image::Built(Built { dockerfile: "images/simplex-door/Dockerfile".into(), build_context: ".".into(), build_vars: BTreeMap::new() }) });
         let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
         assert_eq!(classes(&cell), vec![DOOR_CLASS.to_string()], "doors alone");
+        assert!(cell["vars"].get("FRAGMENT_DOORS").is_none(), "doors run: nothing said");
         assert_eq!(cell["containers"][0]["images"]["door"]["dockerfile"], json!(devstack::repo_root().join("images/simplex-door/Dockerfile")));
         let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
         let pinned = format!("registry.cloudflare.com/acct/fragment-preview-door@sha256:{digest}");

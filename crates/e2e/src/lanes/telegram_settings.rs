@@ -28,6 +28,8 @@
 //!   from a phone) answered, then No, then its link answered, the account
 //!   that answered it confirmed, done; its row then Open; its owner's
 //!   message from Telegram reaches the agent.
+//! - `none_offered_on_a_box`: on a self-hosted stack, Settings shows no
+//!   messenger the deployment doesn't allow or can't run (FIN-1289).
 //! - `set_up_offered`: the chat lane's Claude Code agent, its row and its
 //!   Set up alone (`chat::claude_install`): a door is any runtime's, and a
 //!   relayed record is its owner's message before the bridge picks the
@@ -428,9 +430,9 @@ fn first_set_up(s: &mut Suite, b: &mut Browser, api: &Api, owner: &Keys, agent: 
 /// is the same for every runtime: `from_settings`, for the stub agent.
 pub(super) fn set_up_offered(s: &mut Suite, api: &Api, owner: &Keys, agent: &str) -> Result<()> {
     if s.on_celld() {
-        // the shell offers Telegram by an agent's runtime, not by the
-        // deployment's policy: its row shows, and its door is refused
-        s.skip("a Claude Code agent's Telegram set up from Settings (its chat made, bound as its door, its setup page asking for the bot)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet: its door is refused, though Settings still offers the row (docs/self-host.md)");
+        // Settings offers what the deployment allows and runs (FIN-1289),
+        // which on a self-hosted stack is no Telegram (`none_offered_on_a_box`)
+        s.skip("a Claude Code agent's Telegram set up from Settings (its chat made, bound as its door, its setup page asking for the bot)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet: Settings doesn't offer it, and its door is refused (docs/self-host.md)");
         return Ok(());
     }
     let Some(mut b) = s.browser()? else {
@@ -438,6 +440,55 @@ pub(super) fn set_up_offered(s: &mut Suite, api: &Api, owner: &Keys, agent: &str
         return Ok(());
     };
     let (page, _) = first_set_up(s, &mut b, api, owner, agent, "a Claude Code agent", None, TOKEN_LINE)?;
+    b.close(page)?;
+    Ok(())
+}
+
+/// On a self-hosted stack (celld), Settings offers only the messengers the
+/// deployment allows and runs (FIN-1289). A box that names none in its
+/// config allows SimpleX (and Slack with a public inbox, which this stack
+/// has not), and a box runs no doors, so SimpleX can't run either: its
+/// owner's own view names no messenger, and Settings draws no SimpleX,
+/// Telegram or Slack section for their agent, nor a nav link or Set up,
+/// though the agent's runtime takes doors. A run that runs doors (with the
+/// simplex-door section) offers SimpleX, and Telegram and Slack still not.
+/// Its screenshot goes in `telegram-settings/`.
+pub(super) fn none_offered_on_a_box(s: &mut Suite, api: &Api, owner: &Keys, agent: &str) -> Result<()> {
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' messengers (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let shots = s.dir("telegram-settings");
+    let session = api.sign_in(&Api::email_of(owner))?;
+    let me = super::shell::shell(api, &session, "GET", "/api/identities/me", None, &[])?;
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = b.open(&format!("{}/settings", api.base))?;
+    b.viewport(&page, 1280, 900, false)?;
+    // Settings drawn whole: its messengers' sections there (drawn once their
+    // doors are read), and the agent's card in Agents (its computer read)
+    let card = serde_json::to_string(&format!(".agent-setting[data-agent={}]", serde_json::to_string(agent)?))?;
+    let drawn = b.until(&page, &format!("['settings-simplex', 'settings-telegram', 'settings-slack'].every((id) => document.getElementById(id)) && !!document.querySelector({card})"), WAIT);
+    std::thread::sleep(Duration::from_millis(1500));
+    let seen = b.eval(
+        &page,
+        "Object.fromEntries(['simplex', 'telegram', 'slack'].map((m) => { const s = document.getElementById(`settings-${m}`); const nav = document.querySelector(`.settings-nav-link[data-section=\"settings-${m}\"]`); return [m, { shown: !!s && !s.hidden, nav: !!nav && !nav.hidden, setUp: !!s?.querySelector(`[data-${m}-for]`) }]; }))",
+    )?;
+    let none = json!({ "shown": false, "nav": false, "setUp": false });
+    let doors = s.runs_doors();
+    let (offered, simplex) = if doors { (json!(["simplex"]), json!({ "shown": true, "nav": true, "setUp": true })) } else { (json!([]), none.clone()) };
+    s.ok(
+        if doors {
+            "a self-hosted stack's Settings offers only the messengers it allows and runs (FIN-1289): its owner's view names SimpleX alone (no Telegram or Slack in its policy), and Settings shows SimpleX's Set up for their agent, and no Telegram or Slack section or nav link"
+        } else {
+            "a self-hosted stack's Settings offers no messenger it can't run (FIN-1289): its owner's view names none (no Telegram or Slack in its policy, and no doors to run SimpleX), and Settings shows no SimpleX, Telegram or Slack section, nav link or Set up for their agent"
+        },
+        me.status == 200 && me.body["messengers"] == offered && drawn && seen == json!({ "simplex": simplex, "telegram": none, "slack": none }),
+        json!({ "messengers": me.body.get("messengers"), "doors": doors, "drawn": drawn, "seen": seen }),
+    );
+    shoot(&mut b, &page, &shots, "c1-box-settings", None)?;
+    b.color_scheme(&page, "dark")?;
+    shoot(&mut b, &page, &shots, "c1-box-settings-dark", None)?;
+    b.color_scheme(&page, "light")?;
     b.close(page)?;
     Ok(())
 }

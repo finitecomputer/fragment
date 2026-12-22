@@ -2033,6 +2033,14 @@ pub struct IdentityView {
     /// them, and whether its key is paired. None listed, none named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<PlaceView>,
+    /// On a person's own `GET /api/identities/me`, the messengers they may
+    /// set up for their agents here (docs/api.md, "An agent's doors"): each
+    /// a connector template's id (`simplex`, `telegram`, `slack`) that the
+    /// deployment's connectors allow and it runs
+    /// (`fragment_core::connectors::Policy::offered`); `[]` when none.
+    /// Absent from a release before it, whose Settings offered all three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messengers: Option<Vec<String>>,
 }
 
 /// One of a person's other places, as their own view names it: its

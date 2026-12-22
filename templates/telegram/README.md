@@ -150,9 +150,14 @@ where that frame can't sign in, in a tab.
 - **Replies and files out:** `mirror` sends each reply an agent posts
   here (not its interim words) via Telegram's native Markdown
   (`sendRichMessage`, falling back once to plain `sendMessage` if
-  Telegram rejects the rich payload), and each question it asks its
-  owner (a card on `work`, worded literally by `applib/question.mjs`, the
-  SimpleX connector's), to the paired chat, while the door is open. A
+  Telegram rejects the rich payload), and what of its turns on `work`
+  its owner hears, as `applib/turn-status.mjs` (the SimpleX connector's,
+  every door's) takes and words it: each question it asks them (worded
+  literally by `applib/question.mjs`), a turn that failed (as the chat's
+  page says it: "Your agent could not finish: …"), and the platform's own
+  card asking them (their credit, their accounts, a delete or a cap),
+  which says to answer it in Finite, to the paired chat, while the door
+  is open. A
   reply's files follow its words, each from this chat's blobs (its agent
   uploads them here) as the file of a Bot API upload (`job.fetch`'s
   `form`: the platform streams the blob to Telegram): a JPEG, PNG or WebP
@@ -165,9 +170,15 @@ where that frame can't sign in, in a tab.
   question that takes words. While the agent works on a message relayed from Telegram,
   `typing` shows the bot typing there (Bot API `sendChatAction`, which
   Telegram shows for five seconds at most, so it is sent again every four)
-  until `mirror` sends the agent's answer, a newer message takes over, or
-  about five minutes pass: a turn that ends with no answer there (an
-  error, silence) shows it to that cap. Unlinked, or turned off by the deployment, nothing is
+  as the chat's page shows it working, whichever turn takes the message
+  (its own, or one it answers in words): until `mirror` sends the agent's
+  answer, its work here ends (a turn's end, an error or silence, with no
+  turn after it), a newer message takes over, the account is unpaired, or
+  about five minutes pass; a turn that starts meanwhile (the next one, a
+  cut turn's continuation) shows it again. A message its agent never
+  started on by then (asleep and not woken: out of credit, say) is said so, as the
+  chat's page says it ("Your agent hasn't picked this up yet"), pointing
+  to Finite, whose notices say why. Unlinked, or turned off by the deployment, nothing is
   relayed or sent (the inbox still keeps what Telegram delivers, as any
   inbox does); unlinked, Telegram is told so, and the agent stays a
   viewer of the chat, its words there going nowhere else.

@@ -23,7 +23,10 @@
 //!   "connections": { "google": { "client_id": "…",
 //!                                "client_secret_file": "/etc/fragment-box/google-oauth-secret" } },
 //!   // optional: webhooks from outside, to apps' inboxes alone
-//!   "public_inbox": { "url": "https://inbox.example-tailnet.ts.net" }
+//!   "public_inbox": { "url": "https://inbox.example-tailnet.ts.net" },
+//!   // optional: the messengers people may use; absent, SimpleX, and
+//!   // Slack with the public inbox
+//!   "messengers": ["simplex", "slack"]
 //! }
 //! ```
 
@@ -81,6 +84,7 @@ struct Raw {
     #[serde(default)]
     ports: Ports,
     public_inbox: Option<RawInbox>,
+    messengers: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +168,11 @@ pub struct Config {
     /// operator turned it on: off, the box takes nothing from outside its
     /// tailnet.
     pub public_inbox: Option<PublicInbox>,
+    /// The messengers its people may use (connectors' ids), as its config
+    /// names them, checked, or today's when it names none
+    /// (`fragment_devstack::celld::messengers`): its cell's connectors are
+    /// the default's of these alone.
+    pub messengers: Vec<String>,
 }
 
 /// A connection the box offers: its row (a file the release ships), the
@@ -388,6 +397,7 @@ impl Config {
                 Some(PublicInbox { url })
             }
         };
+        let messengers = fragment_devstack::celld::messengers(raw.messengers.as_deref(), public_inbox.is_some())?;
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -405,6 +415,7 @@ impl Config {
             connections,
             ports,
             public_inbox,
+            messengers,
         })
     }
 
@@ -606,6 +617,36 @@ pub(crate) mod tests {
         let clash = with(r#"{ "google": { "client_id": "x", "client_secret_file": "/s" } }"#).replace("box-model-key", "fragment-google-oauth-secret");
         let e = format!("{:#}", Config::parse(&clash).err().unwrap());
         assert!(e.contains("fragment-google-oauth-secret") && e.contains("another name"), "{e}");
+    }
+
+    /// Goal (FIN-1289): the org's admin says which messengers its people
+    /// may use. Valid: no `messengers`, as on every box before it, is
+    /// today's (SimpleX, and Slack with the public inbox), so nothing a
+    /// client uses disappears on an upgrade; named, those alone, `[]` none.
+    /// Invalid: a name no messenger has, one named twice, Telegram, and
+    /// Slack without the public inbox, each refused saying what to change.
+    /// Replay: parsed again, the same.
+    #[test]
+    fn messengers_are_the_admins_to_name() {
+        let ok = config_text(MODELS);
+        let inbox = |text: &str| text.replace("\"engine\"", "\"public_inbox\": { \"url\": \"https://inbox.tailnet.ts.net\" }, \"engine\"");
+        let named = |text: &str, list: &str| text.replace("\"engine\"", &format!("\"messengers\": {list}, \"engine\""));
+        for _ in 0..2 {
+            assert_eq!(Config::parse(&ok).unwrap().messengers, ["simplex"], "unnamed, no public inbox: SimpleX alone");
+            assert_eq!(Config::parse(&inbox(&ok)).unwrap().messengers, ["simplex", "slack"], "unnamed, with it: Slack too");
+            assert_eq!(Config::parse(&named(&inbox(&ok), r#"["slack"]"#)).unwrap().messengers, ["slack"], "SimpleX turned off");
+            assert_eq!(Config::parse(&named(&ok, r#"["simplex"]"#)).unwrap().messengers, ["simplex"]);
+            assert!(Config::parse(&named(&ok, "[]")).unwrap().messengers.is_empty(), "none");
+        }
+        let refused = |text: String, says: &str| {
+            let e = format!("{:#}", Config::parse(&text).err().unwrap_or_else(|| panic!("taken: {text}")));
+            assert!(e.contains(says), "{says}: {e}");
+        };
+        refused(named(&ok, r#"["signal"]"#), "messengers: \"signal\" is none of simplex, telegram, slack");
+        refused(named(&ok, r#"["simplex", "simplex"]"#), "messengers: simplex is named twice");
+        refused(named(&inbox(&ok), r#"["telegram"]"#), "messengers: Telegram doesn't run on a box yet");
+        refused(named(&ok, r#"["slack"]"#), "messengers: slack needs public_inbox, since its events come in through it");
+        refused(named(&ok, r#""simplex""#), "JSON");
     }
 
     /// Goal: a secret file others may read is refused; one of the owner's

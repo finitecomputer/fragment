@@ -233,14 +233,14 @@ test("its bound agent's question to its owner goes to the paired chat, worded as
   m.app.put("typing", { id: 3, answered: false });
   assert.deepEqual(await m.app.mirror(card(9), m.job()), { sent: 1 });
   assert.deepEqual(m.sent, [{ method: "sendMessage", chat_id: 424242, text: "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)" }]);
-  assert.deepEqual(m.app.owed({ id: 3 }), { typing: false }, "it waits on its owner now: no longer typing");
+  assert.equal(m.app.owed({ id: 3 }).typing, false, "it waits on its owner now: no longer typing");
 });
 
 test("only a question its bound agent asks its owner goes to Telegram, and nothing else of its turns' work", async () => {
   const m = mirroring();
   assert.deepEqual(await m.app.mirror(card(1, { asks: "npub1someone" }), m.job()), { sent: 0, why: "it asks someone else" });
   assert.deepEqual(await m.app.mirror({ record: { ...card(2).record, principal: "npub1other" } }, m.job()), { sent: 0, why: "not its bound agent's" });
-  assert.deepEqual(await m.app.mirror({ record: { channel: "work", seq: 3, principal: "npub1juniper", body: { kind: "turn.end", turn: "t1" } } }, m.job()), { sent: 0, why: "not a question" });
+  assert.deepEqual(await m.app.mirror({ record: { channel: "work", seq: 3, principal: "npub1juniper", body: { kind: "turn.step", turn: "t1" } } }, m.job()), { sent: 0, why: "nothing its door tells" });
   assert.deepEqual(await m.app.mirror(card(4), m.job("call")), { sent: 0, why: "only its triggers send" });
   assert.deepEqual(m.sent, []);
   const unbound = mirroring(null);
@@ -277,7 +277,7 @@ test("a reply's files reach Telegram after its words: an image within a photo's 
     sentAs("sendDocument", "document", PDF),
     sentAs("sendPhoto", "photo", PNG),
   ]);
-  assert.deepEqual(m.app.owed({ id: 3 }), { typing: false }, "its answer went: no longer typing");
+  assert.equal(m.app.owed({ id: 3 }).typing, false, "its answer went: no longer typing");
   // its files alone: no words sent first
   m.sent.length = 0;
   assert.deepEqual(await replying(m, "", { attachments: [PDF] }), { sent: 1, files: 1 });

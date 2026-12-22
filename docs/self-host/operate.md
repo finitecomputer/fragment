@@ -866,6 +866,47 @@ everything since that backup.
 Operators also have the operators' page, at
 `https://chat.example.net/admin`, for people's plans and credit.
 
+## Messengers
+
+People can message their agents from a chat app as well as from
+Fragment: SimpleX Chat, Slack or Telegram. You choose which of these
+your box offers, in `/etc/fragment-box/box.jsonc`:
+
+```jsonc
+  "messengers": ["simplex", "slack"]
+```
+
+- **Left out,** your box offers SimpleX, and Slack when the public inbox
+  is on ([webhooks.md](webhooks.md)). An upgrade keeps that.
+- **`[]`** offers none.
+- `check` refuses a name it doesn't know, a name given twice, `slack`
+  without the public inbox (Slack's events come in through it), and
+  `telegram`: Telegram doesn't run on a box yet.
+
+Check it, and restart Fragment:
+
+```sh
+/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc | grep messengers
+sudo systemctl restart fragment-box
+```
+
+`check` prints what your box offers and what it leaves off, such as
+`messengers: SimpleX, Slack; off: Telegram`. A release from before
+SimpleX ran on a box can't run it, so while `messengers` names it the
+line ends `SimpleX: not on this release, so Settings doesn't offer it`.
+Upgrading offers it with no change to your config.
+
+People see only what your box offers in Settings. When you turn one off:
+
+- Settings no longer offers to set it up.
+- A person who set it up before keeps a row for it, saying **Off on this
+  platform**, with **Open** for its chat and **Remove**. The chat and
+  everything said in it are kept until they remove it. Remove deletes
+  that chat, and with it the account it paired and its token.
+- Nothing passes between the app and the agent while it's off: messages
+  sent from the app are dropped.
+- Turned back on, it works again as before. Nobody sets it up again.
+
 ## A public copy of an app
 
 Your box serves apps to your tailnet only. A person who wants people

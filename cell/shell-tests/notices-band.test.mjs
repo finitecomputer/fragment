@@ -325,6 +325,24 @@ test("the notices' read failing: what it last said stays, under the page's own C
   assert.deepEqual(p.shown()[0].actions, [{ label: "Try again", enabled: true }]);
 });
 
+test("signed out: the page says so with Sign in, back to the page they are on by then, in place of Couldn't refresh, until a read answers", (t) => {
+  let at = "/settings";
+  const p = page(t, [], undefined, { signInHref: () => `/auth/login?return=${at}` });
+  p.reads.listFailed = true;
+  p.reads.signedOut = true;
+  p.ui.renderComputer();
+  assert.deepEqual(p.shown(), [{ id: undefined, words: ["You're signed out", "Sign in to pick up where you left off."], actions: [{ open: "/auth/login?return=/settings" }] }]);
+  // another page opened since the row was drawn
+  at = "/apps";
+  const go = p.box.querySelector("a");
+  go.onclick();
+  assert.equal(go.href, "/auth/login?return=/apps");
+  p.reads.listFailed = false;
+  p.reads.signedOut = false;
+  p.ui.renderComputer();
+  assert.deepEqual(p.shown(), []);
+});
+
 test("a notice's Restart restarts the start it named, never a newer one: a stale row's press changes nothing (its generation)", (t) => {
   // the notices read older than the computer's: the update was told of start 3, the computer is on 4 now
   const stale = { id: "update:abc", kind: "update", level: "info", title: "An update is ready", actions: [{ label: "Restart", post: RESTART, body: { generation: 3 } }] };
