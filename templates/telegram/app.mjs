@@ -160,9 +160,10 @@ const FILES_OUT_MAX = 8;
 // is of one kind (`kindOf`): words, a burst of photos, one album, or
 // another file. Words join words; a file claims the words open just
 // before it (Hermes' #33270), the batch then its kind; an edit of a
-// message still gathering joins that message, and so does one Telegram
-// sent before the batch's, its run slower to gather. Quiet, a batch takes
-// no other part, nor does one a lost run left. The batch goes as one
+// message still gathering joins that message, and a message whose run
+// was slower than the next one's joins the batch of the message Telegram
+// sent after it, in its place. Quiet, a batch takes no other part, nor
+// does one a lost run left. The batch goes as one
 // message once nothing more has come for its quiet period (`quietOf`, each
 // part starting it again) and every part's file is kept: the part that
 // opened it leads, its run waiting (`job.sleep`, a step that outlives the
@@ -1122,25 +1123,32 @@ export class App extends DurableObject {
       const words = latest ? JSON.parse(latest.part).words : sql.exec("SELECT words FROM said WHERE chat = ? AND message = ?", chat, part.message).toArray()[0]?.words;
       if (typeof words === "string" && words === part.words) return { unchanged: true };
     }
-    let open = sql.exec("SELECT id, kind, opened, last FROM batches WHERE chat = ? AND joinable = 1 ORDER BY id DESC LIMIT 1", chat).toArray()[0];
-    if (open) {
-      const held = sql.exec("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(files), 0) AS files FROM parts WHERE batch = ? AND ready >= 0", open.id).toArray()[0];
-      // one message quotes one record: a reply to another is the next's
-      const quotes = Number.isInteger(part.reply_to) && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND ready >= 0 AND reply_to IS NOT NULL AND reply_to != ? LIMIT 1", open.id, part.reply_to).toArray().length > 0;
-      // a batch a lost run left (older than GATHER_BEFORE_MS) takes no
-      // one. An edit joins its own message's batch, and a part Telegram
-      // sent before every one of the batch's (its run slower to reach here)
-      // joins it, so it keeps its place. Another joins while the batch is
-      // still quiet (`quietLeft`): words join words, a burst its photos, an
-      // album its items, and a file claims the words just before it.
-      const first = sql.exec("SELECT MIN(update_id) AS id FROM parts WHERE batch = ?", open.id).toArray()[0]?.id;
-      const mine = edit && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND message = ? AND ready >= 0 LIMIT 1", open.id, part.message).toArray().length > 0;
-      const quiet = quietLeft(sql, open.id, open.kind, open.last, now) > 0 && ((open.kind === kind && kind !== "file") || (open.kind === "words" && kind !== "words"));
-      const kin = now - open.opened < GATHER_BEFORE_MS && (mine || (Number.isInteger(first) && update < first) || quiet);
-      const fits = kin && !quotes && held.n < BATCH_PARTS_MAX && held.files + files <= BATCH_FILES_MAX && held.bytes + bytes + PART_BREAK.length * held.n <= BATCH_TEXT_MAX_BYTES;
-      if (!fits) {
-        sql.exec("UPDATE batches SET joinable = 0 WHERE id = ?", open.id);
-        open = null;
+    // whether the part fits batch `id`: at most what one message carries,
+    // and one quoted record (a reply to another is the next's)
+    const fits = (id) => {
+      const held = sql.exec("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(files), 0) AS files FROM parts WHERE batch = ? AND ready >= 0", id).toArray()[0];
+      const quotes = Number.isInteger(part.reply_to) && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND ready >= 0 AND reply_to IS NOT NULL AND reply_to != ? LIMIT 1", id, part.reply_to).toArray().length > 0;
+      return !quotes && held.n < BATCH_PARTS_MAX && held.files + files <= BATCH_FILES_MAX && held.bytes + bytes + PART_BREAK.length * held.n <= BATCH_TEXT_MAX_BYTES;
+    };
+    // a batch a lost run left (older than GATHER_BEFORE_MS) takes no one.
+    // A part Telegram sent before one already gathered (its run slower to
+    // reach here) takes its place: it joins the batch of the part Telegram
+    // sent next after it, unless that batch was taken
+    const next = sql.exec("SELECT b.id, b.taken, b.opened FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.update_id > ? ORDER BY p.update_id LIMIT 1", chat, update).toArray()[0];
+    let open = next && next.taken === 0 && now - next.opened < GATHER_BEFORE_MS && fits(next.id) ? next : null;
+    if (!open) {
+      // else the open batch: an edit joins its own message's batch;
+      // another part joins while the batch is still quiet (`quietLeft`):
+      // words join words, a burst its photos, an album its items, and a
+      // file claims the words just before it
+      open = sql.exec("SELECT id, kind, opened, last FROM batches WHERE chat = ? AND joinable = 1 ORDER BY id DESC LIMIT 1", chat).toArray()[0];
+      if (open) {
+        const mine = edit && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND message = ? AND ready >= 0 LIMIT 1", open.id, part.message).toArray().length > 0;
+        const quiet = quietLeft(sql, open.id, open.kind, open.last, now) > 0 && ((open.kind === kind && kind !== "file") || (open.kind === "words" && kind !== "words"));
+        if (!(now - open.opened < GATHER_BEFORE_MS && (mine || quiet) && fits(open.id))) {
+          sql.exec("UPDATE batches SET joinable = 0 WHERE id = ?", open.id);
+          open = null;
+        }
       }
     }
     const batch = open ? open.id : sql.exec("INSERT INTO batches (chat, lead, opened, last, joinable, kind) VALUES (?, ?, ?, ?, 1, ?) RETURNING id", chat, update, now, now, kind).toArray()[0].id;

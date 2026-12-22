@@ -534,6 +534,39 @@ test("a message Telegram sent first keeps its place, its run slower to gather th
   const [joined] = await w.until(Promise.all([text, lead]));
   assert.deepEqual(w.published.map((p) => [p.body.text, p.body.attachments?.length ?? 0]), [["here's the receipt", 1]]);
   assert.deepEqual(joined, { gathered: 1 });
+  // two texts slower than the photo sent after them, one after the other:
+  // both take their places before it, in one message
+  const holds = [170, 171].map((n) => w.holdGather(n));
+  const texts = [w.deliver(message(170, { text: "the receipt" })), w.deliver(message(171, { text: "and the card" }))];
+  await w.settle();
+  const photoLead = w.deliver(message(172, { photo: photo("f172") }));
+  await w.asleep();
+  clock += 50;
+  holds[0]();
+  await w.settle();
+  clock += 10;
+  holds[1]();
+  await w.until(Promise.all([...texts, photoLead]));
+  assert.deepEqual(w.published.slice(1).map((p) => [p.body.text, p.body.attachments?.length ?? 0]), [["the receipt\n\nand the card", 1]]);
+});
+
+test("an album's first photo, its run slower than the next album's: it takes its place in its own album, which goes first", async () => {
+  const w = world();
+  const held = w.holdGather(180);
+  const a1 = w.deliver(item(180, "gA"));
+  await w.settle();
+  const aLead = w.deliver(item(181, "gA"));
+  await w.asleep();
+  clock += 50;
+  const bLead = w.deliver(item(182, "gB"));
+  await w.asleep(2);
+  clock += 50;
+  held();
+  const a1Out = await w.until(a1);
+  const b2 = await w.deliver(item(183, "gB"));
+  await w.until(Promise.all([aLead, bLead]));
+  assert.deepEqual(w.published.map((p) => p.body.attachments), [[attached("f180"), attached("f181")], [attached("f182"), attached("f183")]]);
+  assert.deepEqual([a1Out, b2], [{ gathered: 1 }, { gathered: 2 }]);
 });
 
 test("a batch quiet, or left by a lost run, takes nothing more: a message after it goes as its own, in order", async () => {
