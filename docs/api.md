@@ -3157,69 +3157,33 @@ turn is open).
 | `PUT /api/platform/agents/{fragment}` | an operator, the agent fragment's owner | → `{agent, host: "platform", identity}`: it runs on the platform, its own key the agent's identity (`identity`, its npub), an editor of its own fragment. Again, the same. Anyone else 403; one running on a computer 409 (take it off there first) |
 | `DELETE /api/platform/agents/{fragment}` | the same | → `{agent, host: null}`: it signs nothing for the platform from now on, and what its runtime object kept (its turns, its memory index) is deleted. One not on the platform: the same, nothing changed |
 
-On the owner's own request in a members-only chat they own with just
-this agent, FiniteAgent also offers `fragment-search-messages`. A direct
-request such as “Search my messages for North Pier” or “What did Jo say
-about North Pier? Check my messages.” starts that lookup before the
-first model call. Simple English questions about a named plan such as
-“When is our North Pier meeting?” or “What time is the meeting for Alpine
-Harbor?” can start a lookup using the event type and name together. This
-applies to time and place questions about the owner's meetings, calls,
-appointments, check-ins, interviews and visits. Without a match the model
-keeps its ordinary tool choices. A different source request such as “Only
-use my calendar” prevents this automatic lookup. It uses the turn's normal tool
-budget. For other wording the model can still choose the tool. The
-platform checks the original post and the release chat's current readers
-before searching the owner's existing personal index. The tool takes
-only keywords. When the asking post has a verified `fragmentSubject`
-in the chat's search log, messages linked to that life can also match
-after a rename. A different linked life is excluded, including from
-neighboring context. The model sees `sameFragment: true` on matching
-links. That identifies the Fragment alone. Unlinked text remains
-keyword evidence and ambiguous names call for clarification or the
-requested fallback. Without a verified question link the search uses
-keywords alone. The model receives snippets and times, including retained
-messages, without source handles or access to the original chats.
-For ordinary recall, the newest complete quotes that fit the tool's
-byte budget appear oldest first. A marker identifies omitted older hits
-within the page. After fitting the matches, spare bytes can include
-`then`, the next message after a match in the same chat. It may be
-unrelated. Both messages must be consecutive in the chat and search
-log and have the same recorded membership grant. A gap, rejoin or
-the asking post stops expansion. A message already in the matches
-is shown just once. Literal identifier checks and public search
-receive only matches. The agent is instructed to use an explicit revision
-of the same plan for a current question, preserve the previous value
-for a question about that time, and leave conflicting statements
-unresolved when nothing establishes a correction. For simple private
-questions about a named plan's current time, the platform also checks
-the matching messages before posting. If complete statements for the
-same event give different clock times without a clear later revision,
-it asks for clarification or uses the requested fallback word. This
-check recognizes simple English statements with a 24-hour time, such as
-“The call with Iris is at 13:00” and “The call with Iris moved to 12:00”.
-These turns hold back live drafts until the check finishes.
-No `for` delegation is added to personal search. An outside tool and a
-personal lookup cannot run in the same turn. After a lookup only another
-personal lookup may run. The reply stays in the chat, out of the agent's
-automatic memory for later turns that can call outside services.
-The runtime marks private
-drafts and answers with `privateReply=1` so the chat refuses them if it
-has since been shared. A reply already posted is part of that chat's
-history like any other message.
+In a members-only chat its owner holds with just this agent, a turn the
+owner's own message starts also offers `fragment-search-messages`. The
+model decides whether to call it, and it takes only keywords (`q`), never
+a person, a chat or a turn. The platform checks the asking post (the
+owner's own, at that sequence and time) and the chat's current readers,
+then searches the owner's existing personal index. When the asking post
+has a verified `fragmentSubject` in the chat's search log, messages
+linked to that life can also match after a rename, and the model sees
+`sameFragment: true` on them; a different linked life is excluded, also
+from neighboring context. Unlinked text stays keyword evidence. The
+model receives snippets and times, including retained messages, without
+source handles or access to the original chats.
 
-For private questions about a named item's PIN, access code or similar
-identifier, FiniteAgent checks a proposed value against the personal
-search results for that turn. This covers simple English requests with
-one identifiable name, including short follow-ups requesting just a
-code. The turn can use only personal search. It sends no live draft.
-The reply requires a single consistent literal, attached to that name
-and field in a statement such as “The PIN for Eagle West is 0492.”
-A missing, conflicting or unsupported value gets the requested single-word
-fallback when recognized, otherwise a brief statement that verification
-failed. This check establishes what a matching message said. It cannot
-establish who wrote it or whether the value is still current. Other
-questions retain the ordinary model and tool behavior.
+The newest whole quotes that fit the tool's byte budget appear oldest
+first, with a marker when older matches were left out. Spare bytes can
+add `then`, the next message after a match in the same chat, which may be
+unrelated: both must be consecutive in the chat and the search log and
+share their recorded membership grant, so a gap, a rejoin or the asking
+post stops it, and a message already among the matches is shown once.
+
+No `for` delegation is added to personal search. An outside tool and a
+personal lookup never run in the same turn: after a lookup only another
+lookup may run. A turn that looked something up keeps its reply out of
+the agent's memory for later turns. The runtime marks private drafts and
+answers with `privateReply=1`, so the chat refuses them if it has since
+been shared. A reply already posted is part of that chat's history like
+any other message.
 
 ### An agent's awake hold (FIN-1198)
 
