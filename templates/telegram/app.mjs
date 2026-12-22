@@ -37,11 +37,12 @@
 //   platform's own card asking them, as applib/turn-status.mjs takes and
 //   words each) sends it to that account, while the door is open: a
 //   reply's words, then each of its files (`sendFile`), from this chat's
-//   blobs, as Telegram shows it (a photo, or a document by its name); one
-//   that cannot go is said so, in a line after them. A question's choices
-//   go as buttons (`ask`), which go once it closes, however it was
-//   answered; their next message answers a question that takes words. The
-//   agent's menu, as it posts it, is the bot's `/` menu (`setMenu`). A
+//   blobs, as Telegram shows it (a photo, a voice message, an audio file,
+//   or a document by its name); one that cannot go is said so, in a line
+//   after them. A question's choices go as buttons (`ask`), which go once
+//   it closes, however it was answered; their next message answers a
+//   question that takes words. The agent's menu, as it posts it, is the
+//   bot's `/` menu (`setMenu`). A
 //   refusal Telegram would give again however often it is asked (its
 //   bot's token revoked, the bot blocked, the account gone) ends its run,
 //   which returns saying so and keeps it as this door's trouble
@@ -64,7 +65,7 @@
 // Telegram carries it all in the clear to and from its servers: it is not
 // end-to-end encrypted. Direct messages only; text and its edits, voice
 // messages, photos and files in (stickers, places, contacts and dice as
-// words), text, photos and files out.
+// words), text, voice messages, photos and files out.
 import { DurableObject } from "cloudflare:workers";
 import { buttoned } from "./applib/question.mjs";
 import { menuOf, relaysOf, typed } from "./applib/command.mjs";
@@ -179,11 +180,18 @@ const FILE_NAME_MAX_BYTES = 200;
 const FILE_TYPE_MAX_BYTES = 100;
 // What a bot may send (Bot API): a file of at most 50 MB, a photo of at
 // most 10 MB; a photo is a JPEG, PNG or WebP, which Telegram shows in the
-// chat (compressed, as it shows every photo). Anything else goes as a
-// document, its name and type kept.
+// chat (compressed, as it shows every photo). A voice message is Ogg Opus,
+// played in the chat as one. MP3 and M4A, all Telegram's player takes
+// (`sendAudio`), go to it, as Hermes' own Telegram adapter sends them
+// (its `send_voice`), since an MP3 "renders broken" as a voice message
+// (its tools/tts_tool.py, `OPUS_VOICE_PLATFORMS`). Other audio (a WAV, a
+// FLAC: Telegram plays neither), and anything else, goes as a document,
+// its name and type kept.
 const SEND_MAX = 50 * 1024 * 1024;
 const PHOTO_MAX = 10 * 1024 * 1024;
 const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const VOICE_TYPES = new Set(["audio/ogg", "audio/opus"]);
+const AUDIO_TYPES = new Set(["audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a", "audio/x-m4a"]);
 // A reply's files sent at most: as many as one message carries
 // (limits::FILES_PER_MESSAGE); past them, said so.
 const FILES_OUT_MAX = 8;
@@ -576,20 +584,33 @@ async function stillPaired(job, paired) {
   return now?.user === paired.user && now?.chat === paired.chat;
 }
 
+// How a reply's file goes (Bot API): its method and its form's field.
+const DOCUMENT = ["sendDocument", "document"];
+function sendsAs(f) {
+  if (PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX) return ["sendPhoto", "photo"];
+  if (VOICE_TYPES.has(f.type)) return ["sendVoice", "voice"];
+  if (AUDIO_TYPES.has(f.type)) return ["sendAudio", "audio"];
+  return DOCUMENT;
+}
+
 /// One of a reply's files, sent to the paired chat from this chat's blobs:
-/// an image within a photo's bound as a photo, anything else (or a photo
-/// Telegram will not show: too wide, say) as a document, its name and
-/// type kept, each send after a look that its account is still paired.
-/// `{id}` once it went (its message's, or null), else `{why}` not (`big`:
-/// past what a bot sends; `unpaired`: its account no longer the one
-/// paired; `lost`: anything else, Telegram's refusal or a step that
+/// an image within a photo's bound as a photo, Ogg Opus as a voice
+/// message, MP3 and M4A as an audio file, anything else as a document;
+/// one Telegram will not take as its kind (a photo too wide, a voice
+/// message its account takes from no bot) goes as a document, its name
+/// and type kept. Each send comes after a look that its account is still
+/// paired; no chat action ("sending a voice message…") comes before it,
+/// since a fetch answered 429 or 5xx is retried and would hold the file
+/// back. `{id}` once it went (its message's, or null), else `{why}` not
+/// (`big`: past what a bot sends; `unpaired`: its account no longer the
+/// one paired; `lost`: anything else, Telegram's refusal or a step that
 /// failed).
 async function sendFile(job, api, paired, f) {
   if (f.size > SEND_MAX) return { why: "big" };
   const file = { blob: f.sha256, name: f.name, type: f.type };
-  const photo = PHOTO_TYPES.has(f.type) && f.size <= PHOTO_MAX;
-  // bounded: at most a photo, then a document
-  for (const [method, field] of photo ? [["sendPhoto", "photo"], ["sendDocument", "document"]] : [["sendDocument", "document"]]) {
+  const kind = sendsAs(f);
+  // bounded: at most its kind's send, then a document's
+  for (const [method, field] of kind === DOCUMENT ? [DOCUMENT] : [kind, DOCUMENT]) {
     if (!(await stillPaired(job, paired))) return { why: "unpaired" };
     let sent;
     try {
@@ -599,9 +620,9 @@ async function sendFile(job, api, paired, f) {
     }
     if (sent.ok) return { id: idOf(sent) };
     if (sent.status === 413 || /too (big|large)/i.test(sent.description)) return { why: "big" };
-    // a photo Telegram will not take as one goes as a document; any
+    // a file Telegram will not take as its kind goes as a document; any
     // other refusal (the chat unreachable, the bot refused) ends it
-    if (method !== "sendPhoto" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return { why: "lost" };
+    if (method === "sendDocument" || sent.status !== 400 || NO_FALLBACK.test(sent.description)) return { why: "lost" };
   }
   return { why: "lost" };
 }
