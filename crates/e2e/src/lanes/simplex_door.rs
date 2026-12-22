@@ -403,6 +403,12 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
     let named = s.named(api, owner, "sxdoor")?;
     let (name, door, st) = connected(s, api, owner, named, SECRET)?;
     let newest = |op: &str| newest_run(api, owner, &name, op, a.wake);
+    // the newest reply's mirror run (a turn's end starts one on `work` too)
+    let replied = || {
+        let runs = api.signed(owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).ok().and_then(|r| r.body["runs"].as_array().cloned()).unwrap_or_default();
+        let id = runs.iter().find(|r| r["trigger"] == "chat").and_then(|r| r["id"].as_i64()).unwrap_or(0);
+        super::jobs::settle(api, owner, &name, id, &["succeeded", "failed", "held"], a.wake)
+    };
 
     // no other fragment's job reaches a door, whichever it names
     let reacher = s.named(api, owner, "reacher")?;
@@ -455,7 +461,7 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
         json!({ "deliveries": kept, "intake": intake, "record": relayed }),
     );
     let answered = s.eventually(a.wake, || super::computers::agent_replies(&chat(), a.identity).iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("hello from simplex"))));
-    let mirror = newest("mirror");
+    let mirror = replied();
     s.ok(
         "its agent's computer, asleep, wakes for it and answers; the answer goes to the door's runner, which has no SimpleX link here and says so",
         answered && mirror["output"] == json!({ "sent": 0, "why": "not linked" }),
@@ -496,7 +502,7 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
     let fsha = file["sha256"].as_str().unwrap_or("").to_string();
     let look = || api.unsigned("POST", "/api/test/door", Some(&json!({ "door": door, "op": "file", "sha": fsha }))).map(|r| r.body).unwrap_or_default();
     let held = s.eventually(a.wake, || look()["sha256"] == fsha.as_str());
-    let mirror = newest("mirror");
+    let mirror = replied();
     s.ok(
         "its agent's reply's file is uploaded to the connector's chat by its agent, given to the door as the reply goes (its first copy damaged on its way, given again), and the door holds those very bytes",
         drew && held && look()["size"] == file["size"] && mirror["output"] == json!({ "sent": 0, "why": "not linked" }) && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
@@ -512,7 +518,8 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
     let work = || super::jobs::records(api, owner, &name, "work");
     let on_work = || -> Vec<Value> {
         let runs = api.signed(owner, "GET", &format!("/api/f/{name}/runs?op=mirror&limit=50"), None).ok().and_then(|r| r.body["runs"].as_array().cloned()).unwrap_or_default();
-        runs.into_iter().filter(|r| r["trigger"] == "work").collect()
+        // each read whole: the list leaves out a run's input
+        runs.into_iter().filter(|r| r["trigger"] == "work").filter_map(|r| super::jobs::run(api, owner, &name, r["id"].as_i64()?).ok().map(|r| r.body)).collect()
     };
     deliver(api, &door, "sx-e2e-2", "choose a plant")?;
     let carded = s.eventually(a.wake, || work().iter().any(|r| r["body"]["kind"] == "turn.prompt" && r["body"]["text"] == "What should I plant?"));
@@ -530,10 +537,25 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
     let own_turn = super::computers::agent_replies(&chat(), a.identity).iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.ends_with("] Mint")));
     let turns = work().iter().filter(|r| r["body"]["kind"] == "turn.start").count();
     let mirrored = on_work();
+    let kind_of = |r: &Value| r["input"]["record"]["body"]["kind"].as_str().unwrap_or("").to_string();
     s.ok(
-        "its owner's next message through the door answers it, once: the card closed with their words, its turn going on with them, no turn of its own; and no other work of its turns started the mirror",
-        chose && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == a.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn && turns >= 2 && mirrored.len() == 1,
+        "its owner's next message through the door answers it, once: the card closed with their words, its turn going on with them, no turn of its own; and only its question and its turns' ends started the mirror, never a step",
+        chose && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == a.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn && turns >= 2 && mirrored.iter().filter(|r| kind_of(r) == "turn.prompt").count() == 1 && mirrored.iter().all(|r| ["turn.prompt", "turn.end"].contains(&kind_of(r).as_str())),
         json!({ "closed": closed, "turns": turns, "mirrorsOnWork": mirrored }),
+    );
+    // a turn that fails (FIN-1294, applib/turn-status.mjs): its end starts
+    // the mirror, which says so to the door, by its record (no SimpleX link
+    // here, which it says)
+    deliver(api, &door, "sx-e2e-fail", "the message that fails")?;
+    let failed = || work().into_iter().find(|r| r["body"]["kind"] == "turn.end" && r["body"]["outcome"] == "error");
+    let ended = s.eventually(a.wake, || failed().is_some());
+    let end = failed().unwrap_or_default();
+    let told = s.eventually(a.wake, || on_work().iter().any(|r| r["input"]["record"]["seq"] == end["seq"]));
+    let run = on_work().into_iter().find(|r| r["input"]["record"]["seq"] == end["seq"]).map(|r| super::jobs::settle(api, owner, &name, r["id"].as_i64().unwrap_or(0), &["succeeded", "failed", "held"], a.wake)).unwrap_or_default();
+    s.ok(
+        "a turn that fails starts the mirror on its end, which says so to the door by its record (no SimpleX link here, which it says), its run succeeding",
+        ended && told && run["status"] == "succeeded" && run["output"] == json!({ "sent": 0, "why": "not linked", "ended": true }),
+        json!({ "end": end, "mirror": run }),
     );
 
     // what its door asks before a way back stops it (the review of
@@ -545,17 +567,18 @@ pub(super) fn connector(s: &mut Suite, api: &Api, a: &Agent<'_>) -> Result<()> {
     let pause = |on: bool| api.signed(owner, "POST", &format!("/api/f/{name}/pause"), Some(&json!({ "op": "mirror", "paused": on })));
     ensure!(pause(true)?.status == 200, "pausing its mirror");
     deliver(api, &door, "sx-e2e-quiet", "are you quiet")?;
-    let blocked_run = || api.signed(owner, "GET", &format!("/api/f/{name}/runs?op=mirror&status=blocked&limit=1"), None).ok().and_then(|r| r.body["runs"][0]["id"].as_i64());
-    let blocked = s.eventually(a.wake, || blocked_run().is_some());
+    let blocked_runs = || api.signed(owner, "GET", &format!("/api/f/{name}/runs?op=mirror&status=blocked&limit=50"), None).ok().and_then(|r| r.body["runs"].as_array().map(|l| l.iter().filter_map(|r| r["id"].as_i64()).collect::<Vec<_>>())).unwrap_or_default();
+    let blocked = s.eventually(a.wake, || !blocked_runs().is_empty());
     let busy = quiet();
     ensure!(pause(false)?.status == 200, "unpausing its mirror");
-    let replayed = api.signed(owner, "POST", &format!("/api/f/{name}/replay"), Some(&json!({ "run": blocked_run().unwrap_or(0) })))?;
+    // each run blocked while it was paused: its reply's, and its turn's end's
+    let replayed: Vec<u16> = blocked_runs().into_iter().map(|id| api.signed(owner, "POST", &format!("/api/f/{name}/replay"), Some(&json!({ "run": id }))).map(|r| r.status).unwrap_or(0)).collect();
     let again = s.eventually(a.wake, || quiet().is_null());
     let unsigned = api.call(Call { method: "POST", url: format!("{}/api/f/{name}/inbox/quiet", api.base), body: Some(b"{}".to_vec()), content_type: Some("application/json"), ..Call::default() })?;
     s.ok(
         "its connector tells its door whether anything is on its way: quiet, then busy while its agent's reply waits in a blocked mirror run (named), quiet once that run went; an unsigned question is refused",
-        idle && blocked && busy.as_str().is_some_and(|b| b.contains("has a mirror run blocked")) && replayed.status == 200 && again && unsigned.status == 403,
-        json!({ "busy": busy, "replayed": replayed.status, "unsigned": unsigned.status }),
+        idle && blocked && busy.as_str().is_some_and(|b| b.contains("has a mirror run blocked")) && !replayed.is_empty() && replayed.iter().all(|s| *s == 200) && again && unsigned.status == 403,
+        json!({ "busy": busy, "replayed": replayed, "unsigned": unsigned.status }),
     );
 
     // a delivery without the inbox's secret, from anyone, starts nothing
