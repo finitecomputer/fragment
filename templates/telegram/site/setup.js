@@ -27,7 +27,7 @@
 // here only to say so when it is not.
 import * as fragment from "./__fragment.js";
 import { KIND } from "./frame-messages.js";
-import { button, el, framed, platformJson, randomHex, row, sendersReach, signedIn, stepper } from "./setup-page.js";
+import { button, el, framed, platformJson, randomHex, row, signedIn, stepper } from "./setup-page.js";
 
 const TELEGRAM_HOST = "api.telegram.org";
 const POLL_MS = 1000;
@@ -134,9 +134,9 @@ export async function setup(root) {
     // all a try cut short needs
     if (first) await secret("TELEGRAM_WEBHOOK_SECRET", { value: randomHex(32) });
     await setToken();
-    // its webhook where outside senders reach this chat, never the page
-    // that frames it (a private home's)
-    await fragment.call("connect", { platform: sendersReach(me), attempt });
+    // its webhook where outside senders reach this chat (`job.inbox`, the
+    // platform's word, never the page that frames it)
+    await fragment.call("connect", { attempt });
     for (const until = Date.now() + CONNECT_WAIT_MS; Date.now() < until; ) {
       await sleep(POLL_MS);
       if ((await fragment.call("state")).answered?.includes(attempt)) {
