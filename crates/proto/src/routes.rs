@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::live::{LiveIn, LiveOut};
 use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::{DismissNotice, MarkNoticesRead, NoticeList};
-use crate::vault::{AnswerAsk, AskSecret, LendSecret, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
+use crate::vault::{AnswerAsk, AskSecret, LendSecret, OrgSecretList, PutSecret, Secret, SecretAsk, SecretList, SecretRemoved};
 use crate::{
     AddSchedule, Archived, CallGrant, CallGrantList, CallGrantRemoved, ChannelNewest, ChannelPage, Docked, ErrorCode, FireSchedule, FragmentList, FragmentStatus, Lend, MemberList, Microphone,
     Pinned, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutCallGrant, PutDraft, ScheduleAdded, ScheduleFired, ScheduleList, ScheduleRemoved, SearchAnswer, Seen, SetArchived,
@@ -863,6 +863,48 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(ty::<SecretRemoved>()),
         errors: &[Unauthenticated, Forbidden, Conflict],
+    },
+    Route {
+        operation: "vault.org_list",
+        method: Method::Get,
+        path: "/api/vault/org",
+        summary: "The signer's org's secrets (FIN-1299): every one, with the people it names, to its admins; to anyone else in it, those naming them. Never a value.",
+        auth: SIGNED,
+        params: &[],
+        request: None,
+        answer: Answer::Json(ty::<OrgSecretList>()),
+        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+    },
+    Route {
+        operation: "vault.org_put",
+        method: Method::Put,
+        path: "/api/vault/org/{secret}",
+        summary: "One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps).",
+        auth: SIGNED,
+        params: &[SECRET],
+        request: Some(Body::Json(ty::<PutSecret>())),
+        answer: Answer::Json(ty::<Secret>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, Conflict, RegistryUnavailable],
+    },
+    Route {
+        operation: "vault.org_remove",
+        method: Method::Delete,
+        path: "/api/vault/org/{secret}",
+        summary: "One of the signer's org's admins removes its secret: every agent's next use of it is refused.",
+        auth: SIGNED,
+        params: &[
+            SECRET,
+            Param {
+                name: "held",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
+            },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<SecretRemoved>()),
+        errors: &[Unauthenticated, Forbidden, Conflict, RegistryUnavailable],
     },
     Route {
         operation: "vault.ask",

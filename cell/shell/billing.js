@@ -500,7 +500,9 @@ export async function billingSections(helpers, ledger, mine, back) {
   }
   // a trial is for a seat of one (docs/billing.md, "Trials"): no seat is added while it runs
   const trial = !!seat?.trialEnds;
-  if (!alone) return org ? [billing, orgSection(org, offer, mine.pays, trial)] : [billing];
+  if (!alone) return org ? [billing, withKeys(orgSection(org, offer, mine.pays, trial), org)] : [billing];
+  // an admin alone keeps its keys here, for themselves until others join
+  if (org) withKeys(billing, org);
   // an admin alone adds seats for others: where something is sold, or by invoice
   const invoiced = !!org?.invoiced || mine.invoiced;
   if (!offer && !invoiced) return [billing];
@@ -538,6 +540,14 @@ function portal() {
  * paid by invoice (`org.invoiced`) adds and removes its seats with no price
  * and no portal, within the seats it prepaid for when they are named.
  */
+// An admin's org section with its keys under its seats (secrets.js
+// `orgKeys`, FIN-1299), where its keys were read.
+function withKeys(box, org) {
+  const keys = org.error ? null : h.orgKeys?.(org);
+  if (keys) box.append(keys);
+  return box;
+}
+
 function orgSection(org, offer, pays, trial) {
   const { el, section, line, actionLine } = h;
   const invoiced = org.invoiced ?? null;

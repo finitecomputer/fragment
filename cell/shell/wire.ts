@@ -1123,6 +1123,17 @@ export type OpDecl = {
 
 export type OpKind = ("query" | "mutation") | "job";
 
+/**
+ * `GET /api/vault/org`: the name of the asker's org, whether they admin
+ * it, and its secrets as they may read them (FIN-1299): every one, to an
+ * admin; to anyone else in it, those naming them. In no org, none.
+ */
+export type OrgSecretList = {
+  admin: boolean;
+  org: string | null;
+  secrets: Secret[];
+};
+
 export type PageError = {
   kind: PageErrorKind;
   /** The script or resource it names (`url`, or `url:line:column`). */
@@ -1322,9 +1333,10 @@ export type PutDraft = {
 export type PutSecret = {
   /**
    * The agents that may use it, each by its fragment's name (Paul,
-   * 2026-11-09: per agent). With `apps`, at least one between them.
+   * 2026-11-09: per agent). With `apps`, at least one between them; an
+   * org's names none (`people`).
    */
-  agents: string[];
+  agents?: string[];
   /**
    * The apps that may use it, each under the name its code fills
    * (FIN-615, PR 12: per app, as per agent).
@@ -1341,6 +1353,12 @@ export type PutSecret = {
    * parked and fills nothing.
    */
   hosts: string[];
+  /**
+   * An org's secret alone (`PUT /api/vault/org/{secret}`, FIN-1299): the
+   * people of the org whose agents may use it, each by their npub, as a
+   * person's own secret names its agents. A person's secret names none.
+   */
+  people?: string[];
   /** Where it goes on a request; none, `Authorization: Bearer {}`. */
   place?: Place;
   /**
@@ -1574,6 +1592,12 @@ export type Secret = {
    */
   lives: Lives;
   name: string;
+  /**
+   * An org's secret's people (`PutSecret::people`): every agent of each
+   * may use it while they are in the org, asked at each use. A person
+   * in it who is no admin reads only that it names them.
+   */
+  people?: string[];
   place: Place;
   /**
    * Which one it is (a new value, or a change to its hosts, place,
@@ -2137,6 +2161,25 @@ export interface Routes {
   "POST /api/vault/asks/{ask}/decline": {
     body: undefined;
     answer: SecretAsk;
+  };
+  /** `vault.org_list`: The signer's org's secrets (FIN-1299): every one, with the people it names, to its admins; to anyone else in it, those naming them. Never a value. */
+  "GET /api/vault/org": {
+    body: undefined;
+    answer: OrgSecretList;
+  };
+  /** `vault.org_remove`: One of the signer's org's admins removes its secret: every agent's next use of it is refused. */
+  "DELETE /api/vault/org/{secret}": {
+    query: {
+      /** The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held. */
+      held?: string;
+    };
+    body: undefined;
+    answer: SecretRemoved;
+  };
+  /** `vault.org_put`: One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps). */
+  "PUT /api/vault/org/{secret}": {
+    body: PutSecret;
+    answer: Secret;
   };
   /** `vault.remove`: Removes a secret: its agents' next use of it is refused. */
   "DELETE /api/vault/{secret}": {

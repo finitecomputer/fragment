@@ -345,6 +345,55 @@ they give.
   The agent's CLI then reads its computer's view, which arms the egress
   for the new hosts, and prints the stand-in (`fck_<name>_<tag>`).
 
+## An org's Vault
+
+FIN-1299: an org is an owner, so it keeps a Vault of its own. It is the
+same `Vault` object and the same rules, named for the org
+(`org:<org id>`, `fragment_core::vault::org_vault`). An org's id is never a
+person's identity, and no later org takes it.
+
+- **Its admins alone write it, in person** (`GET|PUT|DELETE
+  /api/vault/org[/{secret}]`). They list, put and remove its secrets; an
+  agent never does. The registry says at each call who is in the org and
+  who admins it (`OrgVault`). A secret names no agents or apps. It names
+  the org's people, each by their npub (`people`, at most 200). Its
+  admin chooses them in Settings → Org → Keys. A put that names anyone
+  without a row in the org (one who said yes) is refused (400). No one
+  named yet is allowed.
+- **A person it names, their agents use it**, as they use their own
+  person's secrets: through their computer's swap, with the same
+  stand-ins (`fck_<name>_<tag>`). The decider is the same one, `permit::may_use`
+  for the owner's accounts. The grant is `fragment_core::vault::grants`:
+  the person is named, so every agent of theirs may use it. As the
+  computer asks for its agents' grants, it asks the registry which org
+  its owner is in now. The egress then asks the person's Vault and that
+  org's Vault side by side. Membership is asked at each use, never kept.
+- **A name both Vaults keep is the person's own.** Their own secret wins
+  where it grants the agent, whatever host the request goes to; the
+  org's fills only one their own does not grant (`vault::pick`). The
+  view lists only the person's stand-in for that agent (`vault::beside`).
+- **The org's hosts share the person's 8.** An org's Vault keeps its own
+  8 hosts. A computer's view adds the org's secrets after the person's
+  own only while the union stays within 8, since its egress catches a
+  Vault's hosts within that share (`fragment_core::computer::egress`). A
+  secret that would go past is left out of the view and logged, never
+  failing a start.
+- **What a person sees.** Settings → Secrets shows the org's secrets that
+  name them, as "From <org>", with no value and nothing to change. Their
+  agent's view marks its stand-in with the org's name
+  (`AgentCredential::org`).
+- **Every way out.** Rotate: a new value under the same name, and the
+  next use takes it. Revoke: the admin lets a person go, or removes the
+  secret. Leave: someone who leaves the org, or is removed from it, loses
+  every secret of its at once, because the registry is asked at each use.
+  An edit then lets their npub go. Org gone: once an org is dropped
+  (`drop_if_empty`), the registry wipes its Vault as a person's is wiped
+  (`wipe/end`). A wipe that fails is logged. The org is gone, and its
+  id is never taken again, so nothing reaches what that Vault still
+  seals.
+- **Each person a change names, before or after, is told.** Their
+  computers' guests read their view again (`computer::each_view_changed`).
+
 ## The Secrets Store
 
 The deployment's config names each secret by its store name. `cargo

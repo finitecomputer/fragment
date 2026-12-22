@@ -1,7 +1,10 @@
 // Settings → Secrets: manage the person's Vault secrets in the browser
-// (`GET /api/vault`, `PUT /api/vault/{name}`, `DELETE /api/vault/{name}`).
-// Never reads or displays a secret value; a masked input is cleared once
-// saved, and when its sheet closes.
+// (`GET /api/vault`, `PUT /api/vault/{name}`, `DELETE /api/vault/{name}`),
+// and, for an org's admin, its keys under Settings → Org (`orgKeys`: the
+// same cards, at `/api/vault/org/{name}`, each for the org's people they
+// choose; FIN-1299). A person an org's key names sees it under Secrets,
+// from their org, with nothing to change. Never reads or displays a secret
+// value; a masked input is cleared once saved, and when its sheet closes.
 import { icon } from "./icons.js";
 import { closeOnOutsidePress } from "./dialog.js";
 import { EMBEDDED } from "./embedded.js";
@@ -45,7 +48,7 @@ function formatDate(ms) {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
-export function createSecrets({ api, el, section, named, computerAgents, asks, isOpen, reopenSettings, embedded = EMBEDDED }) {
+export function createSecrets({ api, el, section, named, computerAgents, asks, isOpen, reopenSettings, me = () => null, embedded = EMBEDDED }) {
   // Keep the open detail sheet across reloads in the same settings visit
   // (leaving Settings closes it: connections.js closes every provider-sheet).
   let openSheet = null;
@@ -61,6 +64,8 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   // (409) draws the page again with its sheet open, which says why.
   // Nothing else opens a sheet, so at most one is open.
   const ADD = "";
+  // an org's key is told apart from a secret of theirs by the same name
+  const ORG = "org/";
   const sheets = new Map(); // name -> the newest { sheet, said, showing } drawn
   let told = []; // { name, text, visit }, oldest first
   let lines = null; // the section's lines, as last drawn
@@ -84,7 +89,8 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     lines.replaceChildren();
     for (const t of told) {
       if (isShown(sheets.get(t.name))) continue;
-      const text = t.name === ADD ? `Add secret: ${t.text}` : t.text.startsWith(t.name) ? t.text : `${t.name}: ${t.text}`;
+      const shown = t.name.startsWith(ORG) ? t.name.slice(ORG.length) : t.name;
+      const text = t.name === ADD ? `Add secret: ${t.text}` : t.name === ORG ? `Add key: ${t.text}` : t.text.startsWith(shown) ? t.text : `${shown}: ${t.text}`;
       const line = el("p", "form-error secret-said", text);
       line.dataset.secretSaid = t.name;
       lines.append(line);
@@ -109,10 +115,12 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   let drawn = null;
   const livesOf = () => computerAgents().map((a) => `${a.fragment} ${a.identity}`).join(" ");
 
-  function secretsSection(vault) {
+  // `orgVault` (`GET /api/vault/org`): the org's keys that name them, shown
+  // as their org's, with nothing to change
+  function secretsSection(vault, orgVault) {
     const s = section("Secrets");
     s.id = "settings-secrets";
-    drawn = { section: s, vault, lives: livesOf() };
+    drawn = { section: s, vault, orgVault, lives: livesOf() };
     lines = el("div", "secret-lines");
     if (!vault) {
       s.append(el("p", "muted", "Your secrets could not be read."), lines);
@@ -121,6 +129,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     }
     s.append(el("p", "muted", "Secrets your agents can send to specific hosts without ever seeing the values."));
     const list = vault.secrets ?? [];
+    const from = orgVault?.org ? (orgVault.secrets ?? []).filter((sec) => (sec.people ?? []).includes(me()?.id)) : [];
     s.append(lines);
     const agents = computerAgents();
     // In another site's page, which could lay controls of its own over
@@ -128,9 +137,9 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     // where it goes are changed, in this home's own tab alone (embedded.js):
     // here the list reads, with a link there.
     if (embedded) s.append(ownTab());
-    if (list.length) {
+    if (list.length || from.length) {
       const grid = el("div", "provider-grid");
-      grid.append(...list.map((sec) => secretCard(sec, agents, embedded)));
+      grid.append(...list.map((sec) => secretCard(sec, agents, embedded)), ...from.map((sec) => secretCard(sec, agents, true, { name: orgVault.org })));
       s.append(grid);
     } else {
       s.append(el("p", "muted", embedded ? "No secrets saved yet." : "No secrets saved yet. Add one here, or let an agent ask when it needs one."));
@@ -145,6 +154,31 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     return s;
   }
 
+  // Settings → Org's Keys, for its admin (`orgVault.admin`): every key of
+  // the org's, each for the people of it its admin chooses (`org.members`,
+  // `GET /api/org`'s, those who said yes), changed as a secret of theirs is
+  function orgKeys(orgVault, org) {
+    if (!orgVault?.admin || !orgVault.org) return null;
+    const box = el("div", "org-keys");
+    box.id = "settings-org-keys";
+    box.append(el("h3", null, "Keys"), el("p", "muted", "Keys and tokens your org's people's agents send to specific hosts, without ever seeing the values. Choose who may use each."));
+    const whose = { name: orgVault.org, members: (org?.members ?? []).filter((m) => m.person) };
+    const list = orgVault.secrets ?? [];
+    if (embedded) box.append(ownTab());
+    if (list.length) {
+      const grid = el("div", "provider-grid");
+      grid.append(...list.map((sec) => secretCard(sec, [], embedded, whose)));
+      box.append(grid);
+    } else {
+      box.append(el("p", "muted", "No keys yet."));
+    }
+    if (!embedded) {
+      const add = addSecretControl([], new Set(list.map((sec) => sec.name)), whose);
+      box.append(add.button, add.dialog);
+    }
+    return box;
+  }
+
   function ownTab() {
     const said = el("p", "muted secret-own-tab", "Adding a secret, and changing what may use one, works in this home's own tab. ");
     const tab = el("a", "", "Open it in a tab");
@@ -154,10 +188,18 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   }
 
   // A secret's card; in a frame (`readOnly`) what it says alone, with no
-  // sheet to open and nothing to press
-  function secretCard(sec, agents, readOnly = false) {
+  // sheet to open and nothing to press. `org`: one of an org's keys (its
+  // name), for the people of it its admin chooses (`org.members`), or, with
+  // none, as a person it names sees it: their org's
+  function secretCard(sec, agents, readOnly = false, org = null) {
     const card = el("article", "provider secret-card");
     card.dataset.secret = sec.name;
+    if (org) card.dataset.org = org.name;
+    const key = org ? `${ORG}${sec.name}` : sec.name;
+    // whom a write sets it for, as it is now: its agents and apps, or those
+    // of its people still in the org (one who left is let go as it is set)
+    const inOrg = new Set((org?.members ?? []).map((m) => m.person));
+    const whom = (now) => (org ? { people: (now.people ?? []).filter((p) => inOrg.has(p)) } : { agents: now.agents, ...(now.apps?.length ? { apps: now.apps } : {}) });
     const active = (sec.hosts?.length ?? 0) > 0;
     const place = placeLabel(sec.place);
     const tile = (big) => {
@@ -178,7 +220,8 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     const whoParts = [];
     if (count || !appCount) whoParts.push(`${count} ${count === 1 ? "agent" : "agents"}`);
     if (appCount) whoParts.push(`${appCount} ${appCount === 1 ? "app" : "apps"}`);
-    const whoText = whoParts.join(" · ");
+    const people = sec.people?.length ?? 0;
+    const whoText = !org ? whoParts.join(" · ") : org.members ? `${people} ${people === 1 ? "person" : "people"}` : `From ${org.name}`;
     const footText = place === "Authorization: Bearer" ? whoText : `${whoText} · ${place}`;
     const foot = el("span", "provider-foot", footText);
 
@@ -199,7 +242,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     };
     const top = el("div", "provider-sheet-head");
     const titled = el("div");
-    titled.append(el("h3", null, sec.name), el("p", "provider-kind", `Vault secret · ${place}`));
+    titled.append(el("h3", null, sec.name), el("p", "provider-kind", `${org ? `${org.name}'s key` : "Vault secret"} · ${place}`));
     const close = el("button", "icon-button provider-close");
     close.type = "button";
     close.setAttribute("aria-label", "Close");
@@ -217,11 +260,11 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     let shown = sec;
     const said = el("p", "form-error secret-said");
     said.hidden = true;
-    const entry = sheetFor(sec.name, sheet, said);
+    const entry = sheetFor(key, sheet, said);
     const dismiss = () => read(entry);
     // drawn again after a stale write, or after an edit made in it: open
-    const reopen = openSheet?.secret === sec.name && asks.current(openSheet.visit) && isOpen();
-    const path = `/api/vault/${encodeURIComponent(sec.name)}`;
+    const reopen = openSheet?.secret === key && asks.current(openSheet.visit) && isOpen();
+    const path = `/api/vault/${org ? "org/" : ""}${encodeURIComponent(sec.name)}`;
     function written(write) {
       const run = writing.then(async () => {
         const saved = await write(shown);
@@ -232,12 +275,12 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     }
     async function failed(e, fallback, visit) {
       const text = e?.message || fallback;
-      if (e?.status !== 409) return say(sec.name, text, visit);
+      if (e?.status !== 409) return say(key, text, visit);
       // stale: drawn again from what the Vault holds, which says why, in
       // the visit its write began in alone
       if (!asks.current(visit)) return;
-      say(sec.name, text, visit);
-      openSheet = { secret: sec.name, visit };
+      say(key, text, visit);
+      openSheet = { secret: key, visit };
       await reopenSettings();
     }
 
@@ -295,7 +338,8 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
       ...agents.map((a) => a.fragment),
       ...(sec.agents ?? []).filter((f) => !knownFragments.has(f)),
     ];
-    if (listedAgents.length) {
+    if (org?.members) inner.append(peopleBlock());
+    else if (listedAgents.length) {
       const who = el("div", "provider-block provider-agents");
       who.append(el("h4", null, "Which agents may use it"));
       for (const fragment of listedAgents) {
@@ -319,7 +363,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
           }
           const visit = asks.now("settings");
           flip.disabled = true;
-          openSheet = { secret: sec.name, visit };
+          openSheet = { secret: key, visit };
           try {
             await written((now) => {
               const next = allowed ? now.agents.filter((x) => x !== fragment) : [...new Set([...now.agents, fragment])];
@@ -367,9 +411,9 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
       const visit = asks.now("settings");
       const hosts = parseHosts(hostsInput.value);
       hostsSave.disabled = true;
-      openSheet = { secret: sec.name, visit };
+      openSheet = { secret: key, visit };
       try {
-        await written((now) => api("PUT", path, { hosts, place: now.place, agents: now.agents, ...(now.apps?.length ? { apps: now.apps } : {}), held: now.revision }));
+        await written((now) => api("PUT", path, { hosts, place: now.place, ...whom(now), held: now.revision }));
         await reopenSettings();
       } catch (err) {
         hostsSave.disabled = false;
@@ -405,9 +449,9 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
       }
       const visit = asks.now("settings");
       replaceSave.disabled = true;
-      openSheet = { secret: sec.name, visit };
+      openSheet = { secret: key, visit };
       try {
-        await written((now) => api("PUT", path, { value: val, hosts: now.hosts, place: now.place, agents: now.agents, ...(now.apps?.length ? { apps: now.apps } : {}), held: now.revision }));
+        await written((now) => api("PUT", path, { value: val, hosts: now.hosts, place: now.place, ...whom(now), held: now.revision }));
         valueInput.value = "";
         await reopenSettings();
       } catch (err) {
@@ -420,15 +464,55 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     replaceBlock.append(replaceForm);
     inner.append(replaceBlock);
 
+    // Which of the org's people may use it: each that said yes, and any it
+    // names who has left since (none may use it: named again only by
+    // choosing them again once they are back)
+    function peopleBlock() {
+      const who = el("div", "provider-block provider-agents");
+      who.append(el("h4", null, "Who may use it"));
+      const rows = [...org.members.map((m) => [m.person, m.email]), ...(sec.people ?? []).filter((p) => !inOrg.has(p)).map((p) => [p, null])];
+      if (!rows.length) who.append(el("p", "muted provider-detail", "No one in your org has said yes yet."));
+      for (const [person, email] of rows) {
+        const allowed = (sec.people ?? []).includes(person);
+        const row = el("div", "provider-agent");
+        row.append(el("span", "settings-agent-name", email ?? `${person.slice(0, 12)}…`));
+        const flip = el("button", "provider-switch");
+        flip.type = "button";
+        flip.dataset.person = person;
+        flip.setAttribute("aria-pressed", String(allowed));
+        flip.setAttribute("aria-label", `${email ?? person} may use ${sec.name}`);
+        flip.onclick = async () => {
+          dismiss();
+          const visit = asks.now("settings");
+          flip.disabled = true;
+          openSheet = { secret: key, visit };
+          try {
+            await written((now) => {
+              const people = whom(now).people.filter((p) => p !== person);
+              return api("PUT", path, { hosts: now.hosts, place: now.place, people: allowed ? people : [...people, person], held: now.revision });
+            });
+            await reopenSettings();
+          } catch (e) {
+            flip.disabled = false;
+            await failed(e, "That was not changed", visit);
+          }
+        };
+        row.append(flip);
+        if (!email) row.append(el("span", "use", "Left your org: no access"));
+        who.append(row);
+      }
+      return who;
+    }
+
     sheet.append(top, inner);
     closeOnOutsidePress(sheet);
     sheet.onclose = () => {
       valueInput.value = "";
       dismiss();
-      if (openSheet?.secret === sec.name) openSheet = null;
+      if (openSheet?.secret === key) openSheet = null;
     };
     open.onclick = () => {
-      openSheet = { secret: sec.name, visit: asks.now("settings") };
+      openSheet = { secret: key, visit: asks.now("settings") };
       show();
       tell();
     };
@@ -448,23 +532,25 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
 
   // `kept`: the names already saved; a PUT sets a secret whole, so Add never
   // takes one of them (its own sheet changes it), nor one saved since
-  // (`held: "none"`, which the Vault refuses for a name it keeps)
-  function addSecretControl(agents, kept) {
+  // (`held: "none"`, which the Vault refuses for a name it keeps). `org`:
+  // an org's key, for the people of it chosen (`secretCard`'s)
+  function addSecretControl(agents, kept, org = null) {
+    const noun = org ? "key" : "secret";
     const button = el("button", "quiet agent-add-open");
     button.type = "button";
-    button.dataset.action = "add-secret";
-    button.append(icon("plus"), el("span", null, "Add secret"));
+    button.dataset.action = org ? "add-org-key" : "add-secret";
+    button.append(icon("plus"), el("span", null, `Add ${noun}`));
 
     const dialog = el("dialog", "provider-sheet secret-sheet");
-    dialog.dataset.addSecret = "1";
-    dialog.setAttribute("aria-label", "Add secret");
+    dialog.dataset.addSecret = org ? "org" : "1";
+    dialog.setAttribute("aria-label", `Add ${noun}`);
     dialog.tabIndex = -1;
 
     const top = el("div", "provider-sheet-head");
     const tile = el("span", "provider-tile big");
     tile.append(icon("lock"));
     const titled = el("div");
-    titled.append(el("h3", null, "Add secret"), el("p", "provider-kind", "Stored sealed in your Vault — your agents never see the value."));
+    titled.append(el("h3", null, `Add ${noun}`), el("p", "provider-kind", org ? `Stored sealed in ${org.name}'s Vault — no one's agents see the value.` : "Stored sealed in your Vault — your agents never see the value."));
     const close = el("button", "icon-button provider-close");
     close.type = "button";
     close.setAttribute("aria-label", "Close");
@@ -501,11 +587,29 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
     const hostsLabel = el("label", "secret-field-label");
     hostsLabel.append(el("span", null, "Allowed hosts"), hostsInput);
 
-    // Agent switches (default: first agent on when available)
+    // Agent switches (default: first agent on when available); for an org's
+    // key, its people's (none on: it may be for no one yet)
     const selected = new Set(agents.length ? [agents[0].fragment] : []);
     const agentsBlock = el("div", "provider-block provider-agents");
-    agentsBlock.append(el("h4", null, "Which agents may use it"));
-    if (agents.length) {
+    agentsBlock.append(el("h4", null, org ? "Who may use it" : "Which agents may use it"));
+    if (org) {
+      for (const m of org.members) {
+        const row = el("div", "provider-agent");
+        row.append(el("span", "settings-agent-name", m.email));
+        const flip = el("button", "provider-switch");
+        flip.type = "button";
+        flip.dataset.person = m.person;
+        flip.setAttribute("aria-pressed", "false");
+        flip.setAttribute("aria-label", `Allow ${m.email}`);
+        flip.onclick = () => {
+          if (selected.has(m.person)) selected.delete(m.person);
+          else selected.add(m.person);
+          flip.setAttribute("aria-pressed", String(selected.has(m.person)));
+        };
+        row.append(flip);
+        agentsBlock.append(row);
+      }
+    } else if (agents.length) {
       for (const a of agents) {
         const row = el("div", "provider-agent");
         const face = el("span", "settings-agent-name");
@@ -529,12 +633,12 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
 
     const said = el("p", "form-error secret-said");
     said.hidden = true;
-    const entry = sheetFor(ADD, dialog, said);
+    const entry = sheetFor(org ? ORG : ADD, dialog, said);
     const dismiss = () => read(entry);
     const footer = el("div", "settings-actions secret-form-actions");
-    const save = el("button", "primary", "Save secret");
+    const save = el("button", "primary", `Save ${noun}`);
     save.type = "submit";
-    save.disabled = !agents.length;
+    save.disabled = !org && !agents.length;
     const cancel = el("button", "quiet", "Cancel");
     cancel.type = "button";
     cancel.onclick = () => dialog.close();
@@ -548,24 +652,24 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
       const value = valueInput.value.trim();
       const chosen = [...selected];
       if (!name) {
-        said.textContent = "Enter a name for the secret.";
+        said.textContent = `Enter a name for the ${noun}.`;
         said.hidden = false;
         nameInput.focus();
         return;
       }
       if (kept.has(name)) {
-        said.textContent = `You already keep ${name}: open it to change it.`;
+        said.textContent = `${org ? `${org.name} already keeps` : "You already keep"} ${name}: open it to change it.`;
         said.hidden = false;
         nameInput.focus();
         return;
       }
       if (!value) {
-        said.textContent = "Paste the secret value.";
+        said.textContent = `Paste the ${noun}'s value.`;
         said.hidden = false;
         valueInput.focus();
         return;
       }
-      if (!chosen.length) {
+      if (!org && !chosen.length) {
         said.textContent = "Choose at least one agent.";
         said.hidden = false;
         return;
@@ -573,10 +677,10 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
       const visit = asks.now("settings");
       save.disabled = true;
       try {
-        await api("PUT", `/api/vault/${encodeURIComponent(name)}`, {
+        await api("PUT", `/api/vault/${org ? "org/" : ""}${encodeURIComponent(name)}`, {
           value,
           hosts: parseHosts(hostsInput.value),
-          agents: chosen,
+          ...(org ? { people: chosen } : { agents: chosen }),
           held: "none",
         });
         valueInput.value = "";
@@ -586,7 +690,7 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
         await reopenSettings();
       } catch (err) {
         save.disabled = false;
-        say(ADD, err.message || "Could not save secret", visit);
+        say(org ? ORG : ADD, err.message || `Could not save ${noun}`, visit);
       }
     };
 
@@ -612,8 +716,8 @@ export function createSecrets({ api, el, section, named, computerAgents, asks, i
   function secretsChanged() {
     const d = drawn;
     if (!d?.section.isConnected || !isOpen() || livesOf() === d.lives) return;
-    d.section.replaceWith(secretsSection(d.vault));
+    d.section.replaceWith(secretsSection(d.vault, d.orgVault));
   }
 
-  return { secretsSection, secretsChanged };
+  return { secretsSection, secretsChanged, orgKeys };
 }

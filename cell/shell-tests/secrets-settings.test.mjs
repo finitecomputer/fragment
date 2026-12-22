@@ -73,7 +73,7 @@ const sheetSays = (sheet) => walk(sheet).find((x) => x.className.includes("secre
 
 // `vault`: what `GET /api/vault` answers (the secret as it is now); `vaultApi`,
 // in its place, a Vault of the test's own
-function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false) {
+function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { fragment: "bea--k3x9" }], vaultApi = null, onReopen = null, asks = { now: () => 1, current: () => true }, embedded = false, me = null) {
   globalThis.MutationObserver ??= class {
     observe() {}
     disconnect() {}
@@ -114,6 +114,7 @@ function setup(vault = { secrets: [] }, agents = [{ fragment: "ada--k3x9" }, { f
     asks,
     isOpen: () => true,
     embedded,
+    me: () => me,
     reopenSettings: async () => {
       reopened++;
       await onReopen?.(ui);
@@ -717,4 +718,81 @@ test("Settings left open draw Secrets again when an agent is made again under it
   // once per change
   secretsChanged();
   assert.equal(next.replacedBy, undefined);
+});
+
+// An org's keys (FIN-1299): its admin keeps them under Settings → Org, each
+// for the people of it they choose, at /api/vault/org; a person a key names
+// sees it under Secrets as their org's, with nothing to change.
+const ADA = "npub1ada";
+const BEA = "npub1bea";
+const GONE = "npub1gone";
+const acme = { members: [{ id: "mem-1", person: ADA, email: "ada@example.com" }, { id: "mem-2", person: BEA, email: "bea@example.com" }, { id: "mem-3", person: null, email: "offered@example.com" }] };
+const mailchimp = () => ({ name: "mailchimp", hosts: ["us1.api.mailchimp.com"], place: {}, agents: [], people: [ADA], setAt: 1700000000000, revision: "rev1" });
+const orgVault = (secrets, admin = true) => ({ org: "Acme", admin, secrets });
+
+test("an org's admin chooses who of its people may use each key, at /api/vault/org, and never names an agent", async () => {
+  const { orgKeys, calls, reopened } = setup();
+  assert.equal(orgKeys(orgVault([mailchimp()], false), acme), null, "a person who is no admin keeps no keys here");
+  const box = orgKeys(orgVault([mailchimp()]), acme);
+  const card = walk(box).find((n) => n.dataset?.secret === "mailchimp");
+  assert.equal(card.dataset.org, "Acme");
+  assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "1 person"));
+  const switches = walk(card).filter((n) => n.className === "provider-switch");
+  assert.deepEqual(switches.map((n) => [n.dataset.person, n.getAttribute("aria-pressed")]), [[ADA, "true"], [BEA, "false"]], "those who said yes, not an offer");
+  await switches[1].onclick();
+  assert.deepEqual(calls[0], { method: "PUT", path: "/api/vault/org/mailchimp", body: { hosts: ["us1.api.mailchimp.com"], place: {}, people: [ADA, BEA], held: "rev1" } });
+  await switches[0].onclick();
+  assert.deepEqual(calls[1].body.people, [], "the last person let go: the key stays, for no one");
+  // a new value, under the same name: the next use takes it
+  const replace = walk(card).find((n) => n.className === "provider-key secret-replace-form");
+  walk(replace).find((n) => n.tag === "input").value = "mc-key-2";
+  await replace.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[2], { method: "PUT", path: "/api/vault/org/mailchimp", body: { value: "mc-key-2", hosts: ["us1.api.mailchimp.com"], place: {}, people: [ADA], held: "rev1" } });
+  // removed, onto what its sheet showed
+  walk(card).find((n) => n.dataset?.action === "remove-secret").onclick();
+  await walk(card).find((n) => n.dataset?.action === "confirm-remove-secret").onclick();
+  assert.deepEqual([calls[3].method, calls[3].path], ["DELETE", "/api/vault/org/mailchimp?held=rev1"]);
+  assert.equal(reopened(), 4);
+});
+
+test("an org's key is added for the people chosen, or for no one yet, never over one it keeps", async () => {
+  const { orgKeys, calls } = setup();
+  const box = orgKeys(orgVault([mailchimp()]), acme);
+  const dialog = walk(box).find((n) => n.dataset?.addSecret === "org");
+  const form = walk(dialog).find((n) => n.tag === "form");
+  const field = (f) => walk(form).find((n) => n.dataset?.field === f);
+  field("name").value = "mailchimp";
+  field("value").value = "v";
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(calls.length, 0, "a name it keeps");
+  assert.match(sheetSays(dialog), /Acme already keeps mailchimp/);
+  field("name").value = "sendgrid";
+  field("hosts").value = "api.sendgrid.com";
+  walk(form).find((n) => n.dataset?.person === BEA).onclick();
+  await form.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[0], { method: "PUT", path: "/api/vault/org/sendgrid", body: { value: "v", hosts: ["api.sendgrid.com"], people: [BEA], held: "none" } });
+  assert.equal(field("value").value, "", "cleared once saved");
+});
+
+test("one who left the org is shown without access, and let go as the key is next set", async () => {
+  const { orgKeys, calls } = setup();
+  const box = orgKeys(orgVault([{ ...mailchimp(), people: [ADA, GONE] }]), acme);
+  const card = walk(box).find((n) => n.dataset?.secret === "mailchimp");
+  assert.ok(walk(card).some((n) => n.textContent === "Left your org: no access"));
+  const hosts = walk(card).find((n) => n.className === "provider-key secret-hosts-form");
+  walk(hosts).find((n) => n.tag === "input").value = "us2.api.mailchimp.com";
+  await hosts.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[0].body.people, [ADA], "the org's people alone: none it would refuse");
+});
+
+test("a person an org's key names sees it under Secrets as their org's, with nothing to press; one naming others not at all", () => {
+  const { secretsSection } = setup(undefined, undefined, null, null, undefined, false, { id: ADA });
+  const other = { ...mailchimp(), name: "sendgrid", people: [BEA] };
+  const s = secretsSection({ secrets: [github()] }, orgVault([mailchimp(), other]));
+  const card = walk(s).find((n) => n.dataset?.secret === "mailchimp");
+  assert.equal(card.dataset.org, "Acme");
+  assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "From Acme"));
+  assert.deepEqual(walk(card).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "input"), [], "no value, no edit");
+  assert.equal(walk(s).find((n) => n.dataset?.secret === "sendgrid"), undefined);
+  assert.ok(walk(s).find((n) => n.dataset?.secret === "github" && !n.dataset.org), "their own beside it");
 });

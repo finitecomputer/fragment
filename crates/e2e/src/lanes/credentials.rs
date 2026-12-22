@@ -1261,6 +1261,116 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     Ok(turns)
 }
 
+/// The checks `org_vault_checks` makes (FIN-1299), as a run without the
+/// stub or the fakes skips them.
+pub(super) const ORG_VAULT_CHECKS: &[&str] = &[
+    "an org's key its admin names themselves on: their agent is given its stand-in, and its request is filled toward the key's host, its value never in what the agent reads; toward another host it is refused, and reaches no provider",
+    "rotated, the org's key fills the next request with its new value, under the same stand-in",
+    "a name both the person's Vault and their org's keep is the person's own: theirs fills it, and once theirs is removed the org's fills it again",
+    "let go: once the org's key no longer names the person, their agent's next request is refused, and reaches no provider",
+    "removed, the org's key fills nothing: the next request is refused, and reaches no provider",
+    "no value of an org's key is in any answer the agent was given, or in a node log",
+];
+
+/// An org's Vault through the swap (FIN-1299; docs/secrets.md, "An org's
+/// Vault"), as the stub's scripted agent sends each request: the computer's
+/// owner, their org's admin, puts a key there naming themselves, and their
+/// agent's requests are filled from it as from their own Vault; then it is
+/// rotated, shadowed by their own of the same name, let go, and removed.
+/// Someone it never named is refused as one let go is: the person's Vault
+/// and the org's both refuse (`fragment_core::vault::pick`).
+pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, owner_id: &str, id: &str, agent: &str, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>) -> Result<()> {
+    let mut said: Vec<String> = vec![];
+    let say = |s: &Suite, n: u32, text: &str, said: &mut Vec<String>| -> Result<String> {
+        let r = fetched(s, n, text)?;
+        said.push(r.clone());
+        Ok(r)
+    };
+    let fresh = || format!("org-vault-e2e-{}", &fragment_nip98::Keys::generate().pubkey_hex()[..24]);
+    let (first, second, mine) = (fresh(), fresh(), fresh());
+    let host = "api.vault.test";
+    let name = "e2e-org-key";
+    let put = |body: Value| -> Result<crate::api::Reply> {
+        let r = api.signed(owner, "PUT", &format!("/api/vault/org/{name}"), Some(&body))?;
+        anyhow::ensure!(r.status == 200, "the org's {name} put: {r}");
+        Ok(r)
+    };
+    let me = json!([owner_id]);
+    put(json!({ "value": first, "hosts": [host], "people": me }))?;
+    let ph = placeholder(s, id, agent, name);
+    let fetch = format!("fetch https://{host}/v1/me with {ph}");
+
+    let given = say(s, 701, "credentials", &mut said)?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 702, &fetch, &mut said)?;
+    let seen = last_seen(s, before);
+    let before = s.upstream.seen().len();
+    let away = say(s, 703, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {ph}"), &mut said)?;
+    s.ok(
+        ORG_VAULT_CHECKS[0],
+        given.contains(&ph)
+            && r.starts_with("fetched 200")
+            && seen["host"] == host
+            && seen["auth"]["authorization"] == format!("Bearer {first}")
+            && r.contains(&format!("Bearer {{{{{name}}}}}"))
+            && away.starts_with("fetched 403")
+            && away.contains(&format!("goes to {host}"))
+            && s.upstream.seen().len() == before,
+        json!({ "given": given, "said": r, "seen": seen, "away": away }),
+    );
+
+    put(json!({ "value": second, "hosts": [host], "people": me }))?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 704, &fetch, &mut said)?;
+    let seen = last_seen(s, before);
+    s.ok(ORG_VAULT_CHECKS[1], r.starts_with("fetched 200") && seen["auth"]["authorization"] == format!("Bearer {second}"), json!({ "said": r, "seen": seen }));
+
+    let own = api.signed(owner, "PUT", &format!("/api/vault/{name}"), Some(&json!({ "value": mine, "hosts": [host], "agents": [agent] })))?;
+    let before = s.upstream.seen().len();
+    let theirs = say(s, 705, &fetch, &mut said)?;
+    let seen_theirs = last_seen(s, before);
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/{name}"), None)?;
+    let before = s.upstream.seen().len();
+    let orgs = say(s, 706, &fetch, &mut said)?;
+    let seen_orgs = last_seen(s, before);
+    s.ok(
+        ORG_VAULT_CHECKS[2],
+        own.status == 200
+            && theirs.starts_with("fetched 200")
+            && seen_theirs["auth"]["authorization"] == format!("Bearer {mine}")
+            && gone.body["removed"] == true
+            && orgs.starts_with("fetched 200")
+            && seen_orgs["auth"]["authorization"] == format!("Bearer {second}"),
+        json!({ "own": own.body, "theirs": theirs, "seen": [seen_theirs, seen_orgs], "removed": gone.body, "orgs": orgs }),
+    );
+
+    // its value kept: no value put, only who it names
+    let let_go = put(json!({ "hosts": [host], "people": [] }))?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 707, &fetch, &mut said)?;
+    s.ok(
+        ORG_VAULT_CHECKS[3],
+        let_go.body["people"].as_array().is_none_or(Vec::is_empty) && r.starts_with("fetched 403") && s.upstream.seen().len() == before,
+        json!({ "put": let_go.body, "said": r }),
+    );
+
+    put(json!({ "hosts": [host], "people": me }))?;
+    let back = say(s, 708, &fetch, &mut said)?;
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/org/{name}"), None)?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 709, &fetch, &mut said)?;
+    s.ok(
+        ORG_VAULT_CHECKS[4],
+        back.starts_with("fetched 200") && gone.body["removed"] == true && r.starts_with("fetched 403") && s.upstream.seen().len() == before,
+        json!({ "back": back, "removed": gone.body, "said": r }),
+    );
+
+    let logs = super::vault::logs(s);
+    let leaked = [&first, &second, &mine].iter().filter(|v| said.iter().any(|t| t.contains(v.as_str())) || logs.contains(v.as_str())).count();
+    s.ok(ORG_VAULT_CHECKS[5], !logs.is_empty() && leaked == 0, json!({ "answers": said.len(), "log bytes": logs.len(), "leaked": leaked }));
+    Ok(())
+}
+
 /// An own key a computer kept before the move (M16), and one set since:
 /// what `own_move_checks` and `own_signin_moved_checks` use. None is ever
 /// in a log.

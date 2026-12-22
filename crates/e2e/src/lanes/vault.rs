@@ -40,6 +40,168 @@ fn piped_cli(s: &Suite, api: &Api, home: &std::path::Path, args: &[&str], value:
     Ok(child.wait_with_output()?)
 }
 
+/// The checks `org_keys` makes (FIN-1299), and the restart's of them, as a
+/// run without an operator skips them.
+const ORG_KEYS: &[&str] = &[
+    "an org's admin puts a key for its people: answered with its name, hosts and the people it names, never its value, and listed so; set again with no value it keeps its value and setAt, and the same put again answers the same",
+    "a person it names sees it as their org's, naming them alone, with no value; a key that does not name them they do not see",
+    "set again with a new value, an org's key is replaced whole, still one, its people kept",
+    "no member who is not its admin writes the org's keys (403), nor an agent, even its admin's; someone in no org lists none and writes none (403); none writes anything",
+    "a key that names someone outside the org, or something that is no npub, or an agent, is refused (400), in words that say who, and nothing is written",
+    "its admin lets a person go: the key is no longer theirs to see",
+    "someone who leaves the org sees none of its keys at once; its admin still sees their npub on it, may not name them again (400), and the next edit lets it go",
+    "removed, an org's key is gone from its list; removed again, nothing was there",
+];
+const ORG_KEPT: &str = "a restart keeps an org's keys as they were";
+
+/// What `org_keys` leaves for the lane's restart and log checks: the org's
+/// admin, its list as left, and every value its keys were put with.
+struct OrgKept {
+    admin: Keys,
+    listed: Value,
+    values: Vec<String>,
+}
+
+/// An org's Vault (FIN-1299; docs/secrets.md, "An org's Vault"), over the
+/// API: an operator comps dee a seat in an org of their own, and eve one in
+/// it; fay is in no org. Its admin alone writes its keys, each naming its
+/// people; each person named sees theirs; every refusal writes nothing;
+/// someone let go, or who leaves, sees none at once.
+fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
+    if !s.runs("vault", &[Need::Operator]) {
+        for label in ORG_KEYS.iter().chain(&[ORG_KEPT]) {
+            s.skip(label, "an org needs an operator's comp, and the run has no operator key");
+        }
+        return Ok(None);
+    }
+    let operator = s.operator.clone();
+    let op_session = api.sign_in("operator@e2e.test")?;
+    let _ = api.approve(&op_session, &operator);
+    let (dee, eve, fay) = (api.person()?, api.person()?, api.person()?);
+    let (dee_id, eve_id, fay_id) = (api.identity(&dee)?, api.identity(&eve)?, api.identity(&fay)?);
+    let made = api.signed(&operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&dee), "kind": "seat" })))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let org_name = made.body["org"]["name"].clone();
+    let joined = api.signed(&operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&eve), "kind": "seat", "org": org })))?;
+    anyhow::ensure!(made.status == 200 && org_name.is_string() && joined.status == 200 && joined.body["seat"]["person"] == eve_id.as_str(), "an org of dee's, eve in it: {made} {joined}");
+    let key = |by: &Keys, name: &str, body: Value| api.signed(by, "PUT", &format!("/api/vault/org/{name}"), Some(&body));
+    let list = |by: &Keys| api.signed(by, "GET", "/api/vault/org", None);
+    let secrets = |l: &Reply| l.body["secrets"].as_array().cloned().unwrap_or_default();
+    let mut both = vec![dee_id.clone(), eve_id.clone()];
+    both.sort();
+    let (value, rotated, own) = (sentinel(), sentinel(), sentinel());
+
+    // valid: put by its admin, kept again with no value, listed
+    let r = key(&dee, "team-linear", json!({ "value": value, "hosts": ["api.linear.app"], "people": [eve_id, dee_id] }))?;
+    let kept = key(&dee, "team-linear", json!({ "hosts": ["api.linear.app"], "people": both }))?;
+    let again = key(&dee, "team-linear", json!({ "hosts": ["api.linear.app"], "people": both }))?;
+    let l = list(&dee)?;
+    s.ok(
+        ORG_KEYS[0],
+        r.status == 200
+            && r.body["name"] == "team-linear"
+            && r.body["hosts"] == json!(["api.linear.app"])
+            && r.body["people"] == json!(both)
+            && r.body["agents"].as_array().is_none_or(Vec::is_empty)
+            && !r.text.contains(&value)
+            && kept.status == 200
+            && kept.body["setAt"] == r.body["setAt"]
+            && again.body == kept.body
+            && l.status == 200
+            && l.body["org"] == org_name
+            && l.body["admin"] == true
+            && secrets(&l).len() == 1
+            && secrets(&l)[0]["people"] == json!(both)
+            && !l.text.contains(&value),
+        format!("{r} {kept} {again} {l}"),
+    );
+    let theirs = key(&dee, "team-own", json!({ "value": own, "hosts": ["api.example.com"], "people": [dee_id] }))?;
+    let seen = list(&eve)?;
+    s.ok(
+        ORG_KEYS[1],
+        theirs.status == 200 && seen.status == 200 && seen.body["org"] == org_name && seen.body["admin"] == false && secrets(&seen).len() == 1 && secrets(&seen)[0]["name"] == "team-linear" && secrets(&seen)[0]["people"] == json!([eve_id]) && !seen.text.contains(&value),
+        format!("{theirs} {seen}"),
+    );
+    let r = key(&dee, "team-linear", json!({ "value": rotated, "hosts": ["api.linear.app"], "place": { "header": "x-api-key" }, "people": both }))?;
+    let l = list(&dee)?;
+    s.ok(
+        ORG_KEYS[2],
+        r.status == 200 && r.body["place"] == json!({ "header": "x-api-key", "format": "{}" }) && r.body["people"] == json!(both) && secrets(&l).len() == 2 && !l.text.contains(&rotated) && !r.text.contains(&rotated),
+        format!("{r} {l}"),
+    );
+
+    // invalid: each refused, nothing written
+    let before = list(&dee)?.body;
+    let (dee_agent, _) = super::delegation::agent_of(api, &dee)?;
+    let by_member = key(&eve, "team-linear", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [eve_id] }))?;
+    let rm_by_member = api.signed(&eve, "DELETE", "/api/vault/org/team-linear", None)?;
+    let by_agent = key(&dee_agent, "team-linear", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [dee_id] }))?;
+    let listed_by_agent = list(&dee_agent)?;
+    let outside = list(&fay)?;
+    let by_outsider = key(&fay, "team-fay", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [fay_id] }))?;
+    s.ok(
+        ORG_KEYS[3],
+        by_member.status == 403
+            && rm_by_member.status == 403
+            && by_agent.status == 403
+            && listed_by_agent.status == 403
+            && outside.status == 200
+            && outside.body["org"].is_null()
+            && outside.body["admin"] == false
+            && outside.body["secrets"] == json!([])
+            && by_outsider.status == 403
+            && list(&dee)?.body == before,
+        format!("{by_member} {rm_by_member} {by_agent} {listed_by_agent} {outside} {by_outsider}"),
+    );
+    let stranger = key(&dee, "team-new", json!({ "value": "v", "hosts": ["api.linear.app"], "people": [fay_id] }))?;
+    let no_npub = key(&dee, "team-new", json!({ "value": "v", "hosts": ["api.linear.app"], "people": ["dee"] }))?;
+    let agents = key(&dee, "team-new", json!({ "value": "v", "hosts": ["api.linear.app"], "agents": ["dee--k3x9"] }))?;
+    s.ok(
+        ORG_KEYS[4],
+        stranger.status == 400
+            && stranger.body["message"].as_str().is_some_and(|m| m.contains(&fay_id) && m.contains("in no seat"))
+            && no_npub.status == 400
+            && agents.status == 400
+            && list(&dee)?.body == before,
+        format!("{stranger} {no_npub} {agents}"),
+    );
+
+    // reverse: let go, left, removed
+    let r = key(&dee, "team-linear", json!({ "hosts": ["api.linear.app"], "place": { "header": "x-api-key" }, "people": [dee_id] }))?;
+    let seen = list(&eve)?;
+    s.ok(ORG_KEYS[5], r.status == 200 && r.body["people"] == json!([dee_id]) && seen.status == 200 && seen.body["secrets"] == json!([]), format!("{r} {seen}"));
+    let back = key(&dee, "team-linear", json!({ "hosts": ["api.linear.app"], "place": { "header": "x-api-key" }, "people": both }))?;
+    let had = list(&eve)?;
+    let left = api.signed(&eve, "POST", "/api/seat/leave", Some(&json!({})))?;
+    let after = list(&eve)?;
+    let named = secrets(&list(&dee)?).into_iter().find(|k| k["name"] == "team-linear").unwrap_or(Value::Null);
+    let renamed = key(&dee, "team-linear", json!({ "hosts": ["api.linear.app"], "place": { "header": "x-api-key" }, "people": both }))?;
+    let edited = key(&dee, "team-linear", json!({ "hosts": ["api.linear.app"], "place": { "header": "x-api-key" }, "people": [dee_id] }))?;
+    s.ok(
+        ORG_KEYS[6],
+        back.status == 200
+            && secrets(&had).len() == 1
+            && left.status == 200
+            && after.status == 200
+            && after.body["org"].is_null()
+            && after.body["secrets"] == json!([])
+            && named["people"] == json!(both)
+            && renamed.status == 400
+            && edited.status == 200
+            && edited.body["people"] == json!([dee_id]),
+        format!("{left} {after} {named} {renamed} {edited}"),
+    );
+    let r = api.signed(&dee, "DELETE", "/api/vault/org/team-own", None)?;
+    let again = api.signed(&dee, "DELETE", "/api/vault/org/team-own", None)?;
+    let l = list(&dee)?;
+    s.ok(
+        ORG_KEYS[7],
+        r.status == 200 && r.body["removed"] == true && again.status == 200 && again.body["removed"] == false && secrets(&l).len() == 1 && secrets(&l)[0]["name"] == "team-linear",
+        format!("{r} {again} {l}"),
+    );
+    Ok(Some(OrgKept { admin: dee, listed: l.body, values: vec![value, rotated, own] }))
+}
+
 /// Every node log the run has written so far, whole.
 pub(crate) fn logs(s: &Suite) -> String {
     let mut text = String::new();
@@ -310,11 +472,18 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         format!("{shared} {catalogs} {moved} {gone} {freed}"),
     );
 
+    // an org's Vault, kept across the restart below
+    let org = org_keys(s, api)?;
+
     // restart: what was put is still there
     s.stop()?;
     let api = s.start(false)?;
     let (l, listed) = names(&api, &ada)?;
     s.ok("a restart keeps a vault's secrets", l.status == 200 && listed == before, &l);
+    if let Some(org) = &org {
+        let l = api.signed(&org.admin, "GET", "/api/vault/org", None)?;
+        s.ok(ORG_KEPT, l.status == 200 && l.body == org.listed, &l);
+    }
     let held = |api: &Api, name: &str| -> Result<Value> {
         let l = api.signed(&ada, "GET", "/api/vault", None)?;
         Ok(l.body["secrets"].as_array().and_then(|l| l.iter().find(|s| s["name"] == name).cloned()).unwrap_or(Value::Null))
@@ -414,9 +583,18 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
 
     // never in a log
     let text = logs(s);
+    let org_values = org.map(|o| o.values).unwrap_or_default();
     s.ok(
-        "no value put (a token, its rotation, a Nostr key) is in any node log",
-        !text.is_empty() && !text.contains(&value) && !text.contains(&rotated) && !text.contains(&nsec) && !text.contains(&kept_key) && !text.contains(&cli_key) && !text.contains(&piped) && !text.contains(&app_value),
+        "no value put (a token, its rotation, a Nostr key, an org's key) is in any node log",
+        !text.is_empty()
+            && !text.contains(&value)
+            && !text.contains(&rotated)
+            && !text.contains(&nsec)
+            && !text.contains(&kept_key)
+            && !text.contains(&cli_key)
+            && !text.contains(&piped)
+            && !text.contains(&app_value)
+            && !org_values.iter().any(|v| text.contains(v.as_str())),
         format!("{} bytes of logs", text.len()),
     );
     Ok(())

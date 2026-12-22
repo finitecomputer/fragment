@@ -2289,7 +2289,9 @@ impl ComputerCell {
                 return vec![];
             }
         };
-        self.vault_usable(&agents).await.unwrap_or_default().0.into_iter().flat_map(|u| u.2).collect()
+        let (names, org) = self.vault_usable(&agents).await;
+        let org = org.map(|(_, usable)| usable).unwrap_or_default();
+        names.unwrap_or_default().0.into_iter().chain(org).flat_map(|u| u.2).collect()
     }
 
     /// Sets its running start `generation`'s egress intercepts again
@@ -2359,21 +2361,35 @@ impl ComputerCell {
 
     /// The Vault secrets each of its agents (`agents`, each its fragment and
     /// the identity it acts as) may use, and its owner's own keys, as its
-    /// owner's Vault answers (vault.rs `names`). A Vault that does not
-    /// answer is logged and lends none: the catalog's other credentials
-    /// never wait on it.
-    async fn vault_usable(&self, agents: &[(String, String)]) -> Option<crate::vault::Names> {
+    /// owner's Vault answers (vault.rs `names`); and beside them, asked side
+    /// by side, those of the org its owner is in now (FIN-1299), with its
+    /// name: each their own shadows none of, within the hosts its egress
+    /// catches (`rules::beside`). A Vault, or a registry, that does not
+    /// answer is logged and lends none (none): the catalog's other
+    /// credentials never wait on it.
+    async fn vault_usable(&self, agents: &[(String, String)]) -> (Option<crate::vault::Names>, Option<(String, Vec<crate::vault::Usable>)>) {
         let owner = match self.meta(MetaKey::Owner) {
             Ok(Some(owner)) if !agents.is_empty() => owner,
-            _ => return Some(crate::vault::Names::default()),
+            _ => return (Some(crate::vault::Names::default()), Some((String::new(), vec![]))),
         };
-        match crate::vault::names(&self.env, &owner, agents).await {
-            Ok(names) => Some(names),
-            Err(e) => {
-                self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "names", "error": e.code }), json!({ "message": e.message }));
-                None
+        let theirs = crate::vault::names(&self.env, &owner, &owner, agents);
+        let org = async {
+            let Some(org) = crate::vault::org_of(&self.env, &owner).await? else { return Ok((String::new(), crate::vault::Names::default())) };
+            Ok::<_, CellError>((org.name, crate::vault::names(&self.env, &fragment_core::vault::org_vault(&org.id), &owner, agents).await?))
+        };
+        let (theirs, org) = futures_util::future::join(theirs, org).await;
+        let failed = |what: &str, e: &CellError| self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": what, "error": e.code }), json!({ "message": e.message }));
+        let theirs = theirs.inspect_err(|e| failed("names", e)).ok();
+        let org = org.inspect_err(|e| failed("org-names", e)).ok().map(|(name, org)| {
+            let tuple = |u: crate::vault::Usable| (u.0, u.1, u.2);
+            let mine: Vec<_> = theirs.iter().flat_map(|t| t.0.iter().cloned().map(tuple)).collect();
+            let (kept, left) = fragment_core::vault::beside(&mine, org.0.into_iter().map(tuple).collect());
+            if left > 0 {
+                failed("org-hosts", &CellError::invalid(format!("{left} of {name}'s secrets go past the hosts a computer catches")));
             }
-        }
+            (name, kept.into_iter().map(|(a, n, h)| crate::vault::Usable(a, n, h)).collect())
+        });
+        (theirs, org)
     }
 
     /// The `own` providers `owner` holds a key for, in their Vault (none
@@ -2382,7 +2398,7 @@ impl ComputerCell {
         if !asked {
             return vec![];
         }
-        match crate::vault::names(&self.env, owner, &[]).await {
+        match crate::vault::names(&self.env, owner, owner, &[]).await {
             Ok(names) => names.1,
             Err(e) => {
                 self.say_failed(json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "own-keys", "error": e.code }), json!({ "message": e.message }));
@@ -3909,14 +3925,17 @@ impl ComputerCell {
         // each agent's person's Vault's secrets bound to it, as own keys with
         // no variable (FIN-466): their hosts caught before the guest can know one
         let agents: Vec<(String, String)> = view.agents.iter().map(|a| (a.fragment.clone(), a.identity.clone())).collect();
-        let names = self.vault_usable(&agents).await;
+        let (names, org) = self.vault_usable(&agents).await;
         // a Vault that did not answer lends nothing now: its guest reads again
-        view.partial = names.is_none();
+        view.partial = names.is_none() || org.is_none();
         let crate::vault::Names(usable, mut own) = names.unwrap_or_default();
         // with any it still owes its owner's Vault: never handed over from its guest's request
         own.extend(self.owed_own()?);
-        self.arm_more(usable.iter().flat_map(|u| u.2.iter().cloned()).collect()).await;
-        for crate::vault::Usable(of, name, hosts) in usable {
+        // their org's beside, each named its org's (FIN-1299)
+        let (org, of_org) = org.unwrap_or_default();
+        let usable: Vec<(crate::vault::Usable, Option<String>)> = usable.into_iter().map(|u| (u, None)).chain(of_org.into_iter().map(|u| (u, Some(org.clone())))).collect();
+        self.arm_more(usable.iter().flat_map(|(u, _)| u.2.iter().cloned()).collect()).await;
+        for (crate::vault::Usable(of, name, hosts), org) in usable {
             if let Some(agent) = view.agents.iter_mut().find(|a| a.fragment == of) {
                 let tag = keys[0].tag(&view.computer, &agent.fragment, &name);
                 agent.credentials.push(AgentCredential {
@@ -3932,6 +3951,7 @@ impl ComputerCell {
                     default: false,
                     access: None,
                     granted: None,
+                    org,
                 });
             }
         }
@@ -3969,6 +3989,7 @@ impl ComputerCell {
                             default: false,
                             access: None,
                             granted: None,
+                            org: None,
                         });
                     }
                     for (acct, is_default) in active {
@@ -3986,6 +4007,7 @@ impl ComputerCell {
                             default: is_default,
                             access: acct.access,
                             granted: acct.granted.clone(),
+                            org: None,
                         });
                     }
                     continue;
@@ -4015,6 +4037,7 @@ impl ComputerCell {
                     default: false,
                     access: None,
                     granted: None,
+                    org: None,
                 });
             }
         }
@@ -5358,7 +5381,16 @@ impl ComputerCell {
             let keys = crate::vault::own_keys(&self.env, &owner, &own).await?;
             Ok((keys, Some(self.now() - asked_at)))
         };
-        let ((grants, grants_ms), (keys, own_ms)) = futures_util::future::try_join(grants, keys).await?;
+        // and, for a Vault's secret, the org its owner is in now (FIN-1299),
+        // asked of the registry beside them: whose Vault its egress asks too
+        let vaulted = b.placeholders.iter().any(|p| self.cfg.providers.named(&p.provider, p.connection).is_none());
+        let org = async {
+            if !vaulted {
+                return Ok(None);
+            }
+            Ok(crate::vault::org_of(&self.env, &owner).await?.map(|o| o.id))
+        };
+        let ((grants, grants_ms), (keys, own_ms), org) = futures_util::future::try_join3(grants, keys, org).await?;
         let mut secrets = vec![];
         // each operator key counted once a request, whatever tags name it
         let mut counted: Vec<&str> = vec![];
@@ -5439,7 +5471,7 @@ impl ComputerCell {
         // it is granted to): what the ask's place lends of their accounts
         let theirs = permit::Agent { lend: grants.lend, takes: Lent::Accounts, narrowed: false };
         let accounts = permit::may_use(permit::Hand::Agent(theirs), permit::What::Lent).is_ok();
-        Ok(calls::Found { agent: agent.to_string(), owner, identity, secrets, accounts, grants_ms, own_ms })
+        Ok(calls::Found { agent: agent.to_string(), owner, identity, secrets, accounts, grants_ms, own_ms, org })
     }
 
     /// `owner`'s token for `provider`: WorkOS Pipes', for the WorkOS user

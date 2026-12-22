@@ -459,6 +459,24 @@ impl RegistryCell {
         Ok(OrgView { id: org_row.id, name: org_row.name, created_at: org_row.created_at, members, payer, invoiced, trial_end })
     }
 
+    /// The org `b.person` is in now (a row naming them, an admin's or a
+    /// seat's: an offer to their email is no one's yet), whether they admin
+    /// it, and which of `b.named` are in no row of it: its Vault's people
+    /// (FIN-1299). Bounded: an org's secret names at most `PEOPLE_MAX`.
+    fn org_vault(&self, b: OrgVault) -> CellResult<OrgVaulted> {
+        if b.named.len() > fragment_core::vault::PEOPLE_MAX {
+            return Err(CellError::invalid(format!("name at most {} people", fragment_core::vault::PEOPLE_MAX)));
+        }
+        let Some(m) = self.member_of(&b.person)? else { return Ok(OrgVaulted { org: None, admin: false, strangers: b.named }) };
+        let mut strangers = vec![];
+        for p in b.named {
+            if !self.member_of(&p)?.is_some_and(|n| n.org == m.org) {
+                strangers.push(p);
+            }
+        }
+        Ok(OrgVaulted { org: Some(self.stored_org(&m.org)?.reference()), admin: m.admins(None), strangers })
+    }
+
     fn sync_seat(&self, b: SyncSeat) -> CellResult<()> {
         if self.member_of(&b.person)?.is_some_and(|m| m.seat.is_some()) {
             self.queue_sync(&b.person)?;
@@ -578,6 +596,7 @@ impl RegistryCell {
             Mine::PATH => reply::<Mine>(body(bytes).and_then(|b| self.mine(b))),
             Sleeps::PATH => reply::<Sleeps>(self.armed(|| self.sleeps(body(bytes)?)).await),
             OrgOf::PATH => reply::<OrgOf>(body(bytes).and_then(|b| self.org_of(b))),
+            OrgVault::PATH => reply::<OrgVault>(body(bytes).and_then(|b| self.org_vault(b))),
             SyncSeat::PATH => reply::<SyncSeat>(self.armed(|| self.sync_seat(body(bytes)?)).await),
             _ => return None,
         })

@@ -143,6 +143,11 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok("a comped seat, in an org of their own", r.status == 200 && r.body["seat"]["person"] == paul_id.as_str(), &r);
         r.body["org"]["id"].as_str().map(str::to_string)
     };
+    // a key in their org's Vault (FIN-1299), which they admin, naming them
+    if org.is_some() {
+        let r = api.signed(&paul, "PUT", "/api/vault/org/team-key", Some(&json!({ "value": format!("org-wipe-{}", &Keys::generate().pubkey_hex()[..24]), "hosts": ["api.example.com"], "people": [paul_id] })))?;
+        s.ok("a key in their org's Vault, naming them", r.status == 200 && r.body["people"] == json!([paul_id]), &r);
+    }
     // their memberships elsewhere, and someone else's agent in theirs
     let joined = [
         api.share(&shared, &paul_id, "editor")?,
@@ -404,6 +409,11 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     if let Some(org) = &org {
         let r = api.signed(&s.operator, "GET", &format!("/api/admin/orgs/{org}"), None)?;
         s.ok("their seat is gone, and the org it left empty", r.status == 404, &r);
+        // its Vault wiped with it (registry seats.rs `org_vault_wiped`): the
+        // node's log says so, and that it held their key
+        let wiped = |s: &Suite| super::vault::logs(s).lines().any(|l| l.contains(&format!("\"org-vault-wiped\":\"{org}\"")) && l.contains("\"held\":true"));
+        let logged = s.eventually(Duration::from_secs(20), || wiped(s));
+        s.ok("the org's Vault is wiped with the org, the key it held gone", logged, org);
     }
 
     // ---- the same sign-in again: a new person

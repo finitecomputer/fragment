@@ -27,13 +27,22 @@ pub struct PutSecret {
     #[cfg_attr(feature = "schema", schemars(extend("default" = {})))]
     pub place: Place,
     /// The agents that may use it, each by its fragment's name (Paul,
-    /// 2026-11-09: per agent). With `apps`, at least one between them.
+    /// 2026-11-09: per agent). With `apps`, at least one between them; an
+    /// org's names none (`people`).
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub agents: Vec<String>,
     /// The apps that may use it, each under the name its code fills
     /// (FIN-615, PR 12: per app, as per agent).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// An org's secret alone (`PUT /api/vault/org/{secret}`, FIN-1299): the
+    /// people of the org whose agents may use it, each by their npub, as a
+    /// person's own secret names its agents. A person's secret names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub people: Vec<String>,
     /// The secret as its writer last read it (`Secret::revision`), or
     /// `none` for a name not kept: one that changed since is refused (409)
     /// and nothing is written. None, it is set whatever is held.
@@ -118,6 +127,12 @@ pub struct Secret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// An org's secret's people (`PutSecret::people`): every agent of each
+    /// may use it while they are in the org, asked at each use. A person
+    /// in it who is no admin reads only that it names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub people: Vec<String>,
     /// The life each agent and app it names was granted in (FIN-678); none
     /// in a secret kept before lives were.
     #[serde(default)]
@@ -161,6 +176,17 @@ impl Lives {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SecretList {
+    pub secrets: Vec<Secret>,
+}
+
+/// `GET /api/vault/org`: the name of the asker's org, whether they admin
+/// it, and its secrets as they may read them (FIN-1299): every one, to an
+/// admin; to anyone else in it, those naming them. In no org, none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OrgSecretList {
+    pub org: Option<String>,
+    pub admin: bool,
     pub secrets: Vec<Secret>,
 }
 

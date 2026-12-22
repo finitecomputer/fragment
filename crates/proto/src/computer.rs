@@ -247,6 +247,9 @@ pub struct AgentCredential {
     /// Scopes granted to this account, for guest discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted: Option<Vec<String>>,
+    /// A Vault secret its owner's org gives them (FIN-1299): the org's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 /// A provider as its person sees it (`GET /api/connections`): the state
@@ -1149,6 +1152,7 @@ mod tests {
             default: false,
             access: None,
             granted: None,
+            org: None,
         };
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v, serde_json::json!({ "provider": "google", "kind": "connection", "env": ["GOOGLE_OAUTH_ACCESS_TOKEN"], "placeholder": "fcx_google_00", "hosts": ["www.googleapis.com"] }));
@@ -1165,8 +1169,11 @@ mod tests {
         let mv = serde_json::to_value(&multi).unwrap();
         assert_eq!((&mv["accountId"], &mv["account"], &mv["nickname"], &mv["default"], &mv["access"]), (&serde_json::json!("data_installation_1"), &serde_json::json!("work@acme.com"), &serde_json::json!("Work"), &serde_json::json!(true), &serde_json::json!("write")));
         // an own key's provider that serves models names their base
-        let own = AgentCredential { provider: "openrouter".into(), kind: ProviderKind::Own, env: vec!["OPENROUTER_API_KEY".into()], placeholder: "fck_openrouter_00".into(), hosts: vec!["openrouter.ai".into()], model_base: Some("https://openrouter.ai/api/v1".into()), ..c };
+        let own = AgentCredential { provider: "openrouter".into(), kind: ProviderKind::Own, env: vec!["OPENROUTER_API_KEY".into()], placeholder: "fck_openrouter_00".into(), hosts: vec!["openrouter.ai".into()], model_base: Some("https://openrouter.ai/api/v1".into()), ..c.clone() };
         assert_eq!(serde_json::to_value(&own).unwrap()["modelBase"], "https://openrouter.ai/api/v1");
+        // a Vault secret its owner's org gives them names the org (FIN-1299)
+        let org = AgentCredential { provider: "mailchimp".into(), kind: ProviderKind::Own, env: vec![], placeholder: "fck_mailchimp_00".into(), org: Some("Acme".into()), ..own.clone() };
+        assert_eq!(serde_json::to_value(&org).unwrap()["org"], "Acme");
         assert_eq!(serde_json::to_value(ProviderState::NeedsReauthorization).unwrap(), "needs_reauthorization");
         // AgentAccount still reads legacy `{account}` and new `{account, accounts}`
         let legacy: AgentAccount = serde_json::from_str(r#"{"account":"data_1"}"#).unwrap();
