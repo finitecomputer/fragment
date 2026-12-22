@@ -2932,11 +2932,13 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     anyhow::ensure!(made.status == 200, "making the Telegram connector: {made}");
     s.owned(&made.body, c.owner);
     if s.on_celld() {
-        // a self-hosted stack's connectors are SimpleX alone (devstack's
-        // `celld::connectors`: Telegram's webhook needs inbound internet):
+        // a self-hosted stack's messengers never name Telegram (devstack's
+        // `celld::messengers`: Telegram's webhook needs inbound internet):
         // the policy refuses its door, saying so, and nothing after it runs
         let r = api.signed(c.owner, "POST", &format!("/api/f/{name}/door"), Some(&json!({ "act": "link", "agent": c.agent })))?;
         s.ok("a self-hosted stack links no Telegram: its owner's binding of the connector as their agent's door is refused, 403, as a connector the deployment does not allow", r.status == 403 && r.text.contains("does not allow"), &r);
+        // nor does its Settings offer it, or any messenger it can't run
+        super::telegram_settings::none_offered_on_a_box(s, api, c.owner, c.agent)?;
         s.skip("the Telegram connector end to end (its setup, pairing, door, replies, a release later)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet (docs/self-host.md); its asked replies are not asked for");
         return Ok(0);
     }
@@ -3256,6 +3258,17 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     let off_doors = doors();
     s.ok("with Telegram off, no row of its members says a door", off_doors == Some(vec![]), json!(off_doors));
     anyhow::ensure!(policy(Value::Null)?.status == 200, "the connectors lever");
+    // on again, it works as it did, set up by no one again: its binding was
+    // kept while off (cell/src/doors.rs `open_binding`; FIN-1289)
+    let back = ran(&deliver(Telegram::message(23, PAUL, "Paul", "back on, as before"), Some(HOOK2))?);
+    let relayed = records(api, c.owner, &name, "chat").into_iter().find(|r| r["body"]["text"] == "back on, as before").unwrap_or_default();
+    let back_doors = doors();
+    let answered = s.eventually(wake, || sent("back on, as before").is_some());
+    s.ok(
+        "Telegram on again, the chat set up before works as it did, with nothing set up again: its owner's message is published to their agent through its door, its members list says the door again, and the reply goes back to Telegram",
+        back["output"]["relayed"] == true && relayed["body"]["relayed"]["via"] == "telegram" && back_doors == telegram_door && answered,
+        json!({ "run": back, "record": relayed, "doors": back_doors, "sent": tg.sent() }),
+    );
 
     // unlinked from its page (its owner's session there): the door is shut
     // at once, and Telegram is told; its agent stays a viewer of its chat,
