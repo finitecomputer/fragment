@@ -1326,26 +1326,17 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // place the deployment lists (`Config::frame_page`): a session for any
     // other is no one's, so no answer names another page.
     // Its identity goes with the life it was signed in to, which the
-    // fragment holds it to (`Signed::life`). One from before lives were
-    // kept names none, and is passed on unresolved for the fragment to ask
-    // for within its own life (docs/technical-debt-ledger.md, "Sign-in
-    // rows from before lives were kept").
+    // fragment holds it to (`Signed::life`).
     let (mut signed, mut framed, mut embedder) = (None, Framed::Stranger, None);
     if let (true, Some(Credential::Frame(token))) = (fetched.framed, &credential) {
-        let mut unbound = false;
         if let Some(live) = routed::site_session(env, token.clone(), name, true).await? {
             if let Some(shown_in) = cfg.frame_page(live.embedder.as_deref()) {
                 framed = Framed::Session;
                 embedder = Some(shown_in);
-                match live.life {
-                    Some(_) => signed = Some(Signed::of_site(live)),
-                    None => unbound = true,
-                }
+                signed = Some(Signed::of_site(live));
             }
         }
-        if !unbound {
-            credential = None;
-        }
+        credential = None;
     }
     // an upload from no one is refused here, its bytes never forwarded
     if upload.is_some() && signed.is_none() && credential.is_none() {
