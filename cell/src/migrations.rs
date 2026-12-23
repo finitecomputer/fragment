@@ -236,12 +236,30 @@ pub(crate) async fn lever(env: &Env, cfg: &Config, body: &[u8]) -> CellResult<Re
     pass(env, "test".into(), v.to_string()).await
 }
 
+/// Whom a roster names as `person`: the WorkOS user they sign in as, or,
+/// on a deployment that binds by email (`by_email`: a box), their email's
+/// key (`fragment_core::migrations::email_key`), the email they sign in
+/// with here as the registry keeps it (their latest sign-in's, which the
+/// box's own door vouched for). Asked of the registry each time, never
+/// copied ahead. `None`: neither.
+#[inline(never)]
+fn subject<'a>(env: &'a Env, cfg: &'a Config, person: &'a str) -> Waits<'a, Option<String>> {
+    Box::pin(async move {
+        if cfg.migrations.as_ref().is_some_and(|m| m.by_email) {
+            let profiles = crate::ask_registry(env, &crate::registry::calls::Profiles { ids: vec![person.to_string()], emails_of: vec![person.to_string()] }).await?;
+            return Ok(profiles.profiles.get(person).and_then(|p| p.email.as_deref()).and_then(machine::email_key));
+        }
+        crate::connections::workos_user(env, cfg, person).await
+    })
+}
+
 /// A person opening the move (F6's page; until it lands, the levers'
-/// `visit`): the old agents of the WorkOS user they signed in as, bound to
+/// `visit`): the old agents the roster names them by (`subject`), bound to
 /// them. Who they are is the registry's, asked then, not copied ahead.
 pub(crate) async fn visit(env: &Env, cfg: &Config, person: &str) -> CellResult<Response> {
-    let subject = crate::connections::workos_user(env, cfg, person).await?.ok_or_else(|| CellError::new(ErrorCode::Conflict, "this person signed in with no WorkOS user"))?;
-    // a WorkOS user's id is of the old ids' alphabet: a path segment as it is
+    let subject = subject(env, cfg, person).await?.ok_or_else(|| CellError::new(ErrorCode::Conflict, "this person signed in with no WorkOS user, or no email, a roster names"))?;
+    // a WorkOS user's id is of the old ids' alphabet (an email's key is by
+    // construction): a path segment as it is
     if !valid_old(&subject) {
         return Err(CellError::host("a WorkOS user's id is not one"));
     }
@@ -289,15 +307,15 @@ pub(crate) async fn notices(env: &Env, cfg: &Config, person: &str) -> CellResult
 }
 
 /// The object's `op` for `person` (`notices`, `offers`): asked as they are,
-/// and, when it does not know them yet, asked again with the WorkOS user
-/// they sign in as (the registry's, asked once), which binds them. `None`:
-/// it knows them by no WorkOS user.
+/// and, when it does not know them yet, asked again with whom a roster
+/// names them by (`subject`: the registry's, asked once), which binds
+/// them. `None`: it knows them by nothing a roster names.
 async fn of_person(env: &Env, cfg: &Config, op: &str, person: &str) -> CellResult<Option<Vec<u8>>> {
     let told = ask(env, op.into(), person.to_string()).await?;
     if !told.is_empty() {
         return Ok(Some(told));
     }
-    match crate::connections::workos_user(env, cfg, person).await? {
+    match subject(env, cfg, person).await? {
         Some(subject) if valid_old(&subject) => Ok(Some(ask(env, op.into(), format!("{person}\n{subject}")).await?).filter(|t| !t.is_empty())),
         _ => Ok(None),
     }
@@ -730,23 +748,30 @@ struct ManifestIn {
     simplex: bool,
 }
 
-/// A roster within its bounds, each WorkOS id and old id once: its people,
-/// and each one's agents (old id, offer).
+/// A roster within its bounds, each person and old id once: its people,
+/// the key each is kept under (their WorkOS id, or, binding by email,
+/// their email's: `machine::email_key`), and each one's agents (old id,
+/// offer).
 type Agents = Vec<Vec<(String, String)>>;
 
-fn read_roster(text: &str) -> CellResult<(RosterIn, Agents)> {
+fn read_roster(text: &str, by_email: bool) -> CellResult<(RosterIn, Vec<String>, Agents)> {
     let r: RosterIn = crate::json_body(text.as_bytes())?;
     text_ok("snapshot", &r.snapshot)?;
     if r.snapshot.is_empty() || r.people.len() > ROSTER_PEOPLE_MAX {
         return Err(CellError::invalid(format!("a roster names its snapshot, and at most {ROSTER_PEOPLE_MAX} people")));
     }
-    let mut agents = vec![];
+    let (mut keys, mut agents) = (vec![], vec![]);
     for p in &r.people {
         text_ok("workos_id", &p.workos_id)?;
         text_ok("email", &p.email)?;
-        if p.workos_id.is_empty() || p.agents.len() > ROSTER_AGENTS_MAX {
-            return Err(CellError::invalid(format!("a WorkOS id is not empty, with at most {ROSTER_AGENTS_MAX} old agents")));
-        }
+        // binding by email, a person's WorkOS id is not read (a box's mover
+        // sends none)
+        let key = if by_email { machine::email_key(&p.email) } else { Some(p.workos_id.clone()).filter(|w| !w.is_empty()) };
+        let Some(key) = key.filter(|_| p.agents.len() <= ROSTER_AGENTS_MAX) else {
+            let named = if by_email { "an email (this deployment binds people by email)" } else { "a WorkOS id" };
+            return Err(CellError::invalid(format!("a roster's person is named by {named}, with at most {ROSTER_AGENTS_MAX} old agents")));
+        };
+        keys.push(key);
         let mut theirs = vec![];
         for a in &p.agents {
             let offer = a.get();
@@ -760,15 +785,16 @@ fn read_roster(text: &str) -> CellResult<(RosterIn, Agents)> {
     }
     // each person and old agent once: an old agent under two people is
     // whose? (refused, not guessed)
-    let people: Vec<&str> = r.people.iter().map(|p| p.workos_id.as_str()).collect();
+    let people: Vec<&str> = keys.iter().map(String::as_str).collect();
     let olds: Vec<&str> = agents.iter().flatten().map(|(old, _)| old.as_str()).collect();
     for mut ids in [people, olds] {
         ids.sort_unstable();
         if ids.windows(2).any(|w| w[0] == w[1]) {
-            return Err(CellError::invalid("a roster names each WorkOS id and old agent once"));
+            return Err(CellError::invalid("a roster names each person and old agent once"));
         }
     }
-    Ok((r, agents))
+    assert_eq!(keys.len(), r.people.len(), "a key a person");
+    Ok((r, keys, agents))
 }
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
@@ -1024,7 +1050,7 @@ impl MigrationsCell {
     /// already), rows the last listed and this does not withdrawn unless
     /// asked, and rows withdrawn by an earlier roster listed again.
     fn roster(&self, roster: &str) -> CellResult<RosterTaken> {
-        let (r, agents) = read_roster(roster)?;
+        let (r, keys, agents) = read_roster(roster, self.cfg.migrations.as_ref().is_some_and(|m| m.by_email))?;
         let parts = self.parts();
         if parts.meta("snapshot")?.as_deref() == Some(r.snapshot.as_str()) {
             return Ok(RosterTaken { bound: 0, withdrawn: 0, replay: true });
@@ -1033,19 +1059,25 @@ impl MigrationsCell {
         js::transaction_sync(&self.raw, move || {
             let (mut bound, mut withdrawn) = (0u32, 0u32);
             let mut listed = std::collections::HashSet::new();
-            for (p, theirs) in r.people.iter().zip(agents) {
-                let person = parts.person_of(&p.workos_id)?;
-                parts.exec("INSERT INTO people (workos_id, email) VALUES (?, ?) ON CONFLICT (workos_id) DO UPDATE SET email = excluded.email", vec![text_value(&p.workos_id), text_value(&p.email)])?;
+            for ((p, key), theirs) in r.people.iter().zip(&keys).zip(agents) {
+                let person = parts.person_of(key)?;
+                parts.exec("INSERT INTO people (workos_id, email) VALUES (?, ?) ON CONFLICT (workos_id) DO UPDATE SET email = excluded.email", vec![text_value(key), text_value(&p.email)])?;
                 for (old, offer) in theirs {
                     let step = match parts.get(&old)? {
                         None => {
-                            parts.insert(&Move::listed(&old, &p.workos_id, person.is_some(), now), &offer)?;
+                            parts.insert(&Move::listed(&old, key, person.is_some(), now), &offer)?;
                             bound += u32::from(person.is_some());
                             None
                         }
                         Some(m) => {
                             parts.exec("UPDATE moves SET offer = ? WHERE old = ?", vec![text_value(&offer), text_value(&old)])?;
-                            machine::relisted(&m, &p.workos_id, person.is_some(), now).or_else(|| person.as_ref().and_then(|_| machine::bind(&m, now)))
+                            // its last person's pages, told it went (an
+                            // unasked one follows its row: `reowned`)
+                            let reowned = machine::reowned(&m, key, person.is_some(), now);
+                            if reowned.is_some() {
+                                parts.changed.borrow_mut().push(m.workos_id.clone());
+                            }
+                            reowned.or_else(|| machine::relisted(&m, key, person.is_some(), now)).or_else(|| person.as_ref().and_then(|_| machine::bind(&m, now)))
                         }
                     };
                     if let Some(s) = step {

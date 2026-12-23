@@ -612,16 +612,53 @@ pub fn withdrawn(m: &Move, now: i64) -> Option<Step> {
 }
 
 /// Listed again (by `workos_id`'s roster row) after a roster withdrew it:
-/// offered again. One staff withdrew stays withdrawn, no longer dropped,
-/// and one withdrawn ahead of any roster takes its person from it.
+/// offered again, to the person that row names. One staff withdrew stays
+/// withdrawn, no longer dropped, and its person stays (one withdrawn
+/// ahead of any roster takes its person from it).
 pub fn relisted(m: &Move, workos_id: &str, bound: bool, now: i64) -> Option<Step> {
-    let to = match (m.state, m.by_staff) {
-        (MoveState::Withdrawn, false) => m.moved(if bound { MoveState::Open } else { MoveState::Listed }, now),
-        (MoveState::Withdrawn, true) if m.dropped => m.clone(),
+    let (to, workos_id) = match (m.state, m.by_staff) {
+        (MoveState::Withdrawn, false) => (m.moved(if bound { MoveState::Open } else { MoveState::Listed }, now), workos_id),
+        (MoveState::Withdrawn, true) if m.dropped => (m.clone(), if m.rostered() { m.workos_id.as_str() } else { workos_id }),
         _ => return None,
     };
-    let workos_id = if m.rostered() { m.workos_id.clone() } else { workos_id.to_string() };
-    Some(Step { to: Move { workos_id, dropped: false, ..to }, effects: vec![] })
+    Some(Step { to: Move { workos_id: workos_id.to_string(), dropped: false, ..to }, effects: vec![] })
+}
+
+/// Named by a roster under another person (`workos_id`'s row) while no one
+/// has said Yes to it: whose an old agent is stays the roster's word until
+/// its person answers Yes (a box's IT corrects an address in its list), so
+/// it is theirs now, open when they are known here (`bound`), listed
+/// otherwise, its last person's Not now or Never gone with it. Asked, in
+/// flight, done or withdrawn, it stays whose it was.
+pub fn reowned(m: &Move, workos_id: &str, bound: bool, now: i64) -> Option<Step> {
+    if !(m.unasked() && m.rostered() && m.workos_id != workos_id) {
+        return None;
+    }
+    assert!(!workos_id.is_empty(), "a roster's row names its person");
+    let state = if bound { MoveState::Open } else { MoveState::Listed };
+    Some(Step { to: Move { workos_id: workos_id.to_string(), ..m.moved(state, now) }, effects: vec![] })
+}
+
+/// The key a deployment that binds people by email (its config's
+/// `migrations.binds_by`, `email`: a box, whose sign-in door's WorkOS ids
+/// no one outside it can know) keeps a roster's person under, and finds a
+/// signed-in person by: `mail_` and 32 hex digits of a hash of the email
+/// as the registry keeps it (trimmed, lower case). A hash, so it is of
+/// the old ids' alphabet (a path segment as it is), and staff's list of
+/// moves names no one's email. `None`: no email (an `@` inside it).
+pub fn email_key(email: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let email = email.trim().to_ascii_lowercase();
+    let at = email.find('@')?;
+    if at == 0 || at + 1 == email.len() || email.len() > TEXT_MAX_BYTES {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"fragment-migrations/email\0");
+    h.update(email.as_bytes());
+    let key = format!("mail_{}", hex::encode(&h.finalize()[..16]));
+    assert!(fragment_proto::migrations::valid_old(&key), "an email's key is of the old ids' alphabet");
+    Some(key)
 }
 
 // ---- its person's answers
@@ -1705,8 +1742,56 @@ mod tests {
         assert_eq!(withdrawn(&dropped, T0 + 5), None, "replay");
         let back = relisted(&dropped, "user_9", false, T0 + 6).expect("listed again").to;
         assert_eq!((back.state, back.by_staff, back.dropped, back.workos_id.as_str()), (MoveState::Withdrawn, true, false, "user_9"));
-        // a roster never changes whose it is once it named them
+        // a roster never changes whose staff's withdrawn one is once it named them
         assert_eq!(relisted(&dropped, "user_other", false, T0 + 6).expect("listed again").to.workos_id, "user_9");
+        assert_eq!(reowned(&dropped, "user_other", true, T0 + 6), None, "staff's, whoever a roster names");
+    }
+
+    /// Goal: whose an old agent is stays the roster's word until its person
+    /// says Yes (a box's IT corrects an address in its list). Valid: one
+    /// listed, open, later or never under one person, named under another,
+    /// is theirs, open if they are known here, else listed, asked afresh;
+    /// one a roster withdrew, listed again under another, is theirs.
+    /// Replay: the same row again changes nothing. Invalid: asked, in
+    /// flight, held, done, or withdrawn by staff, it stays whose it was.
+    #[test]
+    fn an_unasked_offer_follows_its_roster_row() {
+        let open = open_move();
+        assert!(!open.workos_id.is_empty() && open.workos_id != "user_new");
+        let theirs = reowned(&open, "user_new", true, T0 + 1).expect("theirs now").to;
+        assert_eq!((theirs.state, theirs.workos_id.as_str(), theirs.since_ms), (MoveState::Open, "user_new", T0 + 1));
+        assert_eq!(reowned(&theirs, "user_new", true, T0 + 2), None, "replay");
+        assert_eq!(reowned(&open, "user_new", false, T0 + 1).expect("not known here").to.state, MoveState::Listed);
+        for unasked in [to(later(&open, T0)), to(never(&open, T0))] {
+            let moved = reowned(&unasked, "user_new", true, T0 + 1).expect("theirs now").to;
+            assert_eq!((moved.state, moved.workos_id.as_str()), (MoveState::Open, "user_new"), "the last person's answer goes with it");
+            assert_eq!(moved.deadline(), None, "nothing asks again on the last person's clock");
+        }
+        let asked = to(yes(&open, AGENT, T0));
+        assert_eq!(reowned(&asked, "user_new", true, T0 + 1), None, "its person said Yes: theirs");
+        assert_eq!(reowned(&Move::unlisted("prj_9", T0), "user_new", true, T0), None, "no person yet: the roster's listing fills it in");
+        // the roster's own withdrawal, listed again under another person
+        let w = withdrawn(&open, T0 + 1).expect("withdrawn").to;
+        let back = relisted(&w, "user_new", true, T0 + 2).expect("listed again").to;
+        assert_eq!((back.state, back.workos_id.as_str()), (MoveState::Open, "user_new"));
+        assert_eq!(reowned(&w, "user_new", true, T0 + 2), None, "withdrawn: relisted's");
+    }
+
+    /// Goal: a box's people are found by their email, as the registry keeps
+    /// it: the same key however it is written, another for another email,
+    /// of the old ids' alphabet, never naming the email; no `@` inside, no
+    /// key. Replay: the same key each time.
+    #[test]
+    fn an_email_has_one_key() {
+        let key = email_key("Ann@Example.com").expect("an email");
+        assert_eq!(email_key(" ann@example.com\n").as_deref(), Some(key.as_str()), "as the registry keeps it");
+        assert_eq!(email_key("ann@example.com").as_deref(), Some(key.as_str()), "replay");
+        assert_ne!(email_key("bob@example.com"), Some(key.clone()));
+        assert!(key.starts_with("mail_") && key.len() == 37 && fragment_proto::migrations::valid_old(&key) && !key.contains("ann"), "{key}");
+        for none in ["", "ann", "@example.com", "ann@", "  @ "] {
+            assert_eq!(email_key(none), None, "{none:?}");
+        }
+        assert_eq!(email_key(&format!("{}@example.com", "a".repeat(TEXT_MAX_BYTES))), None, "past a roster's text");
     }
 
     /// `include` takes back staff's withdrawal alone: offered again (open

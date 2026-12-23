@@ -62,6 +62,12 @@ pub struct MigrationsConfig {
     /// Phase 2's cutoff, ms since the epoch (`cutoff_ms`): unanswered moves
     /// are staged and retired from then on. None: no phase 2 yet.
     pub cutoff_ms: Option<i64>,
+    /// Whether the roster names its people by the email they sign in with
+    /// here (`binds_by`, `email`: a box, whose door's WorkOS ids no one
+    /// outside it can know), not by their WorkOS user
+    /// (`fragment_core::migrations::email_key`; docs/migrations.md, "The
+    /// offer").
+    pub by_email: bool,
 }
 
 /// The account's Workers Logs, which the operators' glance reads
@@ -972,6 +978,11 @@ impl Config {
             migrations: var(env, "FRAGMENT_MIGRATIONS_MOVER").map(|m| MigrationsConfig {
                 mover: fragment_core::npub::parse(&m).unwrap_or_else(|| panic!("FRAGMENT_MIGRATIONS_MOVER is an npub, not {m:?}")),
                 cutoff_ms: var(env, "FRAGMENT_MIGRATIONS_CUTOFF_MS").map(|c| c.parse::<i64>().ok().filter(|c| *c > 0).unwrap_or_else(|| panic!("FRAGMENT_MIGRATIONS_CUTOFF_MS is ms since the epoch, not {c:?}"))),
+                by_email: match var(env, "FRAGMENT_MIGRATIONS_BINDS_BY").as_deref() {
+                    None | Some("workos") => false,
+                    Some("email") => true,
+                    Some(b) => panic!("FRAGMENT_MIGRATIONS_BINDS_BY is workos or email, not {b:?}"),
+                },
             }),
             test_hooks,
             levers_scoped,

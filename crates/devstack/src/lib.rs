@@ -642,10 +642,9 @@ pub struct Fleet {
     pub operators: Option<String>,
     /// Optional comma-separated sign-in allowlist (`FRAGMENT_ALLOWED_EMAILS`).
     pub allowed_emails: Option<String>,
-    /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
-    /// `FRAGMENT_MIGRATIONS_CUTOFF_MS`: the mover's npub, and phase 2's
-    /// cutoff in ms): the e2e's `move` lane's.
-    pub migrations: Option<(String, String)>,
+    /// The move (docs/migrations.md): the e2e's `move` lanes', and a box's
+    /// when its config names one.
+    pub migrations: Option<Migrations>,
     /// Pending sign-ins the Registry keeps (`None`: the cell's default,
     /// `limits::SIGNINS_PENDING_MAX_DEFAULT`).
     pub signins_pending_max: Option<u64>,
@@ -781,6 +780,18 @@ pub struct ModelKey {
     pub slot: String,
     pub name: String,
     pub value: String,
+}
+
+/// The move's settings as the cell reads them (`FRAGMENT_MIGRATIONS_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Migrations {
+    /// The mover's npub: its NIP-98 signature is the mover's.
+    pub mover: String,
+    /// Phase 2's cutoff, ms since the epoch, if any.
+    pub cutoff_ms: Option<i64>,
+    /// Whether its roster names people by the email they sign in with (a
+    /// box's), not their WorkOS user (`FRAGMENT_MIGRATIONS_BINDS_BY`).
+    pub by_email: bool,
 }
 
 /// A WorkOS environment as the cell reads it.
@@ -956,9 +967,15 @@ impl Fleet {
         }
         // its operators may run an agent on the platform (cell/src/finite_agent.rs)
         vars.push(("FRAGMENT_PLATFORM_AGENTS", "on"));
-        if let Some((mover, cutoff_ms)) = &self.migrations {
-            vars.push(("FRAGMENT_MIGRATIONS_MOVER", mover.as_str()));
-            vars.push(("FRAGMENT_MIGRATIONS_CUTOFF_MS", cutoff_ms.as_str()));
+        let cutoff_ms = self.migrations.as_ref().and_then(|m| m.cutoff_ms).map(|c| c.to_string());
+        if let Some(m) = &self.migrations {
+            vars.push(("FRAGMENT_MIGRATIONS_MOVER", m.mover.as_str()));
+            if let Some(c) = &cutoff_ms {
+                vars.push(("FRAGMENT_MIGRATIONS_CUTOFF_MS", c.as_str()));
+            }
+            if m.by_email {
+                vars.push(("FRAGMENT_MIGRATIONS_BINDS_BY", "email"));
+            }
         }
         if let Some(h) = &self.private_homes {
             vars.push(("FRAGMENT_PRIVATE_HOMES", h.homes.as_str()));

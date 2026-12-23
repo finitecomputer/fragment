@@ -26,7 +26,10 @@
 //!   "public_inbox": { "url": "https://inbox.example-tailnet.ts.net" },
 //!   // optional: the messengers people may use; absent, SimpleX, and
 //!   // Slack with the public inbox
-//!   "messengers": ["simplex", "slack"]
+//!   "messengers": ["simplex", "slack"],
+//!   // optional: agents moving from the old platform (docs/self-host/move-agents.md):
+//!   // the box mover's key, and the day unanswered moves end (ms; absent, never)
+//!   "migrations": { "mover": "npub1…", "cutoff_ms": 1790000000000 }
 //! }
 //! ```
 
@@ -85,12 +88,26 @@ struct Raw {
     ports: Ports,
     public_inbox: Option<RawInbox>,
     messengers: Option<Vec<String>>,
+    migrations: Option<Migrations>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawInbox {
     url: String,
+}
+
+/// The move from the old platform (docs/migrations.md), when its operator
+/// turned it on: the box mover's key (an npub; it holds the key, the box no
+/// secret for it), and phase 2's cutoff, ms since the epoch (absent: no
+/// phase 2). A box binds the people its roster names by the email its door
+/// signed them in with (`binds_by` `email`), always: no one outside it
+/// knows its door's WorkOS ids.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Migrations {
+    pub mover: String,
+    pub cutoff_ms: Option<i64>,
 }
 
 /// A connection the box offers (docs/self-host/connections.md): a row the
@@ -173,6 +190,8 @@ pub struct Config {
     /// (`fragment_devstack::celld::messengers`): its cell's connectors are
     /// the default's of these alone.
     pub messengers: Vec<String>,
+    /// The move from the old platform, when its operator turned it on.
+    pub migrations: Option<Migrations>,
 }
 
 /// A connection the box offers: its row (a file the release ships), the
@@ -398,6 +417,10 @@ impl Config {
             }
         };
         let messengers = fragment_devstack::celld::messengers(raw.messengers.as_deref(), public_inbox.is_some())?;
+        if let Some(m) = &raw.migrations {
+            anyhow::ensure!(fragment_core::npub::parse(&m.mover).is_some(), "migrations.mover: the box mover's key, an npub (`finite-mover box npub`), not {:?}", m.mover);
+            anyhow::ensure!(m.cutoff_ms.is_none_or(|c| c > 0), "migrations.cutoff_ms: ms since the epoch, not {:?}", m.cutoff_ms);
+        }
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -416,6 +439,7 @@ impl Config {
             ports,
             public_inbox,
             messengers,
+            migrations: raw.migrations,
         })
     }
 
@@ -647,6 +671,32 @@ pub(crate) mod tests {
         refused(named(&inbox(&ok), r#"["telegram"]"#), "messengers: Telegram doesn't run on a box yet");
         refused(named(&ok, r#"["slack"]"#), "messengers: slack needs public_inbox, since its events come in through it");
         refused(named(&ok, r#""simplex""#), "JSON");
+    }
+
+    /// Goal: the move from the old platform is off until the box's admin
+    /// names the box mover's key; its cutoff is theirs to give or leave out.
+    /// Invalid: a key that is no npub, a cutoff before the epoch, a key the
+    /// move doesn't read. Replay: parsed again, the same.
+    #[test]
+    fn the_move_is_the_admins_to_turn_on() {
+        let ok = config_text(MODELS);
+        let npub = fragment_core::npub::encode(&"ab".repeat(32));
+        let moving = |m: &str| ok.replace("\"engine\"", &format!("\"migrations\": {m}, \"engine\""));
+        for _ in 0..2 {
+            assert_eq!(Config::parse(&ok).unwrap().migrations, None, "unnamed: no move");
+            let m = Config::parse(&moving(&format!(r#"{{ "mover": "{npub}" }}"#))).unwrap().migrations;
+            assert_eq!(m, Some(Migrations { mover: npub.clone(), cutoff_ms: None }), "no cutoff: no phase 2");
+            let m = Config::parse(&moving(&format!(r#"{{ "mover": "{npub}", "cutoff_ms": 1790000000000 }}"#))).unwrap().migrations;
+            assert_eq!(m.and_then(|m| m.cutoff_ms), Some(1_790_000_000_000));
+        }
+        let refused = |text: String, says: &str| {
+            let e = format!("{:#}", Config::parse(&text).err().unwrap_or_else(|| panic!("taken: {text}")));
+            assert!(e.contains(says), "{says}: {e}");
+        };
+        refused(moving(r#"{ "mover": "alice" }"#), "migrations.mover: the box mover's key, an npub");
+        refused(moving(&format!(r#"{{ "mover": "{npub}", "cutoff_ms": 0 }}"#)), "migrations.cutoff_ms: ms since the epoch");
+        refused(moving(&format!(r#"{{ "mover": "{npub}", "binds_by": "workos" }}"#)), "JSON");
+        refused(moving("{}"), "JSON");
     }
 
     /// Goal: a secret file others may read is refused; one of the owner's
