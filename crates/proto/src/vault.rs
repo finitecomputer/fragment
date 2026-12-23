@@ -30,8 +30,9 @@ pub struct PutSecret {
     #[cfg_attr(feature = "schema", schemars(extend("default" = {})))]
     pub place: Place,
     /// The agents that may use it, each by its fragment's name (Paul,
-    /// 2026-11-09: per agent). With `apps`, at least one between them.
-    /// Omitted for a connected account (`connection`), which lends to apps.
+    /// 2026-11-09: per agent). With `apps`, at least one between them; an
+    /// org's names none (`people`). Omitted for a connected account
+    /// (`connection`), which lends to apps.
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub agents: Vec<String>,
@@ -40,6 +41,12 @@ pub struct PutSecret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// An org's secret alone (`PUT /api/vault/org/{secret}`, FIN-1299): the
+    /// people of the org whose agents may use it, each by their npub, as a
+    /// person's own secret names its agents. A person's secret names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub people: Vec<String>,
     /// A connected account of its person's (`GET /api/connections`) lent to
     /// apps through their Vault, with no token kept here (FIN-1101). Its
     /// provider's catalog row sets the allowed hosts and placements; `value`,
@@ -145,6 +152,12 @@ pub struct Secret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// An org's secret's people (`PutSecret::people`): every agent of each
+    /// may use it while they are in the org, asked at each use. A person
+    /// in it who is no admin reads only that it names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub people: Vec<String>,
     /// The connected account this entry lends to its `apps` (no token is
     /// stored here); none for a pasted or signing secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +205,20 @@ impl Lives {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SecretList {
+    pub secrets: Vec<Secret>,
+}
+
+/// `GET /api/vault/org`: the asker's org (its name, and its id, which a
+/// write names: `?org=<id>`), whether they admin it, and its secrets as
+/// they may read them (FIN-1299): every one, to an admin; to anyone else
+/// in it, those naming them. In no org, none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OrgSecretList {
+    pub org: Option<String>,
+    /// The org these secrets are its, by id: the one a write of them means.
+    pub id: Option<String>,
+    pub admin: bool,
     pub secrets: Vec<Secret>,
 }
 

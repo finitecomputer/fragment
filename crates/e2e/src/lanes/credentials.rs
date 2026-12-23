@@ -1308,6 +1308,278 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     Ok(turns)
 }
 
+/// The checks `org_vault_checks` makes (FIN-1299), as a run without the
+/// stub or the fakes skips them.
+pub(super) const ORG_VAULT_CHECKS: &[&str] = &[
+    "an org's key its admin names themselves on: their agent is given its stand-in, and its request is filled toward the key's host, its value never in what the agent reads; toward another host it is refused, and reaches no provider",
+    "rotated, the org's key fills the next request with its new value, under the same stand-in",
+    "a name both the person's Vault and their org's keep is the person's own: theirs fills it, and once theirs is removed the org's fills it again",
+    "let go: once the org's key no longer names the person, their agent's next request is refused, and reaches no provider",
+    "removed, the org's key fills nothing: the next request is refused, and reaches no provider",
+    "no value of an org's key is in any answer the agent was given, or in a node log",
+    "the registry not answering which org the person is in takes nothing of theirs: their own Vault's key still fills, and the org's goes unasked, refused, reaching no provider",
+];
+
+/// An org's Vault through the swap (FIN-1299; docs/secrets.md, "An org's
+/// Vault"), as the stub's scripted agent sends each request: the computer's
+/// owner, their org's admin, puts a key there naming themselves, and their
+/// agent's requests are filled from it as from their own Vault; then it is
+/// rotated, shadowed by their own of the same name, let go, and removed.
+/// Someone it never named is refused as one let go is: the person's Vault
+/// and the org's both refuse (`fragment_core::vault::pick`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn org_vault_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, owner_id: &str, org: &str, id: &str, agent: &str, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>) -> Result<()> {
+    let mut said: Vec<String> = vec![];
+    let say = |s: &Suite, n: u32, text: &str, said: &mut Vec<String>| -> Result<String> {
+        let r = fetched(s, n, text)?;
+        said.push(r.clone());
+        Ok(r)
+    };
+    let fresh = || format!("org-vault-e2e-{}", &fragment_nip98::Keys::generate().pubkey_hex()[..24]);
+    let (first, second, mine) = (fresh(), fresh(), fresh());
+    let host = "api.vault.test";
+    let name = "e2e-org-key";
+    let put = |body: Value| -> Result<crate::api::Reply> {
+        let r = api.signed(owner, "PUT", &format!("/api/vault/org/{name}?org={org}"), Some(&body))?;
+        anyhow::ensure!(r.status == 200, "the org's {name} put: {r}");
+        Ok(r)
+    };
+    let me = json!([owner_id]);
+    put(json!({ "value": first, "hosts": [host], "people": me }))?;
+    let ph = placeholder(s, id, agent, name);
+    let fetch = format!("fetch https://{host}/v1/me with {ph}");
+
+    let given = say(s, 701, "credentials", &mut said)?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 702, &fetch, &mut said)?;
+    let seen = last_seen(s, before);
+    let before = s.upstream.seen().len();
+    let away = say(s, 703, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {ph}"), &mut said)?;
+    s.ok(
+        ORG_VAULT_CHECKS[0],
+        given.contains(&ph)
+            && r.starts_with("fetched 200")
+            && seen["host"] == host
+            && seen["auth"]["authorization"] == format!("Bearer {first}")
+            && r.contains(&format!("Bearer {{{{{name}}}}}"))
+            && away.starts_with("fetched 403")
+            && away.contains(&format!("goes to {host}"))
+            && s.upstream.seen().len() == before,
+        json!({ "given": given, "said": r, "seen": seen, "away": away }),
+    );
+
+    put(json!({ "value": second, "hosts": [host], "people": me }))?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 704, &fetch, &mut said)?;
+    let seen = last_seen(s, before);
+    s.ok(ORG_VAULT_CHECKS[1], r.starts_with("fetched 200") && seen["auth"]["authorization"] == format!("Bearer {second}"), json!({ "said": r, "seen": seen }));
+
+    let own = api.signed(owner, "PUT", &format!("/api/vault/{name}"), Some(&json!({ "value": mine, "hosts": [host], "agents": [agent] })))?;
+    let before = s.upstream.seen().len();
+    let theirs = say(s, 705, &fetch, &mut said)?;
+    let seen_theirs = last_seen(s, before);
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/{name}"), None)?;
+    let before = s.upstream.seen().len();
+    let orgs = say(s, 706, &fetch, &mut said)?;
+    let seen_orgs = last_seen(s, before);
+    s.ok(
+        ORG_VAULT_CHECKS[2],
+        own.status == 200
+            && theirs.starts_with("fetched 200")
+            && seen_theirs["auth"]["authorization"] == format!("Bearer {mine}")
+            && gone.body["removed"] == true
+            && orgs.starts_with("fetched 200")
+            && seen_orgs["auth"]["authorization"] == format!("Bearer {second}"),
+        json!({ "own": own.body, "theirs": theirs, "seen": [seen_theirs, seen_orgs], "removed": gone.body, "orgs": orgs }),
+    );
+
+    // the registry down for the org its person is in, while one of their own fills
+    let own_name = "e2e-org-own";
+    let own = api.signed(owner, "PUT", &format!("/api/vault/{own_name}"), Some(&json!({ "value": mine, "hosts": [host], "agents": [agent] })))?;
+    let own_ph = placeholder(s, id, agent, own_name);
+    let down = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/vault", "times": 100 } })))?;
+    let before = s.upstream.seen().len();
+    let theirs = say(s, 710, &format!("fetch https://{host}/v1/me with {own_ph}"), &mut said)?;
+    let seen_theirs = last_seen(s, before);
+    let before = s.upstream.seen().len();
+    let orgs = say(s, 711, &fetch, &mut said)?;
+    let unseen = s.upstream.seen().len() == before;
+    let up = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/vault", "times": 0 } })))?;
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/{own_name}"), None)?;
+    s.ok(
+        ORG_VAULT_CHECKS[6],
+        own.status == 200
+            && down.status == 200
+            && theirs.starts_with("fetched 200")
+            && seen_theirs["auth"]["authorization"] == format!("Bearer {mine}")
+            && orgs.starts_with("fetched 403")
+            && unseen
+            && up.status == 200
+            && gone.body["removed"] == true,
+        json!({ "down": down.body, "theirs": theirs, "seen": seen_theirs, "orgs": orgs, "up": up.body }),
+    );
+
+    // its value kept: no value put, only who it names
+    let let_go = put(json!({ "hosts": [host], "people": [] }))?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 707, &fetch, &mut said)?;
+    s.ok(
+        ORG_VAULT_CHECKS[3],
+        let_go.body["people"].as_array().is_none_or(Vec::is_empty) && r.starts_with("fetched 403") && s.upstream.seen().len() == before,
+        json!({ "put": let_go.body, "said": r }),
+    );
+
+    put(json!({ "hosts": [host], "people": me }))?;
+    let back = say(s, 708, &fetch, &mut said)?;
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/org/{name}?org={org}"), None)?;
+    let before = s.upstream.seen().len();
+    let r = say(s, 709, &fetch, &mut said)?;
+    s.ok(
+        ORG_VAULT_CHECKS[4],
+        back.starts_with("fetched 200") && gone.body["removed"] == true && r.starts_with("fetched 403") && s.upstream.seen().len() == before,
+        json!({ "back": back, "removed": gone.body, "said": r }),
+    );
+
+    let logs = super::vault::logs(s);
+    let leaked = [&first, &second, &mine].iter().filter(|v| said.iter().any(|t| t.contains(v.as_str())) || logs.contains(v.as_str())).count();
+    s.ok(ORG_VAULT_CHECKS[5], !logs.is_empty() && leaked == 0, json!({ "answers": said.len(), "log bytes": logs.len(), "leaked": leaked }));
+    Ok(())
+}
+
+/// An agent's ask its person's org answers (FIN-1299): the checks
+/// `org_ask_checks` makes, as a run without the stub or the fakes skips them.
+pub(super) const ORG_ASK_CHECKS: &[&str] = &[
+    "an org's key naming a person of it is in their agent's `fragment vault list` as its org's, and answers its `fragment vault ask` at once: held, with no card and nothing put in their own Vault, and the stand-in it is given fills its request with the org's value",
+    "an org's key that names them not leaves their agent's ask to their card, as before, and so does one their own Vault keeps under the name, asked toward a host theirs doesn't go to and the org's does (theirs keeps its say); their Decline ends it",
+    "once they have left the org, the key naming them still answers nothing: their agent's ask goes to their card",
+];
+
+/// The person's waiting card for `name`, if their notices show one now.
+fn ask_card_now(api: &Api, owner: &crate::Keys, name: &str) -> Option<Value> {
+    let r = api.signed(owner, "GET", "/api/notices?field=1", None).ok()?;
+    r.body["notices"].as_array()?.iter().find(|n| n["kind"] == "vault_ask" && n["title"].as_str().is_some_and(|t| t.ends_with(&format!(" {name}")))).cloned()
+}
+
+/// An agent's ask its person's org answers (FIN-1299; docs/secrets.md, "An
+/// org's Vault"): the computer's owner, moved by an operator's comp into
+/// an org another person admins, is named on its key, and their agent's
+/// `fragment vault ask` (the stub's scripted turn) is answered at once with
+/// the stand-in its egress fills. A key that names them not, or a name
+/// they keep themselves, goes to their card; and once they have left, so
+/// does the key naming them. Their own seat, an org of one letting its
+/// computer sleep, is given back at the end, as the lane had it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn org_ask_checks(
+    s: &mut Suite,
+    api: &Api,
+    owner: &crate::Keys,
+    owner_email: &str,
+    id: &str,
+    agent: &str,
+    wake: Duration,
+    start: &dyn Fn(u32, &str) -> Result<String>,
+    reply_of: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let operator = s.operator.clone();
+    let comp = |body: Value| api.signed(&operator, "POST", "/api/admin/seats", Some(&body));
+    let owner_id = api.identity(owner)?;
+    let admin = api.person()?;
+    let made = comp(json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" }))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let offered = comp(json!({ "email": owner_email, "kind": "seat_always_on", "org": org }))?;
+    let offer = offered.body["seat"]["id"].as_str().unwrap_or("").to_string();
+    let moved = api.signed(owner, "POST", &format!("/api/seat/offers/{offer}/accept"), Some(&json!({})))?;
+    anyhow::ensure!(made.status == 200 && offered.status == 200 && moved.status == 200 && moved.body["org"]["id"] == org.as_str(), "the owner moved into another's org: {made} {offered} {moved}");
+    let host = "api.vault.test";
+    let value = format!("org-ask-e2e-{}", &fragment_nip98::Keys::generate().pubkey_hex()[..24]);
+    let key = |name: &str, body: Value| -> Result<crate::api::Reply> {
+        let r = api.signed(&admin, "PUT", &format!("/api/vault/org/{name}?org={org}"), Some(&body))?;
+        anyhow::ensure!(r.status == 200, "the org's {name} put: {r}");
+        Ok(r)
+    };
+    // a turn's reply, read once it has one
+    let replied = |s: &Suite, turn: &str| -> String {
+        s.eventually(wake, || reply_of(turn).is_some());
+        reply_of(turn).unwrap_or_default()
+    };
+    // an ask's turn: its reply, or its card first, which is declined (and
+    // its reply then read), and said
+    let ask_to = |s: &Suite, n: u32, name: &str, host: &str| -> Result<(String, Option<Value>)> {
+        let turn = start(n, &format!("vault-ask {name} {host} Read the team's issues"))?;
+        s.eventually(wake, || reply_of(&turn).is_some() || ask_card_now(api, owner, name).is_some());
+        let card = ask_card_now(api, owner, name);
+        if let Some(c) = &card {
+            let decline = c["actions"].as_array().and_then(|l| l.iter().find(|a| a["label"] == "Decline")).and_then(|a| a["post"].as_str()).unwrap_or("");
+            let d = api.signed(owner, "POST", decline, Some(&json!({})))?;
+            anyhow::ensure!(d.status == 200, "its card declined: {d}");
+        }
+        Ok((replied(s, &turn), card))
+    };
+    let ask = |s: &Suite, n: u32, name: &str| ask_to(s, n, name, host);
+    let own_list = || api.signed(owner, "GET", "/api/vault", None).map(|r| r.body).unwrap_or(Value::Null);
+
+    let name = "e2e-org-asked";
+    key(name, json!({ "value": value, "hosts": [host], "people": [owner_id] }))?;
+    // `fragment vault list --json`'s data, as the agent's turn said it: the
+    // org's key named its org's (`<org>'s, your person's org`, printed)
+    let org_name = made.body["org"]["name"].as_str().unwrap_or("").to_string();
+    let listed = replied(s, &start(725, "vault-list")?);
+    let listed_keys = listed.strip_prefix("vault-listed ").and_then(|j| serde_json::from_str::<Value>(j).ok()).unwrap_or(Value::Null)["secrets"].clone();
+    let (reply, card) = ask(s, 720, name)?;
+    let ph = placeholder(s, id, agent, name);
+    let kept = own_list();
+    let before = s.upstream.seen().len();
+    let r = replied(s, &start(721, &format!("fetch https://{host}/v1/me with {ph}"))?);
+    let seen = last_seen(s, before);
+    s.ok(
+        ORG_ASK_CHECKS[0],
+        !org_name.is_empty()
+            && listed_keys.as_array().is_some_and(|l| l.contains(&json!({ "name": name, "hosts": [host], "org": org_name })))
+            && !listed.contains(&value)
+            && reply == format!("vault-asked held {ph}")
+            && card.is_none()
+            && kept["secrets"].as_array().is_some_and(|l| !l.iter().any(|x| x["name"] == name))
+            && r.starts_with("fetched 200")
+            && seen["auth"]["authorization"] == format!("Bearer {value}")
+            && !r.contains(&value),
+        json!({ "listed": listed, "org": org_name, "reply": reply, "expected": ph, "card": card, "own": kept, "said": r, "seen": seen }),
+    );
+
+    let unnamed = "e2e-org-unnamed";
+    key(unnamed, json!({ "value": value, "hosts": [host], "people": [] }))?;
+    let (not_named, not_named_card) = ask(s, 722, unnamed)?;
+    let own = api.signed(owner, "PUT", &format!("/api/vault/{name}"), Some(&json!({ "value": "their-own-e2e", "hosts": [host], "agents": [agent] })))?;
+    // asked toward a host the org's key goes to and theirs doesn't: what
+    // their agent holds there answers at once (`held`), and the org's
+    // would, but theirs keeps the name
+    let other_host = "api.vault-team.test";
+    key(name, json!({ "value": value, "hosts": [host, other_host], "people": [owner_id] }))?;
+    let (theirs, theirs_card) = ask_to(s, 723, name, other_host)?;
+    let gone = api.signed(owner, "DELETE", &format!("/api/vault/{name}"), None)?;
+    s.ok(
+        ORG_ASK_CHECKS[1],
+        not_named == "vault-asked declined none"
+            && not_named_card.as_ref().is_some_and(|c| c["actions"][0]["label"] == "Save to Vault")
+            && own.status == 200
+            && theirs == "vault-asked declined none"
+            && theirs_card.is_some()
+            && gone.body["removed"] == true,
+        json!({ "unnamed": [json!(not_named), json!(not_named_card)], "own": own.body, "theirs": [json!(theirs), json!(theirs_card)] }),
+    );
+
+    // they leave; their own seat back, an org of one whose computer they
+    // let sleep, as the lane had it
+    let left = api.signed(owner, "POST", "/api/seat/leave", Some(&json!({})))?;
+    let back = comp(json!({ "email": owner_email, "kind": "seat_always_on" }))?;
+    let sleeps = api.signed(owner, "PUT", "/api/seat", Some(&json!({ "sleeps": true })))?;
+    anyhow::ensure!(left.status == 200 && back.status == 200 && back.body["org"]["id"] != org.as_str() && sleeps.status == 200, "left, their own seat back: {left} {back} {sleeps}");
+    let view = || api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    s.eventually(Duration::from_secs(20), || view()["alwaysOn"] == false);
+    let (after, after_card) = ask(s, 724, name)?;
+    s.ok(ORG_ASK_CHECKS[2], after == "vault-asked declined none" && after_card.is_some(), json!({ "reply": after, "card": after_card }));
+    Ok(())
+}
+
 /// An own key a computer kept before the move (M16), and one set since:
 /// what `own_move_checks` and `own_signin_moved_checks` use. None is ever
 /// in a log.

@@ -365,6 +365,11 @@ pub(crate) struct Found {
     /// on its person's Vault for their own keys.
     pub grants_ms: Option<i64>,
     pub own_ms: Option<i64>,
+    /// The org its owner is in now, asked beside its grants where a
+    /// placeholder is a Vault's (FIN-1299): whose Vault is asked beside
+    /// theirs.
+    #[serde(default)]
+    pub org: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

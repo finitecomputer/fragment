@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use super::jobs::{events, records};
 use super::ledger::{charged, entries, quiet, usage};
 use crate::api::{Api, Call, Socket};
-use super::credentials::{grant_checks, model_checks, own_move_checks, own_signin_moved_checks, placeholder, swap_checks, uses_checks, vault_after_wake, vault_ask_checks, vault_checks, vault_while_asleep, Swapping, GRANT_CHECKS, MODEL_CHECKS, OWN_MOVE_CHECKS, OWN_SIGNIN_MOVED_CHECKS, SWAP_CHECKS, VAULT_AFTER_WAKE, VAULT_ASK_CHECKS, VAULT_CHECKS};
+use super::credentials::{grant_checks, model_checks, org_ask_checks, org_vault_checks, own_move_checks, own_signin_moved_checks, placeholder, swap_checks, uses_checks, vault_after_wake, vault_ask_checks, vault_checks, vault_while_asleep, Swapping, GRANT_CHECKS, MODEL_CHECKS, OWN_MOVE_CHECKS, OWN_SIGNIN_MOVED_CHECKS, SWAP_CHECKS, VAULT_AFTER_WAKE, VAULT_ASK_CHECKS, VAULT_CHECKS, ORG_ASK_CHECKS, ORG_VAULT_CHECKS};
 use crate::{Suite, SWAP_CONNECTION, SWAP_CONNECTION_HOST};
 
 pub(super) const CHAT_JSON: &[u8] = br#"{ "channels": { "chat": { "read": "public", "post": "viewer" }, "work": { "read": "viewer", "post": "editor" } } }"#;
@@ -5315,12 +5315,36 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let me = api.signed(&owner, "GET", "/api/identities/me", None)?;
     let email = me.body["subjects"][0]["email"].as_str().unwrap_or("").to_string();
     let r = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
+    // the org of their own it made, which they admin
+    let owners_org = r.body["org"]["id"].as_str().unwrap_or("").to_string();
     let view = |api: &Api| api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
     let on = r.status == 200 && s.eventually(Duration::from_secs(20), || view(&api)["alwaysOn"] == true);
     s.ok("comped a $200 seat, its owner's computer stays awake", on && view(&api)["phase"] == "awake", json!([r.body, view(&api)]));
     let r = api.signed(&owner, "PUT", "/api/seat", Some(&json!({ "sleeps": true })))?;
     let off = r.status == 200 && s.eventually(Duration::from_secs(20), || view(&api)["alwaysOn"] == false);
     s.ok("its owner lets it sleep: it is awake only while something is open", off, view(&api));
+    // an org's Vault (FIN-1299): the comp made its owner an org of their
+    // own, which they admin
+    if !(fakes && scripted) {
+        for label in ORG_VAULT_CHECKS.iter().chain(ORG_ASK_CHECKS) {
+            s.skip(label, "it needs the stub's fetch, and the fakes' upstream behind the swap");
+        }
+    } else {
+        let start = |n: u32, text: &str| -> Result<String> {
+            let r = api.signed(&owner, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": format!("org{n}"), "body": { "text": text } })))?;
+            anyhow::ensure!(r.status == 200, "a message to the chat: {r}");
+            Ok(turn_of(&agent_name, &chat_name, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0)))
+        };
+        let reply_of = |turn: &str| agent_replies(&records(&api, &owner, &chat_name, "chat"), &identity).into_iter().find(|x| x["body"]["turn"] == turn).and_then(|x| x["body"]["text"].as_str().map(str::to_string));
+        let fetched = |s: &Suite, n: u32, text: &str| -> Result<String> {
+            let turn = start(n, text)?;
+            s.eventually(wake, || reply_of(&turn).is_some());
+            Ok(reply_of(&turn).unwrap_or_default())
+        };
+        org_vault_checks(s, &api, &owner, &owner_id, &owners_org, &id, &agent_name, &fetched)?;
+        // an agent's ask its person's org answers (FIN-1299)
+        org_ask_checks(s, &api, &owner, &email, &id, &agent_name, wake, &start, &reply_of)?;
+    }
     let r = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})))?;
     s.ok("it sleeps at the end", r.body["phase"] == "asleep", &r);
     let dns = "after the crash its computer asked public DNS nothing: the hosts the platform intercepts are answered at once, and its sleep's save went on with public DNS dropped";

@@ -2764,6 +2764,41 @@
         ],
         "x-fragment-direction": "out"
       },
+      "OrgSecretList": {
+        "description": "`GET /api/vault/org`: the asker's org (its name, and its id, which a\nwrite names: `?org=<id>`), whether they admin it, and its secrets as\nthey may read them (FIN-1299): every one, to an admin; to anyone else\nin it, those naming them. In no org, none.",
+        "properties": {
+          "admin": {
+            "type": "boolean"
+          },
+          "id": {
+            "description": "The org these secrets are its, by id: the one a write of them means.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secrets": {
+            "items": {
+              "$ref": "#/components/schemas/Secret"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "org",
+          "id",
+          "admin",
+          "secrets"
+        ],
+        "type": "object",
+        "x-fragment-direction": "out"
+      },
       "PageError": {
         "properties": {
           "kind": {
@@ -3176,7 +3211,7 @@
         "properties": {
           "agents": {
             "default": [],
-            "description": "The agents that may use it, each by its fragment's name (Paul,\n2026-11-09: per agent). With `apps`, at least one between them.\nOmitted for a connected account (`connection`), which lends to apps.",
+            "description": "The agents that may use it, each by its fragment's name (Paul,\n2026-11-09: per agent). With `apps`, at least one between them; an\norg's names none (`people`). Omitted for a connected account\n(`connection`), which lends to apps.",
             "items": {
               "type": "string"
             },
@@ -3213,6 +3248,14 @@
           "hosts": {
             "default": [],
             "description": "The only hosts it is ever sent to (exact DNS names); none, it is\nparked and fills nothing. Omitted for a connected account (`connection`),\nwhose provider's catalog row sets its hosts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "people": {
+            "default": [],
+            "description": "An org's secret alone (`PUT /api/vault/org/{secret}`, FIN-1299): the\npeople of the org whose agents may use it, each by their npub, as a\nperson's own secret names its agents. A person's secret names none.",
             "items": {
               "type": "string"
             },
@@ -3842,6 +3885,14 @@
           },
           "name": {
             "type": "string"
+          },
+          "people": {
+            "default": [],
+            "description": "An org's secret's people (`PutSecret::people`): every agent of each\nmay use it while they are in the org, asked at each use. A person\nin it who is no admin reads only that it names them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "place": {
             "$ref": "#/components/schemas/Place"
@@ -10585,7 +10636,7 @@
             "session": []
           }
         ],
-        "summary": "An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.",
+        "summary": "An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes. One their org's key gives it already is saved at once, with no card.",
         "tags": [
           "vault"
         ]
@@ -10935,6 +10986,348 @@
           }
         ],
         "summary": "The person's Decline of an ask; again, it answers as the ask stands.",
+        "tags": [
+          "vault"
+        ]
+      }
+    },
+    "/api/vault/org": {
+      "get": {
+        "operationId": "vault.org_list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrgSecretList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "The signer's org's secrets (FIN-1299): every one, with the people it names, to its admins; to anyone else in it, those naming them. Never a value.",
+        "tags": [
+          "vault"
+        ]
+      }
+    },
+    "/api/vault/org/{secret}": {
+      "delete": {
+        "operationId": "vault.org_remove",
+        "parameters": [
+          {
+            "description": "The secret's name: 1 to 32 of a-z, 0-9 and -.",
+            "in": "path",
+            "name": "secret",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
+            "in": "query",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
+            "in": "query",
+            "name": "held",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRemoved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "One of the signer's org's admins removes its secret: every agent's next use of it is refused.",
+        "tags": [
+          "vault"
+        ]
+      },
+      "put": {
+        "operationId": "vault.org_put",
+        "parameters": [
+          {
+            "description": "The secret's name: 1 to 32 of a-z, 0-9 and -.",
+            "in": "path",
+            "name": "secret",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.",
+            "in": "query",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Secret"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`unauthenticated`",
+            "x-fragment-codes": [
+              "unauthenticated"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`conflict`",
+            "x-fragment-codes": [
+              "conflict"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`schema_refused`",
+            "x-fragment-codes": [
+              "schema_refused"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`deploying`, `registry_unavailable`",
+            "x-fragment-codes": [
+              "deploying",
+              "registry_unavailable"
+            ]
+          }
+        },
+        "security": [
+          {
+            "nip98": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "summary": "One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps).",
         "tags": [
           "vault"
         ]

@@ -8,6 +8,12 @@
 //! under the name its code fills, `AppUse`). Only its person sets one, so
 //! only they say where its value goes: with a value, or keeping the one it
 //! holds where that value means the same (`kept`).
+//!
+//! An org is an owner too, so it keeps a Vault of its own (FIN-1299), held
+//! to the same rules (`Whose::Org`): its admins put its secrets, each for
+//! the org's people its admin names (`people`, npubs), whose agents use it
+//! as they use their own person's (`grants`). A name both Vaults hold for
+//! an agent is its person's own (`pick`, `beside`).
 
 use std::collections::BTreeMap;
 
@@ -24,6 +30,8 @@ pub const HOSTS_MAX: usize = fragment_proto::limits::SECRET_HOSTS_MAX;
 pub const AGENTS_MAX: usize = 16;
 /// The most apps one secret is bound to.
 pub const APPS_MAX: usize = 16;
+/// The most people one org's secret names: as many as an org seats.
+pub const PEOPLE_MAX: usize = crate::org::SEATS_PER_ORG_MAX as usize;
 /// A filled value, at most: an own key's bound (`own_signin`).
 pub const VALUE_MAX_BYTES: usize = crate::own_signin::OWN_KEY_MAX_BYTES;
 
@@ -89,8 +97,18 @@ pub struct Checked {
     pub placing: Placing,
     pub agents: Vec<String>,
     pub apps: Vec<AppUse>,
+    pub people: Vec<String>,
     pub connection: Option<ConnectionRef>,
     pub renew: Vec<String>,
+}
+
+/// Whose Vault a secret is put in: a person's, for the agents and apps of
+/// theirs it names; or an org's (FIN-1299), for the people of it it names,
+/// each by their npub, whose agents use it while they are in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whose {
+    Person,
+    Org,
 }
 
 /// Why a secret is refused, typed; each says what to do instead.
@@ -102,6 +120,7 @@ pub enum VaultError {
     Place(String),
     Agents(String),
     Apps(String),
+    People(String),
     Connection(String),
     /// An agent's ask, or its person's answer to one.
     Ask(String),
@@ -116,6 +135,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Place(why) => write!(f, "where a secret goes: {why}"),
             VaultError::Agents(why) => write!(f, "a secret's agents: {why}"),
             VaultError::Apps(why) => write!(f, "a secret's apps: {why}"),
+            VaultError::People(why) => write!(f, "a secret's people: {why}"),
             VaultError::Connection(why) => write!(f, "a secret's connection: {why}"),
             VaultError::Ask(why) => write!(f, "an ask: {why}"),
         }
@@ -263,8 +283,22 @@ fn ordinal(n: usize) -> String {
 /// put with `connection` lends a connected account to `apps` using the
 /// provider catalog's hosts and placements, with no sealed value.
 pub fn check(name: &str, put: &PutSecret, held: Option<&Secret>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
+    check_for(Whose::Person, name, put, held, catalog, local)
+}
+
+/// `check`, for `whose` Vault: a person's names 1 to `AGENTS_MAX` of their
+/// agents or an app of theirs, and no people; an org's names none of
+/// either, and 0 to `PEOPLE_MAX` of its people, each an npub (none: it is
+/// for no one yet). Who is in the org is the registry's to say, at the put
+/// and at each use: never this. A connected account is a person's to lend
+/// to their apps; an org's Vault keeps pasted keys alone.
+pub fn check_for(whose: Whose, name: &str, put: &PutSecret, held: Option<&Secret>, catalog: &Catalog, local: bool) -> Result<Checked, VaultError> {
     name_ok(name, catalog)?;
     if let Some(conn) = &put.connection {
+        if whose == Whose::Org {
+            return Err(VaultError::Connection("a connected account is a person's to lend to their apps: an org's Vault keeps pasted keys for its people".into()));
+        }
+        let people = people(whose, put)?;
         if held.is_some_and(|h| h.connection.is_none()) {
             return Err(VaultError::Connection(format!("{name} is a saved secret: remove it first to use this name for a connected account")));
         }
@@ -313,6 +347,7 @@ pub fn check(name: &str, put: &PutSecret, held: Option<&Secret>, catalog: &Catal
             placing: default_placing,
             agents: vec![],
             apps: checked_apps,
+            people,
             connection: Some(conn.clone()),
             renew,
         });
@@ -343,7 +378,11 @@ pub fn check(name: &str, put: &PutSecret, held: Option<&Secret>, catalog: &Catal
     let mut hosts = put.hosts.clone();
     hosts.sort();
     hosts.dedup();
-    if put.agents.len() > AGENTS_MAX || (put.agents.is_empty() && put.apps.is_empty()) {
+    let people = people(whose, put)?;
+    if whose == Whose::Org && (!put.agents.is_empty() || !put.apps.is_empty() || !put.renew.is_empty()) {
+        return Err(VaultError::Agents("an org's secret is for its people (people, each by their npub): their agents use it, so it names no agent or app".into()));
+    }
+    if whose == Whose::Person && (put.agents.len() > AGENTS_MAX || (put.agents.is_empty() && put.apps.is_empty())) {
         return Err(VaultError::Agents(format!("name 1 to {AGENTS_MAX} of your agents, each by its fragment's name, or an app of yours (apps)")));
     }
     if let Some(bad) = put.agents.iter().find(|a| !fragment_proto::valid_fragment_name(a)) {
@@ -362,7 +401,102 @@ pub fn check(name: &str, put: &PutSecret, held: Option<&Secret>, catalog: &Catal
     let mut renew = put.renew.clone();
     renew.sort();
     renew.dedup();
-    Ok(Checked { hosts, place, apps: checked_apps, placing, agents, connection: None, renew })
+    Ok(Checked { hosts, place, apps: checked_apps, placing, agents, people, connection: None, renew })
+}
+
+/// The people a put names, checked for `whose` Vault: none in a person's
+/// (their own agents are named one by one); in an org's, at most
+/// `PEOPLE_MAX`, each an npub, sorted and each once.
+fn people(whose: Whose, put: &PutSecret) -> Result<Vec<String>, VaultError> {
+    if whose == Whose::Person && !put.people.is_empty() {
+        return Err(VaultError::People("a person's own secret is for the agents and apps it names: people are an org's to name".into()));
+    }
+    if put.people.len() > PEOPLE_MAX {
+        return Err(VaultError::People(format!("at most {PEOPLE_MAX}, not {}", put.people.len())));
+    }
+    if let Some(bad) = put.people.iter().find(|p| !crate::npub::is_identity(p)) {
+        return Err(VaultError::People(format!("{:?} is not a person's npub", bad.chars().take(64).collect::<String>())));
+    }
+    let mut people = put.people.clone();
+    people.sort();
+    people.dedup();
+    Ok(people)
+}
+
+/// The name an org's Vault goes by (FIN-1299): its id's, which no person's
+/// identity ever is, and no org's after it ever takes.
+pub fn org_vault(org: &str) -> String {
+    assert!(crate::org::valid_org_id(org), "an org's Vault is named by its id");
+    format!("org:{org}")
+}
+
+/// How an agent of `person`'s, acting as `life`, may use a secret: one
+/// naming `person` among its people (an org's: FIN-1299) is theirs, every
+/// agent of theirs, with no life of its own (an npub never changes); one
+/// naming the agent is its life's (`life_use`); any other, none. Its
+/// person's narrowing and someone else's ask are `permit::may_use`'s, asked
+/// by their computer as it swaps, the same for both.
+pub fn grants(agents: &[String], lives: &Lives, people: &[String], agent: &str, life: &str, person: &str) -> LifeUse {
+    if people.iter().any(|p| p == person) {
+        return LifeUse::Its;
+    }
+    if !agents.iter().any(|a| a == agent) {
+        return LifeUse::Not;
+    }
+    life_use(&lives.agents, agent, life)
+}
+
+/// One Vault's answer for one secret an agent's request names: filled, or
+/// refused, saying whether the Vault grants it to the agent toward some
+/// host (`granted`: named for it, in its life, and not parked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fill<T, E> {
+    Filled(T),
+    Refused { granted: bool, why: E },
+}
+
+/// The one answer for a secret an agent's request names, from its person's
+/// Vault (`mine`) and, if they are in an org, the org's (`org`), asked side
+/// by side (FIN-1299). Their own wins where it grants the agent, wherever
+/// the request goes; else the org's where it grants them; else their own
+/// refusal. So a name both keep is the person's to say, as the view lists
+/// it (`beside`).
+pub fn pick<T, E>(mine: Fill<T, E>, org: Option<Fill<T, E>>) -> Result<T, E> {
+    match (mine, org) {
+        (Fill::Filled(t), _) => Ok(t),
+        (Fill::Refused { granted: true, why }, _) => Err(why),
+        (_, Some(Fill::Filled(t))) => Ok(t),
+        (_, Some(Fill::Refused { granted: true, why })) => Err(why),
+        (Fill::Refused { why, .. }, _) => Err(why),
+    }
+}
+
+/// The org's secrets a computer's agents may use beside their person's own
+/// (`mine`; each `(agent, secret, hosts)`, as each Vault lists them):
+/// each of `org` (in its order) that no secret of the same name the agent
+/// may use of its person's shadows (`pick`), while every host the two go
+/// to stays within `VAULT_HOSTS_MAX`, which a computer's egress catches
+/// whole (`computer::egress`). A secret whose hosts would go past is left
+/// out for every agent, so a start never asks for more than fits; how many
+/// were, beside.
+pub fn beside(mine: &[(String, String, Vec<String>)], org: Vec<(String, String, Vec<String>)>) -> (Vec<(String, String, Vec<String>)>, usize) {
+    use crate::computer::egress::VAULT_HOSTS_MAX;
+    let mut hosts: std::collections::BTreeSet<String> = mine.iter().flat_map(|(_, _, h)| h.iter().cloned()).collect();
+    let (mut kept, mut left) = (vec![], std::collections::BTreeSet::new());
+    for (agent, name, to) in org {
+        if mine.iter().any(|(a, n, _)| *a == agent && *n == name) {
+            continue;
+        }
+        let after: std::collections::BTreeSet<String> = hosts.iter().chain(&to).cloned().collect();
+        if left.contains(&name) || after.len() > VAULT_HOSTS_MAX {
+            left.insert(name);
+            continue;
+        }
+        hosts = after;
+        kept.push((agent, name, to));
+    }
+    assert!(kept.is_empty() || hosts.len() <= VAULT_HOSTS_MAX, "the org's secrets take no host past the room");
+    (kept, left.len())
 }
 
 /// The apps a put binds, checked: at most `APPS_MAX`, each an app's
@@ -541,6 +675,30 @@ pub fn ask_hosts(ask: &AskSecret, held: Option<&Secret>) -> Vec<String> {
     join_unique(held.map(|h| h.hosts.as_slice()).unwrap_or_default(), &ask.hosts)
 }
 
+/// Whether `person`'s org's Vault answers their agent's `ask` at once
+/// (FIN-1299), with no card. Its secret of the name asked (in `org`, the
+/// org's secrets) grants the agent (`grants`: its person named), goes
+/// somewhere, and goes every host asked (none asked: wherever it goes).
+/// And it is sure to be in each of their computers' views: every host
+/// their own Vault's secrets (`mine`) and the org's naming them go to fits
+/// in the hosts a computer catches, so `beside` keeps it whichever of
+/// their agents a computer runs. Never one they keep themselves (theirs to
+/// answer, a card as before), nor a Replace (its value was refused: one
+/// their person pastes takes its place).
+pub fn org_answers(ask: &AskSecret, mine: &[Secret], org: &[Secret], agent: &str, life: &str, person: &str) -> bool {
+    use crate::computer::egress::VAULT_HOSTS_MAX;
+    let theirs = |s: &&Secret| grants(&s.agents, &s.lives, &s.people, agent, life, person) != LifeUse::Not;
+    if ask.replace || mine.iter().any(|s| s.name == ask.name) {
+        return false;
+    }
+    let Some(held) = org.iter().filter(theirs).find(|s| s.name == ask.name) else { return false };
+    if held.hosts.is_empty() || !ask.hosts.iter().all(|h| held.hosts.contains(h)) {
+        return false;
+    }
+    let hosts: std::collections::BTreeSet<&String> = mine.iter().chain(org.iter().filter(theirs)).flat_map(|s| &s.hosts).collect();
+    hosts.len() <= VAULT_HOSTS_MAX
+}
+
 /// What `agent`'s ask puts in its person's Vault as they answer it:
 /// - when `held` is `None`: a new secret with the pasted value (neither
 ///   `allow` nor `replace`), toward the hosts asked, in the default place,
@@ -561,7 +719,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             }
             let value = answer.value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| VaultError::Ask("paste the secret first".into()))?;
             let hosts = ask_hosts(ask, None);
-            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], connection: None, held: None, renew: vec![] })
+            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], people: vec![], connection: None, held: None, renew: vec![] })
         }
         Some(h) if h.connection.is_some() => {
             Err(VaultError::Ask(format!("{} lends a connected account, not a pasted secret: choose another name", ask.name)))
@@ -583,7 +741,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             if agents.len() > AGENTS_MAX {
                 return Err(VaultError::Agents(format!("at most {AGENTS_MAX}, not {}", agents.len())));
             }
-            Ok(PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), connection: None, held: None, renew: vec![] })
+            Ok(PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), people: vec![], connection: None, held: None, renew: vec![] })
         }
     }
 }
@@ -817,7 +975,7 @@ mod tests {
     }
 
     fn put(value: &str, hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
-        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], connection: None, held: None, renew: vec![] }
+        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], people: vec![], connection: None, held: None, renew: vec![] }
     }
 
     const AGENT: &str = "ada--k3x9";
@@ -1271,7 +1429,7 @@ mod tests {
         h.lives.agents.insert("old-agent".into(), Some("npub-old-agent-life".into()));
         h.lives.apps.insert("bot--1".into(), Some("npub-first-bot-life".into()));
         // an Allow: the asker added beside what the secret grants
-        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], connection: None, held: None, renew: vec![] };
+        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], people: vec![], connection: None, held: None, renew: vec![] };
         let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
         assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
         assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
@@ -1282,7 +1440,7 @@ mod tests {
         h.agents.push("asker".into());
         assert_eq!(answer_lives(Some(&h), &put, "asker", "npub-asker-life").agents.get("asker"), Some(&Some("npub-asker-life".into())));
         // a new secret: the asker alone
-        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], connection: None, held: None, renew: vec![] };
+        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], people: vec![], connection: None, held: None, renew: vec![] };
         let lives = answer_lives(None, &save, "asker", "npub-asker-life");
         assert_eq!((lives.agents.len(), lives.apps.len()), (1, 0));
         // kept_lives names nothing a secret does not grant
@@ -1336,7 +1494,7 @@ mod tests {
             place,
             agents: agents.iter().map(|a| a.to_string()).collect(),
             apps: vec![],
-            connection: None,
+            people: vec![], connection: None,
             lives: Default::default(),
             set_at: 1,
             revision: None,
@@ -1363,7 +1521,7 @@ mod tests {
     fn an_answer_makes_a_new_secret_or_allows_an_existing_one_without_overwriting() {
         let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false, replace: false };
         let new = answered(&ask("github", "push", &["uploads.github.com", "api.github.com"]), AGENT, None, &new_ans).expect("answered");
-        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], connection: None, held: None, renew: vec![] }, "trimmed as a paste ends");
+        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], people: vec![], connection: None, held: None, renew: vec![] }, "trimmed as a paste ends");
         assert!(check("github", &new, None, &catalog(), false).is_ok());
 
         for blank in [None, Some(String::new()), Some("  \n".into())] {
@@ -1388,7 +1546,7 @@ mod tests {
             place: custom_place.clone(),
             agents: vec![AGENT.into(), "bea--k3x9".into()],
             apps: lent,
-            connection: None,
+            people: vec![], connection: None,
             held: None,
             renew: vec![],
         });
@@ -1555,7 +1713,7 @@ mod tests {
                 place: place.clone(),
                 agents: vec![AGENT.into(), "bea--k3x9".into()],
                 apps: lent,
-                connection: None,
+                people: vec![], connection: None,
                 held: None,
                 renew: vec![],
             }
@@ -1579,6 +1737,124 @@ mod tests {
         assert!(matches!(answered(&replacing("cloudflare", "x", &["i.example.com"]), AGENT, Some(&eight), &replace(Some("v"))), Err(VaultError::Hosts(_))));
     }
 
+    /// An org's secret (FIN-1299), checked as its admin puts it: for its
+    /// people alone, each an npub, none at first; never an agent or app.
+    /// A person's own names no people. Valid, invalid, and the bound.
+    #[test]
+    fn an_org_s_secret_is_for_its_people_and_a_person_s_for_their_agents() {
+        let ada = crate::npub::identity_of(&"a".repeat(64));
+        let bea = crate::npub::identity_of(&"b".repeat(64));
+        let org = |people: &[&str], agents: &[&str]| PutSecret { people: strings(people), ..put("mc-key-1", &["us1.api.mailchimp.com"], Place::default(), agents) };
+        let c = check_for(Whose::Org, "mailchimp", &org(&[&bea, &ada, &bea], &[]), None, &catalog(), false).expect("for two people");
+        assert_eq!(c.people, [ada.clone(), bea.clone()].into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), "sorted, each once");
+        assert!(c.agents.is_empty() && c.apps.is_empty());
+        assert!(check_for(Whose::Org, "mailchimp", &org(&[], &[]), None, &catalog(), false).is_ok(), "for no one yet");
+        assert!(matches!(check_for(Whose::Org, "mailchimp", &org(&[&ada], &[AGENT]), None, &catalog(), false), Err(VaultError::Agents(_))), "an agent named");
+        let lent = PutSecret { apps: vec![AppUse { app: "shop--k3x9".into(), key: "MC".into() }], ..org(&[&ada], &[]) };
+        assert!(matches!(check_for(Whose::Org, "mailchimp", &lent, None, &catalog(), false), Err(VaultError::Agents(_))), "an app named");
+        for bad in ["ada", "npub1nope", &"a".repeat(64)] {
+            assert!(matches!(check_for(Whose::Org, "mailchimp", &org(&[bad], &[]), None, &catalog(), false), Err(VaultError::People(_))), "{bad:?} is no npub");
+        }
+        let many: Vec<String> = (0..=PEOPLE_MAX).map(|i| crate::npub::identity_of(&format!("{i:064x}"))).collect();
+        let crowd = PutSecret { people: many.clone(), ..org(&[], &[]) };
+        assert!(matches!(check_for(Whose::Org, "mailchimp", &crowd, None, &catalog(), false), Err(VaultError::People(_))), "past the bound");
+        let full = PutSecret { people: many[..PEOPLE_MAX].to_vec(), ..org(&[], &[]) };
+        assert!(check_for(Whose::Org, "mailchimp", &full, None, &catalog(), false).is_ok(), "at the bound");
+        // a person's own: its agents as before, and no people
+        assert!(matches!(check("mailchimp", &org(&[&ada], &[AGENT]), None, &catalog(), false), Err(VaultError::People(_))));
+        assert!(matches!(check("mailchimp", &org(&[], &[]), None, &catalog(), false), Err(VaultError::Agents(_))));
+        // the rest is the same rules: a name the catalog offers, a bad host
+        assert!(matches!(check_for(Whose::Org, "openrouter", &org(&[&ada], &[]), None, &catalog(), false), Err(VaultError::Name(_))));
+        let wild = PutSecret { hosts: strings(&["*.mailchimp.com"]), ..org(&[&ada], &[]) };
+        assert!(matches!(check_for(Whose::Org, "mailchimp", &wild, None, &catalog(), false), Err(VaultError::Hosts(_))));
+    }
+
+    /// Whom a secret grants (`grants`): every agent of a person its people
+    /// name, whatever its life; an agent it names, in its life alone; no
+    /// one else, nor an agent of a person it does not name.
+    #[test]
+    fn a_secret_grants_the_agents_it_names_and_every_agent_of_its_people() {
+        let lives = Lives { agents: [(AGENT.to_string(), Some("npub-ada-life".to_string()))].into(), apps: BTreeMap::new() };
+        let people = strings(&["npub-person-a"]);
+        assert_eq!(grants(&[], &Lives::default(), &people, "any--k3x9", "npub-any", "npub-person-a"), LifeUse::Its, "a person named: each of their agents");
+        assert_eq!(grants(&[], &Lives::default(), &people, AGENT, "npub-ada-life", "npub-person-b"), LifeUse::Not, "another person's agent");
+        assert_eq!(grants(&strings(&[AGENT]), &lives, &[], AGENT, "npub-ada-life", "npub-person-a"), LifeUse::Its);
+        assert_eq!(grants(&strings(&[AGENT]), &lives, &[], AGENT, "npub-made-again", "npub-person-a"), LifeUse::Not, "made again since");
+        assert_eq!(grants(&strings(&[AGENT]), &Lives::default(), &[], AGENT, "npub-first", "npub-person-a"), LifeUse::Not, "a grant naming no life: none");
+        assert_eq!(grants(&strings(&[AGENT]), &lives, &[], "bo--k3x9", "npub-bo", "npub-person-a"), LifeUse::Not, "an agent it doesn't name");
+    }
+
+    /// A name both a person's Vault and their org's were asked for
+    /// (`pick`): their own where it grants the agent, whatever it says;
+    /// else the org's where it grants them; else their own refusal.
+    #[test]
+    fn a_person_s_own_secret_wins_over_their_org_s_of_the_same_name() {
+        let filled = |v: &'static str| Fill::<&str, &str>::Filled(v);
+        let refused = |granted, why: &'static str| Fill::<&str, &str>::Refused { granted, why };
+        assert_eq!(pick(filled("mine"), Some(filled("org's"))), Ok("mine"), "both: their own");
+        assert_eq!(pick(refused(true, "goes to another host"), Some(filled("org's"))), Err("goes to another host"), "their own, granted, refused: not the org's");
+        assert_eq!(pick(refused(false, "none of theirs"), Some(filled("org's"))), Ok("org's"), "theirs grants it not: the org's");
+        assert_eq!(pick(refused(false, "none of theirs"), Some(refused(true, "org's other host"))), Err("org's other host"));
+        assert_eq!(pick(refused(false, "none of theirs"), Some(refused(false, "not given them"))), Err("none of theirs"));
+        assert_eq!(pick(refused(false, "none of theirs"), None), Err("none of theirs"), "in no org");
+        assert_eq!(pick(filled("mine"), None), Ok("mine"));
+    }
+
+    /// An org's secret answers a named person's agent's ask at once
+    /// (`org_answers`): its name, going every host asked (none asked: where
+    /// it goes); never for someone it doesn't name, a host it doesn't go
+    /// to, one parked, a Replace, a name they keep themselves, nor one their
+    /// computers might leave out for the hosts they catch.
+    #[test]
+    fn an_org_s_secret_answers_an_ask_of_a_person_it_names_toward_its_hosts() {
+        use crate::computer::egress::VAULT_HOSTS_MAX;
+        let github = Secret { people: strings(&["npub-person-a"]), ..held(&["api.github.com", "uploads.github.com"], Place::default(), &[]) };
+        let org = vec![github.clone()];
+        let answers = |a: &AskSecret, mine: &[Secret], org: &[Secret], person: &str| org_answers(a, mine, org, AGENT, "npub-ada-life", person);
+        assert!(answers(&ask("github", "to open a pull request", &["api.github.com"]), &[], &org, "npub-person-a"), "named, a host it goes to");
+        assert!(answers(&ask("github", "to open a pull request", &[]), &[], &org, "npub-person-a"), "none asked: where it goes");
+        assert!(answers(&ask("github", "both", &["api.github.com", "uploads.github.com"]), &[], &org, "npub-person-a"));
+        assert!(!answers(&ask("github", "to open a pull request", &["api.github.com"]), &[], &org, "npub-person-b"), "a person it doesn't name");
+        assert!(!answers(&ask("github", "elsewhere", &["api.github.com", "evil.example.com"]), &[], &org, "npub-person-a"), "a host it doesn't go to");
+        assert!(!answers(&ask("gitlab", "another name", &["api.github.com"]), &[], &org, "npub-person-a"));
+        assert!(!answers(&replacing("github", "its value was refused", &["api.github.com"]), &[], &org, "npub-person-a"), "a Replace: their person pastes one");
+        let parked = vec![Secret { hosts: vec![], ..github.clone() }];
+        assert!(!answers(&ask("github", "anywhere", &[]), &[], &parked, "npub-person-a"), "parked: it goes nowhere");
+        let own = Secret { name: "github".into(), ..held(&["api.github.com"], Place::default(), &["bo--k3x9"]) };
+        assert!(!answers(&ask("github", "theirs", &["api.github.com"]), &[own], &org, "npub-person-a"), "a name they keep themselves: theirs to answer");
+        // their own Vault's hosts and the org's naming them, past what a computer catches: their card
+        let many = |n: usize, name: &str| Secret { name: name.into(), ..held(&(0..n).map(|i| format!("h{i}.{name}.example.com")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>(), Place::default(), &["bo--k3x9"]) };
+        let room = VAULT_HOSTS_MAX - github.hosts.len();
+        assert!(answers(&ask("github", "fits", &[]), &[many(room, "mine")], &org, "npub-person-a"), "every host within what a computer catches");
+        assert!(!answers(&ask("github", "past", &[]), &[many(room + 1, "mine")], &org, "npub-person-a"), "one host past it");
+        let theirs_too = Secret { people: strings(&["npub-person-a"]), ..many(room + 1, "slack") };
+        assert!(!answers(&ask("github", "past", &[]), &[], &[github.clone(), theirs_too], "npub-person-a"), "the org's other secrets naming them count too");
+        let others = Secret { people: strings(&["npub-person-b"]), ..many(room + 1, "slack") };
+        assert!(answers(&ask("github", "fits", &[]), &[], &[github.clone(), others], "npub-person-a"), "one naming someone else does not");
+    }
+
+    /// The org's secrets a computer lists beside its person's own
+    /// (`beside`): one of the same name an agent may use of theirs is
+    /// shadowed for that agent alone; the rest fit in the hosts a computer
+    /// catches, and one that would go past is left out for every agent.
+    #[test]
+    fn an_org_s_secrets_go_beside_a_person_s_own_within_the_hosts_a_computer_catches() {
+        use crate::computer::egress::VAULT_HOSTS_MAX;
+        let row = |a: &str, n: &str, h: &[&str]| (a.to_string(), n.to_string(), strings(h));
+        let mine = vec![row("ada--k3x9", "mailchimp", &["us1.api.mailchimp.com"]), row("ada--k3x9", "linear", &["api.linear.app"])];
+        let org = vec![row("ada--k3x9", "mailchimp", &["us9.api.mailchimp.com"]), row("bo--k3x9", "mailchimp", &["us9.api.mailchimp.com"]), row("ada--k3x9", "slack-bot", &["slack.com"])];
+        let (kept, left) = beside(&mine, org);
+        assert_eq!(kept, vec![row("bo--k3x9", "mailchimp", &["us9.api.mailchimp.com"]), row("ada--k3x9", "slack-bot", &["slack.com"])], "ada's own mailchimp shadows the org's for ada alone");
+        assert_eq!(left, 0);
+        // the person's own take six hosts: an org secret of two more fits, one of three is left out for every agent
+        let six: Vec<String> = (0..VAULT_HOSTS_MAX - 2).map(|i| format!("h{i}.example.com")).collect();
+        let mine = vec![("ada--k3x9".to_string(), "own".to_string(), six)];
+        let org = vec![row("ada--k3x9", "big", &["x.example.com", "y.example.com", "z.example.com"]), row("bo--k3x9", "big", &["x.example.com", "y.example.com", "z.example.com"]), row("ada--k3x9", "fits", &["x.example.com", "y.example.com"])];
+        let (kept, left) = beside(&mine, org);
+        assert_eq!(kept, vec![row("ada--k3x9", "fits", &["x.example.com", "y.example.com"])]);
+        assert_eq!(left, 1, "one secret left out, for both agents");
+    }
+
     fn conn_catalog() -> Catalog {
         Catalog::parse(
             r#"[
@@ -1597,10 +1873,28 @@ mod tests {
             place: Place::default(),
             agents: vec![],
             apps: apps.to_vec(),
+            people: vec![],
             connection: Some(ConnectionRef { provider: provider.into(), account: account.map(str::to_string) }),
             held: None,
             renew: vec![],
         }
+    }
+
+    /// A connected account is its person's to lend to their apps
+    /// (FIN-1101); an org's Vault keeps pasted keys for its people alone
+    /// (FIN-1299). So an org's put of one is refused, and a person's lend
+    /// names no people.
+    #[test]
+    fn a_connected_account_is_a_person_s_lend_never_an_org_s_key() {
+        let c = conn_catalog();
+        let lend = put_conn("linear", None, &[app(APP, "LINEAR_TOKEN")]);
+        assert!(check_for(Whose::Person, "linear-work", &lend, None, &c, false).is_ok(), "a person's lend");
+        assert!(matches!(check_for(Whose::Org, "linear-work", &lend, None, &c, false), Err(VaultError::Connection(_))), "an org's");
+        let ada = crate::npub::identity_of(&"a".repeat(64));
+        let for_people = PutSecret { people: vec![ada.clone()], apps: vec![], ..put_conn("linear", None, &[]) };
+        assert!(matches!(check_for(Whose::Org, "linear-work", &for_people, None, &c, false), Err(VaultError::Connection(_))), "an org's, for its people");
+        let lent_to_people = PutSecret { people: vec![ada], ..lend };
+        assert!(matches!(check_for(Whose::Person, "linear-work", &lent_to_people, None, &c, false), Err(VaultError::People(_))), "a person's naming people");
     }
 
     #[test]

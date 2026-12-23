@@ -3037,7 +3037,7 @@ const settings = createSettings({
     },
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
-  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
+  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), orgKeys: (...args) => orgKeys(...args), simplexSection, telegramSection, slackSection, readConnectors },
   agents: { getComputer: () => state.computer, getComputers: () => state.computers, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, firstAgentOffer, firstAgentOffered: () => onboarding.offered(), renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   // their skills fragment is this place's own, as its computers pick it
@@ -3059,10 +3059,10 @@ const { connectionsSection } = createConnections({
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
 
-const { secretsSection, secretsChanged } = createSecrets({
+const { secretsSection, secretsChanged, orgKeys } = createSecrets({
   api, el, section, named, computerAgents,
   apps: () => apps().filter((f) => own(f)),
-  asks, isOpen: () => state.page === "Settings", reopenSettings,
+  asks, isOpen: () => state.page === "Settings", reopenSettings, me: () => state.me,
 });
 
 const onboarding = createOnboarding({

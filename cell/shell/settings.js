@@ -49,7 +49,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { person, setPerson, isGuest, setGuest, setSeat, support, seatIs, switchForm, noSeatSaid } = account;
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
-  const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
+  const { computerSection, connectionsSection, secretsSection, secretsChanged, orgKeys, simplexSection, telegramSection, slackSection, readConnectors } = sections;
   const { getComputer, getComputers = () => [], getAgents, faceControls, agentSettings, addAgentForm, firstAgentOffer = () => [], firstAgentOffered = () => false, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
@@ -250,11 +250,16 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       read("/api/connections"),
       read("/api/ledger/uses"),
       read("/api/vault"),
+      // their org's keys: every one, to its admin; to anyone else, those naming them
+      read("/api/vault/org"),
       // its keys as they are now: an app connected in another tab since (Connected apps)
       read("/api/identities/me"),
     ]), readConnectors()]);
     if (lost()) return;
-    const [ledger, mySeat, linked, uses, vault, me] = reads.map((r) => r.value ?? null);
+    const [ledger, mySeat, linked, uses, vault, orgVault, me] = reads.map((r) => r.value ?? null);
+    // Settings → Org's Keys, under its seats (billing.js `orgSection`)
+    billingHelpers.orgKeys = (org) => orgKeys?.(orgVault, org) ?? null;
+    billingHelpers.orgKeysKept = () => (orgVault?.admin ? orgVault.secrets?.length ?? 0 : 0) > 0;
     // who they are now: a place paired or disconnected, or an app connected,
     // in another tab, a picture changed there (the page's own copy, its
     // sidebar's, follows)
@@ -369,7 +374,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
-    const secrets = secretsSection ? secretsSection(vault, linked) : null;
+    const secrets = secretsSection ? secretsSection(vault, linked, orgVault) : null;
     const skills = skillsSection();
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };

@@ -447,7 +447,7 @@ A person's secrets, which their agents use without holding: set and listed by th
 
 #### `vault.ask`
 
-`POST /api/vault/asks`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.
+`POST /api/vault/asks`: An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes. One their org's key gives it already is saved at once, with no card.
 
 - Credentials: NIP-98, the shell's session
 - Body: [`AskSecret`](#asksecret)
@@ -486,6 +486,34 @@ A person's secrets, which their agents use without holding: set and listed by th
 - Credentials: NIP-98, the shell's session
 - Answer: [`SecretList`](#secretlist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
+#### `vault.org_list`
+
+`GET /api/vault/org`: The signer's org's secrets (FIN-1299): every one, with the people it names, to its admins; to anyone else in it, those naming them. Never a value.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`OrgSecretList`](#orgsecretlist)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `vault.org_put`
+
+`PUT /api/vault/org/{secret}`: One of the signer's org's admins sets its secret, whole: its value (sealed, never answered), hosts, place, and the org's people whose agents may use it (`people`, npubs in the org; no agents or apps).
+
+- Credentials: NIP-98, the shell's session
+- Query `org` (`string`, required): The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.
+- Body: [`PutSecret`](#putsecret)
+- Answer: [`Secret`](#secret)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `vault.org_remove`
+
+`DELETE /api/vault/org/{secret}`: One of the signer's org's admins removes its secret: every agent's next use of it is refused.
+
+- Credentials: NIP-98, the shell's session
+- Query `org` (`string`, required): The org the admin means, by its id (`OrgSecretList::id`, as `GET /api/vault/org` gave it with its secrets): one who is in another org now is refused (409) and nothing is written, so a page drawn for one org never writes into the next.
+- Query `held` (`string`, optional): The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.
+- Answer: [`SecretRemoved`](#secretremoved)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 409 `conflict`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
 
 #### `vault.put`
 
@@ -1303,6 +1331,17 @@ out.
 
 Values: `query`, `mutation`, `job`.
 
+### `OrgSecretList`
+
+out. `GET /api/vault/org`: the asker's org (its name, and its id, which a write names: `?org=<id>`), whether they admin it, and its secrets as they may read them (FIN-1299): every one, to an admin; to anyone else in it, those naming them. In no org, none.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `admin` | `boolean` | required |  |
+| `id` | `string` or `null` | required | The org these secrets are its, by id: the one a write of them means. |
+| `org` | `string` or `null` | required |  |
+| `secrets` | `array` of [`Secret`](#secret) | required |  |
+
 ### `PageError`
 
 out. 
@@ -1481,11 +1520,12 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 | field | type | | |
 | --- | --- | --- | --- |
-| `agents` | `array` of `string` | optional | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them. Omitted for a connected account (`connection`), which lends to apps. |
+| `agents` | `array` of `string` | optional | The agents that may use it, each by its fragment's name (Paul, 2026-11-09: per agent). With `apps`, at least one between them; an org's names none (`people`). Omitted for a connected account (`connection`), which lends to apps. |
 | `apps` | `array` of [`AppUse`](#appuse) | optional | The apps that may use it, each under the name its code fills (FIN-615, PR 12: per app, as per agent). |
 | `connection` | [`ConnectionRef`](#connectionref) or `null` | optional | A connected account of its person's (`GET /api/connections`) lent to apps through their Vault, with no token kept here (FIN-1101). Its provider's catalog row sets the allowed hosts and placements; `value`, `hosts`, `agents` and custom `place` are refused with it. |
 | `held` | `string` or `null` | optional | The secret as its writer last read it (`Secret::revision`), or `none` for a name not kept: one that changed since is refused (409) and nothing is written. None, it is set whatever is held. |
 | `hosts` | `array` of `string` | optional | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. Omitted for a connected account (`connection`), whose provider's catalog row sets its hosts. |
+| `people` | `array` of `string` | optional | An org's secret alone (`PUT /api/vault/org/{secret}`, FIN-1299): the people of the org whose agents may use it, each by their npub, as a person's own secret names its agents. A person's secret names none. |
 | `place` | [`Place`](#place) | optional | Where it goes on a request; none, `Authorization: Bearer {}`. |
 | `renew` | `array` of `string` | optional | With `held`, agents of `agents` or apps of `apps` it grants as they are now though it names them already: a fragment made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
 | `value` | `string` or `null` | optional | The value: a printable token, or, for `place.sign`, a Nostr secret key as 64 hex. None, the value it holds is kept: a secret it does not hold yet, or one that would go from signing to filling or back, is refused (400). |
@@ -1681,6 +1721,7 @@ out. A secret as its person reads it: everything but its value.
 | `hosts` | `array` of `string` | required |  |
 | `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |
+| `people` | `array` of `string` | optional | An org's secret's people (`PutSecret::people`): every agent of each may use it while they are in the org, asked at each use. A person in it who is no admin reads only that it names them. |
 | `place` | [`Place`](#place) | required |  |
 | `revision` | `string` or `null` | optional | Which one it is (a new value, or a change to its hosts, place, agents or apps, makes another), in every answer that reads it: what a `PutSecret::held` names. Never kept with it. |
 | `setAt` | `integer` | required | When its value was set, in ms since the epoch. |
