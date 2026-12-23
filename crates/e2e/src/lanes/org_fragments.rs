@@ -576,7 +576,9 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let solo_seat = api.signed(&solo, "GET", "/api/seat", None)?;
     let admin_seat = api.signed(&admin, "GET", "/api/seat", None)?;
     let solo_view = owner(api, &solo, &theirs);
-    let solo_row = match &mut chrome {
+    // its Chrome given back before the restart above: one leased again
+    let mut solo_chrome = s.browser()?;
+    let solo_row = match &mut solo_chrome {
         Some(b) => {
             b.set_cookie(&format!("{}/", api.base), "fragment_session", &api.sign_in(&Api::email_of(&solo))?)?;
             let page = b.open(&format!("{}/apps", api.base))?;
@@ -588,6 +590,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
         }
         None => json!({ "drawn": true, "ownership": false }),
     };
+    drop(solo_chrome);
     s.ok(
         "alone in their org, a person's seat says so, their app offers no org to move into, and their Apps page shows no Ownership; an admin with others in their org is not alone",
         solo_seat.body["alone"] == true && admin_seat.body["alone"] == false && solo_view["owner"]["kind"] == "person" && solo_view.get("yourOrg").is_none()
