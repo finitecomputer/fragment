@@ -699,7 +699,8 @@ function orgSection(org, offer, pays, trial) {
   box.append(
     trial ? line("Add a seat", "A trial is for one seat. Add seats once it's paid: add a card in Payment and invoices before the trial ends.") : actionLine("Add a seat", add),
     actionLine("Add an admin", admin),
-    el("p", "muted", `${byMail} Each seat includes an always-on computer and costs ${price(offer.seatMicros)} a month, prorated from the moment you offer it. If you remove a seat, you'll get a credit on your next invoice. ${pays ? "You can cancel your subscription under Payment and invoices." : "Only the person who pays for your org can view or change billing details."}`),
+    el("p", "muted", byMail),
+    el("p", "muted", `Each seat includes an always-on computer and costs ${price(offer.seatMicros)} a month, prorated from the moment you offer it. If you remove a seat, you'll get a credit on your next invoice. ${pays ? "You can cancel your subscription under Payment and invoices." : "Only the person who pays for your org can view or change billing details."}`),
   );
   if (pays) {
     const pay = el("div", "settings-actions");
