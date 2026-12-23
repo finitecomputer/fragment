@@ -1371,14 +1371,20 @@ opens it. Until it is lent, the fetch fails saying the app needs it.
 ### Asking your person for a secret
 
 On a computer, when a task needs a key or token your person has (a
-GitHub token, an API key), ask for it; never ask them to paste it in the
-chat, where it lands in records and in your context:
+GitHub token, an API key), see first which you may use already, then ask
+for it by the exact name listed; never ask them to paste it in the chat,
+where it lands in records and in your context:
 
 ```
+fragment vault list
 fragment vault ask github --why "To push your shop's code" --to api.github.com
 ```
 
-They get a card on their page (who asks, your why, where it goes), also at
+`fragment vault list` prints each key you may use now: its name, the
+hosts it goes to, and whose it is (your person's, or their org's), never
+a value or a stand-in. Asked by a name it lists, toward hosts it lists,
+`fragment vault ask` prints its stand-in at once, with no card. For any
+other, they get a card on their page (who asks, your why, where it goes), also at
 its own link (`{{platform}}/vault/ask/<id>`). For a new secret, the card
 has a masked field; what they paste goes into their Vault, never to you.
 For one they already keep, it offers Allow, Replace or Decline: Allow
@@ -1500,8 +1506,9 @@ fragment gardener set <brain> [--cadence off|hourly|daily|weekly] [--agent A] [-
 fragment gardener run <brain> [--force]  # trigger the brain's Gardener immediately ("Garden now")
 fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault set <name> --connection PROVIDER [--account ID] --app APP=KEY   # lend one of your connected accounts to an app without storing tokens (multi-account providers require --account)
-fragment vault list                      fragment vault rm <secret>
-fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: asks its person on a card (+ direct link); waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
+fragment vault list                      # yours, by name; an agent's: the keys it may use now (name, hosts, whose), never a stand-in
+fragment vault rm <secret>
+fragment vault ask <secret> --why "…" [--to HOST] [--no-wait] [--replace]   # an agent's: one it holds toward those hosts prints its stand-in at once; else asks its person on a card (+ direct link), waits unless --no-wait, then prints the stand-in; --replace: the one they keep was refused
 fragment vault wait <id>                 # wait for an ask created with --no-wait and print its stand-in
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may
