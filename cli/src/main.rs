@@ -1437,9 +1437,9 @@ enum OwnerCmd {
 #[derive(Subcommand)]
 enum MovesCmd {
     /// Accept an app for yourself or your org
-    Accept { name: String },
+    Accept { offer: String },
     /// Decline an offer
-    Decline { name: String },
+    Decline { offer: String },
 }
 
 #[derive(Subcommand)]
@@ -3778,16 +3778,17 @@ fn run(cli: Cli) -> Result<()> {
                     println!("No pending offers.");
                 }
                 for m in &waiting.moves {
-                    println!("{}\t{}\t{} → {}", m.fragment, m.title, owner_label(&m.from), owner_label(&m.to));
+                    println!("{}\t{}\t{}\t{} → {}", m.id, m.fragment, m.title, owner_label(&m.from), owner_label(&m.to));
                 }
                 return Ok(());
             };
-            let (name, yes) = match &sub {
-                MovesCmd::Accept { name } => (name, true),
-                MovesCmd::Decline { name } => (name, false),
+            let (offer, yes) = match &sub {
+                MovesCmd::Accept { offer } => (offer, true),
+                MovesCmd::Decline { offer } => (offer, false),
             };
-            let v: fragment_proto::owner::MoveAnswered = c.call_as(c.post_json(&format!("/api/moves/{name}/{}", if yes { "accept" } else { "decline" }), &serde_json::json!({}))?)?;
+            let v: fragment_proto::owner::MoveAnswered = c.call_as(c.post_json(&format!("/api/moves/{offer}/{}", if yes { "accept" } else { "decline" }), &serde_json::json!({}))?)?;
             json_exit(j, &v);
+            let name = v.fragment;
             match &v.owner {
                 Some(owner) => println!("{} now owns {name}.", owner_label(owner)),
                 None => println!("Declined the offer for {name}."),

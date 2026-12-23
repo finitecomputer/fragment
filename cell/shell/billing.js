@@ -165,7 +165,7 @@ function offers(mine, done) {
           trial_seat_of_one: `${o.org.name} is on a trial, which is for one seat: its offer can be accepted once it's paid. Ask its admins.`,
           holds_seat: `You already have a seat in ${o.org.name}: decline this offer.`,
           pays: PAYS(mine.org?.name ?? "your org"),
-          last_admin: `You're the last admin of ${mine.org?.name ?? "your org"}: make someone else its admin first, then accept.`,
+          last_admin: `You're the last admin of ${mine.org?.name ?? "your org"}. Add another admin or give its apps to someone first.`,
         },
         "The offer wasn't accepted. Try again in a moment.",
       );

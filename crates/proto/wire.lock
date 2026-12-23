@@ -496,6 +496,7 @@ field MoveWaiting.by required string
 field MoveWaiting.byEmail optional string|null
 field MoveWaiting.fragment required string
 field MoveWaiting.from required OwnerRef
+field MoveWaiting.id required string
 field MoveWaiting.title required string
 field MoveWaiting.to required OwnerRef
 field MovesWaiting.moves required array<MoveWaiting>
@@ -777,8 +778,8 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
-field owners.accept.path.name required string
-field owners.decline.path.name required string
+field owners.accept.path.id required string
+field owners.decline.path.id required string
 field owners.get.path.name required string
 field owners.offer.path.name required string
 field owners.withdraw.path.name required string
@@ -1050,13 +1051,13 @@ route notices.read path notices.read.path
 route notices.read query notices.read.query
 route notices.read request MarkNoticesRead
 route notices.read response Done
-route owners.accept POST /api/moves/{name}/accept
+route owners.accept POST /api/moves/{id}/accept
 route owners.accept accepts nip98
 route owners.accept accepts session
 route owners.accept path owners.accept.path
 route owners.accept query owners.accept.query
 route owners.accept response MoveAnswered
-route owners.decline POST /api/moves/{name}/decline
+route owners.decline POST /api/moves/{id}/decline
 route owners.decline accepts nip98
 route owners.decline accepts session
 route owners.decline path owners.decline.path

@@ -53,7 +53,7 @@ use std::sync::Arc;
 
 use fragment_core::permit::{self, Action, Standing, Verdict};
 use fragment_core::npub;
-use fragment_core::owner::{self, Owner};
+use fragment_core::owner::Owner;
 use fragment_core::seed;
 use fragment_proto::{
     limits, search, valid_fragment_name, CodeStatus, Counts, CreateFragment, Created, ErrorCode, FragmentStatus, IdentityKind, Pins, Role, Urls,
@@ -988,16 +988,14 @@ impl FragmentCell {
         )?;
         let row = rows.into_iter().next().expect("a SELECT without FROM answers one row");
         let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
-        // an org's admins are its apps' owner (FIN-222), as the registry
-        // answered at this request (`Identity::admin_of`, an agent's its
-        // owner's): the asker, signing in person or asked by its agent for
-        // them; and an agent's person, its own. Never anyone else an agent
-        // acts for, whose org this request does not carry.
-        let org_owner = row.owner.as_deref().and_then(Owner::parse).filter(|o| owner::administers(o, signed.admin_of.as_deref()));
-        let asker_admin = org_owner.is_some() && (signed.in_person() || (signed.acting_for.is_some() && signed.other_asker().is_none()));
-        let person_admin = org_owner.is_some() && signed.kind == IdentityKind::Agent;
-        let owns = |admin: bool, r: Option<Role>| if admin { Some(Role::Owner) } else { r };
-        let (member, person_role) = (owns(asker_admin, role(row.role)), owns(person_admin, role(row.person_role)));
+        let (member, person_role) = (role(row.role), role(row.person_role));
+        let (member, person_role) = match signed.admin_of.as_deref() {
+            None => (member, person_role),
+            Some(org) => {
+                let as_person = signed.in_person() || (signed.acting_for.is_some() && signed.other_asker().is_none());
+                permit::app_roles(row.owner.as_deref(), org, as_person, signed.kind == IdentityKind::Agent, member, person_role)
+            }
+        };
         // read only on a connector, where it lifts the viewer ceiling
         let owner_in_person = match (&row.door, row.owner) {
             (None, _) => false,
@@ -1020,14 +1018,31 @@ impl FragmentCell {
         })
     }
 
+    /// Resolve an admin only for an org's app. Never carry another
+    /// fragment's answer through a forwarded request.
+    async fn app_admin(&self, signed: &Signed) -> CellResult<Option<String>> {
+        if !self.meta(MetaKey::Owner)?.is_some_and(|o| o.starts_with(fragment_core::ledger::org::ORG_LEDGER_PREFIX)) {
+            return Ok(None);
+        }
+        let person = match signed.kind {
+            IdentityKind::Person => signed.id.clone(),
+            IdentityKind::Agent => match &signed.owner {
+                Some(owner) => owner.clone(),
+                None => return Ok(None),
+            },
+        };
+        crate::ask_registry(&self.env, &crate::registry::orgs::AppsAdminOf { person }).await
+    }
+
     /// Whom a request acts as here: as the router named it, but an
     /// agent's for its owner where its owner holds no membership and it
     /// holds one is its own (`permit::acts_as_itself`): from here it reads,
     /// acts and is named as the agent alone, as if it had signed without
     /// `for`, so an app is never told its owner with the agent's role.
     /// Anyone else who asked it is themselves here, never the agent (FIN-720).
-    pub(crate) fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
+    pub(crate) async fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
         let Some(mut signed) = signed else { return Ok(None) };
+        signed.identity.admin_of = self.app_admin(&signed).await?;
         let Some(owner) = signed.acting_for.as_deref().filter(|_| signed.other_asker().is_none()) else { return Ok(Some(signed)) };
         #[derive(serde::Deserialize)]
         struct Row {
@@ -1079,6 +1094,7 @@ impl FragmentCell {
         let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
         let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
+        let signed = self.as_whom(signed).await?;
         let signed = self.signed_here(signed)?;
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
@@ -1302,7 +1318,7 @@ impl FragmentCell {
         // a site session the router resolved for another life of the name
         // (one made again since) is nobody's here
         let signed = self.signed_here(signed)?;
-        let caller = Caller { signed: self.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") };
+        let caller = Caller { signed: self.as_whom(signed).await?, unresolved: credential, url, site: path.starts_with("/serve/") };
         // every request the router hands a fragment is its owner's to pay for
         self.count_request().await;
         self.meter_soon().await;

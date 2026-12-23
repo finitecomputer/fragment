@@ -198,12 +198,7 @@ impl FragmentCell {
                 vec![key.as_str().into(), SqlStorageValue::Integer(run), result.into(), text.map_or(SqlStorageValue::Null, SqlStorageValue::from), SqlStorageValue::Integer(now)],
             )?;
             if let Some((row, micros)) = charge {
-                sql.exec(crate::meter::OUTBOX_INSERT, vec![reference.as_str().into(), row.into()])?;
-                if let Some(payer) = &began_under {
-                    let [batch, rows] = crate::meter::OUTBOX_BATCH_FOR;
-                    sql.exec(batch, vec![payer.as_str().into(), reference.as_str().into()])?;
-                    sql.exec(rows, vec![reference.as_str().into()])?;
-                }
+                crate::meter::insert_charge(&sql, &reference, row, began_under.as_deref())?;
                 sql.exec(
                     "INSERT INTO charges (ref, run, micros, held, at) VALUES (?, ?, ?, 0, ?) ON CONFLICT (ref) DO NOTHING",
                     vec![reference.as_str().into(), SqlStorageValue::Integer(run), SqlStorageValue::Integer(micros), SqlStorageValue::Integer(now)],

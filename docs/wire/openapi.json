@@ -2305,7 +2305,7 @@
         "x-fragment-direction": "out"
       },
       "MoveAnswered": {
-        "description": "`POST /api/moves/{name}/accept` or `…/decline`: its owner now on a\nyes, none on a no.",
+        "description": "`POST /api/moves/{id}/accept` or `…/decline`: its owner now on a\nyes, none on a no.",
         "properties": {
           "fragment": {
             "type": "string"
@@ -2482,6 +2482,10 @@
           "from": {
             "$ref": "#/components/schemas/OwnerRef"
           },
+          "id": {
+            "description": "Names just this offer, even after another move of the same app.",
+            "type": "string"
+          },
           "title": {
             "description": "Its title as it was offered.",
             "type": "string"
@@ -2491,6 +2495,7 @@
           }
         },
         "required": [
+          "id",
           "fragment",
           "title",
           "from",
@@ -10181,14 +10186,14 @@
         ]
       }
     },
-    "/api/moves/{name}/accept": {
+    "/api/moves/{id}/accept": {
       "post": {
         "operationId": "owners.accept",
         "parameters": [
           {
-            "description": "The fragment's name, in full.",
+            "description": "The offer id from GET /api/moves.",
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"
@@ -10313,14 +10318,14 @@
         ]
       }
     },
-    "/api/moves/{name}/decline": {
+    "/api/moves/{id}/decline": {
       "post": {
         "operationId": "owners.decline",
         "parameters": [
           {
-            "description": "The fragment's name, in full.",
+            "description": "The offer id from GET /api/moves.",
             "in": "path",
-            "name": "name",
+            "name": "id",
             "required": true,
             "schema": {
               "type": "string"

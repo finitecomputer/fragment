@@ -3,7 +3,7 @@
 //! person. Its owner offers it (moves.rs, the fragment's), and the offer
 //! waits here, kept against the new owner, until whoever speaks for them
 //! says yes (that person, or an admin of that org:
-//! `fragment_core::owner::speaks_for`), which moves it there, or no. An
+//! `fragment_core::permit::speaks_for`), which moves it there, or no. An
 //! offerer who speaks for the new owner too moves it in the same act. One
 //! offer waits a fragment; its owner takes it back, its new owner
 //! declines it, or its life's end forgets it (`ForgetInvite` with no
@@ -47,13 +47,13 @@ impl Call for OfferMove {
     type Answer = Offered;
 }
 
-/// `POST /moves/answer`: the asker's yes (`yes`) or no to the move of
-/// `fragment` waiting on them, or on the org whose apps they administer.
+/// `POST /moves/answer`: the asker's yes (`yes`) or no to the offer
+/// `id` waiting on them, or on the org whose apps they administer.
 /// A person, in person. 404 when none waits.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AnswerMove {
     pub by: By,
-    pub fragment: String,
+    pub id: String,
     pub yes: bool,
 }
 

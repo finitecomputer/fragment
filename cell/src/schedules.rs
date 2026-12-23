@@ -206,7 +206,7 @@ impl FragmentCell {
                 let Ok(url) = Url::parse(&format!("{}/api/f/{self_name}/reads/{}", self.cfg.platform(), when.op)) else {
                     return WhenOutcome::Refused("invalid local guard url".into());
                 };
-                let signed = match self.as_whom(Some(signed)) {
+                let signed = match self.as_whom(Some(signed)).await {
                     Ok(s) => s,
                     Err(e) => return WhenOutcome::Refused(e.public_message()),
                 };
@@ -315,7 +315,7 @@ impl FragmentCell {
                         let facts = self.facts()?;
                         let url = Url::parse(&format!("{}/api/f/{self_name}/reads/{}", self.cfg.platform(), when.op))
                             .map_err(|e| CellError::invalid(e.to_string()))?;
-                        let local_signed = self.as_whom(Some(signed))?;
+                        let local_signed = self.as_whom(Some(signed)).await?;
                         let local_caller = Caller { signed: local_signed, unresolved: None, url, site: false };
                         let standing = self.standing(&local_caller, false)?;
                         let op_decl = self.declared(&when.op).map_err(|_| {

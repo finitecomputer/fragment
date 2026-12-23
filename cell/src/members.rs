@@ -605,7 +605,7 @@ impl FragmentCell {
                 // its owner's role: their membership, or owner where the
                 // app is their org's whose apps they administer (FIN-222)
                 let share = match owner {
-                    Some(_) if fragment_core::owner::administers(&self.owner()?, signed.admin_of.as_deref()) => Some(Role::Owner),
+                    Some(_) if permit::administers(&self.owner()?, signed.admin_of.as_deref()) => Some(Role::Owner),
                     Some(owner) => self.member_role(owner)?,
                     None => None,
                 };

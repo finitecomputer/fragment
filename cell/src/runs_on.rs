@@ -413,6 +413,9 @@ impl FragmentCell {
         let register = calls::RegisterAgent { owner: By::Identity(owner.to_string()), key, fragment: Some(self.name()?) };
         let agent = crate::ask_registry(&self.env, &register).await?;
         self.alone_while_shared()?;
+        if !self.owned_by(owner)? || self.must(MetaKey::Npub)? != npub {
+            return Err(CellError::new(ErrorCode::Conflict, "the app changed while assigning its agent"));
+        }
         self.set_meta(MetaKey::AgentIdentity, &agent.id)?;
         Ok(agent.id)
     }

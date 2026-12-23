@@ -266,7 +266,24 @@ impl RegistryCell {
         Ok(held || self.count("SELECT COUNT(*) AS n FROM offer_answers WHERE offer = ? AND person = ?", vec![id.into(), who.into()])? > 0)
     }
 
-    fn accept(&self, b: AcceptOffer) -> CellResult<MySeat> {
+    /// Only a move that would end an org needs its app list. Check that
+    /// very org again in the seat transaction after the principal answers.
+    async fn accept_offer(&self, b: AcceptOffer) -> CellResult<MySeat> {
+        let who = self.person_by(&b.by)?;
+        let mut empty = None;
+        if !self.accepted(&who.id, &b.offer)? {
+            if let Some(mine) = self.member_of(&who.id)? {
+                if mine.org != self.offer_for(&who.id, &b.offer)?.org && org::departing(self.place_of(&mine)?, Departure::Move) == Ok(Change::EndOrg) {
+                    let owner = fragment_core::owner::Owner::Org(mine.org.clone()).name();
+                    let list = crate::principal::ask(&self.env, &owner, &crate::principal::calls::List::default()).await?;
+                    empty = list.fragments.is_empty().then_some(mine.org);
+                }
+            }
+        }
+        self.armed_seats(|| self.accept(b, empty.as_deref())).await
+    }
+
+    fn accept(&self, b: AcceptOffer, empty: Option<&str>) -> CellResult<MySeat> {
         let who = self.person_by(&b.by)?;
         seat_log::by(seat_log::By::Person, &who.id)?;
         // accepted already (a replay): their seat as it is
@@ -291,7 +308,10 @@ impl RegistryCell {
             Some(mine) if mine.org == offer.org => self.merge(&mine, &offer)?,
             Some(mine) => {
                 seat_log::moved(&mine.org, &offer.org)?;
-                self.depart(&mine, Departure::Move)?;
+                let change = self.depart(&mine, Departure::Move)?;
+                if !fragment_core::permit::may_leave_org(change, &mine.org, empty) {
+                    return Err(conflict("Give your org’s apps to someone or add another admin first.").because(Reason::LastAdmin));
+                }
                 self.enroll(&offer, Yes::Accepted(&who.id))?;
             }
             None => {
@@ -324,7 +344,7 @@ impl RegistryCell {
     /// The registry's routes for a person's own answer to offers, or `None`.
     pub(super) async fn offers_route(&self, path: &str, bytes: &[u8]) -> Option<CellResult<Response>> {
         Some(match path {
-            AcceptOffer::PATH => reply::<AcceptOffer>(self.armed_seats(|| self.accept(body(bytes)?)).await),
+            AcceptOffer::PATH => reply::<AcceptOffer>(async { self.accept_offer(body(bytes)?).await }.await),
             DeclineOffer::PATH => reply::<DeclineOffer>(self.armed_seats(|| self.decline(body(bytes)?)).await),
             LeaveOrg::PATH => reply::<LeaveOrg>(self.armed_seats(|| self.leave(body(bytes)?)).await),
             _ => return None,

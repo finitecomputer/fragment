@@ -35,6 +35,10 @@ impl MemberRow {
         fragment_core::permit::org_admin(self.admin != 0, &self.org, org)
     }
 
+    pub(super) fn apps_admin(&self) -> Option<&str> {
+        self.admins(None).then_some(&self.org)
+    }
+
     pub(super) fn seat(&self) -> CellResult<Option<SeatKind>> {
         self.seat.as_deref().map(|s| SeatKind::parse(s).ok_or_else(|| CellError::host(format!("org_members.seat of {} is {s:?}", self.id)))).transpose()
     }
@@ -108,21 +112,8 @@ impl RegistryCell {
     /// with one list if it's simpler"). The one place that answers it, so
     /// apps' admins may part from billing's later without moving a row.
     pub(super) fn apps_admin_of(&self, person: &str) -> CellResult<Option<String>> {
-        Ok(self.member_of(person)?.filter(|m| m.admins(None)).map(|m| m.org))
-    }
-
-    /// `who` as a request carries it: with the org whose apps they
-    /// administer (an agent: its owner's), read now (`Identity::admin_of`).
-    pub(super) fn with_admin(&self, mut who: Identity) -> CellResult<Identity> {
-        let person = match who.kind {
-            IdentityKind::Person => Some(who.id.clone()),
-            IdentityKind::Agent => who.owner.clone(),
-        };
-        who.admin_of = match person {
-            Some(p) => self.apps_admin_of(&p)?,
-            None => None,
-        };
-        Ok(who)
+        self.app_admin_reads.set(self.app_admin_reads.get() + 1);
+        Ok(self.member_of(person)?.as_ref().and_then(MemberRow::apps_admin).map(str::to_owned))
     }
 
     pub(super) fn member(&self, id: &str) -> CellResult<MemberRow> {
@@ -599,6 +590,7 @@ impl RegistryCell {
             crate::registry::content::MarkInvoiced::PATH => reply::<crate::registry::content::MarkInvoiced>(self.armed(|| self.mark_invoiced(body(bytes)?)).await),
             Mine::PATH => reply::<Mine>(body(bytes).and_then(|b| self.mine(b))),
             Sleeps::PATH => reply::<Sleeps>(self.armed(|| self.sleeps(body(bytes)?)).await),
+            AppsAdminOf::PATH => reply::<AppsAdminOf>(body::<AppsAdminOf>(bytes).and_then(|b| self.apps_admin_of(&b.person))),
             OrgOf::PATH => reply::<OrgOf>(body(bytes).and_then(|b| self.org_of(b))),
             SyncSeat::PATH => reply::<SyncSeat>(self.armed(|| self.sync_seat(body(bytes)?)).await),
             _ => return None,

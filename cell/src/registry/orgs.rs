@@ -30,6 +30,18 @@ use super::*;
 
 // ------------------------------------------------------------- calls
 
+/// Only an org-owned app needs this answer, never a sign-in or a
+/// request to a personal app.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AppsAdminOf {
+    pub person: String,
+}
+
+impl Call for AppsAdminOf {
+    const PATH: &'static str = "/orgs/apps-admin";
+    type Answer = Option<String>;
+}
+
 /// `POST /orgs/comp`: an operator (`by`, for the record; the router checked
 /// them) comps a seat.
 #[derive(Serialize, Deserialize)]

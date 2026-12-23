@@ -1867,7 +1867,7 @@ impl FragmentCell {
         let identity = req.identity.unwrap_or(Identity { id: req.principal, kind: IdentityKind::Person, owner: None, held: None, admin_of: None });
         let mut signed = crate::routed::Signed::new(identity, None);
         signed.acting_for = req.acting_for;
-        let Ok(signed) = self.as_whom(Some(signed)) else { return Ok(None) };
+        let Ok(signed) = self.as_whom(Some(signed)).await else { return Ok(None) };
         let caller = Caller { signed, unresolved: None, url, site: false };
         let Ok(standing) = self.standing(&caller, false) else { return Ok(None) };
         if crate::fragment::decide(facts.visibility, standing, permit::Action::Read(Role::Public)).is_err() {

@@ -932,7 +932,7 @@ export type Microphone = {
 };
 
 /**
- * `POST /api/moves/{name}/accept` or `…/decline`: its owner now on a
+ * `POST /api/moves/{id}/accept` or `…/decline`: its owner now on a
  * yes, none on a no.
  */
 export type MoveAnswered = {
@@ -979,6 +979,8 @@ export type MoveWaiting = {
   byEmail?: string | null;
   fragment: string;
   from: OwnerRef;
+  /** Names just this offer, even after another move of the same app. */
+  id: string;
   /** Its title as it was offered. */
   title: string;
   to: OwnerRef;
@@ -2208,12 +2210,12 @@ export interface Routes {
     answer: MovesWaiting;
   };
   /** `owners.accept`: The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}). */
-  "POST /api/moves/{name}/accept": {
+  "POST /api/moves/{id}/accept": {
     body: undefined;
     answer: MoveAnswered;
   };
   /** `owners.decline`: The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}). */
-  "POST /api/moves/{name}/decline": {
+  "POST /api/moves/{id}/decline": {
     body: undefined;
     answer: MoveAnswered;
   };

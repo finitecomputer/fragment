@@ -58,6 +58,7 @@ step Registry 24 places 97d3116d9975e227
 step Registry 25 mcp_clients b249c1226183f91f
 step Registry 26 place_keys 8907564441f30cea
 step Registry 27 moves_waiting ab413711917d8fcc
+step Registry 28 move_ids d6db004153681340
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -222,8 +223,9 @@ Registry table keys: CREATE TABLE keys ( key TEXT PRIMARY KEY, identity TEXT NOT
 Registry index keys_identity: CREATE INDEX keys_identity ON keys (identity)
 Registry table logins: CREATE TABLE logins ( state TEXT PRIMARY KEY, return_to TEXT NOT NULL, link_to TEXT, created_at INTEGER NOT NULL)
 Registry index logins_created: CREATE INDEX logins_created ON logins (created_at)
-Registry table moves_waiting: CREATE TABLE moves_waiting ( fragment TEXT PRIMARY KEY, life TEXT NOT NULL, title TEXT NOT NULL, from_owner TEXT NOT NULL, to_owner TEXT NOT NULL, offered_by TEXT NOT NULL, offered_at INTEGER NOT NULL )
+Registry table moves_waiting: CREATE TABLE moves_waiting ( fragment TEXT PRIMARY KEY, life TEXT NOT NULL, title TEXT NOT NULL, from_owner TEXT NOT NULL, to_owner TEXT NOT NULL, offered_by TEXT NOT NULL, offered_at INTEGER NOT NULL , id TEXT)
 Registry index moves_waiting_by: CREATE INDEX moves_waiting_by ON moves_waiting (offered_by)
+Registry index moves_waiting_id: CREATE UNIQUE INDEX moves_waiting_id ON moves_waiting (id)
 Registry index moves_waiting_to: CREATE INDEX moves_waiting_to ON moves_waiting (to_owner, offered_at)
 Registry table oauth_clients: CREATE TABLE oauth_clients ( id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER)
 Registry index oauth_clients_unused: CREATE INDEX oauth_clients_unused ON oauth_clients (created_at) WHERE used_at IS NULL
@@ -243,6 +245,7 @@ Registry index org_members_offer_email: CREATE UNIQUE INDEX org_members_offer_em
 Registry index org_members_offers: CREATE INDEX org_members_offers ON org_members (email, added_at) WHERE person IS NULL
 Registry index org_members_org: CREATE INDEX org_members_org ON org_members (org)
 Registry index org_members_until: CREATE INDEX org_members_until ON org_members (until_ms) WHERE until_ms IS NOT NULL
+Registry trigger end_member_moves: CREATE TRIGGER end_member_moves AFTER DELETE ON org_members WHEN old.person IS NOT NULL BEGIN DELETE FROM moves_waiting WHERE offered_by = old.person AND to_owner = 'org:' || old.org; END
 Registry table org_payers: CREATE TABLE org_payers ( org TEXT PRIMARY KEY, person TEXT NOT NULL, subscription TEXT NOT NULL)
 Registry index org_payers_person: CREATE INDEX org_payers_person ON org_payers (person)
 Registry table orgs: CREATE TABLE orgs ( id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL, status TEXT, customer TEXT UNIQUE, subscription TEXT UNIQUE, items TEXT, period_end INTEGER, trial_end INTEGER, cancel_at_end INTEGER NOT NULL DEFAULT 0, event_at INTEGER, synced_at INTEGER)

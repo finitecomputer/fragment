@@ -5,7 +5,7 @@
 use crate::registry::moves::*;
 use fragment_core::owner::{self, Owner};
 use fragment_core::registry::asks;
-use fragment_core::{mail, npub, registry::said};
+use fragment_core::{mail, npub, permit, registry::said};
 use fragment_proto::notice::Notice;
 use fragment_proto::owner::{AppOwner, MoveAnswered, MoveTo, MoveWaiting, MovesWaiting, Moving, OwnerRef};
 use fragment_proto::{limits, ErrorCode, IdentityKind, Reason};
@@ -21,6 +21,7 @@ use crate::js;
 /// `moves_waiting`, read whole.
 #[derive(Deserialize)]
 struct MoveRow {
+    id: String,
     fragment: String,
     life: String,
     title: String,
@@ -30,15 +31,15 @@ struct MoveRow {
     offered_at: i64,
 }
 
-const MOVE_COLUMNS: &str = "fragment, life, title, from_owner, to_owner, offered_by, offered_at";
+const MOVE_COLUMNS: &str = "id, fragment, life, title, from_owner, to_owner, offered_by, offered_at";
 
 #[derive(Deserialize)]
 struct PersonRow {
     person: String,
 }
 
-fn gone(fragment: &str) -> CellError {
-    CellError::new(ErrorCode::NotFound, format!("no move of {fragment} waits on you: it was taken back, answered, or its app was deleted")).because(Reason::Gone)
+fn gone() -> CellError {
+    CellError::new(ErrorCode::NotFound, "This offer is no longer available.").because(Reason::Gone)
 }
 
 fn answering(fragment: &str) -> CellError {
@@ -102,6 +103,14 @@ impl RegistryCell {
         join_all(people.iter().map(|p| self.tell_person(p))).await;
     }
 
+    /// Both offering and accepting use the same current membership.
+    fn can_offer(&self, from: &Owner, to: &Owner, by: &str) -> CellResult<(bool, bool)> {
+        let place = self.member_of(by)?;
+        let admin_of = place.as_ref().and_then(super::orgs::MemberRow::apps_admin);
+        let allowed = permit::may_offer_app(from, to, by, place.as_ref().map(|m| m.org.as_str()), admin_of);
+        Ok((allowed, permit::speaks_for(to, by, admin_of)))
+    }
+
     /// `/moves/offer`: who it goes to, decided here, where the orgs and
     /// the emails are: the offerer's own org, or (an org's app) the person
     /// signing in with that email. Moved now when the offerer speaks for
@@ -119,17 +128,8 @@ impl RegistryCell {
             return Err(answering(&b.fragment));
         }
         let from = Owner::parse(&b.from).ok_or_else(|| CellError::host(format!("{} names its owner {:?}", b.fragment, b.from)))?;
-        // the offerer speaks for its owner (the fragment let them in as
-        // its owner; asked again here, where the admin list is)
-        let admin_of = self.apps_admin_of(&who.id)?;
-        if !owner::speaks_for(&from, &who.id, admin_of.as_deref()) {
-            return Err(CellError::new(ErrorCode::Forbidden, "only its owner moves it"));
-        }
         let to = match &b.to {
-            MoveTo::Org { id: org } => match self.member_of(&who.id)? {
-                Some(m) if &m.org == org => Owner::Org(m.org),
-                _ => return Err(CellError::new(ErrorCode::Forbidden, "an app moves only into your own org")),
-            },
+            MoveTo::Org { id } => Owner::Org(id.clone()),
             MoveTo::Person { email } => {
                 let email = email.trim().to_ascii_lowercase();
                 if !mail::valid_address(&email) {
@@ -141,9 +141,13 @@ impl RegistryCell {
                 Owner::Person(person)
             }
         };
+        let (allowed, now) = self.can_offer(&from, &to, &who.id)?;
+        if !allowed {
+            return Err(CellError::new(ErrorCode::Forbidden, "You can only move apps between you and your org."));
+        }
         owner::may_move(&from, &to, b.kind, b.connector).map_err(|why| CellError::invalid(why.message()))?;
         let to_name = to.name();
-        if owner::speaks_for(&to, &who.id, admin_of.as_deref()) {
+        if now {
             return Ok(Offered { to: to_name, now: true });
         }
         if let Some(waiting) = self.move_of(&b.fragment)? {
@@ -158,6 +162,7 @@ impl RegistryCell {
             return Err(CellError::new(ErrorCode::RateLimited, format!("{} moves wait on them already", limits::MOVES_WAITING_MAX)));
         }
         let row = MoveRow {
+            id: super::orgs::fresh_id("move-"),
             fragment: b.fragment,
             life: b.life,
             title: b.title,
@@ -167,8 +172,9 @@ impl RegistryCell {
             offered_at: js::now_ms(),
         };
         self.exec(
-            &format!("INSERT INTO moves_waiting ({MOVE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+            &format!("INSERT INTO moves_waiting ({MOVE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
             vec![
+                row.id.as_str().into(),
                 row.fragment.as_str().into(),
                 row.life.as_str().into(),
                 row.title.as_str().into(),
@@ -193,21 +199,29 @@ impl RegistryCell {
         if who.kind != IdentityKind::Person {
             return Err(CellError::new(ErrorCode::Forbidden, "a person answers a move, in person: an agent does not"));
         }
-        let row = self.move_of(&b.fragment)?.ok_or_else(|| gone(&b.fragment))?;
+        let row = self.row::<MoveRow>(&format!("SELECT {MOVE_COLUMNS} FROM moves_waiting WHERE id = ?"), vec![b.id.as_str().into()])?.ok_or_else(gone)?;
         let to = Owner::parse(&row.to_owner).ok_or_else(|| CellError::host(format!("a move of {} names {:?}", row.fragment, row.to_owner)))?;
         // one waiting on someone else is none of theirs to see
-        if !owner::speaks_for(&to, &who.id, self.apps_admin_of(&who.id)?.as_deref()) {
-            return Err(gone(&b.fragment));
+        if !permit::speaks_for(&to, &who.id, self.apps_admin_of(&who.id)?.as_deref()) {
+            return Err(gone());
         }
         // another's yes to it under way decides it: no second answer
         if self.answering.borrow().contains(&row.fragment) {
             return Err(answering(&row.fragment));
         }
-        let forget = || self.exec("DELETE FROM moves_waiting WHERE fragment = ? AND life = ?", vec![row.fragment.as_str().into(), row.life.as_str().into()]);
+        let forget = || self.exec("DELETE FROM moves_waiting WHERE id = ?", vec![row.id.as_str().into()]);
         if !b.yes {
             forget()?;
             self.tell_move(&row).await;
             return Ok(MoveAnswered { fragment: row.fragment, owner: None });
+        }
+        // Re-read the offerer's place in the same turn that takes the yes.
+        let from = Owner::parse(&row.from_owner).ok_or_else(|| CellError::host("a move has no owner"))?;
+        let (allowed, _) = self.can_offer(&from, &to, &row.offered_by)?;
+        if !allowed {
+            forget()?;
+            self.tell_move(&row).await;
+            return Err(gone());
         }
         // held from here to its end, so its offer stands while it moves
         self.answering.borrow_mut().insert(row.fragment.clone());
@@ -320,6 +334,7 @@ impl RegistryCell {
             .into_iter()
             .map(|m| {
                 Ok(MoveWaiting {
+                    id: m.id,
                     from: self.owner_ref(&m.from_owner)?,
                     to: self.owner_ref(&m.to_owner)?,
                     by_email: self.email_of(&m.offered_by)?,
@@ -343,7 +358,7 @@ impl RegistryCell {
                     Some(Owner::Org(id)) => Some(self.org_row(&id)?.map_or(id, |o| o.name)),
                     _ => None,
                 };
-                Ok(said::move_offered(&m.fragment, &m.title, self.email_of(&m.offered_by)?.as_deref(), org.as_deref()))
+                Ok(said::move_offered(&m.id, &m.title, self.email_of(&m.offered_by)?.as_deref(), org.as_deref()))
             })
             .collect()
     }

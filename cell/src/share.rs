@@ -390,6 +390,7 @@ async fn answered(env: &Env, url: &Url, name: &str, who: &Signed, method: Method
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SheetStatus {
+    owner: String,
     visibility: Visibility,
     kind: FragmentKind,
     title: Option<String>,
@@ -580,10 +581,12 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     let (members, status) =
         join(ask::<MemberList>(env, url, name, who, Method::Get, "/api/members", None), ask::<SheetStatus>(env, url, name, who, Method::Get, "/api/status", None)).await;
     let (members, status) = (members?, status?);
-    // an org's admin owns its apps, with no member's row or with one
-    // that says less (an editor's, the person who moved it in): their
-    // standing says owner first (FIN-222)
-    let role = status.role.filter(|r| *r == Role::Owner).or_else(|| members.members.iter().find(|m| m.principal == who.id).map(|m| m.role));
+    // Only an org's app can have an owner without a member row.
+    let role = if status.owner.starts_with(fragment_core::ledger::org::ORG_LEDGER_PREFIX) {
+        status.role
+    } else {
+        members.members.iter().find(|m| m.principal == who.id).map(|m| m.role)
+    };
     let (visibility, kind) = (status.visibility, status.kind);
     let title = status.title.filter(|t| !t.is_empty()).unwrap_or_else(|| label(name).to_string());
     let chat_agent = match kind {

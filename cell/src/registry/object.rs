@@ -68,6 +68,7 @@ pub struct RegistryCell {
     /// The calls answered (or refused) since this cell started, the hooks'
     /// aside: what a test counts a request's Registry round trips by.
     calls: Cell<u64>,
+    app_admin_reads: Cell<u64>,
     /// The calls refused since this cell started for their release
     /// (`routed::refused`): another's, or the hook's stand-in. Not in `calls`.
     skewed: Cell<u64>,
@@ -122,6 +123,7 @@ impl DurableObject for RegistryCell {
             down_for: RefCell::new(None),
             skew_for: RefCell::new(None),
             calls: Cell::new(0),
+            app_admin_reads: Cell::new(0),
             skewed: Cell::new(0),
             hold_ms: Cell::new(0),
             fail_wipe_rows: Cell::new(0),
@@ -422,7 +424,7 @@ impl RegistryCell {
                 npub::encode(key)
             ))),
             Some(row) if row.revoked_at.is_some() => Err(unauthenticated(format!("the key {} was revoked", npub::encode(key)))),
-            Some(row) => self.with_admin(joined_identity(row.identity, row.kind, row.owner, row.held, &format!("the key {key}"))?),
+            Some(row) => joined_identity(row.identity, row.kind, row.owner, row.held, &format!("the key {key}")),
         }
     }
 
@@ -811,7 +813,7 @@ impl RegistryCell {
                 self.down.set(down);
                 Ok(json!({ "down": down }))
             }
-            TestHook::Calls => Ok(json!({ "calls": self.calls.get(), "skewed": self.skewed.get() })),
+            TestHook::Calls => Ok(json!({ "calls": self.calls.get(), "skewed": self.skewed.get(), "appAdminReads": self.app_admin_reads.get() })),
             TestHook::FailWipeRows(times) => {
                 if times > TEST_DOWN_FOR_MAX {
                     return Err(CellError::invalid(format!("fail at most {TEST_DOWN_FOR_MAX} wipes")));

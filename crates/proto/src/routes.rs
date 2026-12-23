@@ -202,6 +202,7 @@ const SESSION: &[Auth] = &[Auth::Session];
 const WATCHER: &[Auth] = &[Auth::Nip98, Auth::Session, Auth::Ticket];
 const VISITOR: &[Auth] = &[Auth::Nip98, Auth::Site, Auth::Frame, Auth::Link, Auth::Anyone];
 
+const MOVE_ID: Param = Param { name: "id", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The offer id from GET /api/moves." };
 const NAME: Param = Param { name: "name", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The fragment's name, in full." };
 const OLD: Param = Param { name: "old", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The old agent's id (Core's project id)." };
 const STAGE: Param = Param { name: "stage", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The stage's id, `<old>.<phase>.<attempt>`, as its command and its routine name it." };
@@ -592,10 +593,10 @@ pub const ROUTES: &[Route] = &[
     Route {
         operation: "owners.accept",
         method: Method::Post,
-        path: "/api/moves/{name}/accept",
+        path: "/api/moves/{id}/accept",
         summary: "The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}).",
         auth: SIGNED,
-        params: &[NAME],
+        params: &[MOVE_ID],
         request: None,
         answer: Answer::Json(ty::<MoveAnswered>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, BudgetUsedUp, RegistryUnavailable],
@@ -603,10 +604,10 @@ pub const ROUTES: &[Route] = &[
     Route {
         operation: "owners.decline",
         method: Method::Post,
-        path: "/api/moves/{name}/decline",
+        path: "/api/moves/{id}/decline",
         summary: "The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}).",
         auth: SIGNED,
-        params: &[NAME],
+        params: &[MOVE_ID],
         request: None,
         answer: Answer::Json(ty::<MoveAnswered>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, RegistryUnavailable],

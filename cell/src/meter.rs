@@ -64,10 +64,22 @@ pub(crate) const OUTBOX_INSERT: &str = "INSERT OR IGNORE INTO meter_rows (ref, r
 /// named theirs, so whoever owns it now never pays for it: `(payer, ref)`
 /// for the batch, then `(ref)` for its row, in the caller's transaction.
 /// A row batched already (a replay) makes no batch.
-pub(crate) const OUTBOX_BATCH_FOR: [&str; 2] = [
+const OUTBOX_BATCH_FOR: [&str; 2] = [
     "INSERT INTO meter_batches (sent_at, payer) SELECT NULL, ?1 WHERE EXISTS (SELECT 1 FROM meter_rows WHERE ref = ?2 AND batch IS NULL)",
     "UPDATE meter_rows SET batch = (SELECT MAX(id) FROM meter_batches) WHERE ref = ?1 AND batch IS NULL",
 ];
+/// Save the charge and, when ownership changed in flight, bind it to
+/// its original payer in the same transaction.
+pub(crate) fn insert_charge(sql: &SqlStorage, reference: &str, row: String, began_under: Option<&str>) -> CellResult<()> {
+    sql.exec(OUTBOX_INSERT, vec![reference.into(), row.into()])?;
+    if let Some(payer) = began_under {
+        let [batch, rows] = OUTBOX_BATCH_FOR;
+        sql.exec(batch, vec![payer.into(), reference.into()])?;
+        sql.exec(rows, vec![reference.into()])?;
+    }
+    Ok(())
+}
+
 /// The versions a day's `DynamicWorkerNoted` row remembers at most.
 const DW_NOTED_MAX: usize = 32;
 /// A batch not acknowledged this long after it was sent is sent again.
@@ -132,6 +144,16 @@ impl FragmentCell {
         self.exec(OUTBOX_INSERT, vec![reference.into(), text.into()])
     }
 
+    /// A spend approved before an await, possibly under a former owner.
+    pub(crate) fn outbox_for(&self, owner: &str, reference: &str, usage: Usage, at_ms: i64) -> CellResult<()> {
+        if self.meta(MetaKey::Owner)?.as_deref() == Some(owner) {
+            return self.outbox(reference, usage, at_ms, None);
+        }
+        let row = self.outbox_row(reference, usage, at_ms, None)?;
+        let (sql, reference, payer) = (self.sql(), reference.to_owned(), owner.to_owned());
+        js::transaction_sync(&self.raw, move || insert_charge(&sql, &reference, row, Some(&payer)))
+    }
+
     /// An outbox row's JSON, for `OUTBOX_INSERT` (`outbox`, or a statement
     /// of a transaction of its caller's: an AI step's charge, ai.rs).
     pub(crate) fn outbox_row(&self, reference: &str, usage: Usage, at_ms: i64, agent: Option<String>) -> CellResult<String> {
@@ -155,8 +177,9 @@ impl FragmentCell {
     }
 
     async fn count_request_once(&self) -> CellResult<()> {
-        let Some(life) = self.meta(MetaKey::CreatedAt)? else { return Ok(()) };
-        let closed: i64 = self.meta(MetaKey::MeterClosed)?.and_then(|v| v.parse().ok()).unwrap_or(-1);
+        let [life, closed] = self.metas([MetaKey::CreatedAt, MetaKey::MeterClosed])?;
+        let Some(life) = life else { return Ok(()) };
+        let closed: i64 = closed.and_then(|v| v.parse().ok()).unwrap_or(-1);
         let mut open = self.open_count(&life).await?;
         let minute = fragment_core::ledger::request_minute(js::now_ms() / MINUTE_MS, closed, self.folded_minute()?, open.as_ref().map(|o| o.minute));
         if let Some(earlier) = open.as_ref().filter(|o| o.minute != minute) {

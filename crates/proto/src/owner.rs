@@ -103,6 +103,8 @@ pub enum MoveTo {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct MoveWaiting {
+    /// Names just this offer, even after another move of the same app.
+    pub id: String,
     pub fragment: String,
     /// Its title as it was offered.
     pub title: String,
@@ -123,7 +125,7 @@ pub struct MovesWaiting {
     pub moves: Vec<MoveWaiting>,
 }
 
-/// `POST /api/moves/{name}/accept` or `…/decline`: its owner now on a
+/// `POST /api/moves/{id}/accept` or `…/decline`: its owner now on a
 /// yes, none on a no.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

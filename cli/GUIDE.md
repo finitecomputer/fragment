@@ -975,9 +975,9 @@ fragment owner show my-thing
 fragment owner move my-thing --org
 fragment owner move team-thing --to user@example.com
 fragment owner withdraw my-thing
-fragment moves                           # offers for you or your org
-fragment moves accept team-thing--k3x9
-fragment moves decline team-thing--k3x9
+fragment moves                           # use the offer ID below
+fragment moves accept move-7f9e1520a2c304ef
+fragment moves decline move-7f9e1520a2c304ef
 ```
 
 ## Your ledger

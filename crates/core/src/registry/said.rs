@@ -68,8 +68,8 @@ pub fn access_asked(fragment: &str, requester: &str, from: &str, title: &str) ->
 }
 
 /// Keep the whole offer visible even in a collapsed notice.
-pub fn move_offered(fragment: &str, title: &str, by: Option<&str>, org: Option<&str>) -> Notice {
-    let at = |verb: &str| format!("/api/moves/{fragment}/{verb}");
+pub fn move_offered(id: &str, title: &str, by: Option<&str>, org: Option<&str>) -> Notice {
+    let at = |verb: &str| format!("/api/moves/{id}/{verb}");
     let empty = || Value::Object(Map::new());
     let by = by.unwrap_or("Someone");
     let offer = match org {
@@ -77,7 +77,7 @@ pub fn move_offered(fragment: &str, title: &str, by: Option<&str>, org: Option<&
         None => format!("{by} wants to give you “{title}”."),
     };
     Notice {
-        id: format!("move:{fragment}"),
+        id: format!("move:{id}"),
         kind: "move".into(),
         level: NoticeLevel::Info,
         title: offer,
@@ -182,12 +182,12 @@ mod tests {
     /// A single line names the app and recipient, with both answers.
     #[test]
     fn a_move_in_words_with_its_answers() {
-        let n = move_offered("garden--k3x9", "Garden plans", Some("mover@example.com"), Some("The Team"));
-        assert_eq!((n.id.as_str(), n.kind.as_str(), n.level), ("move:garden--k3x9", "move", NoticeLevel::Info));
+        let n = move_offered("move-abc", "Garden plans", Some("mover@example.com"), Some("The Team"));
+        assert_eq!((n.id.as_str(), n.kind.as_str(), n.level), ("move:move-abc", "move", NoticeLevel::Info));
         assert_eq!(n.title, "mover@example.com wants to move “Garden plans” to The Team.");
         assert_eq!(n.text, None);
         let routes: Vec<(&str, &str, Value)> = n.actions.iter().map(|a| (a.label.as_str(), a.post.as_deref().unwrap_or(""), a.body.clone().unwrap_or_default())).collect();
-        assert_eq!(routes, vec![("Accept", "/api/moves/garden--k3x9/accept", json!({})), ("Decline", "/api/moves/garden--k3x9/decline", json!({}))]);
+        assert_eq!(routes, vec![("Accept", "/api/moves/move-abc/accept", json!({})), ("Decline", "/api/moves/move-abc/decline", json!({}))]);
         assert_eq!(move_offered("notes--a2b4", "Notes", None, None).title, "Someone wants to give you “Notes”.");
     }
 

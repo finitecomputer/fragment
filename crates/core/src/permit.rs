@@ -144,6 +144,7 @@
 //!   and the facts `decide` reads (`mandate`, a life).
 
 use fragment_proto::ledger::{Plan, SeatState};
+use crate::owner::Owner;
 use fragment_proto::{valid_channel_name, Author, FragmentKind, IdentityKind, Lend, Member, Role, Visibility};
 use serde_json::Value;
 
@@ -947,6 +948,44 @@ pub fn operator<'a>(listed: &[String], identity: Option<&str>, proven: impl Into
 /// has no owner. The one home-owner test.
 pub fn home_owner(owner: Option<&str>, email: Option<&str>) -> bool {
     matches!((owner, email), (Some(o), Some(e)) if !o.is_empty() && o.eq_ignore_ascii_case(e))
+}
+
+/// Whether `person` speaks for `owner`: they are that person, or `owner`
+/// is the org whose apps they administer (`admin_of`). Who answers a move,
+/// and an org's admin acting as its apps' owner.
+pub fn speaks_for(owner: &Owner, person: &str, admin_of: Option<&str>) -> bool {
+    match owner {
+        Owner::Person(id) => owner_is(person, id),
+        Owner::Org(_) => administers(owner, admin_of),
+    }
+}
+
+/// Whether `admin_of` (the org whose apps someone administers) makes them
+/// `owner`'s owner: an org's admin, on one of its apps. A person-owned
+/// fragment's owner is its owner's own membership row.
+pub fn administers(owner: &Owner, admin_of: Option<&str>) -> bool {
+    matches!(owner, Owner::Org(org) if admin_of == Some(org.as_str()))
+}
+
+/// An org's admin has the owner role in person and as the person
+/// behind their own agent. An agent cannot lend this to another asker.
+pub fn app_roles(owner: Option<&str>, admin_of: &str, as_person: bool, agent: bool, member: Option<Role>, person: Option<Role>) -> (Option<Role>, Option<Role>) {
+    if owner.and_then(Owner::parse).is_some_and(|o| administers(&o, Some(admin_of))) {
+        (if as_person { Some(Role::Owner) } else { member }, if agent { Some(Role::Owner) } else { person })
+    } else {
+        (member, person)
+    }
+}
+
+/// Check the offerer's current authority in both directions. A person
+/// can offer their own app only to the org they belong to.
+pub fn may_offer_app(from: &Owner, to: &Owner, by: &str, member_of: Option<&str>, admin_of: Option<&str>) -> bool {
+    speaks_for(from, by, admin_of) && to.org().is_none_or(|org| member_of == Some(org))
+}
+
+/// With no other admin, the app list must be empty before the org can end.
+pub fn may_leave_org(change: crate::org::Change, org: &str, checked_empty: Option<&str>) -> bool {
+    change != crate::org::Change::EndOrg || checked_empty == Some(org)
 }
 
 /// Whether a person's place in an org (`of`, `admin`: their row there) is
@@ -1952,6 +1991,22 @@ mod tests {
         let anon = "anon:0123456789abcdef0123456789abcdef";
         assert!(owner_is(anon, anon) && !owner_is(anon, &ana), "an anonymous visitor is only itself");
         assert!(!owner_is("", &ana), "no one");
+    }
+
+    #[test]
+    fn app_authority_is_current_and_scoped_to_one_org() {
+        let org = "org-0123456789abcdef";
+        let from = super::Owner::Org(org.into());
+        let to = super::Owner::Person(crate::npub::encode(&"ab".repeat(32)));
+        assert!(may_offer_app(&from, &to, "admin", Some(org), Some(org)));
+        assert!(!may_offer_app(&from, &to, "admin", Some(org), None));
+        assert!(may_offer_app(&to, &from, &to.name(), Some(org), None));
+        assert!(!may_offer_app(&to, &from, &to.name(), None, None));
+        assert_eq!(app_roles(Some(&from.name()), org, false, true, None, None), (None, Some(Role::Owner)));
+        assert_eq!(app_roles(Some(&from.name()), org, true, false, Some(Role::Editor), None), (Some(Role::Owner), None));
+        assert_eq!(app_roles(Some(&from.name()), "another", true, false, None, None), (None, None));
+        assert!(!may_leave_org(crate::org::Change::EndOrg, org, Some("another")));
+        assert!(may_leave_org(crate::org::Change::EndOrg, org, Some(org)));
     }
 
     /// Goal: one billing-admin test (FIN-615). Method: an admin's row, of

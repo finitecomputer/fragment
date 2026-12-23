@@ -4,7 +4,7 @@
 //! row says both whose it is and who pays.
 //!
 //! - **An org's admins are its apps' owner** (Paul, 2026-12-16). Whether
-//!   someone speaks for an owner is `speaks_for`: they are that person, or
+//!   someone speaks for an owner is `permit::speaks_for`: they are that person, or
 //!   the org's apps are theirs to administer (`admin_of`, the registry's
 //!   answer at their request). A fragment reads it as a membership, the
 //!   owner's role, so `permit::decide` asks nothing of orgs.
@@ -17,23 +17,6 @@
 
 pub use crate::ledger::org::Payer as Owner;
 use fragment_proto::FragmentKind;
-
-/// Whether `person` speaks for `owner`: they are that person, or `owner`
-/// is the org whose apps they administer (`admin_of`). Who answers a move,
-/// and an org's admin acting as its apps' owner.
-pub fn speaks_for(owner: &Owner, person: &str, admin_of: Option<&str>) -> bool {
-    match owner {
-        Owner::Person(id) => crate::permit::owner_is(person, id),
-        Owner::Org(org) => admin_of == Some(org.as_str()),
-    }
-}
-
-/// Whether `admin_of` (the org whose apps someone administers) makes them
-/// `owner`'s owner: an org's admin, on one of its apps. A person-owned
-/// fragment's owner is its owner's own membership row.
-pub fn administers(owner: &Owner, admin_of: Option<&str>) -> bool {
-    matches!(owner, Owner::Org(org) if admin_of == Some(org.as_str()))
-}
 
 /// Why a move is refused, whatever its offerer may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +65,7 @@ pub fn may_move(from: &Owner, to: &Owner, kind: FragmentKind, connector: bool) -
     match (from, to) {
         (Owner::Person(a), Owner::Person(b)) if crate::permit::owner_is(a, b) => Err(NotMovable::Theirs),
         (Owner::Org(a), Owner::Org(b)) if a == b => Err(NotMovable::Theirs),
-        (Owner::Person(_), Owner::Org(_)) => org_may_own(kind, connector),
-        (Owner::Org(_), Owner::Person(_)) => Ok(()),
+        (Owner::Person(_), Owner::Org(_)) | (Owner::Org(_), Owner::Person(_)) => org_may_own(kind, connector),
         (Owner::Person(_), Owner::Person(_)) => Err(NotMovable::PersonToPerson),
         (Owner::Org(_), Owner::Org(_)) => Err(NotMovable::OrgToOrg),
     }
@@ -92,6 +74,7 @@ pub fn may_move(from: &Owner, to: &Owner, kind: FragmentKind, connector: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permit::{administers, speaks_for};
 
     const ORG: &str = "org-0123456789abcdef";
     const OTHER: &str = "org-fedcba9876543210";
@@ -131,6 +114,7 @@ mod tests {
         }
         for kind in [FragmentKind::Chat, FragmentKind::Agent, FragmentKind::Skills, FragmentKind::Sessions, FragmentKind::Other] {
             assert_eq!(may_move(&first, &org, kind, false), Err(NotMovable::PersonsOwn(kind)), "{kind:?}");
+            assert_eq!(may_move(&org, &first, kind, false), Err(NotMovable::PersonsOwn(kind)), "{kind:?}");
             assert_eq!(org_may_own(kind, false), Err(NotMovable::PersonsOwn(kind)));
         }
         assert_eq!(may_move(&first, &org, FragmentKind::App, true), Err(NotMovable::Connector));

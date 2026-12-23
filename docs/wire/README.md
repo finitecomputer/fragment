@@ -186,7 +186,7 @@ Who owns an app, a person or an org, and its move from one to the other: offered
 
 #### `owners.accept`
 
-`POST /api/moves/{name}/accept`: The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}).
+`POST /api/moves/{id}/accept`: The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}).
 
 - Credentials: NIP-98, the shell's session
 - Answer: [`MoveAnswered`](#moveanswered)
@@ -194,7 +194,7 @@ Who owns an app, a person or an org, and its move from one to the other: offered
 
 #### `owners.decline`
 
-`POST /api/moves/{name}/decline`: The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}).
+`POST /api/moves/{id}/decline`: The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}).
 
 - Credentials: NIP-98, the shell's session
 - Answer: [`MoveAnswered`](#moveanswered)
@@ -1234,7 +1234,7 @@ out. Its answer: the fragment, and whether its page is lent the microphone now.
 
 ### `MoveAnswered`
 
-out. `POST /api/moves/{name}/accept` or `…/decline`: its owner now on a yes, none on a no.
+out. `POST /api/moves/{id}/accept` or `…/decline`: its owner now on a yes, none on a no.
 
 | field | type | | |
 | --- | --- | --- | --- |
@@ -1282,6 +1282,7 @@ out. A move waiting on someone: on them, or on an org whose apps they administer
 | `byEmail` | `string` or `null` | optional |  |
 | `fragment` | `string` | required |  |
 | `from` | [`OwnerRef`](#ownerref) | required |  |
+| `id` | `string` | required | Names just this offer, even after another move of the same app. |
 | `title` | `string` | required | Its title as it was offered. |
 | `to` | [`OwnerRef`](#ownerref) | required |  |
 

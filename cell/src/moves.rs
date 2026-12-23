@@ -73,7 +73,7 @@ impl FragmentCell {
             life: self.must(MetaKey::Npub)?,
             owner: self.must(MetaKey::Owner)?,
             asker: asker.map(str::to_string),
-            kind: self.kind()?,
+            kind: self.private_kind()?,
             connector: self.connector()?,
         };
         crate::ask_registry(&self.env, &ask).await
@@ -90,7 +90,7 @@ impl FragmentCell {
             fragment: self.name()?,
             life: life.clone(),
             title: self.title()?.unwrap_or_else(|| crate::share::label(&self.name().unwrap_or_default()).to_string()),
-            kind: self.kind()?,
+            kind: self.private_kind()?,
             connector: self.connector()?,
             from: from.clone(),
             to,
@@ -160,7 +160,7 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::Conflict, "its owner changed since it was offered"));
             }
             // its kind may have changed since (a deploy)
-            owner::may_move(&from, &to, self.kind()?, self.connector()?).map_err(|why| CellError::new(ErrorCode::Conflict, why.message()))?;
+            owner::may_move(&from, &to, self.private_kind()?, self.connector()?).map_err(|why| CellError::new(ErrorCode::Conflict, why.message()))?;
             self.move_rows(&from, &to, &m.mover)?;
             name
         };
@@ -248,9 +248,8 @@ pub(crate) async fn route(mut req: Request, env: &Env, url: &url::Url, rest: &[&
     match (req.method(), rest) {
         (Method::Get, []) => crate::json_answer(&crate::ask_registry(env, &MovesFor { by }).await?),
         (Method::Post, [_, "accept" | "decline"]) if !empty => Err(CellError::invalid("this takes no body (or {})")),
-        (Method::Post, [fragment, verb @ ("accept" | "decline")]) => {
-            let fragment = crate::named_fragment(fragment)?;
-            crate::json_answer(&crate::ask_registry(env, &AnswerMove { by, fragment, yes: *verb == "accept" }).await?)
+        (Method::Post, [id, verb @ ("accept" | "decline")]) => {
+            crate::json_answer(&crate::ask_registry(env, &AnswerMove { by, id: (*id).to_string(), yes: *verb == "accept" }).await?)
         }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} {}", m.as_ref(), url.path()))),
     }
