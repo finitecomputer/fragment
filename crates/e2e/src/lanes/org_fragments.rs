@@ -570,14 +570,38 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let solo_org = unfunded.body["org"]["id"].as_str().context("an unfunded org")?.to_string();
     let theirs = api.create_with(&solo, json!({ "label": s.name("orgpoor"), "template": "calories" }))?;
     let theirs = theirs.body["name"].as_str().context("an app of the unfunded org's admin")?.to_string();
+    // ---- a person alone in their org (most people: an org of one) is
+    // offered no move into it, here or on their Apps page; one whose org
+    // has others in it is
+    let solo_seat = api.signed(&solo, "GET", "/api/seat", None)?;
+    let admin_seat = api.signed(&admin, "GET", "/api/seat", None)?;
+    let solo_view = owner(api, &solo, &theirs);
+    let solo_row = match &mut chrome {
+        Some(b) => {
+            b.set_cookie(&format!("{}/", api.base), "fragment_session", &api.sign_in(&Api::email_of(&solo))?)?;
+            let page = b.open(&format!("{}/apps", api.base))?;
+            // its row drawn whole (Sharing beside where Ownership would be)
+            let drawn = b.until(&page, &format!("!!document.querySelector(\"article[data-fragment='{theirs}'] [data-action=sharing]\")"), WAIT);
+            let offered = b.eval(&page, &format!("!!document.querySelector(\"[data-ownership='{theirs}']\")"))?;
+            b.close(page)?;
+            json!({ "drawn": drawn, "ownership": offered })
+        }
+        None => json!({ "drawn": true, "ownership": false }),
+    };
+    s.ok(
+        "alone in their org, a person's seat says so, their app offers no org to move into, and their Apps page shows no Ownership; an admin with others in their org is not alone",
+        solo_seat.body["alone"] == true && admin_seat.body["alone"] == false && solo_view["owner"]["kind"] == "person" && solo_view.get("yourOrg").is_none()
+            && solo_row["drawn"] == true && solo_row["ownership"] == false,
+        json!({ "solo seat": solo_seat.body, "admin's alone": admin_seat.body["alone"], "owner": solo_view, "row": solo_row }),
+    );
     let poor = api.signed(&solo, "POST", &format!("/api/f/{theirs}/owner"), Some(&json!({ "kind": "org", "id": solo_org })))?;
     let sessions = api.create_with(&admin, json!({ "label": s.name("orgsessions"), "template": "sessions" }))?;
     let sessions = sessions.body["name"].as_str().context("the admin's session archive")?.to_string();
     let archive = api.signed(&admin, "POST", &format!("/api/f/{sessions}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
     let archive_view = owner(api, &admin, &sessions);
     s.ok(
-        "an org with no credit of its own takes no app (refused, saying it cannot pay yet), which stays its person's; a session archive stays its person's own (400), and is offered no org",
-        poor.status >= 400 && poor.message().contains("cannot pay for it yet") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
+        "an org with no credit of its own takes no app (refused, saying plainly it can't pay yet), which stays its person's; a session archive stays its person's own (400), and is offered no org",
+        poor.status >= 400 && poor.message().contains("Your org can't pay for this app yet") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
             && archive.status == 400 && archive.message().contains("stays its person's own") && archive_view.get("yourOrg").is_none(),
         json!({ "poor": [poor.status, poor.body], "archive": [archive.status, archive.body], "archive's owner": archive_view }),
     );

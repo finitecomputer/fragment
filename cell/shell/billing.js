@@ -374,14 +374,15 @@ export async function billingSections(helpers, ledger, mine, back) {
     said.append(words);
     billing.append(said);
   }
-  // an admin's org, and whether they are alone in it
+  // an admin's org
   const [org, apps] = mine.admin
     ? await Promise.all([
         h.api("GET", "/api/org").catch((e) => ({ error: plainly(e, { not_admin: "Only your org's admins see its seats." }, "Your org's seats couldn't be read. Open Settings again to try again.") })),
         orgAppsSection(),
       ])
     : [null, []];
-  const alone = org?.members?.length === 1;
+  // no one else in their org (`MySeat.alone`: the registry's one answer)
+  const alone = !!mine.alone;
   const seat = mine.seat;
   const priced = seat && !mine.invoiced && !seat.comped && seat.kind === offer?.kind;
   if (seat) {

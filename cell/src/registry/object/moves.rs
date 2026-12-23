@@ -49,8 +49,8 @@ fn gone() -> CellError {
     CellError::new(ErrorCode::NotFound, "This offer is no longer available.").because(Reason::Gone)
 }
 
-fn answering(fragment: &str) -> CellError {
-    CellError::new(ErrorCode::Conflict, format!("the move of {fragment} is being accepted now: try again in a moment"))
+fn answering() -> CellError {
+    CellError::new(ErrorCode::Conflict, "This move is being accepted right now. Try again in a moment.")
 }
 
 /// A move's yes under way (`RegistryCell::answering`), let go however
@@ -132,7 +132,7 @@ impl RegistryCell {
             return Err(CellError::new(ErrorCode::Forbidden, "a person moves an app, in person: an agent does not"));
         }
         if self.answering.borrow().contains(&b.fragment) {
-            return Err(answering(&b.fragment));
+            return Err(answering());
         }
         let from = Owner::parse(&b.from).ok_or_else(|| CellError::host(format!("{} names its owner {:?}", b.fragment, b.from)))?;
         let to = match &b.to {
@@ -140,11 +140,11 @@ impl RegistryCell {
             MoveTo::Person { email } => {
                 let email = email.trim().to_ascii_lowercase();
                 if !mail::valid_address(&email) {
-                    return Err(CellError::invalid(format!("{email:?} is not an email")));
+                    return Err(CellError::invalid(format!("{email} isn't an email address.")));
                 }
                 let person = self
                     .person_by_email(&email)?
-                    .ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no one signs in as {email} yet: once they have, give it to them")))?;
+                    .ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("No one signs in as {email} yet. Once they have, give it to them.")))?;
                 Owner::Person(person)
             }
         };
@@ -160,13 +160,13 @@ impl RegistryCell {
         if let Some(waiting) = self.move_of(&b.fragment)? {
             if waiting.life == b.life {
                 let shown = self.owner_ref(&waiting.to_owner)?;
-                return Err(CellError::new(ErrorCode::Conflict, format!("a move of it to {} waits already: take it back first", shown.shown())));
+                return Err(CellError::new(ErrorCode::Conflict, format!("A move of this app to {} is waiting already. Withdraw it first.", shown.shown())));
             }
             // an earlier life's, its end not heard here: spent
             self.exec("DELETE FROM moves_waiting WHERE fragment = ?", vec![b.fragment.as_str().into()])?;
         }
         if self.count("SELECT COUNT(*) AS n FROM moves_waiting WHERE to_owner = ?", vec![to_name.as_str().into()])? >= limits::MOVES_WAITING_MAX as u64 {
-            return Err(CellError::new(ErrorCode::RateLimited, format!("{} moves wait on them already", limits::MOVES_WAITING_MAX)));
+            return Err(CellError::new(ErrorCode::RateLimited, format!("{} apps wait on their answer already. Try again once they have answered some.", limits::MOVES_WAITING_MAX)));
         }
         let row = MoveRow {
             id: super::orgs::fresh_id("move-"),
@@ -214,7 +214,7 @@ impl RegistryCell {
         }
         // another's yes to it under way decides it: no second answer
         if self.answering.borrow().contains(&row.fragment) {
-            return Err(answering(&row.fragment));
+            return Err(answering());
         }
         let forget = || self.exec("DELETE FROM moves_waiting WHERE id = ?", vec![row.id.as_str().into()]);
         if !b.yes {
@@ -251,7 +251,7 @@ impl RegistryCell {
     /// told. One whose yes is under way is 409: it may be moving.
     async fn withdraw_move(&self, b: WithdrawMove) -> CellResult<()> {
         if self.answering.borrow().contains(&b.fragment) {
-            return Err(answering(&b.fragment));
+            return Err(answering());
         }
         if let Some(row) = self.move_of(&b.fragment)? {
             self.exec("DELETE FROM moves_waiting WHERE fragment = ?", vec![b.fragment.as_str().into()])?;
@@ -348,7 +348,8 @@ impl RegistryCell {
     }
 
     /// Who owns it, in words, with its move waiting, and the org its
-    /// owner, asking in person, could move it into.
+    /// owner, asking in person, could move it into (none when they are
+    /// alone in it: `alone_in_org`).
     fn owner_of(&self, b: OwnerOf) -> CellResult<AppOwner> {
         let owner = self.owner_ref(&b.owner)?;
         let moving = match self.move_of(&b.fragment)?.filter(|m| m.life == b.life) {
@@ -360,9 +361,10 @@ impl RegistryCell {
             _ => false,
         };
         let your_org = match (theirs && owner::org_may_own(b.kind, b.connector).is_ok(), b.asker.as_deref()) {
+            // an org of one is not somewhere else to put it
             (true, Some(asker)) => match self.member_of(asker)? {
-                Some(m) => self.org_row(&m.org)?.map(|o| o.reference()),
-                None => None,
+                Some(m) if !self.alone_in_org(&m)? => self.org_row(&m.org)?.map(|o| o.reference()),
+                _ => None,
             },
             _ => None,
         };

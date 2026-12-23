@@ -66,7 +66,11 @@ export function ownership({ el, api }, app, refresh) {
           else dialog.close();
           refresh();
         } catch (e) {
-          error.textContent = e.status === 404 && give && !moving ? "No account uses that email." : "Couldn’t change ownership. Try again.";
+          // a refusal (the platform's JSON, 4xx) says why in its own words,
+          // since trying again changes nothing; a fault or a dropped
+          // connection is worth another try
+          const refused = e.status >= 400 && e.status < 500 && e.code && e.message;
+          error.textContent = e.status === 404 && give && !moving ? "No account uses that email." : refused ? e.message : "Couldn’t change ownership. Try again.";
           error.hidden = false;
           submit.disabled = false;
         }

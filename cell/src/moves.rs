@@ -137,8 +137,14 @@ impl FragmentCell {
         // decision 62), no cached or missing answer lets a move through.
         let pays = serde_json::to_string(&MaySpend { spend: Spend::Create, fragment: None, by_owner: true }).expect("a gate's question serializes");
         if let Err(e) = ledger::asked(&self.env, &m.to, <MaySpend as ledger::Route>::PATH, pays).await {
-            let who = if to.org().is_some() { "the org" } else { "they" };
-            return Err(CellError::new(e.code, format!("it did not move: {who} cannot pay for it yet ({})", e.message)));
+            // the ledger's own words are ours, in the log; a person reads
+            // why, which waiting will not change
+            console_log!("{}", json!({ "event": "owner.move-unpaid", "to": m.to, "ledger": e.message }));
+            let why = match to.org() {
+                Some(_) => "Your org can't pay for this app yet: it needs credit of its own, which Finite adds. Nothing moved.",
+                None => "They can't pay for this app right now: their credit is used up. Nothing moved.",
+            };
+            return Err(CellError::new(e.code, why));
         }
         // the open minute's requests, read before the cut counts them
         if let Some(life) = self.meta(MetaKey::CreatedAt)? {
@@ -160,7 +166,7 @@ impl FragmentCell {
             }
             let [npub, owner_now, name] = self.metas([MetaKey::Npub, MetaKey::Owner, MetaKey::Name])?;
             if npub.as_deref() != Some(m.life.as_str()) || self.meta(MetaKey::CreatedAt)?.is_none() {
-                return Err(CellError::new(ErrorCode::NotFound, "it was deleted since it was offered"));
+                return Err(CellError::new(ErrorCode::NotFound, "This app was deleted after the move was offered."));
             }
             let name = name.ok_or_else(|| crate::fragment::missing(MetaKey::Name))?;
             // this move made already (its answer lost on the way back, and
@@ -169,7 +175,7 @@ impl FragmentCell {
                 return Ok(());
             }
             if owner_now.as_deref() != Some(m.from.as_str()) {
-                return Err(CellError::new(ErrorCode::Conflict, "its owner changed since it was offered"));
+                return Err(CellError::new(ErrorCode::Conflict, "This app changed owner after the move was offered."));
             }
             // its kind may have changed since (a deploy)
             owner::may_move(&from, &to, self.private_kind()?, self.connector()?).map_err(|why| CellError::new(ErrorCode::Conflict, why.message()))?;

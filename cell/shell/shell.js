@@ -2079,6 +2079,13 @@ const { telegramSection, slackSection, simplexSection, refreshConnectors, readCo
   doorsRead: () => (forgetDoors(), renderChats()),
   messengers: () => state.me?.messengers,
 });
+// The org an app of theirs could move into (FIN-222): the one they are
+// in, unless they are alone in it (`MySeat.alone`, the registry's one
+// answer, as Billing's): an org of one is nowhere else to put an app.
+function movesInto(mine) {
+  return mine && !mine.alone ? mine.seat?.org ?? mine.org ?? null : null;
+}
+
 // Their seat as an action answered it (Billing's sleep choice, #609's
 // review): Settings' SimpleX follows it at once.
 function seatIs(seat) {
@@ -3021,7 +3028,7 @@ function leaveMove() {
 const settings = createSettings({
   api, $, asks,
   account: { person: () => state.me, setPerson: (p) => { state.me = p; renderPrivateHome(); }, isGuest: () => state.guest, setGuest,
-    setSeat: (seat, org) => { state.seat = seat; state.org = seat?.org ?? org; }, support: () => state.support, seatIs,
+    setSeat: (mine) => { state.seat = mine?.seat ?? null; state.org = movesInto(mine); }, support: () => state.support, seatIs,
     switchForm: (...args) => switchForm(...args), noSeatSaid: () => noSeatSaid() },
   navigation: { at, path: SETTINGS, isOpen: () => state.page === "Settings",
     enter: () => {
@@ -3440,7 +3447,7 @@ async function start(open) {
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
   // their seat unread: unknown, not a seat (`owesFirstAgent` asks it again)
-  state.org = mine?.seat?.org ?? mine?.org;
+  state.org = movesInto(mine);
   setGuest(mine ? !!mine.guest : null);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();

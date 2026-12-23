@@ -107,6 +107,15 @@ impl RegistryCell {
         self.row(&format!("SELECT {MEMBER_COLUMNS} FROM org_members m WHERE m.person = ?"), vec![person.into()])
     }
 
+    /// Whether `m` is alone in its org: no one else holds a seat, admins
+    /// it, or is offered a place. The one answer to "is this person alone
+    /// in their org", so a solo person meets no org-only choice: the
+    /// shell reads it as `MySeat.alone`, and `owner_of` offers no move
+    /// into an org of one.
+    pub(super) fn alone_in_org(&self, m: &MemberRow) -> CellResult<bool> {
+        Ok(self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND id != ?", vec![m.org.as_str().into(), m.id.as_str().into()])? == 0)
+    }
+
     /// The org whose apps `person` administers (FIN-222): its admins, one
     /// list with its billing's for now (Paul, 2026-12-16: "fine to start
     /// with one list if it's simpler"). The one place that answers it, so
@@ -419,9 +428,13 @@ impl RegistryCell {
             Some(m) => self.payer_of(&m.org)?.as_deref() == Some(person),
             None => false,
         };
+        let alone = match &m {
+            Some(m) => self.alone_in_org(m)?,
+            None => false,
+        };
         // every offer to an email of theirs, an admin's place alone too:
         // nothing of one is theirs until they accept it
-        Ok(MySeat { seat, org: org_ref, admin, pays, offered: self.offers_to(person)?, invoiced })
+        Ok(MySeat { seat, org: org_ref, admin, pays, alone, offered: self.offers_to(person)?, invoiced })
     }
 
     fn sleeps(&self, b: Sleeps) -> CellResult<MySeat> {
