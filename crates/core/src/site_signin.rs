@@ -19,21 +19,35 @@
 //!   (its own ask, or the router's for a frame), and the router, for a
 //!   remembered yes, against the life the fragment answered beside the
 //!   mint. A row of another life is nobody's there.
-//! - **A delete forgets its own life's rows** (`FORGETS_LIFE`), by the
-//!   life's npub, never a newer life's. A create asks nothing: the rows of
-//!   a name's earlier lives act for none of its later ones.
+//! - **A create forgets every row of its name** (`FORGETS`), and a delete
+//!   its own life's (`FORGETS_LIFE`), by the life's npub, never a newer
+//!   life's. A life can end with its rows left: a wipe ends it asking
+//!   nothing (ended.rs `wipe_owned`), and a delete whose forget the
+//!   registry did not hear leaves them. Such a row acts for no life, but
+//!   whoever reads a row without its fragment's life (the router's
+//!   `signed_in_here`, a sign-out's forget of yeses) would take it for the
+//!   name's, so a name's new life begins with none at all.
 //!
 //! Each forget is one `DELETE` on an index of its own (registry step 16),
-//! bounded by the people the name's life knew: a person's site sessions
+//! bounded by the people the name's lives knew: a person's site sessions
 //! on a name are at most `SITE_SESSIONS_PER_FRAGMENT_MAX` of each kind a
 //! platform session, their redemptions `REDEMPTIONS_PER_SESSION_MAX` a
 //! platform session, and their yeses one a name.
 
+/// A create's: nothing of the name's earlier lives is kept. Each statement
+/// binds the fragment's name and answers one row per row it forgot: the
+/// unspent redemptions for it, its site and frame sessions, and the yeses
+/// given to it, in that order (a redemption names a platform session,
+/// never a site one, so the order is the reader's only).
+pub const FORGETS: [&str; 3] = [
+    "DELETE FROM redemptions WHERE fragment = ?1 RETURNING fragment",
+    "DELETE FROM sessions WHERE fragment = ?1 RETURNING fragment",
+    "DELETE FROM consents WHERE fragment = ?1 RETURNING fragment",
+];
+
 /// A delete's: the rows of the life it ended (binds the name, then the
-/// life's npub): the unspent redemptions for it, its site and frame
-/// sessions, and the yeses given to it, in that order (a redemption names
-/// a platform session, never a site one, so the order is the reader's
-/// only), each answering one row per row it forgot.
+/// life's npub), in `FORGETS`' order, each answering a row per row it
+/// forgot.
 pub const FORGETS_LIFE: [&str; 3] = [
     "DELETE FROM redemptions WHERE fragment = ?1 AND life = ?2 RETURNING fragment",
     "DELETE FROM sessions WHERE fragment = ?1 AND life = ?2 RETURNING fragment",
@@ -102,38 +116,60 @@ mod tests {
         db.prepare(&format!("SELECT life FROM {table} WHERE fragment = ?1 ORDER BY life")).unwrap().query_map(params![name], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     }
 
+    /// Goal: a create keeps nothing of a name's earlier lives, its rows
+    /// a wipe or an unheard delete left included. Method: a registry at
+    /// every step holds one person's platform session, and for two names a
+    /// site session, a frame session, an unspent redemption and a yes each
+    /// (one more yes from another person on the first). Valid: forgetting
+    /// the first name takes each of its rows, and nothing of the other
+    /// name's, nor the platform session. Replay: forgetting it again finds
+    /// nothing. Each statement reads an index, never a whole table.
+    #[test]
+    fn a_create_keeps_no_session_redemption_or_yes_of_the_names_earlier_lives() {
+        let db = registry();
+        db.execute("INSERT INTO sessions (hash, identity, created_at, expires_at) VALUES ('platform', 'npub1ann', 1, 100)", []).unwrap();
+        signed_in(&db, NAME, Some(OLD), "a");
+        signed_in(&db, OTHER, Some("npub1other"), "a");
+        db.execute("INSERT INTO consents (identity, fragment, at, life) VALUES ('npub1bob', ?, 4, ?)", params![NAME, OLD]).unwrap();
+        assert_eq!(run(&db, &FORGETS, &[&NAME]), [1, 2, 2], "its redemption, its site and frame sessions, and both people's yeses");
+        let of = |table: &str, name: &str| count(&db, &format!("SELECT COUNT(*) FROM {table} WHERE fragment = '{name}'"));
+        for table in ["sessions", "redemptions", "consents"] {
+            assert_eq!(of(table, NAME), 0, "{table} keeps nothing of the name's earlier life");
+        }
+        assert_eq!((of("sessions", OTHER), of("redemptions", OTHER), of("consents", OTHER)), (2, 1, 1), "another name's rows are its own");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM sessions WHERE fragment IS NULL"), 1, "the platform session stays");
+        assert_eq!(run(&db, &FORGETS, &[&NAME]), [0, 0, 0], "a second forget finds nothing");
+        for sql in FORGETS.iter().chain(FORGETS_LIFE.iter()) {
+            let binds = sql.matches('?').count().min(2);
+            let args: Vec<&dyn rusqlite::ToSql> = [&NAME as &dyn rusqlite::ToSql, &OLD][..binds].to_vec();
+            let plan: Vec<String> = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(args.as_slice(), |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
+            assert!(plan.iter().any(|p| p.contains("USING INDEX") || p.contains("USING COVERING INDEX")), "{sql} reads an index: {plan:?}");
+            assert!(!plan.iter().any(|p| p.starts_with("SCAN") && p != "SCAN CONSTANT ROW"), "{sql} reads no whole table: {plan:?}");
+        }
+    }
+
     /// Goal: a delete forgets its own life's rows, and never a newer
     /// life's, and a row acts only for the life it names. Method: the
     /// name's old life signs a person in, the name is made again (its
-    /// create asks nothing) and signs them in again, then the old life's
+    /// create forgot them) and signs them in again, then the old life's
     /// late delete forgets by its npub. Invalid: the old life's forget
     /// takes the new life's rows; an old life's row, or one naming none,
     /// acts for the new life. Valid: the new life's own delete takes its
-    /// rows. Replay: forgetting again finds nothing. Each forget reads an
-    /// index, never a whole table.
+    /// rows. Replay: forgetting again finds nothing.
     #[test]
     fn a_late_delete_forgets_only_its_own_lifes_rows() {
         let db = registry();
-        db.execute("INSERT INTO sessions (hash, identity, created_at, expires_at) VALUES ('platform', 'npub1ann', 1, 100)", []).unwrap();
         signed_in(&db, NAME, Some(OLD), "old");
+        run(&db, &FORGETS, &[&NAME]);
         signed_in(&db, NAME, Some(NEW), "new");
-        signed_in(&db, OTHER, Some(OLD), "other");
         assert!(!its_life(Some(OLD), NEW) && !its_life(None, NEW), "an earlier life's row, or one naming none, is nobody's in the new life");
         assert!(its_life(Some(NEW), NEW), "a row acts for its own life");
-        assert_eq!(run(&db, &FORGETS_LIFE, &[&NAME, &OLD]), [1, 2, 0], "the old life's delete takes its redemption and sessions (its yes was given again since)");
+        assert_eq!(run(&db, &FORGETS_LIFE, &[&NAME, &OLD]), [0, 0, 0], "the old life's delete finds none of the new life's rows");
         for table in ["sessions", "redemptions", "consents"] {
             assert!(lives(&db, table, NAME).iter().all(|l| l.as_deref() == Some(NEW)), "{table} keeps the new life's");
         }
         assert_eq!(run(&db, &FORGETS_LIFE, &[&NAME, &NEW]), [1, 2, 1], "the new life's own delete takes them");
         assert_eq!(run(&db, &FORGETS_LIFE, &[&NAME, &NEW]), [0, 0, 0], "and finds nothing again");
-        let of = |table: &str, name: &str| count(&db, &format!("SELECT COUNT(*) FROM {table} WHERE fragment = '{name}'"));
-        assert_eq!((of("sessions", OTHER), of("redemptions", OTHER), of("consents", OTHER)), (2, 1, 1), "another name's rows are its own");
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM sessions WHERE fragment IS NULL"), 1, "the platform session stays");
-        for sql in FORGETS_LIFE {
-            let plan: Vec<String> = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map(params![NAME, OLD], |r| r.get::<_, String>(3)).unwrap().map(Result::unwrap).collect();
-            assert!(plan.iter().any(|p| p.contains("USING INDEX") || p.contains("USING COVERING INDEX")), "{sql} reads an index: {plan:?}");
-            assert!(!plan.iter().any(|p| p.starts_with("SCAN") && p != "SCAN CONSTANT ROW"), "{sql} reads no whole table: {plan:?}");
-        }
     }
 
     /// Goal: the step that ended the binding forgets every row still

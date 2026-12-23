@@ -1005,14 +1005,16 @@ impl Call for EndSession {
     type Answer = ();
 }
 
-/// `POST /session/forget`: a fragment's life ended (its delete, naming
-/// the life it ended, its npub). The registry forgets that life's site and
-/// frame sessions, unspent redemptions and remembered yeses, so a life
-/// made since keeps its own (`fragment_core::site_signin`).
+/// `POST /session/forget`: a fragment's name begins a life (its create,
+/// before the life is written: `ended` none) or ended one (its delete,
+/// naming the life it ended, its npub). The registry forgets the site and
+/// frame sessions, unspent redemptions and remembered yeses of the name's
+/// earlier lives (a create's), or of the life that ended (a delete's), so
+/// a life made since keeps its own (`fragment_core::site_signin`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ForgetSite {
     pub fragment: String,
-    pub ended: String,
+    pub ended: Option<String>,
 }
 
 impl Call for ForgetSite {

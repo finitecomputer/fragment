@@ -1600,8 +1600,8 @@ impl FragmentCell {
         // what it waited on, for its client (`Server-Timing`, after the router's)
         let mut laps = js::Laps::start();
         // Run independent preparation awaits concurrently (identity check,
-        // blessed manifest read, key generation), checking errors in order
-        // before committing.
+        // blessed manifest read, key generation, and forgetting any prior
+        // life's sign-ins), checking errors in order before committing.
         let made = async {
             let agent_fut = async {
                 let at = js::now_ms();
@@ -1632,7 +1632,12 @@ impl FragmentCell {
                 let res = crate::keys::nostr_keypair(&self.env, &self.scope()).await;
                 (res, js::now_ms() - at)
             };
-            let ((agent, id_ms), (face, mf_ms), (key, key_ms)) = futures_util::future::join3(agent_fut, face_fut, key_fut).await;
+            let forget_fut = async {
+                let at = js::now_ms();
+                let res = crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await;
+                (res, js::now_ms() - at)
+            };
+            let ((agent, id_ms), (face, mf_ms), (key, key_ms), (forgotten, fg_ms)) = futures_util::future::join4(agent_fut, face_fut, key_fut, forget_fut).await;
             if body.agent.is_some() {
                 laps.took("identity", id_ms);
             }
@@ -1640,6 +1645,7 @@ impl FragmentCell {
                 laps.took("manifest", mf_ms);
             }
             laps.took("key", key_ms);
+            laps.took("signins", fg_ms);
             let agent = agent?;
             let face = face?;
             let (pubkey, sealed) = key?;
@@ -1653,6 +1659,11 @@ impl FragmentCell {
                 }
                 false => None,
             };
+            // no sign-in of an earlier life of the name's carries into this
+            // one (`fragment_core::site_signin`): the registry forgot them
+            // above, those a wipe or an unheard delete left too; a registry
+            // that could not answer makes nothing
+            forgotten?;
             Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face))
         };
         // every await of its making is above: what follows is written in
@@ -1842,9 +1853,10 @@ impl FragmentCell {
     /// The ended life's site sessions, their redemptions and its people's
     /// yeses go now (`fragment_core::site_signin`): those naming `life`, its
     /// key, never a newer life's. A registry that does not answer leaves
-    /// them to their own end; none acts for another life meanwhile.
+    /// them for the name's next create, or their own end; none acts for
+    /// another life meanwhile.
     async fn forget_signins(&self, name: &str, life: &str) {
-        let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: life.to_string() };
+        let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life.to_string()) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
             console_error!("{name}: its ended life's sign-ins were not forgotten by the registry ({:?})", e.code);
         }

@@ -694,20 +694,32 @@ impl RegistryCell {
         Ok(())
     }
 
-    /// A fragment's life ended (its delete, naming the life, its npub):
-    /// every site and frame session, unspent redemption and yes of that
-    /// life goes (`site_signin::FORGETS_LIFE`), so a life made since keeps
-    /// its own. In one turn with no await, so no request reads a name half
-    /// forgotten.
+    /// A fragment's name begins a life (`ended` none: its create, before
+    /// the life is written), or ended one (`ended`, its npub: its delete).
+    /// A create forgets every site and frame session, unspent redemption
+    /// and yes the name's earlier lives left (`site_signin::FORGETS`); a
+    /// delete only its own life's (`FORGETS_LIFE`), so a life made since
+    /// keeps its own. In one turn with no await, so no request reads a
+    /// name half forgotten.
     pub(super) fn forget_site(&self, b: ForgetSite) -> CellResult<()> {
-        if !fragment_proto::valid_fragment_name(&b.fragment) || !npub::is_identity(&b.ended) {
-            return Err(CellError::invalid("a forgotten site is named by its fragment, and the life that ended by its npub"));
+        if !fragment_proto::valid_fragment_name(&b.fragment) || b.ended.as_deref().is_some_and(|l| !npub::is_identity(l)) {
+            return Err(CellError::invalid("a forgotten site is named by its fragment, and an ended one by its life's npub"));
         }
         // each statement answers its rows (RETURNING): read them all, as
         // `sweep_signin` does, or the request's transaction cannot commit
         // (SQLITE_BUSY: a statement still in progress)
-        for sql in site_signin::FORGETS_LIFE {
-            self.rows::<IgnoredAny>(sql, vec![b.fragment.as_str().into(), b.ended.as_str().into()])?;
+        match &b.ended {
+            None => {
+                for sql in site_signin::FORGETS {
+                    self.rows::<IgnoredAny>(sql, vec![b.fragment.as_str().into()])?;
+                }
+                assert_eq!(self.count("SELECT COUNT(*) AS n FROM sessions WHERE fragment = ?", vec![b.fragment.as_str().into()])?, 0, "a name's new life begins with no site session");
+            }
+            Some(life) => {
+                for sql in site_signin::FORGETS_LIFE {
+                    self.rows::<IgnoredAny>(sql, vec![b.fragment.as_str().into(), life.as_str().into()])?;
+                }
+            }
         }
         Ok(())
     }
