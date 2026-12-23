@@ -2828,17 +2828,18 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
         json!({ "run": twice, "asks": tg.file_asks("e2e-receipt"), "downloads": [downloads, tg.downloads("photos/file_1.jpg")] }),
     );
 
-    // a document with no caption, its first four steps' answers (its
-    // claim, its route, `getFile` and the kept file) lost on their way back
-    // once (as a crash or a restart loses them), each answered again from
-    // what the cell kept: Telegram asked once, its file read twice (its
-    // hash, then its store) and no more
+    // a document with no caption, its first five steps' answers (its
+    // claim, its route, its part of the chat's batch, `getFile` and the
+    // kept file) lost on their way back once (as a crash or a restart
+    // loses them), each answered again from what the cell kept: Telegram
+    // asked once, its file read twice (its hash, then its store) and no
+    // more, and it goes once
     tg.file("e2e-receipt-pdf", "documents/file_2.pdf", RECEIPT_PDF);
     // nothing else of its runs going (the photo's typing ends once its
     // answer went), so the answers lost are this intake's
     let typing = super::jobs::settle(api, c.owner, name, run["output"]["typing"].as_i64().unwrap_or(0), &["succeeded", "held"], wake);
     anyhow::ensure!(typing["status"] == "succeeded", "the photo's typing ended: {typing}");
-    let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "drop-effects", "times": 4 })))?;
+    let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "drop-effects", "times": 5 })))?;
     anyhow::ensure!(lever.status == 200, "the drop-effects lever: {lever}");
     let doc = json!({ "document": { "file_id": "e2e-receipt-pdf", "file_unique_id": "d", "file_name": "receipt-march.pdf", "mime_type": "application/pdf", "file_size": RECEIPT_PDF.len() } });
     let run = ran(&deliver(Telegram::media(61, paul, "Paul", doc, None), Some(hook))?);
@@ -2847,7 +2848,7 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
     let d = kept.first().map(|r| r["body"].clone()).unwrap_or_default();
     let blob = served(d["attachments"][0]["sha256"].as_str().unwrap_or(""));
     s.ok(
-        "a document with no caption goes as its file alone, named and typed as Telegram says (served as a PDF); with its first four steps' answers lost on their way back, the kept file's among them, as a restart loses them, Telegram is asked for it once and its file read no more than its one keep reads it",
+        "a document with no caption goes as its file alone, named and typed as Telegram says (served as a PDF); with its first five steps' answers lost on their way back, its batch's and the kept file's among them, as a restart loses them, Telegram is asked for it once, its file read no more than its one keep reads it, and it goes once",
         run["output"]["relayed"] == true && kept.len() == 1 && d["text"] == ""
             && d["attachments"] == json!([{ "sha256": hex(RECEIPT_PDF), "size": RECEIPT_PDF.len(), "type": "application/pdf", "name": "receipt-march.pdf" }])
             && blob == (200, "application/pdf".to_string(), hex(RECEIPT_PDF))
@@ -2891,6 +2892,33 @@ fn telegram_files(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::tele
         "a video message is answered so in Telegram, and goes nowhere",
         video_note["output"]["ignored"] == "a video message" && sent("Video messages don't reach your agent from Telegram yet.").is_some() && tg.file_asks("e2e-vnote") == 0,
         json!({ "run": video_note, "sent": tg.sent() }),
+    );
+    // an album (FIN-1294), delivered as Telegram does: an update for each
+    // photo, a moment apart, sharing a `media_group_id`, the caption on
+    // the first. One message reaches its agent, every photo in it and the
+    // caption its words (whichever run opened its batch led it), and its
+    // agent answers once
+    let album: Vec<String> = (1..=3).map(|n| format!("e2e-album-{n}")).collect();
+    for (n, id) in album.iter().enumerate() {
+        tg.file(id, &format!("photos/album_{n}.jpg"), RECEIPT_JPEG);
+    }
+    let item = |n: usize, caption: Option<&str>| Telegram::media(66 + n as i64, paul, "Paul", json!({ "media_group_id": "e2e-album", "photo": [{ "file_id": album[n], "file_unique_id": album[n], "width": 360, "height": 480, "file_size": RECEIPT_JPEG.len() }] }), caption);
+    let question = "which of these is cheapest?";
+    let delivered = [deliver(item(0, Some(question)), Some(hook))?, deliver(item(1, None), Some(hook))?, deliver(item(2, None), Some(hook))?];
+    let runs: Vec<Value> = delivered.iter().map(&ran).collect();
+    let led: Vec<&Value> = runs.iter().filter(|r| r["output"]["relayed"] == true).collect();
+    let gathered = runs.iter().filter(|r| r["output"]["gathered"].is_i64()).count();
+    let albums: Vec<Value> = records(api, c.owner, name, "chat").into_iter().filter(|r| r["body"]["text"] == question).collect();
+    let three = format!("{question} [got 3: photo.jpg, photo.jpg, photo.jpg]");
+    let answered = s.eventually(wake, || sent(&three).is_some());
+    let answers = tg.sent().into_iter().filter(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains(three.as_str()))).count();
+    let attached = albums.first().map(|r| r["body"]["attachments"].clone()).unwrap_or_default();
+    s.ok(
+        "an album's photos, sent as Telegram sends them, reach its agent as one message: every photo, its caption's question its words; its agent answers once (FIN-1294)",
+        led.len() == 1 && led[0]["output"]["parts"] == 3 && gathered == 2 && albums.len() == 1
+            && attached.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|f| f["name"] == "photo.jpg" && f["sha256"] == hex(RECEIPT_JPEG).as_str()))
+            && answered && answers == 1 && album.iter().all(|id| tg.file_asks(id) == 1),
+        json!({ "runs": runs, "records": albums, "sent": tg.sent() }),
     );
 
     // the files in its owner's chat, as they see it

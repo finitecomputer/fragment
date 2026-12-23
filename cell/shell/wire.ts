@@ -796,8 +796,7 @@ export type LiveOut = {
  * secret was set, or null where no fragment held the name then. Only that
  * life uses it: a fragment made again under the name is another, and uses
  * it once its person sets the secret again. A name missing here was
- * granted before lives were kept: it binds to the first life that uses
- * it, if that life began before the secret's value was set.
+ * granted to no life (before lives were kept): none uses it.
  */
 export type Lives = {
   agents?: Record<string, string | null>;
