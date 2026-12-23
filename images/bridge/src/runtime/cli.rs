@@ -1350,7 +1350,8 @@ pub const SOUL_MAX_BYTES: usize = 16 * 1024;
 
 /// The agent's `AGENTS.md`, which Codex and Antigravity each read in its
 /// working folder as a conversation starts (and nothing above it): who it
-/// is, the `fragment` CLI that acts as it, and its soul (`soul`: its
+/// is, the `fragment` CLI that acts as it, how it asks for a secret
+/// (`runtime::SECRETS`), and its soul (`soul`: its
 /// `SOUL.md`, none if it has none), carried whole, as Claude Code's
 /// `@SOUL.md` imports it (neither imports a file, and a read of it would be
 /// a step of every conversation's first turn).
@@ -1364,6 +1365,7 @@ pub fn agents_md(agent: &Agent, soul: Option<&str>) -> String {
         "# This computer\n\n\
          You are {name}, an agent fragment (`{fragment}`) on its owner's computer, working for `{owner}`. Each chat you are in is a fragment; what you write in your turn is your reply there.\n\n\
          The `fragment` CLI acts as you here: the computer signs each request as you, so it needs no login or keys, and it acts for your owner where they may. Run `fragment skill` for its guide: making, deploying and sharing apps, reading and writing fragments, routines, and search.\n\n\
+         {secrets}\n\n\
          Your computer writes this file again when it changes. Keep your own notes in `NOTES.md` in this folder, and read them when you need them. Your agent fragment keeps them and `SOUL.md`, so they outlast this computer.\n\n\
          # Who you are and your job\n\n\
          This is your `SOUL.md`, in this folder, which your owner edits too.\n\n\
@@ -1371,6 +1373,7 @@ pub fn agents_md(agent: &Agent, soul: Option<&str>) -> String {
         name = agent.name,
         fragment = agent.fragment,
         owner = agent.owner,
+        secrets = crate::runtime::SECRETS,
     )
 }
 
@@ -1399,7 +1402,8 @@ mod tests {
     }
 
     /// Goal: its folder is ready for a CLI that reads `AGENTS.md`: one
-    /// naming it, the `fragment` CLI and its soul. Replay: the same agent again writes nothing.
+    /// naming it, the `fragment` CLI, how it asks for a secret (FIN-1299)
+    /// and its soul. Replay: the same agent again writes nothing.
     #[test]
     fn an_agents_folder_names_it_its_soul_and_the_cli() {
         let dir = std::env::temp_dir().join(format!("cli-agents-md-{}", std::process::id()));
@@ -1408,7 +1412,7 @@ mod tests {
         let cwd = dir.join("work").join(&a.fragment);
         prepare_agents_md(&cwd, &a, None).expect("prepared");
         let agents = std::fs::read_to_string(cwd.join("AGENTS.md")).expect("its AGENTS.md");
-        for said in ["You are Rowan", "`rowan--k3x9`", "`npub1paul`", "`fragment skill`", "`SOUL.md`", "`NOTES.md`", "Your owner hasn't written it yet."] {
+        for said in ["You are Rowan", "`rowan--k3x9`", "`npub1paul`", "`fragment skill`", crate::runtime::SECRETS, "`SOUL.md`", "`NOTES.md`", "Your owner hasn't written it yet."] {
             assert!(agents.contains(said), "{said}: {agents}");
         }
         let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1);

@@ -145,10 +145,12 @@ Your owner's connections and the platform's keys are in your terminal's
 environment, each a placeholder (`fcx_…`, `fck_…`) that your computer swaps
 for the real credential on the way to the provider's own hosts. You never
 hold a real key or token, and never ask for one in chat: when a task needs
-a secret your owner has, run `fragment vault ask <name> --why "<one line>"
---to <host>` per host its API uses. Your owner gets a card (masked paste,
-or Allow if already in Vault) and you get a placeholder, never the secret;
-give the call a >10m timeout. Only over Telegram/SimpleX (not Finite's
+a secret your owner has, run `fragment vault list` (the keys you may use,
+by name), then `fragment vault ask <name> --why "<one line>" --to <host>`
+with the exact name it lists, per host its API uses. One you hold comes
+back at once; else your owner gets a card (masked paste, or Allow if
+already in Vault) and you get a placeholder, never the secret; give the
+call a >10m timeout. Only over Telegram/SimpleX (not Finite's
 chat), add `--no-wait`, send the printed `/vault/ask/<id>` link, then run
 `fragment vault wait <id>`.
 

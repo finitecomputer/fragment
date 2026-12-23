@@ -119,11 +119,15 @@
 //!   linked`, `door said <seq>`, `door bound`, `door poked <what>` (and
 //!   `, its share link shown` when the answer holds it), or `door
 //!   refused: <why>`;
+//! - `vault-list`: the keys it may use, with the fragment CLI, `fragment
+//!   vault list --json`, as the agent: the reply is `vault-listed <its
+//!   answer's data, as JSON>`, or `vault-list refused: <why>`;
 //! - `vault-ask [--replace] <name> <host|-> <why>`: its person asked for a
 //!   secret with the fragment CLI, `fragment vault ask <name> --to <host>
 //!   --why <why> [--replace]` (`-`: no host), as the agent,
 //!   the turn waiting on their card: the reply is `vault-asked <state>
-//!   <placeholder, or none>`, or `vault-ask refused: <why>`;
+//!   <placeholder, or none>` (`held`: one it holds, no card), or
+//!   `vault-ask refused: <why>`;
 //! - `ask <agent> <words>`: another agent of its computer asked `<words>`
 //!   with the fragment CLI, `fragment ask --return-to <this chat>`, as the
 //!   agent acting for its owner, as our Hermes image's `fragment_ask` runs
@@ -811,8 +815,17 @@ async fn vault_ask(agent: &crate::runtime::Agent, rest: &str, no_wait: bool) -> 
     }
     match vault_cli(agent, &args, "vault-ask").await {
         Err(refused) => refused,
-        Ok(d) if no_wait => format!("vault-ask-started {} {}", d["ask"]["id"].as_str().unwrap_or("?"), d["ask"]["url"].as_str().unwrap_or("?")),
+        Ok(d) if no_wait && d["held"] != true => format!("vault-ask-started {} {}", d["ask"]["id"].as_str().unwrap_or("?"), d["ask"]["url"].as_str().unwrap_or("?")),
         Ok(d) => vault_asked(&d),
+    }
+}
+
+/// `vault-list`: `fragment vault list`, as the agent: its answer's data
+/// whole, so a lane sees every field it holds, and nothing it drops.
+async fn vault_list(agent: &crate::runtime::Agent) -> String {
+    match vault_cli(agent, &["--json", "vault", "list"], "vault-list").await {
+        Err(refused) => refused,
+        Ok(d) => format!("vault-listed {d}"),
     }
 }
 
@@ -828,9 +841,11 @@ async fn vault_wait(agent: &crate::runtime::Agent, id: &str) -> String {
     }
 }
 
-/// How an ask the CLI followed ended: its state, and the stand-in if saved.
+/// How an ask the CLI followed ended: its state, and the stand-in if saved
+/// (`held`: one the agent holds, which the CLI answered with no card).
 fn vault_asked(d: &serde_json::Value) -> String {
-    format!("vault-asked {} {}", d["ask"]["state"].as_str().unwrap_or("?"), d["placeholder"].as_str().unwrap_or("none"))
+    let state = if d["held"] == true { "held" } else { d["ask"]["state"].as_str().unwrap_or("?") };
+    format!("vault-asked {state} {}", d["placeholder"].as_str().unwrap_or("none"))
 }
 
 /// The CLI run with `args` as the agent: its JSON answer's `data`, or
@@ -1255,6 +1270,9 @@ async fn turn(cfg: ScriptConfig, ts: TurnStart, mut rx: mpsc::Receiver<Heard>, e
     if let Some(rest) = ts.text.strip_prefix("schedule ") {
         reply = schedule(&ts.agent, &ts.fragment, rest).await;
     }
+    if ts.text.trim() == "vault-list" {
+        reply = vault_list(&ts.agent).await;
+    }
     if let Some(rest) = ts.text.strip_prefix("vault-ask ") {
         reply = vault_ask(&ts.agent, rest, false).await;
     }
@@ -1476,6 +1494,15 @@ mod tests {
         for bad in ["ftp://a.test/x", "a.test/x", "https://:443/x", "https://a.test:x/"] {
             assert!(fetch_url(bad).is_err(), "{bad}");
         }
+    }
+
+    /// `vault-ask`'s reply names a key the agent holds `held`, which the
+    /// CLI answered with no card (FIN-1299), and an ask's end by its state.
+    #[test]
+    fn vault_replies_name_what_the_cli_said() {
+        assert_eq!(vault_asked(&serde_json::json!({ "held": true, "placeholder": "fck_linear_00", "hosts": ["api.linear.app"] })), "vault-asked held fck_linear_00");
+        assert_eq!(vault_asked(&serde_json::json!({ "ask": { "state": "saved" }, "placeholder": "fck_linear_00" })), "vault-asked saved fck_linear_00");
+        assert_eq!(vault_asked(&serde_json::json!({ "ask": { "state": "declined" }, "placeholder": null })), "vault-asked declined none");
     }
 
     /// `linger-at-stop`'s seconds: 1 to `LINGER_S_MAX`; anything else is
