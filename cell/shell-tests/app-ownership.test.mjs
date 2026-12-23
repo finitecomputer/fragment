@@ -84,7 +84,7 @@ test("a fault, a gateway's page or a dropped connection says Try again", async (
 test("an org that can't pay yet: its reason in place of Move, before anything is pressed", async () => {
   const body = new Node("body");
   globalThis.document = { body };
-  const why = "Your org can't pay for apps yet: it pays from credit of its own, which Finite adds.";
+  const why = "An org pays for its apps from credit of its own, which Finite adds, and yours has none right now.";
   let posted = false;
   const api = async (method) => {
     if (method === "GET") return { owner: { kind: "person", id: "npub1me" }, cantMove: why };

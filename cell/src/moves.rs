@@ -109,7 +109,7 @@ impl FragmentCell {
             return Err(CellError::new(e.code, e.message));
         }
         let why = match to.org() {
-            Some(_) => "Your org can't pay for apps yet: it pays from credit of its own, which Finite adds.",
+            Some(_) => "An org pays for its apps from credit of its own, which Finite adds, and yours has none right now.",
             None => "They can't pay for this app right now.",
         };
         Err(CellError::new(e.code, why))

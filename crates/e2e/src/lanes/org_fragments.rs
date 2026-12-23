@@ -629,7 +629,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         "an org others are in but with no credit of its own offers no move into it: its admin's app says why instead (Ownership shows it, with no Move to press)",
         led.status == 200 && mated.status == 200 && lead_seat.body["alone"] == false
-            && lead_view.get("yourOrg").is_none() && why.contains("can't pay for apps yet")
+            && lead_view.get("yourOrg").is_none() && why.contains("credit of its own")
             && lead_dialog["drawn"] == true && lead_dialog["opened"] == true
             && lead_dialog["said"][1] == why && lead_dialog["said"][2] == json!(["Close"]),
         json!({ "seat": lead_seat.body, "owner": lead_view, "dialog": lead_dialog }),
@@ -641,7 +641,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let archive_view = owner(api, &admin, &sessions);
     s.ok(
         "an org with no credit of its own takes no app (refused, saying plainly it can't pay yet), which stays its person's; a session archive stays its person's own (400), and is offered no org",
-        poor.status >= 400 && poor.message().contains("Your org can't pay for apps yet") && poor.message().contains("Nothing moved") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
+        poor.status >= 400 && poor.message().contains("credit of its own, which Finite adds") && poor.message().contains("Nothing moved") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
             && archive.status == 400 && archive.message().contains("stays its person's own") && archive_view.get("yourOrg").is_none(),
         json!({ "poor": [poor.status, poor.body], "archive": [archive.status, archive.body], "archive's owner": archive_view }),
     );
