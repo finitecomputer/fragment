@@ -70,6 +70,23 @@ bound by it, roster or not. From then on a roster row of theirs is
 offered as it comes. A person with no WorkOS user, or whose user is
 another person's here, is told nothing.
 
+A self-hosted box binds by email instead (`binds_by`: "Configuration";
+docs/self-host/move-agents.md). Its door's WorkOS ids are a hash no one
+outside the box can know, while the client's IT know each person's new
+address. So its roster names each person by the email they sign in with
+there, its WorkOS id left empty. A person is found by the email the
+registry keeps for them, their latest sign-in's, which the box's own door
+took from the client's identity provider (verified, or of a vouched
+domain). The registry holds one person per email, so an email names one
+person. Each is kept under the email's key (`email_key`: a hash, so
+staff's list names no email). finite.chat binds by WorkOS id, as above.
+
+**Whose it is.** Until its person says Yes, an old agent is whoever the
+latest roster names. A row named under another person moves to them
+(`reowned`): open if they are bound here, listed if not, and the first
+person's Not now or Never goes with it. On a box, IT correcting an
+address in their list is enough. Once asked, it stays whose it was.
+
 **Told.** Every change to a bound person's move (their answers, a roster,
 the alarm's deadlines, staff's acts) tells their open pages
 (`principal::calls::Changed`, at most 32 people a call), which read their
@@ -207,7 +224,7 @@ operators' log is Migrations', or, none logged, that Migrations added.
 
 | Route | Body → answer | Rules |
 |---|---|---|
-| `PUT /api/migrations/mover/roster` | `Roster` → `RosterTaken` | A snapshot replaces the last. The same `snapshot` id again changes nothing (`replay`). A row in `listed`, `open`, `later` or `never` that is missing from it is `withdrawn`; a row in flight is left as it is, and one staff withdrew stays theirs (the will-not-move list). A person is bound by their first notices read (the WorkOS user they signed in as, asked of the registry then: "The offer"); a new row of a person bound already is offered at once (`bound`). Pushed every 10 minutes. |
+| `PUT /api/migrations/mover/roster` | `Roster` → `RosterTaken` | A snapshot replaces the last. The same `snapshot` id again changes nothing (`replay`). A row in `listed`, `open`, `later` or `never` that is missing from it is `withdrawn`; a row in flight is left as it is, and one staff withdrew stays theirs (the will-not-move list). A person is bound by their first notices read (the WorkOS user they signed in as, or on a box their email, asked of the registry then: "The offer"); a new row of a person bound already is offered at once (`bound`). An unasked row named under another person is theirs ("Whose it is"). Pushed every 10 minutes. |
 | `GET /api/migrations/mover/mailbox` | → `Mailbox` | Each command stays until a report on it is taken, so reading again is the retry. Polled every 10 seconds. |
 | `POST /api/migrations/mover/agents/{old}/report` | `Report` → `Reported` | Taken only for the old agent's current command. Any other command id is 409 `conflict`, changing nothing. `seq` grows per command: a `seq` taken already is a 200 with `taken: false`. |
 | `POST /api/migrations/mover/agents/{old}/secrets` | `Handoff` → `HandedOff` | The old agent's secrets, once it is stopped, each into its person's Vault within the call: "The secrets hand-off". |
@@ -470,7 +487,8 @@ waits for it and fewer than 8 archive.
 
 | From → to | Moved by | Deadline | When it passes |
 |---|---|---|---|
-| listed → open | the bind: the person's first notices read, or their visit to `/move`, signed in as the WorkOS user the roster names (or a roster names a new row of a person bound already) | none | none |
+| listed → open | the bind: the person's first notices read, or their visit to `/move`, signed in as the WorkOS user the roster names, or on a box with its email (or a roster names a new row of a person bound already) | none | none |
+| listed, open, later, never → listed or open | a roster naming it under another person (`reowned`): theirs, open if they are bound | none | none |
 | open → later, never, asked | the person's routes (F4: `/api/migrations/offers/{old}/…`; Yes from F6's page) | none | none |
 | later → open | the alarm | 24 hours | offered again |
 | asked → staging | the mover's `stopped` | 1 hour | held, `mover_down` |
@@ -601,9 +619,12 @@ answer but 404, and `deploy` makes no bucket):
 }
 ```
 
-`cutoff_ms`, once set, is phase 2's cutoff, in ms since the epoch. The
-cell reads them as `FRAGMENT_MIGRATIONS_MOVER` and
-`FRAGMENT_MIGRATIONS_CUTOFF_MS`.
+`cutoff_ms`, once set, is phase 2's cutoff, in ms since the epoch. A
+self-hosted box's config takes both (crates/box/src/config.rs), and
+the box always binds by email: the cell's `binds_by`, `email`, which
+no hosted deployment sets ("The offer", Binding). The cell reads them
+as `FRAGMENT_MIGRATIONS_MOVER`, `FRAGMENT_MIGRATIONS_CUTOFF_MS` and
+`FRAGMENT_MIGRATIONS_BINDS_BY` (`workos`, the default, or `email`).
 
 ## What the next migration keeps
 

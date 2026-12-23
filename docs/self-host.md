@@ -79,7 +79,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | `durable_objects`: Fragment, Principal, Registry, Ledger, SearchIndex, Vault | yes | works | |
 | Wasm modules of their own in the cell's Worker (SearchIndex's, `cell/build/search-index`; the Computer's, `cell/build/computer`; the Registry's, `cell/build/registry`), each imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
 | `durable_objects`: Computer | yes; with no engine, its `ctx.container` not running | works on the krun engine | seam 2. With no engine, no computers: `FRAGMENT_COMPUTER_IMAGE` unset, so a computer is refused, typed ("this deployment makes no computers"); its container host finds no container running, so a person's wipe still empties their computer's rows |
-| `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
+| `durable_objects`: Migrations, and R2 `STAGE` | yes | works, configured | the move from the old platform (docs/migrations.md): on when a box's config names `migrations` (self-host/move-agents.md), its roster's people bound by email (`FRAGMENT_MIGRATIONS_BINDS_BY=email`), its stages in the box's own bucket; the `move` e2e sections run on celld |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
 | `durable_objects.code_update_strategy` | accepted, no effect | works | celld reads the bindings alone; `celld dev` deploys once (`--no-watch`), and the e2e's reload restarts the node |
 | `services` (`ADMIN`: the operators' admin Worker; `CLEANER`: the disks' cleaner) | yes, `Fetcher`, to each co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
@@ -113,9 +113,9 @@ Every binding and runtime API master's cell uses, against the fork's
   OpenBao, and computers when `CELLD_CONTAINER_ENGINE` names the krun
   engine (seam 2).
 - **The e2e:** `FRAGMENT_E2E_RUNTIME=celld`. Its rung
-  (`needs::Rung::Celld`) has everything a local run has but the
-  finite.computer move, and the runtime's containers only on the krun
-  engine: without one, a section that needs computers is a skip saying
+  (`needs::Rung::Celld`) has everything a local run has, the
+  runtime's containers only on the krun engine, and its move sections
+  bind people by email, as a box does: without the engine, a section that needs computers is a skip saying
   seam 2. Checks celld cannot make are skips saying why (a card's shot,
   an icon's making; found 31's 413; Telegram, below); the check local
   workerd cannot make runs (a job sleeping through a crash).
@@ -341,7 +341,7 @@ The cell is configured with:
 | Sign-out goes to `{api}/user_management/sessions/logout?session_id&return_to` | `auth.rs` `workos_logout` | never reached (no `sid`); answers a redirect to a client's own origin, for a session from before that names one |
 | No JWKS, organization or impersonation of WorkOS's is read | | nothing to answer |
 | Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, through `custody.rs` | 404. The cell asks Pipes only where it keeps tokens there; a box keeps them in its people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), so never asks |
-| The finite.computer move binds a person by their WorkOS user | `cell/src/migrations.rs` | off on self-host (unconfigured) |
+| The finite.computer move binds a person by their WorkOS user | `cell/src/migrations.rs` | a box's move binds by email instead (`binds_by`, docs/migrations.md "The offer"): the door's ids are its own hash, which no roster could name, and the email it vouched for names one person |
 
 ### The flow
 
@@ -815,8 +815,8 @@ Fixed since, in the fork or here:
 - 51, `facets.abort` failed for a brain's facet ("adopt failed"): the fork
   releases a facet that locks its own `facets`.
 - 52, an alarm years ahead panicked the node at every start: the fork
-  arms a far deadline at its timer queue's bound. The move stays off on
-  self-host all the same (`Need::Move`).
+  arms a far deadline at its timer queue's bound. The move's e2e
+  sections run on celld too.
 - 54, a slides presenter's Stop "lost": an e2e race, not celld's (the
   check read the channel before the record's post landed).
 
@@ -864,6 +864,7 @@ app's own trust and tailnet).
 | iOS app | defaults to finite.chat; Release builds take https only | the org's server address typed in; today that needs a publicly trusted certificate, or a CA profile on every phone |
 | Legal pages and contact | Finite Computer LLC's About, Privacy and Terms | not configurable: edited, or lived with; iOS links finite.chat's |
 | Upload size, support link | a zone's 100 MB | `upload_max_bytes`, `support_url` |
+| Agents moving from the old platform | finite.chat's upgrade offer | the box's `migrations` (the box mover's key), IT's list of who gets which agent, and the agents' files Finite staged on the box (self-host/move-agents.md) |
 
 ### Won't work without public inbound reachability
 
@@ -889,7 +890,6 @@ browser, so the tailnet is enough.
 | Platform email | Email Sending | a failed send: celld's `EMAIL` rejects (`E_NO_MAILER`); an invite to someone new is refused (debt) |
 | Buying seats and credit | Stripe, its inbound webhook | operators comp seats and grant credit |
 | Operators' glance, its logs half | Workers Observability | the registry's numbers still show |
-| The finite.computer move | the Migrations object, `STAGE`, `/move` | off: unconfigured, hidden |
 | Finite Private | a Tinfoil key | |
 | Phone push (APNs) | not built anywhere | missing on finite.chat too |
 | Deploy tooling | wrangler, a Cloudflare zone | a box runs a release (`fragment-box`, "The box" below); `celld deploy` has no xtask path |
@@ -920,7 +920,8 @@ browser, so the tailnet is enough.
     "Messengers"): SimpleX, on a release that names `door_image`; Slack,
     with the public inbox; no Telegram.
 12. Left out: `stripe`, `mail_from`, `ai_gateway`, `observability_read`,
-    `migrations`, `test_secret_file`.
+    `test_secret_file`; `migrations` only while agents move from the old
+    platform (self-host/move-agents.md).
 13. Devices: the tailnet joined; the CLI's `--host`; the iOS server field.
 14. Legal pages.
 15. Tell people what is missing: voice memos, AI images, video and
