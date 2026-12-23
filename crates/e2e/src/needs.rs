@@ -134,9 +134,10 @@ pub enum Rung {
     /// Under `wrangler dev`, with the fakes: everything.
     Local,
     /// Under `celld dev`, with the fakes (`FRAGMENT_E2E_RUNTIME=celld`;
-    /// docs/self-host.md, seam 1): everything but the move, and the
-    /// runtime's own containers only when its node runs computers, on this
-    /// machine's krun engine (`CELLD_CONTAINER_ENGINE=krun:<socket>`; seam
+    /// docs/self-host.md, seam 1): everything, the move too (its people
+    /// bound by email, as a box binds them), and the runtime's own
+    /// containers only when its node runs computers, on this machine's krun
+    /// engine (`CELLD_CONTAINER_ENGINE=krun:<socket>`; seam
     /// 2), where the node builds their images too, with BuildKit in a
     /// microVM of that engine: such a run asks Docker nothing.
     Celld { computers: bool },

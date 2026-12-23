@@ -253,6 +253,24 @@ fn subject<'a>(env: &'a Env, cfg: &'a Config, person: &'a str) -> Waits<'a, Opti
     })
 }
 
+/// Whether this deployment binds people by email (a box).
+fn by_email(cfg: &Config) -> bool {
+    cfg.migrations.as_ref().is_some_and(|m| m.by_email)
+}
+
+/// On a box, the path segment naming the key of the email `person` holds
+/// now (`subject`): their answers and reads of an offer are to that
+/// email's row alone, so one whose email passed to another person answers
+/// none of the rows it names now. Elsewhere nothing: a WorkOS user is one
+/// person's for good. One with no email has no offer of theirs (404).
+async fn held(env: &Env, cfg: &Config, person: &str) -> CellResult<String> {
+    if !by_email(cfg) {
+        return Ok(String::new());
+    }
+    let key = subject(env, cfg, person).await?.ok_or_else(|| CellError::new(ErrorCode::NotFound, "no offer of yours: you signed in with no email a roster names"))?;
+    Ok(format!("/{key}"))
+}
+
 /// A person opening the move (F6's page; until it lands, the levers'
 /// `visit`): the old agents the roster names them by (`subject`), bound to
 /// them. Who they are is the registry's, asked then, not copied ahead.
@@ -309,11 +327,16 @@ pub(crate) async fn notices(env: &Env, cfg: &Config, person: &str) -> CellResult
 /// The object's `op` for `person` (`notices`, `offers`): asked as they are,
 /// and, when it does not know them yet, asked again with whom a roster
 /// names them by (`subject`: the registry's, asked once), which binds
-/// them. `None`: it knows them by nothing a roster names.
+/// them. On a box, asked with the email they hold now each time: an email
+/// may pass to another person, and a person is answered what their own
+/// email's row offers (`held`). `None`: it knows them by nothing a roster
+/// names.
 async fn of_person(env: &Env, cfg: &Config, op: &str, person: &str) -> CellResult<Option<Vec<u8>>> {
-    let told = ask(env, op.into(), person.to_string()).await?;
-    if !told.is_empty() {
-        return Ok(Some(told));
+    if !by_email(cfg) {
+        let told = ask(env, op.into(), person.to_string()).await?;
+        if !told.is_empty() {
+            return Ok(Some(told));
+        }
     }
     match subject(env, cfg, person).await? {
         Some(subject) if valid_old(&subject) => Ok(Some(ask(env, op.into(), format!("{person}\n{subject}")).await?).filter(|t| !t.is_empty())),
@@ -341,9 +364,10 @@ fn offer_route<'a>(mut req: Request, env: &'a Env, cfg: &'a Config, url: &'a Url
             return crate::json_passed(listed);
         }
         old_ok(old)?;
+        let held = held(env, cfg, &who.id).await?;
         match (req.method(), op) {
-            (Method::Get, "picture") => picture(cfg, text(ask(env, format!("picture/{old}"), who.id).await?)?).await,
-            (Method::Post, "later" | "never" | "ask-again") => pass(env, format!("answer/{old}/{op}"), who.id).await,
+            (Method::Get, "picture") => picture(cfg, text(ask(env, format!("picture/{old}{held}"), who.id).await?)?).await,
+            (Method::Post, "later" | "never" | "ask-again") => pass(env, format!("answer/{old}/{op}{held}"), who.id).await,
             (Method::Post, "yes") => {
                 let OfferYes { agent, chat } = crate::json_body(&bytes)?;
                 // the chat its import is to run in, named by its routine: its
@@ -354,7 +378,7 @@ fn offer_route<'a>(mut req: Request, env: &'a Env, cfg: &'a Config, url: &'a Url
                 }
                 let agent = crate::ask_registry(env, &crate::registry::calls::Lookup { who: agent }).await?;
                 let owner = agent.owner.filter(|_| agent.kind == IdentityKind::Agent).unwrap_or_default();
-                pass(env, format!("answer/{old}/yes"), format!("{}\n{}\n{owner}\n{}", who.id, agent.id, chat.unwrap_or_default())).await
+                pass(env, format!("answer/{old}/yes{held}"), format!("{}\n{}\n{owner}\n{}", who.id, agent.id, chat.unwrap_or_default())).await
             }
             _ => Err(crate::no_route(url.path())),
         }
@@ -1028,17 +1052,18 @@ impl MigrationsCell {
             ("offers", []) => self.offers(&body),
             // a person's answer (body: who; a Yes's agent, its owner and
             // the chat it names after, if any)
-            ("answer", [old, op]) => {
+            // (on a box, the key of the email they hold now after: `held`)
+            ("answer", [old, op, held @ ..]) if held.len() <= 1 => {
                 let mut lines = body.lines();
                 let person = lines.next().unwrap_or_default();
                 let agent = lines.next().zip(lines.next());
                 let chat = lines.next().filter(|c| !c.is_empty());
-                let (state, _) = self.answer(old, Some(person), op, agent, chat)?;
+                let (state, _) = self.answer(old, Some((person, held.first().copied())), op, agent, chat)?;
                 crate::json_answer(&MoveAt { state })
             }
             // where its picture is, for its person alone
-            ("picture", [old]) => {
-                let (_, offer) = self.offer_of(old, &body)?;
+            ("picture", [old, held @ ..]) if held.len() <= 1 => {
+                let (_, offer) = self.offer_of(old, &body, held.first().copied())?;
                 Ok(Response::ok(offer.picture_url.unwrap_or_default())?)
             }
             ("test", []) if self.cfg.test_hooks => self.test(crate::json_body(body.as_bytes())?),
@@ -1105,11 +1130,18 @@ impl MigrationsCell {
 
     /// A person opening the move: the WorkOS user's rows bound to them (a
     /// user is one person's: another's is refused), each listed move
-    /// offered. How many were.
+    /// offered. How many were. On a box an email's, which may pass to
+    /// another person: the registry holds one person per email, so the
+    /// asker holds it now, and its rows are theirs unless a move under it
+    /// began (a Yes: its person's, refused, for staff).
     fn bind(&self, workos_id: &str, person: &str) -> CellResult<u32> {
         let parts = self.parts();
-        if parts.person_of(workos_id)?.is_some_and(|p| p != person) {
-            return Err(CellError::new(ErrorCode::Conflict, "this WorkOS user is another person's here"));
+        if let Some(other) = parts.person_of(workos_id)?.filter(|p| p != person) {
+            let by_email = self.cfg.migrations.as_ref().is_some_and(|m| m.by_email);
+            if !by_email || parts.moves("SELECT * FROM moves WHERE workos_id = ?", vec![text_value(workos_id)])?.iter().any(Move::begun) {
+                return Err(CellError::new(ErrorCode::Conflict, "this WorkOS user, or email, is another person's here"));
+            }
+            console_log!("migrations.rebound: {workos_id} from {other} to {person}");
         }
         let (now, person) = (self.now()?, person.to_string());
         let workos_id = workos_id.to_string();
@@ -1131,11 +1163,11 @@ impl MigrationsCell {
     /// answered; `body` is who (`person`), then the WorkOS user to bind them
     /// by when the router asked. One not known here answers nothing at all.
     fn notices(&self, body: &str) -> CellResult<Response> {
-        let Some(person) = self.known(body)? else { return Ok(Response::ok("")?) };
+        let Some((person, key)) = self.known(body)? else { return Ok(Response::ok("")?) };
         let parts = self.parts();
         let rows = parts.rows(
-            "SELECT m.old, m.offer FROM moves m JOIN people p ON p.workos_id = m.workos_id WHERE p.person = ? AND m.state = 'open' ORDER BY m.since_ms, m.old",
-            vec![text_value(person)],
+            "SELECT m.old, m.offer FROM moves m JOIN people p ON p.workos_id = m.workos_id WHERE p.person = ? AND m.state = 'open' AND (? = '' OR m.workos_id = ?) ORDER BY m.since_ms, m.old",
+            vec![text_value(person), text_value(key), text_value(key)],
         )?;
         let page = format!("{}/move", self.cfg.platform());
         let notices = rows
@@ -1151,9 +1183,12 @@ impl MigrationsCell {
     /// Who a person's read is for (`body`: who, then the WorkOS user to bind
     /// them by when the router asked), known here: `None` when not. Their
     /// WorkOS user being another person's here, they are known by none.
-    fn known<'b>(&self, body: &'b str) -> CellResult<Option<&'b str>> {
+    /// With it, whom the read is for (on a box, the email they hold now:
+    /// an offer under another of theirs is not theirs now, `held`); empty
+    /// when the router did not ask.
+    fn known<'b>(&self, body: &'b str) -> CellResult<Option<(&'b str, &'b str)>> {
         let (person, subject) = body.split_once('\n').unwrap_or((body, ""));
-        if !subject.is_empty() {
+        if !subject.is_empty() && self.parts().person_of(subject)?.as_deref() != Some(person) {
             match self.bind(subject, person) {
                 Ok(_) => {}
                 Err(e) if e.code == ErrorCode::Conflict => {
@@ -1166,21 +1201,23 @@ impl MigrationsCell {
             self.changed.borrow_mut().clear();
         }
         let known = !self.parts().rows("SELECT 1 AS n FROM people WHERE person = ? LIMIT 1", vec![text_value(person)])?.is_empty();
-        Ok(known.then_some(person))
+        Ok(known.then_some((person, subject)))
     }
 
     /// A person's old agents, each where its move is, in the server's words
     /// (`Offers`, for `/move`): all but those no roster offers them now.
     fn offers(&self, body: &str) -> CellResult<Response> {
-        let Some(person) = self.known(body)? else { return Ok(Response::ok("")?) };
+        let Some((person, key)) = self.known(body)? else { return Ok(Response::ok("")?) };
         let rows = self.parts().rows(
             "SELECT m.*, c.value AS named_chat FROM moves m JOIN people p ON p.workos_id = m.workos_id LEFT JOIN meta c ON c.key = 'chat:' || m.old WHERE p.person = ? AND m.state <> 'withdrawn' ORDER BY m.since_ms, m.old",
             vec![text_value(person)],
         )?;
-        let offers = rows
-            .iter()
-            .map(|r| {
-                let m = Move::read(r).map_err(CellError::host)?;
+        // on a box, one under another email of theirs is theirs only once begun
+        let moves = rows.iter().map(|r| Ok((Move::read(r).map_err(CellError::host)?, r))).collect::<CellResult<Vec<_>>>()?;
+        let offers = moves
+            .into_iter()
+            .filter(|(m, _)| key.is_empty() || m.workos_id == key || m.begun())
+            .map(|(m, r)| {
                 let o: OfferIn = crate::json_body(r["offer"].as_str().unwrap_or_default().as_bytes())?;
                 let chat = r["named_chat"].as_str().map(str::to_string);
                 Ok(Offer { said: machine::said(&m, &o.name), image: o.picture_url.is_some().then(|| format!("/api/migrations/offers/{}/picture", m.old)), state: m.state, agent: m.agent, chat, name: o.name, old: m.old })
@@ -1190,12 +1227,13 @@ impl MigrationsCell {
     }
 
     /// `old`'s move and its roster offer, if it is `person`'s (404 otherwise:
-    /// no one learns of another's).
-    fn offer_of(&self, old: &str, person: &str) -> CellResult<(Move, OfferIn)> {
+    /// no one learns of another's), and, on a box, under the email they
+    /// hold now (`held`).
+    fn offer_of(&self, old: &str, person: &str, held: Option<&str>) -> CellResult<(Move, OfferIn)> {
         let parts = self.parts();
         let none = || CellError::new(ErrorCode::NotFound, format!("no offer {old} of yours"));
         let m = parts.get(old)?.ok_or_else(none)?;
-        if parts.person_of(&m.workos_id)?.as_deref() != Some(person) {
+        if parts.person_of(&m.workos_id)?.as_deref() != Some(person) || held.is_some_and(|k| k != m.workos_id) {
             return Err(none());
         }
         let offer = parts.rows("SELECT offer FROM moves WHERE old = ?", vec![text_value(old)])?.pop().and_then(|r| r["offer"].as_str().map(str::to_string)).unwrap_or_default();
@@ -1209,10 +1247,10 @@ impl MigrationsCell {
     /// one they had already, that no other move is bound to (409,
     /// `machine::yes_into`), and keeps the chat it names (`chat_key`), or
     /// none, with that binding. The move's state and attempt after.
-    fn answer(&self, old: &str, person: Option<&str>, op: &str, agent: Option<(&str, &str)>, chat: Option<&str>) -> CellResult<(MoveState, u32)> {
+    fn answer(&self, old: &str, person: Option<(&str, Option<&str>)>, op: &str, agent: Option<(&str, &str)>, chat: Option<&str>) -> CellResult<(MoveState, u32)> {
         let parts = self.parts();
         let m = match person {
-            Some(p) => self.offer_of(old, p)?.0,
+            Some((p, held)) => self.offer_of(old, p, held)?.0,
             None => parts.get(old)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no old agent {old}")))?,
         };
         let theirs = parts.person_of(&m.workos_id)?.ok_or_else(|| CellError::new(ErrorCode::Conflict, "its person is not known here yet"))?;

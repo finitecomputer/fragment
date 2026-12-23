@@ -236,7 +236,7 @@ pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a mover that never says it stopped the old agent holds the move (mover_down) within the hour", m["state"] == "held" && m["reason"] == "mover_down", &m);
     let list = admin("GET", "")?;
     let row = list.body["moves"].as_array().and_then(|ms| ms.iter().find(|m| m["old"] == a1.as_str())).cloned().unwrap_or_default();
-    s.ok("staff see it held, with its reason and no command, and no name or email", list.status == 200 && row["state"] == "held" && row["reason"] == "mover_down" && row["command"].is_null() && !list.text.contains(&alice_n.email) && !list.text.contains("Old "), &row);
+    s.ok("staff see it held, with its reason and no command, and no name or email", list.status == 200 && row["state"] == "held" && row["reason"] == "mover_down" && row["command"].is_null() && [&alice_n, &dave_n, &nobody].iter().all(|n| !list.text.contains(&n.email)) && !list.text.contains("Old "), &row);
     let r = op_cli(s, api, &home, &key, &["retry", &a1]);
     let stale = mover.report_as(&a1, &cmd.id, 9, event("stopped"))?;
     s.ok(
@@ -603,7 +603,53 @@ pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     );
     lever(json!({ "op": "clock", "offsetMs": 0 }))?;
     offset.set(0);
-    offer(s, api, &mover, &run, &later_by, &state)
+    offer(s, api, &mover, &run, &later_by, &state)?;
+    passed_email(s, api, &mover, &run)
+}
+
+/// An email that passes to another person (IT gives a leaver's address to
+/// someone new): on a box, which binds by email, a roster's row is
+/// whoever holds its email now, never whoever held it when they were
+/// bound; elsewhere a row names a WorkOS user, whose email changing
+/// changes nothing. Valid: the row's person is offered it and answers it;
+/// invalid: the other, bound by that email before or holding it now, is
+/// offered nothing and answers none (404); replay: reading again changes
+/// nothing.
+fn passed_email(s: &mut Suite, api: &Api, mover: &Mover, run: &str) -> Result<()> {
+    let fay = api.person()?;
+    let was = Api::email_of(&fay);
+    let p1 = format!("{run}-p1");
+    let roster = Roster { snapshot: format!("{run}-s10"), observed_ms: 1_800_000_000_000, people: vec![person(&named(s, &was), &[&p1])] };
+    anyhow::ensure!(mover.push(&roster)?.status == 200, "fay's roster");
+    let offered = |who: &fragment_nip98::Keys| -> Result<(Vec<String>, Vec<String>)> {
+        let n = api.signed(who, "GET", "/api/notices", None)?;
+        let o = api.signed(who, "GET", "/api/migrations/offers", None)?;
+        anyhow::ensure!(n.status == 200 && o.status == 200, "notices and offers: {n} {o}");
+        let notices = n.body["notices"].as_array().cloned().unwrap_or_default().iter().filter(|n| n["kind"] == "move_offer").map(|n| n["id"].as_str().unwrap_or("").to_string()).collect();
+        let offers = o.body["offers"].as_array().cloned().unwrap_or_default().iter().map(|o| o["old"].as_str().unwrap_or("").to_string()).collect();
+        Ok((notices, offers))
+    };
+    let bound = offered(&fay)?;
+    anyhow::ensure!(bound.0 == [format!("move:{p1}")], "fay is offered hers: {bound:?}");
+    // her email changes at the provider, and she signs in again; her old
+    // address is another person's now
+    let renamed = format!("{run}-fay.renamed@e2e.test");
+    s.workos.set_email(&s.workos.user(&was).id, &renamed);
+    api.sign_in(&renamed)?;
+    let gus = fragment_nip98::Keys::generate();
+    let session = api.sign_in(&was)?;
+    anyhow::ensure!(api.approve(&session, &gus)?.status == 200, "gus signs in with fay's old address");
+    let (row, other) = if s.on_celld() { (&gus, &fay) } else { (&fay, &gus) };
+    let (theirs, not_theirs) = (offered(row)?, offered(other)?);
+    let (again, again_not) = (offered(row)?, offered(other)?);
+    let at = format!("/api/migrations/offers/{p1}/later");
+    let (refused, answered) = (api.signed(other, "POST", &at, None)?, api.signed(row, "POST", &at, None)?);
+    s.ok(
+        "an email that passes to another person: on a box the row is whoever holds its email now (elsewhere its WorkOS user's, whatever their email), offered and answered by them alone; the other, bound by it before or holding it now, is offered nothing and answers none (404); reading again changes nothing",
+        theirs == (vec![format!("move:{p1}")], vec![p1.clone()]) && not_theirs == (vec![], vec![]) && again == theirs && again_not == not_theirs && refused.status == 404 && answered.status == 200 && answered.body["state"] == "later",
+        json!([s.on_celld(), theirs, not_theirs, again, again_not, refused.status, answered.body]),
+    );
+    Ok(())
 }
 
 /// F4: the offer, told as a notice that must be answered (`GET
