@@ -2521,17 +2521,38 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     // its admin
     let session = api.sign_in(&Api::email_of(&admin))?;
     let page = page_of(b, api, &session, "/settings")?;
+    // its Keys: a group of the org's section (its head, its cards, the row that adds one)
     let keys = "#settings-org-keys";
-    let shown = view(b, &page, &format!("location.pathname === '/settings' && document.querySelectorAll('{keys} .secret-card').length === 2"), wait);
-    let cards = b.eval(&page, &format!("[...document.querySelectorAll('{keys} .secret-card')].map((c) => [c.dataset.secret, c.dataset.org, c.querySelector('.provider-foot')?.textContent])"))?;
+    let grid = "[data-org-keys]";
+    let shown = view(b, &page, &format!("location.pathname === '/settings' && !!document.querySelector('{keys}') && document.querySelectorAll('{grid} .secret-card').length === 2"), wait);
+    let cards = b.eval(&page, &format!("[...document.querySelectorAll('{grid} .secret-card')].map((c) => [c.dataset.secret, c.dataset.org, c.querySelector('.provider-foot')?.textContent])"))?;
     s.ok(
         "an org's admin sees its keys under Settings → Org's Keys, each with how many of its people may use it: one named who has left the org counts for no one",
         shown && cards == json!([["team-linear", org_name, "2 people"], ["team-notion", org_name, "1 person · Header: x-api-key"]]),
         &cards,
     );
+    // Paul, #1953: "literally missing spacing between the list of keys and
+    // the add key button". The row that adds one stands apart from the cards
+    // above it, its icon apart from its words, under Keys as under Secrets
+    // (measured whatever holds them: the cards' bottom to the button, and the
+    // margin of what holds Add secret)
+    let apart = b.eval(
+        &page,
+        "(() => { const by = (b) => [...b.closest('.settings-section').querySelectorAll('.provider-grid')].filter((g) => g.getBoundingClientRect().bottom <= b.getBoundingClientRect().top + 1).pop(); \
+         const below = (b) => { const g = b && by(b); return g ? Math.round(b.getBoundingClientRect().top - g.getBoundingClientRect().bottom) : null; }; \
+         const icon = (b) => b ? Math.round(b.querySelector('span').getBoundingClientRect().left - b.querySelector('svg').getBoundingClientRect().right) : null; \
+         const key = document.querySelector('[data-action=add-org-key]'), secret = document.querySelector('#settings-secrets [data-action=add-secret]'); \
+         return { below_keys: below(key), add_secret_row: secret ? parseFloat(getComputedStyle(secret.parentElement).marginTop) : null, key_icon: icon(key), secret_icon: icon(secret) }; })()",
+    )?;
+    let at_least = |k: &str, px: f64| apart[k].as_f64().is_some_and(|v| v >= px);
+    s.ok(
+        "the row that adds a key, or a secret, stands apart from the cards above it, its icon apart from its words",
+        at_least("below_keys", 12.0) && at_least("add_secret_row", 12.0) && at_least("key_icon", 4.0) && at_least("secret_icon", 4.0),
+        &apart,
+    );
     shoot(b, &page, "org-keys-admin", keys)?;
-    let sheet = format!("{keys} dialog[data-secret-sheet=\"team-linear\"]");
-    if !act(s, b, &page, "an org's key's sheet", &format!("(() => {{ const o = document.querySelector('{keys} [data-secret=\"team-linear\"] [data-action=open]'); if (!o) return false; o.click(); return true; }})()"))? {
+    let sheet = format!("{grid} dialog[data-secret-sheet=\"team-linear\"]");
+    if !act(s, b, &page, "an org's key's sheet", &format!("(() => {{ const o = document.querySelector('{grid} [data-secret=\"team-linear\"] [data-action=open]'); if (!o) return false; o.click(); return true; }})()"))? {
         return Ok(());
     }
     let opened = b.until(&page, &format!("!!document.querySelector('{sheet}')?.open"), wait);
@@ -2541,8 +2562,12 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     )?;
     let has = |person: &str, pressed: &str, note: Value| rows.as_array().is_some_and(|l| l.contains(&json!([person, pressed, note])));
     s.ok(
-        "its sheet lists who may use it: each of the org's people, switched on where named, and one named who has left the org, with no access",
-        opened && rows.as_array().is_some_and(|l| l.len() == 3) && has(&admin_id, "true", Value::Null) && has(&mate_id, "true", Value::Null) && has(&gone_id, "true", json!("Left your org: no access")),
+        "its sheet lists whose agents can use it: each of the org's people, switched on where named, and one named who has left the org, with no access and no switch left on (a button that takes them off)",
+        opened
+            && rows.as_array().is_some_and(|l| l.len() == 3)
+            && has(&admin_id, "true", Value::Null)
+            && has(&mate_id, "true", Value::Null)
+            && rows.as_array().is_some_and(|l| l.contains(&json!([gone_id, Value::Null, "No longer in your org: their agents can't use it"]))),
         &rows,
     );
     shoot(b, &page, "org-keys-sheet", &sheet)?;
@@ -2566,11 +2591,11 @@ fn org_keys_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Pat
     let shown = view(b, &page, &format!("location.pathname === '/settings' && !!document.querySelector('{theirs}')"), wait);
     let row = b.eval(
         &page,
-        &format!("(() => {{ const c = document.querySelector('{theirs}'); return [c?.dataset.org, c?.querySelector('.provider-foot')?.textContent, c?.querySelectorAll('button').length, !!document.querySelector('.secret-card[data-secret=\"team-notion\"]'), !!document.getElementById('settings-org-keys')]; }})()"),
+        &format!("(() => {{ const c = document.querySelector('{theirs}'); return [c?.dataset.org, c?.querySelector('.provider-foot')?.textContent, c?.querySelectorAll('button').length, !!document.querySelector('.secret-card[data-secret=\"team-notion\"]'), !!document.getElementById('settings-org-keys'), document.querySelector('#settings-org-keys-yours h3')?.textContent ?? null]; }})()"),
     )?;
     s.ok(
-        "a person an org's key names sees it under Secrets as their org's, with nothing to press; a key naming others not at all, and no Keys of the org's",
-        shown && row == json!([org_name, format!("From {org_name}"), 0, false, false]),
+        "a person an org's key names sees it under Secrets, From your org, that their agents can use it, with nothing to press; a key naming others not at all, and no Keys of the org's",
+        shown && row == json!([org_name, "Your agents can use it", 0, false, false, "From your org"]),
         &row,
     );
     shoot(b, &page, "org-keys-person", theirs)?;

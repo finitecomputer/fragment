@@ -999,6 +999,8 @@ label.settings-line { cursor: pointer; }
   .settings-section :is(.settings-line-with-action:not(:has(.settings-switch)), .settings-action-line) .settings-control :is(button, input, label.quiet) { width: 100%; max-width: none; justify-content: center; }
   .settings-section :is(.settings-line-with-action:not(:has(.settings-switch)), .settings-action-line) .settings-control .row { align-self: stretch; }
   .settings-section > :is(.quiet, .agent-add-open) { align-self: stretch; justify-content: center; }
+  .settings-section > .add-row { align-self: stretch; flex-direction: column; }
+  .add-row > button { justify-content: center; }
   .settings-section > .settings-actions { flex-direction: column; align-items: stretch; }
   .settings-section > .settings-actions > button { width: 100%; justify-content: center; }
   /* an agent's summary two to a line on a phone */
@@ -1017,7 +1019,7 @@ label.settings-line { cursor: pointer; }
    12 px apart (the grid's gap), and a group 30 px under the one before, as the
    first is under the intro (its 12 px padding, and this 14 px) */
 .provider-group-head { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; margin: 14px 0 12px; padding: 0 2px; }
-.provider-grid + .provider-group-head { margin-top: 28px; }
+:is(.provider-grid, .add-row) + .provider-group-head { margin-top: 28px; }
 .provider-group-head h3 { margin: 0; font: var(--type-body-strong); }
 .provider-group-head p { margin: 0; font: var(--type-body-sm); color: var(--text-tertiary); }
 .provider-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; width: 100%; }
@@ -1078,7 +1080,6 @@ label.settings-line { cursor: pointer; }
 .secret-add-form { display: flex; flex-direction: column; gap: 12px; }
 .secret-field-label { display: flex; flex-direction: column; gap: 5px; font: var(--type-body-sm); color: var(--text-secondary); }
 .secret-field-label input, .secret-field-label select { font: var(--type-field); height: 34px; width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
-.secret-actions-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .secret-app-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 0; }
 .secret-app-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .secret-app-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
@@ -1177,8 +1178,13 @@ label.settings-line { cursor: pointer; }
 /* Settings' Agents: an agent's role, and another agent to add (agent-settings.js) */
 .agent-role-label::after { content: none; }
 :is(.settings-section, .agent-dialog) input.agent-role { width: 100%; height: 36px; }
-/* New agent: one button, which opens its dialog */
-.settings-section > .agent-add-open { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; margin: 14px 2px 4px; }
+/* The add row under a section's cards (New agent, Add secret, an org's
+   Add key): one button, or a row of them, apart from the cards above,
+   each its icon beside its words; on a phone, each the row's width */
+.agent-add-open { display: inline-flex; align-items: center; gap: 6px; }
+.settings-section > :is(.agent-add-open, .add-row) { margin: 14px 2px 4px; }
+.settings-section > .agent-add-open { align-self: flex-start; }
+.add-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .agent-add-open svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; }
 /* an agent's settings as text, each its label above it (agent-settings.js
    `summaryOf`), edited in a dialog; a new agent asked in one, which says it

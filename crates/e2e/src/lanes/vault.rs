@@ -166,7 +166,7 @@ fn org_keys(s: &mut Suite, api: &Api) -> Result<Option<OrgKept>> {
     s.ok(
         ORG_KEYS[4],
         stranger.status == 400
-            && stranger.body["message"].as_str().is_some_and(|m| m.contains(&fay_id) && m.contains("in no seat"))
+            && stranger.body["message"].as_str().is_some_and(|m| m.contains(&fay_id) && m.contains("isn't in your org"))
             && no_npub.status == 400
             && agents.status == 400
             && elsewhere.status == 409

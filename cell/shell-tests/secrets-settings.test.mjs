@@ -730,18 +730,28 @@ const GONE = "npub1gone";
 const acme = { id: "org-0123456789abcdef", members: [{ id: "mem-1", person: ADA, email: "ada@example.com" }, { id: "mem-2", person: BEA, email: "bea@example.com" }, { id: "mem-3", person: null, email: "offered@example.com" }] };
 const mailchimp = () => ({ name: "mailchimp", hosts: ["us1.api.mailchimp.com"], place: {}, agents: [], people: [ADA], setAt: 1700000000000, revision: "rev1" });
 const orgVault = (secrets, admin = true, id = "org-0123456789abcdef") => ({ org: "Acme", id, admin, secrets });
+// the org's Keys, drawn into its section (billing.js `withKeys`): here, into a box of its own
+const section = (nodes) => (nodes ? Object.assign(new Node("section", "settings-section"), { children: nodes }) : null);
 
 test("an org's admin chooses who of its people may use each key, at /api/vault/org, and never names an agent", async () => {
   const { orgKeys, calls, reopened } = setup();
-  assert.equal(orgKeys(orgVault([mailchimp()], false), acme), null, "a person who is no admin keeps no keys here");
-  assert.equal(orgKeys(orgVault([mailchimp()], true, "org-fedcba9876543210"), acme), null, "keys read for one org, people for another (moved between the reads): nothing to write with");
-  const box = orgKeys(orgVault([mailchimp()]), acme);
+  assert.equal(section(orgKeys(orgVault([mailchimp()], false), acme)), null, "a person who is no admin keeps no keys here");
+  assert.equal(section(orgKeys(orgVault([mailchimp()], true, "org-fedcba9876543210"), acme)), null, "keys read for one org, people for another (moved between the reads): nothing to write with");
+  const box = section(orgKeys(orgVault([mailchimp()]), acme));
+  // Connections' pattern: its head, its cards, the row that adds one, each the section's own
+  assert.deepEqual(box.children.map((n) => [n.tag, n.className]), [["header", "provider-group-head"], ["div", "provider-grid"], ["div", "add-row"], ["dialog", "provider-sheet secret-sheet"]]);
+  assert.equal(box.children[0].id, "settings-org-keys");
   const card = walk(box).find((n) => n.dataset?.secret === "mailchimp");
   assert.equal(card.dataset.org, "Acme");
   assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "1 person"));
   // one it names who has left the org counts for no one
-  const left = walk(orgKeys(orgVault([{ ...mailchimp(), people: [ADA, BEA, GONE] }]), acme)).find((n) => n.className === "provider-foot");
+  const left = walk(section(orgKeys(orgVault([{ ...mailchimp(), people: [ADA, BEA, GONE] }]), acme))).find((n) => n.className === "provider-foot");
   assert.equal(left.textContent, "2 people", "its people still in the org");
+  // one naming no one still in the org is in use by no one, and says so
+  const none = walk(section(orgKeys(orgVault([{ ...mailchimp(), people: [GONE] }]), acme)));
+  assert.equal(none.find((n) => n.className === "provider-foot").textContent, "No one selected");
+  assert.equal(none.find((n) => n.className === "provider-state-name").textContent, "No one selected");
+  assert.ok(none.some((n) => n.className === "provider-light"), "its light off");
   const switches = walk(card).filter((n) => n.className === "provider-switch");
   assert.deepEqual(switches.map((n) => [n.dataset.person, n.getAttribute("aria-pressed")]), [[ADA, "true"], [BEA, "false"]], "those who said yes, not an offer");
   await switches[1].onclick();
@@ -762,7 +772,7 @@ test("an org's admin chooses who of its people may use each key, at /api/vault/o
 
 test("an org's key is added for the people chosen, or for no one yet, never over one it keeps", async () => {
   const { orgKeys, calls } = setup();
-  const box = orgKeys(orgVault([mailchimp()]), acme);
+  const box = section(orgKeys(orgVault([mailchimp()]), acme));
   const dialog = walk(box).find((n) => n.dataset?.addSecret === "org");
   const form = walk(dialog).find((n) => n.tag === "form");
   const field = (f) => walk(form).find((n) => n.dataset?.field === f);
@@ -770,7 +780,7 @@ test("an org's key is added for the people chosen, or for no one yet, never over
   field("value").value = "v";
   await form.onsubmit({ preventDefault() {} });
   assert.equal(calls.length, 0, "a name it keeps");
-  assert.match(sheetSays(dialog), /Acme already keeps mailchimp/);
+  assert.match(sheetSays(dialog), /Your org already keeps a key named mailchimp/);
   field("name").value = "sendgrid";
   field("hosts").value = "api.sendgrid.com";
   walk(form).find((n) => n.dataset?.person === BEA).onclick();
@@ -779,11 +789,13 @@ test("an org's key is added for the people chosen, or for no one yet, never over
   assert.equal(field("value").value, "", "cleared once saved");
 });
 
-test("one who left the org is shown without access, and let go as the key is next set", async () => {
+test("one who left the org is shown without access, with no switch to show on, and let go as the key is next set", async () => {
   const { orgKeys, calls } = setup();
-  const box = orgKeys(orgVault([{ ...mailchimp(), people: [ADA, GONE] }]), acme);
+  const box = section(orgKeys(orgVault([{ ...mailchimp(), people: [ADA, GONE] }]), acme));
   const card = walk(box).find((n) => n.dataset?.secret === "mailchimp");
-  assert.ok(walk(card).some((n) => n.textContent === "Left your org: no access"));
+  assert.ok(walk(card).some((n) => n.textContent === "No longer in your org: their agents can't use it"));
+  const gone = walk(card).find((n) => n.dataset?.person === GONE);
+  assert.deepEqual([gone.className, gone.textContent, gone.getAttribute("aria-pressed")], ["quiet", "Remove", null], "a button to take them off, not a switch left on");
   const hosts = walk(card).find((n) => n.className === "provider-key secret-hosts-form");
   walk(hosts).find((n) => n.tag === "input").value = "us2.api.mailchimp.com";
   await hosts.onsubmit({ preventDefault() {} });
@@ -796,7 +808,7 @@ test("an org's admin named on its key is told why an edit is refused in the shee
     throw Object.assign(new Error("at most 8 hosts"), { status: 400 });
   };
   const { orgKeys, secretsSection } = setup(null, undefined, vaultApi, null, undefined, false, [], { id: ADA });
-  const keys = orgKeys(orgVault([mailchimp()]), acme);
+  const keys = section(orgKeys(orgVault([mailchimp()]), acme));
   // Settings draws its Secrets too, where the same key is theirs to read
   secretsSection({ secrets: [] }, null, orgVault([mailchimp()]));
   const card = walk(keys).find((n) => n.dataset?.secret === "mailchimp");
@@ -809,13 +821,18 @@ test("an org's admin named on its key is told why an edit is refused in the shee
   assert.match(sheetSays(sheet), /at most 8 hosts/);
 });
 
-test("a person an org's key names sees it under Secrets as their org's, with nothing to press; one naming others not at all", () => {
+test("a person an org's key names sees it under Secrets, apart, as their org's, with nothing to press; one naming others not at all", () => {
   const { secretsSection } = setup(undefined, undefined, null, null, undefined, false, [], { id: ADA });
   const other = { ...mailchimp(), name: "sendgrid", people: [BEA] };
   const s = secretsSection({ secrets: [github()] }, null, orgVault([mailchimp(), other]));
   const card = walk(s).find((n) => n.dataset?.secret === "mailchimp");
   assert.equal(card.dataset.org, "Acme");
-  assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "From Acme"));
+  assert.ok(walk(card).some((n) => n.className === "provider-foot" && n.textContent === "Your agents can use it"));
+  // under a head of its own, after their own secrets and the row that adds one
+  const kids = s.children.map((n) => n.className);
+  const head = s.children.find((n) => n.id === "settings-org-keys-yours");
+  assert.equal(walk(head).find((n) => n.tag === "h3").textContent, "From your org");
+  assert.ok(kids.indexOf("add-row") < s.children.indexOf(head) && s.children.indexOf(head) < s.children.indexOf(walk(s).find((n) => n.className === "provider-grid" && n.children.includes(card))));
   assert.deepEqual(walk(card).filter((n) => n.tag === "button" || n.tag === "dialog" || n.tag === "input"), [], "no value, no edit");
   assert.equal(walk(s).find((n) => n.dataset?.secret === "sendgrid"), undefined);
   assert.ok(walk(s).find((n) => n.dataset?.secret === "github" && !n.dataset.org), "their own beside it");

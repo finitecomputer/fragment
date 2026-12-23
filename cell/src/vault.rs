@@ -491,14 +491,14 @@ async fn org(env: &Env, url: &Url, person: &str, method: Method, rest: &[&str], 
         if method == Method::Get {
             return crate::json_response::json_response(&OrgSecretList { org: None, id: None, admin: false, secrets: vec![] });
         }
-        return Err(CellError::new(ErrorCode::Forbidden, "you are in no org: an org's admins set its secrets"));
+        return Err(CellError::new(ErrorCode::Forbidden, "You're not in an org. Only an org's admins manage its keys."));
     };
     // a write names the org its page was drawn for: someone in another org
     // since writes into neither (a key meant for one never lands in the next)
     if method != Method::Get {
         match url.query_pairs().find(|(k, _)| k == "org").map(|(_, v)| v.into_owned()) {
-            None => return Err(CellError::invalid("an org's secret is set or removed for the org it is meant for (`?org=<id>`)")),
-            Some(meant) if meant != org.id => return Err(CellError::new(ErrorCode::Conflict, format!("you are in {} now, not the org this was meant for: nothing was changed", org.name))),
+            None => return Err(CellError::invalid("Name the org this key is for (`?org=<id>`).")),
+            Some(meant) if meant != org.id => return Err(CellError::new(ErrorCode::Conflict, "Your org changed since this page opened. Nothing was saved: open Settings again.")),
             Some(_) => {}
         }
     }
@@ -513,12 +513,12 @@ async fn org(env: &Env, url: &Url, person: &str, method: Method, rest: &[&str], 
         return crate::json_response::json_response(&OrgSecretList { org: Some(org.name), id: Some(org.id), admin, secrets });
     }
     if !admin {
-        return Err(CellError::new(ErrorCode::Forbidden, format!("only {}'s admins set and remove its secrets", org.name)));
+        return Err(CellError::new(ErrorCode::Forbidden, "Only your org's admins manage its keys."));
     }
     let (answer, mut told) = match (method, rest) {
         (Method::Put, [name]) => {
             if let Some(p) = strangers.first() {
-                return Err(CellError::invalid(format!("{p} is in no seat of {}: name only its people", org.name)));
+                return Err(CellError::invalid(format!("{p} isn't in your org. Choose only people in it.")));
             }
             let raw: Box<RawValue> = crate::json_body(body)?;
             let answer = ask(env, &vault, &op_path("org-put", name)?, Some(&raw)).await?;

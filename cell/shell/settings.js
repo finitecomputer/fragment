@@ -259,6 +259,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const [ledger, mySeat, linked, uses, vault, orgVault, me] = reads.map((r) => r.value ?? null);
     // Settings → Org's Keys, under its seats (billing.js `orgSection`)
     billingHelpers.orgKeys = (org) => orgKeys?.(orgVault, org) ?? null;
+    billingHelpers.orgKeysKept = () => (orgVault?.admin ? orgVault.secrets?.length ?? 0 : 0) > 0;
     // who they are now: a place paired or disconnected, or an app connected,
     // in another tab, a picture changed there (the page's own copy, its
     // sidebar's, follows)

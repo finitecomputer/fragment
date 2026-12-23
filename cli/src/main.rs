@@ -1508,7 +1508,8 @@ enum VaultCmd {
     /// masked field for a new secret, or for one they already keep Allow,
     /// Replace (a new value) and Decline (ask by its name to add a host);
     /// you never see the value. If a provider refused the one they keep,
-    /// ask again with `--replace`
+    /// ask again with `--replace`. A key their org lets your agents use is
+    /// given at once, with no card
     /// Waits for their answer (at most 10 minutes) unless `--no-wait` is
     /// given, then prints the stand-in to send in its place, toward the
     /// hosts it works with
@@ -1640,8 +1641,8 @@ fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::
     };
     json_exit(j, &json!({ "ask": at, "placeholder": given.as_ref().map(|g| &g.placeholder), "hosts": given.as_ref().map(|g| &g.hosts) }));
     match (at.state, given) {
-        (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
-        (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
+        (AskState::Saved, Some(g)) => println!("{name} is ready: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
+        (AskState::Saved, None) => println!("{name} is kept, but may go to no host yet: ask your person where it should go"),
         (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
         _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name") })),
     }

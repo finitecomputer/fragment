@@ -512,10 +512,11 @@ export async function billingSections(helpers, ledger, mine, back) {
   }
   // a trial is for a seat of one (docs/billing.md, "Trials"): no seat is added while it runs
   const trial = !!seat?.trialEnds;
-  // an org's keys are for its people: drawn in its section, once someone
-  // else is in it (an admin alone, as every seat bought makes one, keeps
-  // their own under Secrets)
-  if (!alone) return org ? [billing, withKeys(orgSection(org, offer, mine.pays, trial), org)] : [billing];
+  // an org's keys are for its people: drawn in its section once someone
+  // else is in it, or while it keeps one (an admin left alone still
+  // changes or removes it); an admin alone, as every seat bought makes
+  // one, keeps their own under Secrets
+  if (!alone || (org && h.orgKeysKept?.())) return org ? [billing, withKeys(orgSection(org, offer, mine.pays, trial), org)] : [billing];
   // an admin alone adds seats for others: where something is sold, or by invoice
   const invoiced = !!org?.invoiced || mine.invoiced;
   if (!offer && !invoiced) return [billing];
@@ -557,7 +558,7 @@ function portal() {
 // `orgKeys`, FIN-1299), where its keys were read.
 function withKeys(box, org) {
   const keys = org.error ? null : h.orgKeys?.(org);
-  if (keys) box.append(keys);
+  if (keys) box.append(...keys);
   return box;
 }
 
