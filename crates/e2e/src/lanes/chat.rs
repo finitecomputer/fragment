@@ -417,8 +417,17 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
         json!({ "shell": shell_side, "frame": frame_side })
     };
     let recording = "document.getElementById('record').classList.contains('on')";
-    // a press on its mic, as a hand makes it, in the frame
+    // a press on its mic, as a hand makes it, in the frame, once a hand
+    // could see it there: the chat's page drawn in the frame, then the
+    // shell drawn around it. The frame is another site's, a process of its
+    // own, and Chrome sends a press inside it only once the shell's drawing
+    // says where it is; a press that came as the page said it was ready,
+    // before it was drawn, went to the shell's <iframe> instead and asked
+    // nothing (master's CI, 2026-12-21 and twice on 12-22)
+    let drawn = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
     let press_mic = |chrome: &mut Browser| -> Result<()> {
+        chrome.eval_in_frame(&shell, chat, drawn)?;
+        chrome.eval(&shell, drawn)?;
         let f = chrome.eval(&shell, &format!("(() => {{ const r = document.querySelector({frame_of}).getBoundingClientRect(); return [r.x, r.y]; }})()"))?;
         let b = chrome.eval_in_frame(&shell, chat, "(() => { const r = document.getElementById('record').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")?;
         let at = |i: usize| f[i].as_f64().unwrap_or(0.0) + b[i].as_f64().unwrap_or(0.0);
