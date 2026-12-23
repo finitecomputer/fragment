@@ -79,7 +79,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | `durable_objects`: Fragment, Principal, Registry, Ledger, SearchIndex, Vault | yes | works | |
 | Wasm modules of their own in the cell's Worker (SearchIndex's, `cell/build/search-index`; the Computer's, `cell/build/computer`; the Registry's, `cell/build/registry`), each imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
 | `durable_objects`: Computer | yes; with no engine, its `ctx.container` not running | works on the krun engine | seam 2. With no engine, no computers: `FRAGMENT_COMPUTER_IMAGE` unset, so a computer is refused, typed ("this deployment makes no computers"); its container host finds no container running, so a person's wipe still empties their computer's rows |
-| `durable_objects`: Migrations, and R2 `STAGE` | yes | works, configured | the move from the old platform (docs/migrations.md): on when a box's config names `migrations` (self-host/move-agents.md), its roster's people bound by email (`FRAGMENT_MIGRATIONS_BINDS_BY=email`), its stages in the box's own bucket; the `move` e2e sections run on celld |
+| `durable_objects`: Migrations, and R2 `STAGE` | yes | works, configured, but for files of 1 MiB or more | the move from the old platform (docs/migrations.md): on when a box's config names `migrations` (self-host/move-agents.md), its roster's people bound by email (`FRAGMENT_MIGRATIONS_BINDS_BY=email`), its stages in the box's own bucket; the `move` e2e sections run on celld. An import's files of 1 MiB or more are copied on the platform (`…/copy`), which celld refuses (found 56): until it can, such an import fails and its move is held (`move-big` fails on celld) |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
 | `durable_objects.code_update_strategy` | accepted, no effect | works | celld reads the bindings alone; `celld dev` deploys once (`--no-watch`), and the e2e's reload restarts the node |
 | `services` (`ADMIN`: the operators' admin Worker; `CLEANER`: the disks' cleaner) | yes, `Fetcher`, to each co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
@@ -103,6 +103,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | `compatibility_flags`: `containers_pid_namespace` | accepted, no effect | works | each krun container is a VM of its own |
 | `build` | refused | n/a | dropped by the render (`DROPPED`): worker-build has run (`cargo xtask build`) |
 | A streamed request body forwarded to an object | its length carried, as workerd's (found 47, fixed in the fork) | works | |
+| An R2 object's body sent on as an object's request body | refused: "the body stream is not owned" | broken | found 56: the move's stage `copy` |
 | `CF-Connecting-IP` | not set | degraded | every CLI code's ask counts as one address, `unnamed`, unless a front proxy sets the header (found 48) |
 | Cache API (`caches.default`) | yes, per node, in memory, per script (finitecomputer/celld#38): kept as Cloudflare's rules say, at most 64 MiB (`CELLD_CACHE_API_MAX_BYTES`) and 65,536 entries; a restart empties it; a `Range` or conditional request misses | works | the admin Worker's glance (cell/src/glance.rs) keeps its read of the logs for two minutes |
 | HTMLRewriter, cron triggers | | n/a | the cell uses none |
@@ -804,6 +805,16 @@ The old lane's numbering is kept.
     more nodes another follower can witness, so `fleet` may hold there
     (untested). This goes when celld takes over a two-node fleet's cells
     on `fleet`.
+56. **celld refuses an R2 object's body as an object's request body**
+    ("durable object: the body stream is not owned"). The move's stage
+    `copy` reads a range of the stage from R2 and streams it into the
+    agent's fragment's blobs, so an import's files of 1 MiB or more, kept
+    as blobs, never arrive, and its move is held. celld treats only a
+    request's own body as transferable; a response's stream (R2's,
+    `fetch`'s) is not, and its ids are sequential, so taking one by its
+    id needs an owner first. `move-big` fails on celld until then. This
+    goes when celld hands a response's stream to an object, as workerd
+    does.
 
 Fixed since, in the fork or here:
 

@@ -28,6 +28,9 @@ row for each of your organisation's agents. You fill in the rest. The
 box mover reads it again every minute, so a change you save takes
 effect within a minute. Keep its header row as it is. Other columns,
 such as sizes and notes, are yours, and the box mover ignores them.
+Every row needs as many fields as the header, even blank ones. If a row
+is short or long, the box mover changes nothing until it's fixed, so it
+never reads an address from the wrong column.
 
 | Column | Says |
 |---|---|
@@ -35,7 +38,7 @@ such as sizes and notes, are yours, and the box mover ignores them.
 | `Agent` | Its name, as its person sees it in the offer. |
 | `Current sign-in email` | The email its person signs in to Finite's hosted service with. |
 | `Needs a new @example.org address` | `yes` when that email can't sign in to your box (a personal address, say). |
-| `New address` | The email its person signs in to your box with. Fill it in when the row needs one. When it's blank, the current email is used, unless the row needs a new one. |
+| `New address` (or `New address (IT fills in)`) | The email its person signs in to your box with. Fill it in when the row needs one. When it's blank, the current email is used, unless the row needs a new one. Keep one column of this name. |
 | `Bring over` | Optional. Blank or `no`: not yet. `yes`: offer it now. A date, such as `2027-01-15`: offer it from that day. Without this column, a row is offered as soon as it has an address and Finite has delivered its files. |
 
 Rows with the same address are one person's: they're offered all their
@@ -129,7 +132,9 @@ its status. It never prints an email. Then a summary:
 {"offered":1,"rows":2,"bound":0,"withdrawn":0,"replay":false}
 ```
 
-It then prints a line for each agent it delivers to your box.
+It then prints a line for each agent it delivers to your box. It
+delivers several at once, so one person's large agent doesn't hold up
+anyone else's.
 
 ## For each agent
 
@@ -204,7 +209,7 @@ It lists each agent's move by its Agent ID:
 | `waiting: not marked to bring over` | Put `yes` in `Bring over` when it should be offered. |
 | `waiting: bring over from <date>` | Nothing: it's offered on that day. |
 | `waiting: its files are not staged yet` | Finite hasn't delivered them yet, or the folder isn't named by its Agent ID. |
-| `waiting: its zip holds Brains, and no brains.json beside it yet` | Ask Finite for its `brains.json`. It says which Brain folders were open to only some of a team. |
+| `waiting: its zip holds Brains, and no brains.json beside it yet` | Ask Finite for its `brains.json`. It says which Brain folders were open to only some of a team. Finite writes it for that agent's files: one written for another agent's is refused. |
 | `refused: …` | The row can't be used as it is. The line says why: an Agent ID on two rows, say, or an address that isn't an email. |
 
 If the list can't be read, or the staged folder isn't there (a drive
