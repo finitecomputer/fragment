@@ -44,6 +44,7 @@ pub(crate) mod billing;
 pub(crate) mod calls;
 pub(crate) mod content;
 pub(crate) mod invites;
+pub(crate) mod moves;
 pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod places;

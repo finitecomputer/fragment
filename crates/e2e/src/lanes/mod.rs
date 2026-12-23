@@ -71,6 +71,7 @@ mod phone;
 mod pipe_live;
 mod offload;
 mod orgs;
+mod org_fragments;
 mod seat_history;
 mod plane;
 mod platform_agents;
@@ -197,6 +198,7 @@ const LANES: &[Lane] = &[
     members_only::members_only,
     finite_private::finite_private,
     orgs::orgs,
+    org_fragments::org_fragments,
     seat_history::seat_history,
     billing::billing,
     governance::governance,
@@ -269,7 +271,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
     &["shell-ui", "export", "computer-room", "computer-damage", "agent-own", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
     &[
-        "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
+        "chat", "billing-page", "org-fragments", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
         "home",
     ],

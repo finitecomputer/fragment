@@ -31,6 +31,7 @@ mod billing;
 mod connection_signin;
 mod content;
 mod invites;
+mod moves;
 mod oauth;
 mod offers;
 mod orgs;
@@ -66,6 +67,7 @@ pub struct RegistryCell {
     /// The calls answered (or refused) since this cell started, the hooks'
     /// aside: what a test counts a request's Registry round trips by.
     calls: Cell<u64>,
+    app_admin_reads: Cell<u64>,
     /// The calls refused since this cell started for their release
     /// (`routed::refused`): another's, or the hook's stand-in. Not in `calls`.
     skewed: Cell<u64>,
@@ -93,6 +95,10 @@ pub struct RegistryCell {
     /// import to make at each person's (connection_signin.rs `turn`). In
     /// memory, as `finishing`.
     deciding: RefCell<fragment_core::connection_accounts::Deciding>,
+    /// The fragments whose move's yes is under way (object/moves.rs
+    /// `answer_move`), its `ApplyMove` awaited: a no, a withdraw or another
+    /// offer of one waits for it (409). In memory, as `finishing`.
+    answering: RefCell<std::collections::BTreeSet<String>>,
     /// Its schema as it started (schema.rs): ready, or refused, which
     /// refuses every sign-in and key until newer code or a reset.
     schema: crate::schema::Schema,
@@ -116,12 +122,14 @@ impl DurableObject for RegistryCell {
             down_for: RefCell::new(None),
             skew_for: RefCell::new(None),
             calls: Cell::new(0),
+            app_admin_reads: Cell::new(0),
             skewed: Cell::new(0),
             hold_ms: Cell::new(0),
             fail_wipe_rows: Cell::new(0),
             cli_begins,
             finishing: RefCell::default(),
             deciding: RefCell::default(),
+            answering: RefCell::default(),
             schema,
         }
     }
@@ -208,7 +216,7 @@ struct KeyHolderRow {
 /// fault.
 fn joined_identity(id: String, kind: Option<IdentityKind>, owner: Option<String>, held: Option<Role>, named_by: &str) -> CellResult<Identity> {
     match kind {
-        Some(kind) => Ok(Identity { id, kind, owner, held }),
+        Some(kind) => Ok(Identity { id, kind, owner, held, admin_of: None }),
         None => Err(CellError::host(format!("{named_by} names a missing identity {id}"))),
     }
 }
@@ -332,7 +340,7 @@ impl RegistryCell {
 
     fn identity(&self, id: &str) -> CellResult<Option<Identity>> {
         let row = self.row::<IdentityRow>("SELECT kind, owner, held FROM identities WHERE id = ?", vec![id.into()])?;
-        Ok(row.map(|r| Identity { id: id.to_string(), kind: r.kind, owner: r.owner, held: r.held }))
+        Ok(row.map(|r| Identity { id: id.to_string(), kind: r.kind, owner: r.owner, held: r.held, admin_of: None }))
     }
 
     /// An identity a request names: missing, it is 404.
@@ -527,7 +535,7 @@ impl RegistryCell {
             "INSERT INTO keys (key, identity, added_at, added_by) VALUES (?, ?, ?, ?)",
             vec![key.into(), id.as_str().into(), SqlStorageValue::Integer(now), added_by.into()],
         )?;
-        Ok(Identity { id, kind, owner: owner.map(str::to_string), held: None })
+        Ok(Identity { id, kind, owner: owner.map(str::to_string), held: None, admin_of: None })
     }
 
     fn register_agent(&self, b: RegisterAgent) -> CellResult<IdentityView> {
@@ -800,7 +808,7 @@ impl RegistryCell {
                 self.down.set(down);
                 Ok(json!({ "down": down }))
             }
-            TestHook::Calls => Ok(json!({ "calls": self.calls.get(), "skewed": self.skewed.get() })),
+            TestHook::Calls => Ok(json!({ "calls": self.calls.get(), "skewed": self.skewed.get(), "appAdminReads": self.app_admin_reads.get() })),
             TestHook::FailWipeRows(times) => {
                 if times > TEST_DOWN_FOR_MAX {
                     return Err(CellError::invalid(format!("fail at most {TEST_DOWN_FOR_MAX} wipes")));
@@ -883,6 +891,9 @@ impl RegistryCell {
             return answer;
         }
         if let Some(answer) = self.asks_route(&path, &bytes).await {
+            return answer;
+        }
+        if let Some(answer) = self.moves_route(&path, &bytes).await {
             return answer;
         }
         if let Some(answer) = self.trials_route(&path, &bytes) {

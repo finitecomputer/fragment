@@ -18,6 +18,7 @@ import { icon } from "./icons.js";
 import { appArt, openIconSheet, readIconsWith } from "./app-icon.js";
 import { addApp, onPhone } from "./phone.js";
 import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
+import { movesInto } from "./app-ownership.js";
 import { createHistoryPage } from "./history-page.js";
 import { createSchedulesPage } from "./schedules-page.js";
 import { createSkillsPage } from "./skills-page.js";
@@ -3021,7 +3022,7 @@ function leaveMove() {
 const settings = createSettings({
   api, $, asks,
   account: { person: () => state.me, setPerson: (p) => { state.me = p; renderPrivateHome(); }, isGuest: () => state.guest, setGuest,
-    setSeat: (seat) => { state.seat = seat; }, support: () => state.support, seatIs,
+    setSeat: (mine) => { state.seat = mine?.seat ?? null; state.org = movesInto(mine); }, support: () => state.support, seatIs,
     switchForm: (...args) => switchForm(...args), noSeatSaid: () => noSeatSaid() },
   navigation: { at, path: SETTINGS, isOpen: () => state.page === "Settings",
     enter: () => {
@@ -3440,6 +3441,7 @@ async function start(open) {
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
   // their seat unread: unknown, not a seat (`owesFirstAgent` asks it again)
+  state.org = movesInto(mine);
   setGuest(mine ? !!mine.guest : null);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();

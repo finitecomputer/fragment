@@ -20,6 +20,9 @@
 //!   owner's notices, so the same person asking again tells them nothing;
 //!   then it goes, and asking again is a new request.
 //! - **A wipe** takes a person's requests, those to them, and their counts.
+//! - **A move** to another owner (FIN-222) takes its life's requests with
+//!   it (`MOVED`), a dismissed one's quiet kept; one from whoever speaks
+//!   for the new owner is met (`MET_AS_OWNER`).
 
 use fragment_proto::limits;
 
@@ -101,6 +104,14 @@ pub const MET_BY: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND reques
 /// A fragment's life ended: its requests go, and a newer life's stay:
 /// (fragment, the ended life) → each one's `owner`.
 pub const ENDED: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND life = ?2 RETURNING owner";
+
+/// Its life moved to another owner: its requests wait on the new one, a
+/// newer life's untouched: (fragment, the life, the new owner).
+pub const MOVED: &str = "UPDATE access_asks SET owner = ?3 WHERE fragment = ?1 AND life = ?2";
+
+/// A requester who speaks for its new owner now asks no more, of the life
+/// that moved: (fragment, the life, requester).
+pub const MET_AS_OWNER: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND life = ?2 AND requester = ?3";
 
 /// A person's wipe: their requests, those to fragments of theirs, and
 /// their counts: (identity).
@@ -344,5 +355,34 @@ mod tests {
         assert_eq!(gone, [OWNER], "a request from the new life ends the earlier life's, told its owner");
         let kept: Vec<String> = db.prepare("SELECT requester FROM access_asks").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(kept, ["npub1cy"]);
+    }
+
+    /// Goal: a life moved to another owner takes its requests with it, a
+    /// dismissed one still quiet, and leaves a newer life's; a requester
+    /// who speaks for the new owner asks no more (FIN-222). Method: the
+    /// statements the registry runs at a move, on requests of two lives.
+    #[test]
+    fn a_move_takes_its_lifes_requests_to_the_new_owner() {
+        let db = registry();
+        let org = "org:o1";
+        signs_in(&db, "npub1bea", "bea@example.com");
+        signs_in(&db, "npub1cy", "cy@example.com");
+        signs_in(&db, "npub1dee", "dee@example.com");
+        keep(&db, NAME, "npub1bea", OWNER, T0);
+        keep(&db, NAME, "npub1cy", OWNER, T0);
+        keep(&db, NAME, "npub1dee", OWNER, T0);
+        db.execute(DISMISS, params![T0, quiet_until(T0), NAME, "npub1dee", OWNER]).unwrap();
+        db.execute(KEEP, params!["barn--k3x9", "npub1bea", "npub1barn", OWNER, "Barn", T0, expires(T0)]).unwrap();
+        db.execute(MOVED, params![NAME, LIFE, org]).unwrap();
+        let mut theirs = noticed(&db, org, T0);
+        theirs.sort();
+        assert_eq!(theirs, [(NAME.to_string(), "npub1bea".to_string()), (NAME.to_string(), "npub1cy".to_string())], "the moved life's requests wait on the new owner");
+        assert_eq!(noticed(&db, OWNER, T0), [("barn--k3x9".to_string(), "npub1bea".to_string())], "the old owner keeps only what is still theirs");
+        assert_eq!(n(&db, WAITS, params![NAME, "npub1dee", org]), 0, "a dismissed one stays quiet");
+        assert_eq!(n(&db, "SELECT COUNT(*) FROM access_asks WHERE fragment = ?1 AND requester = 'npub1dee' AND owner = ?2", params![NAME, org]), 1);
+        db.execute(MET_AS_OWNER, params![NAME, "npub1other-life", "npub1cy"]).unwrap();
+        assert_eq!(noticed(&db, org, T0).len(), 2, "another life's move meets none of this one's");
+        db.execute(MET_AS_OWNER, params![NAME, LIFE, "npub1cy"]).unwrap();
+        assert_eq!(noticed(&db, org, T0), [(NAME.to_string(), "npub1bea".to_string())], "one who speaks for the new owner asks no more");
     }
 }

@@ -53,13 +53,9 @@ impl SeatKind {
     }
 }
 
-/// An org's name and id, as a seat's holder sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgRef {
-    pub id: String,
-    pub name: String,
-}
+/// An org's name and id, as a seat's holder sees it: the wire's
+/// (`owner::OrgRef`), where an app's owner names it too.
+pub use crate::owner::OrgRef;
 
 /// A person's own seat (`GET /api/seat`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +111,11 @@ pub struct MySeat {
     /// they open its billing (Stripe's portal).
     #[serde(default)]
     pub pays: bool,
+    /// No one else is in their org (no other seat, admin or offer), and
+    /// no app waits to move into it. A page hides what only an org of
+    /// several needs (its keys, moving an app into it).
+    #[serde(default)]
+    pub alone: bool,
     pub offered: Vec<OfferedSeat>,
     /// Their org pays Finite by invoice (an operator's mark, `Invoiced`):
     /// its seats are comps, and no card pays for it.
@@ -132,6 +133,13 @@ pub struct SeatStatus {
     pub mine: MySeat,
     pub guest: bool,
     pub offer: Option<Offer>,
+    /// Why no app of theirs moves into their org now: it takes none (no
+    /// credit of its own: docs/billing.md, An org's own credit), asked as
+    /// a move asks it (the cell's `moves::cant_take`). A page offers no
+    /// Ownership then. Unset alone in it, or while a move waits into it
+    /// (its Withdraw stays offered).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cant_move: Option<String>,
 }
 
 /// What is sold (decision 25; `fragment_core::stripe::offer`), in

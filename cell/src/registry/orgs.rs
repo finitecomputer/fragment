@@ -30,6 +30,18 @@ use super::*;
 
 // ------------------------------------------------------------- calls
 
+/// Only an org-owned app needs this answer, never a sign-in or a
+/// request to a personal app.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AppsAdminOf {
+    pub person: String,
+}
+
+impl Call for AppsAdminOf {
+    const PATH: &'static str = "/orgs/apps-admin";
+    type Answer = Option<String>;
+}
+
 /// `POST /orgs/comp`: an operator (`by`, for the record; the router checked
 /// them) comps a seat.
 #[derive(Serialize, Deserialize)]
@@ -80,6 +92,10 @@ pub(crate) struct Mine {
 pub(crate) struct Mined {
     pub person: String,
     pub mine: MySeat,
+    /// An app waits to move into their org (its Withdraw stays offered,
+    /// whether or not the org takes apps now: `SeatStatus.cant_move`).
+    #[serde(default)]
+    pub moves_waiting: bool,
 }
 
 impl Call for Mine {

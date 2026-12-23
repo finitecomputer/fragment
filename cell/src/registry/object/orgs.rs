@@ -35,6 +35,10 @@ impl MemberRow {
         fragment_core::permit::org_admin(self.admin != 0, &self.org, org)
     }
 
+    pub(super) fn apps_admin(&self) -> Option<&str> {
+        self.admins(None).then_some(&self.org)
+    }
+
     pub(super) fn seat(&self) -> CellResult<Option<SeatKind>> {
         self.seat.as_deref().map(|s| SeatKind::parse(s).ok_or_else(|| CellError::host(format!("org_members.seat of {} is {s:?}", self.id)))).transpose()
     }
@@ -101,6 +105,32 @@ pub(super) fn not_found(m: impl Into<String>) -> CellError {
 impl RegistryCell {
     pub(super) fn member_of(&self, person: &str) -> CellResult<Option<MemberRow>> {
         self.row(&format!("SELECT {MEMBER_COLUMNS} FROM org_members m WHERE m.person = ?"), vec![person.into()])
+    }
+
+    /// Whether `m` is alone in its org: no one else holds a seat, admins
+    /// it, or is offered a place, and no app waits to move into it. The one
+    /// answer to "is this person alone in their org", so a solo person
+    /// meets no org-only choice: the shell reads it as `MySeat.alone`, and
+    /// `owner_of` offers no move into an org of one. A move still waiting
+    /// (offered before the others left) keeps its way back: its Withdraw.
+    pub(super) fn alone_in_org(&self, m: &MemberRow) -> CellResult<bool> {
+        let others = self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND id != ?", vec![m.org.as_str().into(), m.id.as_str().into()])?;
+        Ok(others == 0 && !self.moves_wait_into(&m.org)?)
+    }
+
+    /// Whether an app waits to move into `org` (`moves_waiting_to`): its
+    /// Withdraw stays offered, whether or not the org takes apps now.
+    pub(super) fn moves_wait_into(&self, org: &str) -> CellResult<bool> {
+        Ok(self.count("SELECT COUNT(*) AS n FROM moves_waiting WHERE to_owner = ?", vec![fragment_core::owner::Owner::Org(org.to_string()).name().into()])? > 0)
+    }
+
+    /// The org whose apps `person` administers (FIN-222): its admins, one
+    /// list with its billing's for now (Paul, 2026-12-16: "fine to start
+    /// with one list if it's simpler"). The one place that answers it, so
+    /// apps' admins may part from billing's later without moving a row.
+    pub(super) fn apps_admin_of(&self, person: &str) -> CellResult<Option<String>> {
+        self.app_admin_reads.set(self.app_admin_reads.get() + 1);
+        Ok(self.member_of(person)?.as_ref().and_then(MemberRow::apps_admin).map(str::to_owned))
     }
 
     pub(super) fn member(&self, id: &str) -> CellResult<MemberRow> {
@@ -375,7 +405,12 @@ impl RegistryCell {
 
     fn mine(&self, b: Mine) -> CellResult<Mined> {
         let who = self.person_by(&b.by)?;
-        Ok(Mined { mine: self.my_seat(&who.id)?, person: who.id })
+        let mine = self.my_seat(&who.id)?;
+        let moves_waiting = match &mine.org {
+            Some(org) if !mine.alone => self.moves_wait_into(&org.id)?,
+            _ => false,
+        };
+        Ok(Mined { mine, person: who.id, moves_waiting })
     }
 
     pub(super) fn my_seat(&self, person: &str) -> CellResult<MySeat> {
@@ -406,9 +441,13 @@ impl RegistryCell {
             Some(m) => self.payer_of(&m.org)?.as_deref() == Some(person),
             None => false,
         };
+        let alone = match &m {
+            Some(m) => self.alone_in_org(m)?,
+            None => false,
+        };
         // every offer to an email of theirs, an admin's place alone too:
         // nothing of one is theirs until they accept it
-        Ok(MySeat { seat, org: org_ref, admin, pays, offered: self.offers_to(person)?, invoiced })
+        Ok(MySeat { seat, org: org_ref, admin, pays, alone, offered: self.offers_to(person)?, invoiced })
     }
 
     fn sleeps(&self, b: Sleeps) -> CellResult<MySeat> {
@@ -577,6 +616,7 @@ impl RegistryCell {
             crate::registry::content::MarkInvoiced::PATH => reply::<crate::registry::content::MarkInvoiced>(self.armed(|| self.mark_invoiced(body(bytes)?)).await),
             Mine::PATH => reply::<Mine>(body(bytes).and_then(|b| self.mine(b))),
             Sleeps::PATH => reply::<Sleeps>(self.armed(|| self.sleeps(body(bytes)?)).await),
+            AppsAdminOf::PATH => reply::<AppsAdminOf>(body::<AppsAdminOf>(bytes).and_then(|b| self.apps_admin_of(&b.person))),
             OrgOf::PATH => reply::<OrgOf>(body(bytes).and_then(|b| self.org_of(b))),
             SyncSeat::PATH => reply::<SyncSeat>(self.armed(|| self.sync_seat(body(bytes)?)).await),
             _ => return None,

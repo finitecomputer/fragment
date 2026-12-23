@@ -413,6 +413,9 @@ impl FragmentCell {
         let register = calls::RegisterAgent { owner: By::Identity(owner.to_string()), key, fragment: Some(self.name()?) };
         let agent = crate::ask_registry(&self.env, &register).await?;
         self.alone_while_shared()?;
+        if !self.owned_by(owner)? || self.must(MetaKey::Npub)? != npub {
+            return Err(CellError::new(ErrorCode::Conflict, "the app changed while assigning its agent"));
+        }
         self.set_meta(MetaKey::AgentIdentity, &agent.id)?;
         Ok(agent.id)
     }
@@ -971,7 +974,7 @@ impl FragmentCell {
     /// owner's behalf here (adding the agent as a member).
     pub(crate) fn as_owner(&self) -> CellResult<crate::fragment::Caller> {
         let owner = self.must(MetaKey::Owner)?;
-        let identity = fragment_proto::Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None };
+        let identity = fragment_proto::Identity { id: owner, kind: IdentityKind::Person, owner: None, held: None, admin_of: None };
         let signed = crate::routed::Signed::new(identity, None);
         Ok(crate::fragment::Caller { signed: Some(signed), unresolved: None, url: url::Url::parse("https://fragment.internal/").expect("a URL"), site: false })
     }

@@ -180,6 +180,67 @@ Who is in a fragment.
 - Answer: [`MemberList`](#memberlist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`
 
+### owners
+
+Who owns an app, a person or an org, and its move from one to the other: offered by its owner, accepted by the new owner.
+
+#### `owners.accept`
+
+`POST /api/moves/{id}/accept`: The signer's yes to an app's move waiting on them or their org, which moves it: a person's, in person; no body (or {}).
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`MoveAnswered`](#moveanswered)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `owners.decline`
+
+`POST /api/moves/{id}/decline`: The signer's no to an app's move waiting on them or their org: a person's, in person; no body (or {}).
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`MoveAnswered`](#moveanswered)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `owners.get`
+
+`GET /api/f/{name}/owner`: Who owns an app, to its members; to its owner (the person, or an admin of its org), the move waiting on it and the org it could move into.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`AppOwner`](#appowner)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `owners.moves`
+
+`GET /api/moves`: The moves waiting on the signer's yes, or on the org whose apps they administer: a person's, in person.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`MovesWaiting`](#moveswaiting)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `owners.offer`
+
+`POST /api/f/{name}/owner`: Offers an app to a new owner (a person's to their org; an org's to a person, by email), moved at once when the offerer speaks for the new owner too: its owner's, in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`MoveTo`](#moveto)
+- Answer: [`AppOwner`](#appowner)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 402 `budget_used_up`; 403 `forbidden`; 404 `not_found`; 409 `conflict`; 429 `rate_limited`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `owners.orgApps`
+
+`GET /api/org/apps`: The apps the signer's org owns: its admins'.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`OrgApps`](#orgapps)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
+#### `owners.withdraw`
+
+`DELETE /api/f/{name}/owner/move`: Takes back the move waiting on an app: its owner's, in person.
+
+- Credentials: NIP-98, the shell's session
+- Answer: [`AppOwner`](#appowner)
+- Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 404 `not_found`; 500 `schema_refused`; 503 `deploying`, `registry_unavailable`
+
 ### schedules
 
 A fragment's scheduled records, with optional pre-fire guards and manual triggers.
@@ -579,6 +640,16 @@ in, closed. `POST /api/vault/asks/{id}`: the person's answer — what they paste
 | `held` | `string` | required | Which secret its card showed held under the ask's name (its revision, `"none"` for none), as the card's action carries it: the answer grants what the card said, or nothing (409). |
 | `replace` | `boolean` | optional | True for Replace on a card for an existing secret (FIN-1144), with `value`: swaps its sealed value and keeps its place, hosts and grants, adds the asking agent and unions any asked hosts, as Allow. |
 | `value` | `string` or `null` | optional | What the person pasted (required for a new secret; refused with `allow`). |
+
+### `AppOwner`
+
+out. `GET /api/f/{name}/owner` (its members): who owns it; to its owner (the person, or an admin of its org), the move waiting, if any, and the org they could move it into.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `moving` | [`Moving`](#moving) or `null` | optional |  |
+| `owner` | [`OwnerRef`](#ownerref) | required |  |
+| `yourOrg` | [`OrgRef`](#orgref) or `null` | optional | The asker's own org, when they own it in person and it may move there (an app or a brain): what "Move to" names. |
 
 ### `AppUse`
 
@@ -1161,6 +1232,15 @@ out. Its answer: the fragment, and whether its page is lent the microphone now.
 | `microphone` | `boolean` | required |  |
 | `name` | `string` | required |  |
 
+### `MoveAnswered`
+
+out. `POST /api/moves/{id}/accept` or `…/decline`: its owner now on a yes, none on a no.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `fragment` | `string` | required |  |
+| `owner` | [`OwnerRef`](#ownerref) or `null` | optional |  |
+
 ### `MoveAt`
 
 out. The move's state, after a call that may have changed it.
@@ -1174,6 +1254,55 @@ out. The move's state, after a call that may have changed it.
 out, open. Where one old agent's move is (docs/migrations.md, "The state machine"). Open (`x-fragment-open`, docs/wire): a reader (the mover) takes a state it does not know as one it does not act on.
 
 Values: `listed`, `open`, `later`, `never`, `asked`, `staging`, `importing`, `retiring`, `moved`, `held`, `archiving`, `archived`, `expired`, `withdrawn`.
+
+### `MoveTo`
+
+in. `POST /api/f/{name}/owner` (its owner, in person): offers it to a new owner, its person's own org (`{"kind": "org", "id": "<org id>"}`) or, an org's, a person by their email (`{"kind": "person", "email": "…"}`). An offerer who speaks for the new owner too (an admin of that org, or that person) moves it at once.
+
+`kind: "org"`. 
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+
+`kind: "person"`. 
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `email` | `string` | required |  |
+
+### `MoveWaiting`
+
+out. A move waiting on someone: on them, or on an org whose apps they administer (`GET /api/moves`).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `at` | `integer` | required |  |
+| `by` | `string` | required | Who offered it (an npub), and their email. |
+| `byEmail` | `string` or `null` | optional |  |
+| `fragment` | `string` | required |  |
+| `from` | [`OwnerRef`](#ownerref) | required |  |
+| `id` | `string` | required | Names just this offer, even after another move of the same app. |
+| `title` | `string` | required | Its title as it was offered. |
+| `to` | [`OwnerRef`](#ownerref) | required |  |
+
+### `MovesWaiting`
+
+out. `GET /api/moves`: the moves waiting on the signer's yes.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `moves` | `array` of [`MoveWaiting`](#movewaiting) | required |  |
+
+### `Moving`
+
+out. A move waiting on its new owner's yes.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `at` | `integer` | required |  |
+| `by` | `string` | required | Who offered it (an npub): its owner, or one of its org's admins. |
+| `to` | [`OwnerRef`](#ownerref) | required |  |
 
 ### `Notice`
 
@@ -1302,6 +1431,42 @@ out. An operation as `fragment.json` declares it.
 out. 
 
 Values: `query`, `mutation`, `job`.
+
+### `OrgApps`
+
+out. `GET /api/org/apps` (its admins): the apps their org owns, a row each, its role `owner`.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `apps` | `array` of [`ListedFragment`](#listedfragment) | required |  |
+| `org` | [`OrgRef`](#orgref) | required |  |
+
+### `OrgRef`
+
+out. An org's name and id: as a seat's holder sees it (`org::MySeat`), and as an app's owner, or the org its owner could move it into.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+| `name` | `string` | required |  |
+
+### `OwnerRef`
+
+out. Who owns a fragment: a person (their npub, and their email where the asker may see it) or an org (its id and name).
+
+`kind: "person"`. 
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `email` | `string` or `null` | optional |  |
+| `id` | `string` | required |  |
+
+`kind: "org"`. 
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+| `name` | `string` or `null` | optional |  |
 
 ### `PageError`
 

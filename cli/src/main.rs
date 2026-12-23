@@ -347,6 +347,16 @@ enum Cmd {
         #[command(subcommand)]
         sub: Option<InvitesCmd>,
     },
+    /// See or change who owns an app
+    Owner {
+        #[command(subcommand)]
+        sub: OwnerCmd,
+    },
+    /// List or answer offers for you or your org
+    Moves {
+        #[command(subcommand)]
+        sub: Option<MovesCmd>,
+    },
     /// A connected service, as this agent (on a computer): call its API
     Connection {
         #[command(subcommand)]
@@ -1407,6 +1417,32 @@ enum InvitesCmd {
 }
 
 #[derive(Subcommand)]
+enum OwnerCmd {
+    /// Show the owner and any pending offer
+    Show { name: String },
+    /// Move your app to your org or give an org app to someone by email
+    Move {
+        name: String,
+        /// Move to your org
+        #[arg(long, conflicts_with = "to", required_unless_present = "to")]
+        org: bool,
+        /// Give to this person
+        #[arg(long, value_name = "EMAIL")]
+        to: Option<String>,
+    },
+    /// Withdraw a pending offer
+    Withdraw { name: String },
+}
+
+#[derive(Subcommand)]
+enum MovesCmd {
+    /// Accept an app for yourself or your org
+    Accept { offer: String },
+    /// Decline an offer
+    Decline { offer: String },
+}
+
+#[derive(Subcommand)]
 enum InviteCmd {
     /// List the invites waiting (the owner, or their agent for them)
     List { name: String },
@@ -2194,6 +2230,26 @@ fn main() {
 /// and `fragment login` must see its approval without that browser closing.
 fn open_link(opener: &str, url: &str) -> std::io::Result<std::process::Child> {
     std::process::Command::new(opener).arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()
+}
+
+fn owner_label(owner: &fragment_proto::owner::OwnerRef) -> &str {
+    use fragment_proto::owner::OwnerRef;
+    match owner {
+        OwnerRef::Org { name, .. } => name.as_deref().unwrap_or("Your org"),
+        OwnerRef::Person { email, .. } => email.as_deref().unwrap_or("Someone"),
+    }
+}
+
+/// Why an app can't move to its owner's org, when the server names none
+/// (`yourOrg`): their org takes no app now (`GET /api/seat`'s `cantMove`,
+/// in the server's words), or it is the org's already, or its owner is in
+/// none with anyone else in it, which no retry changes
+fn no_org_move(name: &str, o: &fragment_proto::owner::AppOwner, cant_move: Option<&str>) -> String {
+    match (cant_move, &o.owner) {
+        (_, fragment_proto::owner::OwnerRef::Org { .. }) => format!("{name} belongs to {} already.", owner_label(&o.owner)),
+        (Some(why), _) => format!("You can’t move {name} to your org yet. {why}"),
+        (None, fragment_proto::owner::OwnerRef::Person { .. }) => format!("You can’t move {name} to an org: only its owner can, into an org with someone else in it."),
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -3805,6 +3861,67 @@ fn run(cli: Cli) -> Result<()> {
                 false => println!("declined the invite to {full}"),
             }
         }
+        Cmd::Owner { sub } => {
+            use fragment_proto::owner::{AppOwner, MoveTo};
+            let (name, owned) = match sub {
+                OwnerCmd::Show { name } => {
+                    let o: AppOwner = c.call_as(c.get(&format!("/api/f/{name}/owner"))?)?;
+                    (name, o)
+                }
+                OwnerCmd::Move { name, org, to } => {
+                    let to = match (org, to) {
+                        (_, Some(email)) => MoveTo::Person { email: email.trim().to_ascii_lowercase() },
+                        (true, None) => {
+                            let o: AppOwner = c.call_as(c.get(&format!("/api/f/{name}/owner"))?)?;
+                            let Some(org) = o.your_org.clone() else {
+                                // asked outright: why, as the seat says it
+                                // (an unread seat says only what the app does)
+                                let seat = c.get("/api/seat").and_then(|r| c.call(r)).ok();
+                                let why = seat.as_ref().and_then(|s| s["cantMove"].as_str());
+                                return Err(usage(no_org_move(&name, &o, why)));
+                            };
+                            MoveTo::Org { id: org.id }
+                        }
+                        (false, None) => return Err(usage("Use --org or --to <email>.")),
+                    };
+                    let o: AppOwner = c.call_as(c.post_json(&format!("/api/f/{name}/owner"), &to)?)?;
+                    (name, o)
+                }
+                OwnerCmd::Withdraw { name } => {
+                    let o: AppOwner = c.call_as(c.delete(&format!("/api/f/{name}/owner/move"))?)?;
+                    (name, o)
+                }
+            };
+            json_exit(j, &owned);
+            println!("{name}\nOwner: {}", owner_label(&owned.owner));
+            if let Some(m) = &owned.moving {
+                println!("Waiting for {}", owner_label(&m.to));
+            }
+        }
+        Cmd::Moves { sub } => {
+            let Some(sub) = sub else {
+                let waiting: fragment_proto::owner::MovesWaiting = c.call_as(c.get("/api/moves")?)?;
+                json_exit(j, &waiting);
+                if waiting.moves.is_empty() {
+                    println!("No pending offers.");
+                }
+                for m in &waiting.moves {
+                    println!("{}\t{}\t{}\t{} → {}", m.id, m.fragment, m.title, owner_label(&m.from), owner_label(&m.to));
+                }
+                return Ok(());
+            };
+            let (offer, yes) = match &sub {
+                MovesCmd::Accept { offer } => (offer, true),
+                MovesCmd::Decline { offer } => (offer, false),
+            };
+            let v: fragment_proto::owner::MoveAnswered = c.call_as(c.post_json(&format!("/api/moves/{offer}/{}", if yes { "accept" } else { "decline" }), &serde_json::json!({}))?)?;
+            json_exit(j, &v);
+            let name = v.fragment;
+            match &v.owner {
+                Some(owner) => println!("{} now owns {name}.", owner_label(owner)),
+                None => println!("Declined the offer for {name}."),
+            }
+        }
         Cmd::Call { name, op, input, id } => {
             let input = match (input.as_str(), input.strip_prefix('@')) {
                 ("-", _) => std::io::read_to_string(std::io::stdin()).map_err(|e| usage(format!("--input -: reading stdin: {e}")))?,
@@ -4358,6 +4475,23 @@ fn scaffold(dir: &Path, tpl_name: &str) -> Result<(Vec<&'static str>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: `fragment owner move NAME --org` the server offers no org for
+    /// says why, as no retry changes it: the app is the org's already, or
+    /// its owner is alone in theirs (or in none).
+    #[test]
+    fn a_move_to_no_org_says_why() {
+        use fragment_proto::owner::{AppOwner, OwnerRef};
+        let of = |owner: OwnerRef| AppOwner { owner, moving: None, your_org: None };
+        let org = OwnerRef::Org { id: "org-1".into(), name: Some("Acme".into()) };
+        assert_eq!(no_org_move("wiki", &of(org.clone()), None), "wiki belongs to Acme already.");
+        assert_eq!(no_org_move("wiki", &of(org), Some("Your org can't pay for apps yet.")), "wiki belongs to Acme already.");
+        let person = || OwnerRef::Person { id: "npub1x".into(), email: Some("a@x.test".into()) };
+        assert!(no_org_move("wiki", &of(person()), None).contains("into an org with someone else in it"));
+        // their org takes no app now: the seat's reason, as it said it
+        let poor = no_org_move("wiki", &of(person()), Some("Your org can't pay for apps yet."));
+        assert!(poor.starts_with("You can’t move wiki to your org yet.") && poor.ends_with("Your org can't pay for apps yet."), "{poor}");
+    }
 
     /// Goal: login's opener is started, not waited for: one that never
     /// returns (a browser `xdg-open` ran in the foreground) costs nothing.

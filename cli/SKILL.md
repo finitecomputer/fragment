@@ -105,6 +105,9 @@ Who can open a fragment is the person's to decide: before you make one
 public or share it with someone new, ask them in plain words, unless
 they asked for exactly that, and then say what you did.
 
+Only people can transfer apps or answer offers. Point them to the
+app’s settings or `fragment owner` and `fragment moves`.
+
 ## Design
 
 Apps default to no header: no title bar, banner, hero, or page-title

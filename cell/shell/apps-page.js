@@ -39,6 +39,7 @@
 // `icon`, `named`, `titleOf`, `art` (an app's icon, as the dock draws it),
 // `retitle`, `originOf`, `openApp`, `reload` (the list again) and `state`.
 
+import { ownership } from "./app-ownership.js";
 import { activity } from "./activity.js";
 import { createIconEditor } from "./app-icon.js";
 import { EMBEDDED } from "./embedded.js";
@@ -1039,6 +1040,9 @@ export function createAppsPage(page, h, shelf = "apps") {
     if (edits(f) && reaches(f)) tools.append(tab("Reaches", "reach"));
     tools.append(tab(owns(f) ? "Sharing" : "People", "sharing"));
     if (owns(f) && !f.archived) tools.append(tab("Address", "address"));
+    if (owns(f) && (f.kind === "app" || f.kind === "brain") && !EMBEDDED && (h.state.org || h.elsewhere?.(name))) {
+      tools.append(ownership({ el: h.el, api: h.held(name).api }, f, h.reload));
+    }
     const ends = h.el("span", "app-row-ends");
     if (!f.archived) ends.append(button(archiving(name) ?? "Archive", "archive", () => setArchived(name, true), !!doing));
     if (owns(f)) {

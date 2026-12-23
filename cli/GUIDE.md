@@ -964,6 +964,22 @@ says `membersOnlyHere`): every fragment there is `members`, a new one
 too, whatever was set before, and `link` and `public` are refused (403
 `members_only_here`). Add people by name.
 
+## App ownership
+
+Move an app or brain to your org, or give one of your org’s apps to
+someone by email. The new owner accepts unless you can act for both
+sides. You keep edit access.
+
+```
+fragment owner show my-thing
+fragment owner move my-thing --org
+fragment owner move team-thing --to user@example.com
+fragment owner withdraw my-thing
+fragment moves                           # use the offer ID below
+fragment moves accept move-7f9e1520a2c304ef
+fragment moves decline move-7f9e1520a2c304ef
+```
+
 ## Your ledger
 
 You pay for what is yours: your fragments' hosting (requests, storage, a
@@ -1475,6 +1491,9 @@ fragment comment resolve|reopen|rm <app> <id>
 fragment access                          # who can open what you own
 fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them
+fragment owner show|withdraw <name>
+fragment owner move <name> --org | --to <email>
+fragment moves [accept|decline <name>]
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
 fragment verify <brain> --page <path> [--from FILE | --dir D]

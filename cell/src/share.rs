@@ -57,16 +57,17 @@ use fragment_proto::{
     SetVisibility, Shared, Visibility,
 };
 use futures_util::future::{join, join_all};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
 use crate::ask_registry;
-use crate::auth::{self, enc, esc};
+use crate::auth::{self, esc};
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::calls::{FaceOf, Named};
+use crate::fragment::{Caller, FragmentCell};
 use crate::js;
 use crate::registry::calls::{self, Profile};
 use crate::registry::invites::{AnswerInvite, InvitesFor};
@@ -386,18 +387,20 @@ async fn answered(env: &Env, url: &Url, name: &str, who: &Signed, method: Method
     Err(crate::routed::refusal(&bytes, || format!("{inner} answered {status}")))
 }
 
-/// What the sheet reads of a fragment's `GET /api/status`.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SheetStatus {
-    visibility: Visibility,
-    kind: FragmentKind,
-    title: Option<String>,
-    view_token: Option<String>,
-    reach: Option<bool>,
-    link_shut: Option<LinkShut>,
-    #[serde(default)]
-    members_only_here: bool,
+/// The router keeps the session cookie. The fragment gets only the
+/// form token to render and the fields of an already verified POST.
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct SheetRequest {
+    form: String,
+    fields: Option<BTreeMap<String, String>>,
+}
+
+struct Sharing<'a> {
+    app: &'a FragmentCell,
+    caller: &'a Caller,
+    name: &'a str,
+    who: &'a Signed,
+    form: String,
 }
 
 /// Emails and pictures for identities, asked of the registry
@@ -572,18 +575,23 @@ enum Flash {
     Refused(String),
 }
 
-async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, session: &str) -> CellResult<Sheet> {
-    let (members, status) =
-        join(ask::<MemberList>(env, url, name, who, Method::Get, "/api/members", None), ask::<SheetStatus>(env, url, name, who, Method::Get, "/api/status", None)).await;
-    let (members, status) = (members?, status?);
-    let role = members.members.iter().find(|m| m.principal == who.id).map(|m| m.role);
+async fn load(view: &Sharing<'_>) -> CellResult<Sheet> {
+    let (app, caller, name, who) = (view.app, view.caller, view.name, view.who);
+    let status = app.status(caller)?;
+    let members = app.members(caller).await?;
+    // Only an org's app can have an owner without a member row.
+    let role = if status.owner.starts_with(fragment_core::ledger::org::ORG_LEDGER_PREFIX) {
+        Some(status.role)
+    } else {
+        members.members.iter().find(|m| m.principal == who.id).map(|m| m.role)
+    };
     let (visibility, kind) = (status.visibility, status.kind);
     let title = status.title.filter(|t| !t.is_empty()).unwrap_or_else(|| label(name).to_string());
     let chat_agent = match kind {
         FragmentKind::Chat => members.members.iter().find(|m| m.kind == Some(IdentityKind::Agent)).map(|m| m.principal.clone()),
         _ => None,
     };
-    let canonical = cfg.canonical(url, name);
+    let canonical = app.cfg.canonical(&caller.url, name);
     let link = match (role, status.view_token.as_deref()) {
         (Some(Role::Owner), Some(token)) => Some(format!("{canonical}?view={token}")),
         _ => None,
@@ -602,11 +610,11 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     // beside the owner's invites (the sheet waits on both, not one by one)
     let invites = async {
         match role {
-            Some(Role::Owner) => ask::<InviteList>(env, url, name, who, Method::Get, "/api/invites", None).await.map(|l| l.invites),
+            Some(Role::Owner) => app.invites(caller).await.map(|l| l.invites),
             _ => Ok(vec![]),
         }
     };
-    let (invites, profiles) = join(invites, profiles(env, named)).await;
+    let (invites, profiles) = join(invites, profiles(&app.env, named)).await;
     let invites = invites?;
     Ok(Sheet {
         me: who.id.clone(),
@@ -620,11 +628,11 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         chat_agent,
         link,
         canonical,
-        reach: status.reach == Some(true),
+        reach: status.reach,
         shut: status.link_shut,
         members_only_here: status.members_only_here,
         profiles,
-        form: form::issue(session, &purpose("share", name), js::now_ms()),
+        form: view.form.clone(),
     })
 }
 
@@ -931,17 +939,39 @@ async fn sheet(req: &Request, env: &Env, cfg: &Config, url: &Url, name: &str) ->
         Err(e) if e.code == ErrorCode::Unauthenticated => return signed_out(),
         live => live?,
     };
-    let who = Signed::new(live.identity, None);
-    shown(env, cfg, url, name, &who, &token, None, 200).await
+    forward_sheet(env, url, name, live, &token, None).await
 }
 
-/// The sheet as it is now, with `flash` above it; a person it is not
-/// shown to gets a refusal page.
-#[allow(clippy::too_many_arguments)]
-async fn shown(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, session: &str, flash: Option<Flash>, status: u16) -> CellResult<Response> {
-    match load(env, cfg, url, name, who, session).await {
+/// Every read and change for one sheet uses the fragment's one resolved
+/// caller. The next request checks its authority afresh.
+async fn forward_sheet(env: &Env, url: &Url, name: &str, live: calls::LiveSession, session: &str, fields: Option<BTreeMap<String, String>>) -> CellResult<Response> {
+    let mut at = url.clone();
+    at.set_query(None);
+    let signed = Some(Signed::new(live.identity, None));
+    let routed = Routed { name: name.to_string(), url: at, signed, credential: None };
+    let request = SheetRequest { form: form::issue(session, &purpose("share", name), js::now_ms()), fields };
+    let page = routed.ask(env, Method::Post, "/share/sheet", body(&request).as_deref(), None).await?;
+    // A redirect on the internal fetch would be followed inside the
+    // fragment. Only the platform can send the browser back to its sheet.
+    if page.status_code() == 204 {
+        return Ok(auth::redirect(&format!("/share/{name}"), &[])?.with_status(303));
+    }
+    Ok(page)
+}
+
+pub(crate) async fn serve_sheet(app: &FragmentCell, caller: &Caller, name: &str, request: SheetRequest) -> CellResult<Response> {
+    let who = caller.signed.as_ref().ok_or_else(|| CellError::host("a share sheet needs a session"))?;
+    let view = Sharing { app, caller, name, who, form: request.form };
+    match request.fields {
+        Some(fields) => change(&view, fields).await,
+        None => shown(&view, None, 200).await,
+    }
+}
+
+async fn shown(view: &Sharing<'_>, flash: Option<Flash>, status: u16) -> CellResult<Response> {
+    match load(view).await {
         Ok(sheet) => drawn(&sheet, flash, status),
-        Err(e) => refused(e, name),
+        Err(e) => refused(e, view.name),
     }
 }
 
@@ -996,7 +1026,11 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
         Ok(posted) => posted,
         Err(page) => return Ok(page),
     };
-    let who = Signed::new(live.identity, None);
+    forward_sheet(env, url, name, live, &session, Some(fields)).await
+}
+
+async fn change(view: &Sharing<'_>, fields: BTreeMap<String, String>) -> CellResult<Response> {
+    let (app, caller, name) = (view.app, view.caller, view.name);
     let field = |k: &str| fields.get(k).map_or("", |v| v.trim());
     let member = || match field("member") {
         m if npub::is_identity(m) => Ok(m.to_string()),
@@ -1006,47 +1040,42 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
         Some(r @ (Role::Viewer | Role::Editor)) => Ok(r),
         _ => Err(CellError::invalid("a role is viewer or editor")),
     };
-    let done: CellResult<IgnoredAny> = match field("action") {
-        "invite" => match invite(env, cfg, url, name, &who, &session, field("email"), role()).await {
+    let done: CellResult<Response> = match field("action") {
+        "invite" => match invite(view, field("email"), role()).await {
             Ok(page) => return Ok(page),
             Err(e) => Err(e),
         },
         "role" => match (member(), role()) {
-            (Ok(m), Ok(r)) => ask(env, url, name, &who, Method::Put, &format!("/api/members/{m}"), body(&SetRole { role: r })).await,
+            (Ok(m), Ok(r)) => app.set_member(caller, &m, SetRole { role: r }).await,
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "remove" => match member() {
-            Ok(m) => ask(env, url, name, &who, Method::Delete, &format!("/api/members/{m}"), None).await,
+            Ok(m) => app.remove_member(caller, &m).await,
             Err(e) => Err(e),
         },
         "lend" => match field("agent") {
-            a if npub::is_identity(a) => ask(env, url, name, &who, Method::Put, &format!("/api/members/{a}/lend"), body(&Lend { spend: field("spend") == "on", accounts: field("accounts") == "on" })).await,
+            a if npub::is_identity(a) => app.set_lend(caller, a, Lend { spend: field("spend") == "on", accounts: field("accounts") == "on" }).await,
             a => Err(CellError::invalid(format!("{a:?} is no agent of yours here"))),
         },
         "uninvite" => match field("email") {
-            email if fragment_core::mail::valid_address(email) => ask(env, url, name, &who, Method::Delete, &format!("/api/invites/{}", enc(email)), None).await,
+            email if fragment_core::mail::valid_address(email) => app.revoke_invite(caller, email).await,
             _ => Err(CellError::invalid("name an invite by its email")),
         },
         "visibility" => match Visibility::parse(field("visibility")) {
-            Some(v) => ask(env, url, name, &who, Method::Put, "/api/visibility", body(&SetVisibility { visibility: v })).await,
+            Some(v) => app.set_visibility(caller, SetVisibility { visibility: v }).await,
             None => Err(CellError::invalid("choose who can open it")),
         },
         // the share link only: the inbox's token is an integration's,
         // rotated with the CLI
-        "rotate" => match ask::<IgnoredAny>(env, url, name, &who, Method::Post, "/api/rotate", Some(r#"{"scopes":["view"]}"#.to_string())).await {
-            Ok(_) => return shown(env, cfg, url, name, &who, &session, Some(Flash::Done("A new share link: the old one no longer opens it.")), 200).await,
+        "rotate" => match app.rotate(caller, json!({ "scopes": ["view"] })) {
+            Ok(_) => return shown(view, Some(Flash::Done("A new share link: the old one no longer opens it.")), 200).await,
             Err(e) => Err(e),
         },
         // a member's own, as `fragment members leave`: then the sheet is
         // not theirs to see
         "leave" => {
-            /// What leaving reads of `GET /api/status`.
-            #[derive(Deserialize)]
-            struct Titled {
-                title: Option<String>,
-            }
-            let title = ask::<Titled>(env, url, name, &who, Method::Get, "/api/status", None).await.ok().and_then(|s| s.title);
-            match ask::<IgnoredAny>(env, url, name, &who, Method::Delete, "/api/members/me", None).await {
+            let title = app.status(caller).ok().and_then(|s| s.title);
+            match app.remove_member(caller, "me").await {
                 Ok(_) => return left(title.as_deref().unwrap_or(label(name))),
                 Err(e) => Err(e),
             }
@@ -1054,7 +1083,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
         _ => Err(CellError::invalid("no such change")),
     };
     match done {
-        Ok(_) => Ok(auth::redirect(&format!("/share/{name}"), &[])?.with_status(303)),
+        Ok(_) => Ok(Response::empty()?.with_status(204)),
         Err(e) if matches!(e.code, ErrorCode::InvalidRequest | ErrorCode::NotFound | ErrorCode::AlreadyExists | ErrorCode::Forbidden | ErrorCode::RateLimited) => {
             let status = e.code.status();
             // sharing refused while it has reach says so in the sheet's words
@@ -1063,7 +1092,7 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
                 Some(fragment_proto::Reason::MembersOnlyHere) => HOME_LINE.to_string(),
                 _ => e.message,
             };
-            shown(env, cfg, url, name, &who, &session, Some(Flash::Refused(why)), status).await
+            shown(view, Some(Flash::Refused(why)), status).await
         }
         Err(e) => Err(e),
     }
@@ -1082,27 +1111,26 @@ fn left(title: &str) -> CellResult<Response> {
 /// invite waiting on it, mailed to them, theirs once they accept it.
 /// Someone in already is not added again: a role changes in the list, so
 /// an Add at the default role never lowers one.
-#[allow(clippy::too_many_arguments)]
-async fn invite(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, session: &str, email: &str, role: CellResult<Role>) -> CellResult<Response> {
+async fn invite(view: &Sharing<'_>, email: &str, role: CellResult<Role>) -> CellResult<Response> {
     let role = role?;
     let email = email.trim().to_ascii_lowercase();
     if !fragment_core::mail::valid_address(&email) {
         return Err(CellError::invalid(format!("{email:?} is not an email")));
     }
-    let before = match load(env, cfg, url, name, who, session).await {
+    let before = match load(view).await {
         Ok(sheet) => sheet,
-        Err(e) => return refused(e, name),
+        Err(e) => return refused(e, view.name),
     };
     // (anyone but its owner is refused by the fragment, below)
     if let Some(m) = before.member_by_email(&email).filter(|_| before.owner()) {
         return drawn(&before, Some(Flash::Already { who: email, role: m.role }), 200);
     }
     let again = before.invites.iter().any(|i| i.email == email);
-    let flash = match ask::<Shared>(env, url, name, who, Method::Post, "/api/invites", body(&CreateInvite { email: email.to_string(), role })).await? {
-        Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again, mailed: cfg.mail_from.is_some() },
+    let flash = match view.app.create_invite(view.caller, CreateInvite { email: email.to_string(), role }).await? {
+        Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again, mailed: view.app.cfg.mail_from.is_some() },
         Shared::Member(_) => return Err(CellError::host("an invite made a member at once: invites wait for a yes (decision 63)")),
     };
-    shown(env, cfg, url, name, who, session, Some(flash), 200).await
+    shown(view, Some(flash), 200).await
 }
 
 /// `/api/invites…`: a person's own answers to the invites waiting on the

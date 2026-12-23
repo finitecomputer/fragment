@@ -321,6 +321,7 @@ private struct SettingsDetail: View {
     @State private var value: JSONValue = .null
     @State private var loading = false
     @State private var error: String?
+    @State private var orgApps: OrgApps?
     @State private var confirmRestart = false
     @State private var notificationStatus = "Not enabled"
     @State private var exports: ExportModel
@@ -355,8 +356,15 @@ private struct SettingsDetail: View {
         case .billing:
             Section("Your seat") {
                 LabeledContent("Plan", value: value["seat"]["kind"].string ?? "No seat")
-                LabeledContent("Organization", value: value["seat"]["org"]["name"].string ?? "—")
+                LabeledContent("Organization", value: value["seat"]["org"]["name"].string ?? value["org"]["name"].string ?? "—")
                 Text("Manage purchases and subscriptions on your Finite website.").font(.footnote).foregroundStyle(.secondary)
+            }
+            if let orgApps, !orgApps.apps.isEmpty {
+                Section("\(orgApps.org.name)’s apps") {
+                    ForEach(orgApps.apps) { app in
+                        NavigationLink(app.displayTitle) { AppSettingsView(fragment: app, library: library, api: api) }
+                    }
+                }
             }
         case .computer:
             if let computer = computer {
@@ -421,7 +429,10 @@ private struct SettingsDetail: View {
         case .data: return await exports.refresh()
         default: return
         }
-        do { value = try await api.request(path) } catch { self.error = error.localizedDescription }
+        do {
+            value = try await api.request(path)
+            orgApps = section == .billing && value["admin"] == .bool(true) ? try await api.request("api/org/apps") : nil
+        } catch { self.error = error.localizedDescription }
     }
     private func restart() async {
         guard let computer, let id = computer["computer"].string else { return }

@@ -66,15 +66,17 @@ routes are docs/api.md, Ledger; seats and Stripe are docs/billing.md.
 
 Decisions 66 to 68. Named `org:<id>`, it holds the credit operators
 grant it (orgs pay out of band) and nothing of a person's: no plan, seat,
-included credit or overdraft (zero, so its fragments are read-only at a
-balance of zero). It pays for its fragments alone: a plan, seat or
-overdraft set on it, and an agent's turn, a wake or a computer's row
-asked of it, are refused (`persons_only`, 403). An
-operator sets its monthly budget (zero until set): once its fragments'
-charges this month reach it, their AI steps are refused
-(`budget_reached`) until a larger one or the next month; writes and
-hosting go on. Every AI step in its fragments meets the fragment's cap,
-whoever starts it: an org's fragment has no owner who passes it.
+included credit or overdraft (zero, so its apps are read-only at a
+balance of zero, and no app moves in). It pays for its apps alone: a
+plan, seat or overdraft set on it, and an agent's turn or own model
+call, a wake or a computer's row asked of it, are refused
+(`persons_only`, 403); a step of its app's that an agent started is the
+app's, and it pays it (`orgs_row`). An operator sets its monthly budget
+(zero until set): once its apps' charges this month reach it, their AI
+steps are refused (`budget_reached`) until a larger one or the next
+month; writes and hosting go on. Every AI step in its apps meets the
+app's cap, whoever starts it, its admins too: an org's app has no owner
+who passes it.
 
 ## Who pays
 
@@ -95,10 +97,15 @@ the ledger queue under a batch id of its own until the ledger has them.
 | An icon's making or upload | `tokens`, `neurons`, `images` | `icon:` | the fragment's owner |
 | An export's archive | `storage`, `requests` | `export:<id>:` | the exporting person |
 
-A fragment's owner is a person or an org. A person's agent bills that
-person in an org's fragment too (decision 67). A step's key is the same
-in every attempt, so a step tried again after its call was paid is
-charged once.
+A fragment's owner is a person or an org, its `owner` row (FIN-222). A
+person's agent's own calls bill that person in an org's app too, while a
+step of the app's that an agent starts bills the app's owner (decision
+67). A move cuts the fragment's outbox (`meter_cut`): every minute
+counted is closed into its row, its storage sampled, and every row made
+so far put in a batch naming whoever owned it then
+(`meter_batches.payer`), so only what it uses after the move bills its
+new owner. A step's key is the same in every attempt, so a step tried
+again after its call was paid is charged once.
 
 **Requests.** A fragment counts every request the router hands it, per
 minute (cell/src/meter.rs). The open minute's count is written with the
