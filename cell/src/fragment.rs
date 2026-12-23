@@ -153,6 +153,8 @@ pub struct FragmentCell {
     /// waits where it chooses its card's shot (`on_alarm`), and whether one
     /// is waiting now. In memory, as `test_hold_install`.
     pub(crate) test_hold_card: Cell<(bool, bool)>,
+    /// A test can leave outgoing list changes waiting in the outbox.
+    pub(crate) test_hold_index: Cell<bool>,
     /// A launch is under way (`launch_queued`): one at a time, without an
     /// await before its `createBatch`; another finding one leaves its runs
     /// queued for the alarm's next pass.
@@ -197,6 +199,7 @@ impl DurableObject for FragmentCell {
             test_hold_install: Cell::new((false, false)),
             test_hold_launch: Cell::new((false, false)),
             test_hold_card: Cell::new((false, false)),
+            test_hold_index: Cell::new(false),
             launching: Cell::new(false),
             dw_noted: RefCell::new(None),
             schema,
@@ -1264,6 +1267,10 @@ impl FragmentCell {
             Report::PATH => reply::<Report>(self.delivery_report(&decode(body)?)),
             calls::Deliverable::PATH => reply::<calls::Deliverable>(self.deliverable(decode(body)?).await),
             calls::Acked::PATH => reply::<calls::Acked>(self.meter_acked(&decode(body)?).await),
+            calls::CurrentOwner::PATH => {
+                let _held = self.plane.lock().await;
+                reply::<calls::CurrentOwner>(self.meta(MetaKey::Owner))
+            }
             Whose::PATH => reply::<Whose>(self.whose(&decode::<Whose>(body)?.principal)),
             Routine::PATH => reply::<Routine>(self.move_routine(decode(body)?).await),
             JobAdvance::PATH => reply::<JobAdvance>(self.job_advance(decode(body)?).await),
@@ -1368,7 +1375,10 @@ impl FragmentCell {
                 let body = body_json(&mut req).await?;
                 self.ask_access(&caller, body).await
             }
-            (Method::Get, ["api", "status"]) => self.status(&caller),
+            (Method::Get, ["api", "status"]) => json_response(&self.status(&caller)?),
+            // Only the platform's share handler routes here, after its
+            // session and form checks. One caller for the entire sheet.
+            (Method::Post, ["share", "sheet"]) => crate::share::serve_sheet(self, &caller, &routed_name, body_json(&mut req).await?).await,
             (Method::Get, ["api", "grants"]) => self.grants_api(&caller),
             (Method::Put, ["api", "grants"]) => {
                 let body = body_json(&mut req).await?;
@@ -1381,7 +1391,7 @@ impl FragmentCell {
                 self.claim_address(&caller, body).await
             }
             (Method::Get, ["api", "manifest"]) => self.manifest(&caller),
-            (Method::Get, ["api", "members"]) => self.members(&caller).await,
+            (Method::Get, ["api", "members"]) => json_response(&self.members(&caller).await?),
             (Method::Put, ["api", "members", who]) => {
                 let body = body_json(&mut req).await?;
                 self.set_member(&caller, who, body).await
@@ -1393,9 +1403,9 @@ impl FragmentCell {
             }
             (Method::Post, ["api", "invites"]) => {
                 let body = body_json(&mut req).await?;
-                self.create_invite(&caller, body).await
+                json_response(&self.create_invite(&caller, body).await?)
             }
-            (Method::Get, ["api", "invites"]) => self.invites(&caller).await,
+            (Method::Get, ["api", "invites"]) => json_response(&self.invites(&caller).await?),
             // who owns it, and its move to another owner (moves.rs)
             (Method::Get, ["api", "owner"]) => self.owner_get(&caller).await,
             (Method::Post, ["api", "owner"]) => {
@@ -1919,11 +1929,11 @@ impl FragmentCell {
         Ok(CodeStatus { sha: text("sha"), id: text("loader_id"), operations: self.operations()?, error: self.meta(MetaKey::CodeError)? })
     }
 
-    fn status(&self, caller: &Caller) -> CellResult<Response> {
+    pub(crate) fn status(&self, caller: &Caller) -> CellResult<FragmentStatus> {
         let facts = self.facts()?;
         let role = decide(facts.visibility, self.standing(caller, false)?, Action::Read(Role::Viewer))?;
         let [npub, owner, inbox_token] = self.metas([MetaKey::Npub, MetaKey::Owner, MetaKey::InboxToken])?;
-        json_response(&FragmentStatus {
+        Ok(FragmentStatus {
             kind: self.kind()?,
             title: self.title()?,
             agent_role: self.agent_role()?,

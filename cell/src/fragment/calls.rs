@@ -388,11 +388,22 @@ pub(crate) struct ApplyMove {
     pub from: String,
     pub to: String,
     pub mover: String,
+    pub accepted_by: String,
 }
 
 impl Call for ApplyMove {
     const PATH: &'static str = "/call/move";
     type Answer = ();
+}
+
+/// The fragment's current owner, read under the same lock as a move.
+/// A missing life has no owner.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CurrentOwner {}
+
+impl Call for CurrentOwner {
+    const PATH: &'static str = "/call/current-owner";
+    type Answer = Option<String>;
 }
 
 /// A wipe's end of a fragment its person `owner` owns (wipe.rs; ended.rs

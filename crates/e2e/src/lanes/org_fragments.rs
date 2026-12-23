@@ -160,6 +160,10 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let start = reads()?;
     let sheet = super::signin::with_session(api, "GET", &format!("/share/{name}"), &admin_session)?;
     let personal = reads()? - start;
+    let start = reads()?;
+    let status = api.status(&admin, &name)?;
+    let personal_status = reads()? - start;
+    s.ok("a signed request to a personal app reads no org membership", status.status == 200 && personal_status == 0, json!([status.status, personal_status]));
     s.ok("a personal Share sheet reads no org membership", sheet.status == 200 && personal == 0, json!([sheet.status, personal]));
     let settings = format!("[data-ownership='{name}']");
     shots.extend(look(&evidence, api, &mut chrome, &admin_session, &format!("/share/{name}"), "share", SHARE, "")?);
@@ -185,7 +189,10 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     }
     let key = lever(api, &name, "meter", json!({}))?.body["key"].as_str().unwrap_or_default().to_string();
     let moved = api.signed(&admin, "POST", &format!("/api/f/{name}/owner"), Some(&json!({ "kind": "org", "id": org })))?;
+    let start = reads()?;
     let status = api.status(&admin, &name)?;
+    let status_reads = reads()? - start;
+    s.ok("a signed request to an org app checks admin membership once", status.status == 200 && status_reads == 1, json!([status.status, status_reads]));
     let members = api.signed(&admin, "GET", &format!("/api/f/{name}/members"), None)?;
     let row = |who: &str| members.body["members"].as_array().into_iter().flatten().find(|m| m["principal"] == who || m["id"] == who).map(|m| m["role"].clone()).unwrap_or(Value::Null);
     let grants = api.signed(&admin, "GET", &format!("/api/f/{name}/grants"), None)?;
@@ -204,7 +211,18 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let start = reads()?;
     let sheet = super::signin::with_session(api, "GET", &format!("/share/{name}"), &admin_session)?;
     let shared = reads()? - start;
-    s.ok("an org Share sheet checks current admin membership", sheet.status == 200 && shared > 0, json!([sheet.status, shared]));
+    s.ok("an org Share sheet checks admin membership exactly once", sheet.status == 200 && shared == 1, json!([sheet.status, shared]));
+    let share_path = format!("/share/{name}");
+    let form = super::share::armed(api, &share_path, &admin_session)?;
+    let start = reads()?;
+    let invited_from_sheet = super::share::post(api, &share_path, &admin_session, &api.base, &[
+        ("form", &form), ("action", "invite"), ("email", "sheet-org@e2e.test"), ("role", "viewer"),
+    ])?;
+    let posting = reads()? - start;
+    s.ok("adding a person and redrawing the org sheet use one admin lookup",
+        invited_from_sheet.status == 200 && posting == 1, json!([invited_from_sheet.status, posting]));
+    let withdrawn = api.signed(&admin, "DELETE", &format!("/api/f/{name}/invites/sheet-org@e2e.test"), None)?;
+    anyhow::ensure!(withdrawn.status == 200, "the sheet created the invitation");
     let regrant = api.signed(&admin, "PUT", &format!("/api/f/{name}/grants"), Some(&json!({ "target": other_name, "op": "today" })))?;
     s.ok(
         "an org's app is lent nothing: its admin grants it no call of theirs (403), saying why",
@@ -624,6 +642,8 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let budget = api.signed(&operator, "POST", &format!("/api/ledger/{solo_ledger}/budget"), Some(&json!({ "id": "icons-limit", "micros": 20_000_000 })))?;
     anyhow::ensure!(funded.status == 200 && budget.status == 200, "fund the solo org");
     let into_solo = json!({ "kind": "org", "id": solo_org });
+    let hold = lever(api, &theirs, "hold-index", json!({ "on": true }))?;
+    anyhow::ensure!(hold.body["on"] == true, "delay list delivery");
     if s.makes_icons() {
         let mark = s.ai.calls().len();
         s.ai.delay_next(&[3000]);
@@ -644,10 +664,24 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     }
     let invited = comp(api, json!({ "email": Api::email_of(&solo), "kind": "seat", "org": org }))?;
     let invitation = invited.body["seat"]["id"].as_str().context("other org's seat")?;
+    let authoritative = owner(api, &solo, &theirs)["owner"]["id"] == solo_org;
+    let delayed = api.signed(&solo, "GET", "/api/org/apps", None)?;
+    let early = super::billing::answer(api, &solo, invitation, "accept")?;
+    s.ok("the last admin stays even before the app reaches the org list",
+        authoritative && delayed.status == 200 && delayed.body["apps"] == json!([]) && early.status == 409 && early.message().contains("app"),
+        json!([authoritative, delayed.status, delayed.body["apps"], early.status, early.message()]));
+    lever(api, &theirs, "hold-index", json!({ "on": false }))?;
     let joining = super::billing::answer(api, &solo, invitation, "accept")?;
     s.ok("the last admin cannot leave an org's apps behind", joining.status == 409 && joining.message().contains("app") && listed(api, &solo, "/api/org/apps", "apps", &theirs).is_some(), json!([joining.status, joining.message()]));
+    // The reverse lag must not strand the admin either. The list still
+    // says the org owns it when the fragment has already given it away.
+    lever(api, &theirs, "hold-index", json!({ "on": true }))?;
     let back = offer(&solo, &theirs, &json!({ "kind": "person", "email": Api::email_of(&solo) }))?;
+    let stale = listed(api, &solo, "/api/org/apps", "apps", &theirs).is_some();
     let retry = super::billing::answer(api, &solo, invitation, "accept")?;
-    s.ok("after giving away the last app the same invitation works", back.status == 200 && retry.status == 200 && retry.body["org"]["id"] == org, json!([back.status, retry.status]));
+    lever(api, &theirs, "hold-index", json!({ "on": false }))?;
+    s.ok("giving away the last app lets the admin leave even if it is still listed",
+        back.status == 200 && stale && retry.status == 200 && retry.body["org"]["id"] == org,
+        json!([back.status, stale, retry.status]));
     Ok(())
 }

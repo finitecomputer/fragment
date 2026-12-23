@@ -59,6 +59,7 @@ step Registry 25 mcp_clients b249c1226183f91f
 step Registry 26 place_keys 8907564441f30cea
 step Registry 27 moves_waiting ab413711917d8fcc
 step Registry 28 move_ids d6db004153681340
+step Registry 29 org_app_checks 08184dbed0fc667e
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -234,6 +235,8 @@ Registry index oauth_codes_created: CREATE INDEX oauth_codes_created ON oauth_co
 Registry table offer_answers: CREATE TABLE offer_answers ( offer TEXT PRIMARY KEY, person TEXT NOT NULL, at INTEGER NOT NULL)
 Registry index offer_answers_person: CREATE INDEX offer_answers_person ON offer_answers (person)
 Registry table offer_mails: CREATE TABLE offer_mails ( org TEXT NOT NULL, day INTEGER NOT NULL, mailed INTEGER NOT NULL, PRIMARY KEY (org, day))
+Registry table org_app_checks: CREATE TABLE org_app_checks ( id INTEGER PRIMARY KEY AUTOINCREMENT, org TEXT NOT NULL, fragment TEXT NOT NULL, life TEXT NOT NULL, UNIQUE (org, fragment, life) )
+Registry index org_app_checks_life: CREATE INDEX org_app_checks_life ON org_app_checks (fragment, life)
 Registry table org_content: CREATE TABLE org_content ( org TEXT NOT NULL, person TEXT NOT NULL, admin INTEGER NOT NULL CHECK (admin IN (0, 1)), since INTEGER NOT NULL, PRIMARY KEY (org, person) )
 Registry index org_content_person: CREATE INDEX org_content_person ON org_content (person)
 Registry table org_content_offers: CREATE TABLE org_content_offers ( id TEXT PRIMARY KEY, org TEXT NOT NULL, email TEXT NOT NULL, grounds TEXT NOT NULL CHECK (grounds IN ('admin', 'payer', 'operator')), offered_by TEXT NOT NULL, offered_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, answer TEXT CHECK (answer IN ('accepted', 'declined', 'withdrawn', 'expired', 'lapsed')), answered_by TEXT, answered_at INTEGER )

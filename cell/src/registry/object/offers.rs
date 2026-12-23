@@ -266,17 +266,15 @@ impl RegistryCell {
         Ok(held || self.count("SELECT COUNT(*) AS n FROM offer_answers WHERE offer = ? AND person = ?", vec![id.into(), who.into()])? > 0)
     }
 
-    /// Only a move that would end an org needs its app list. Check that
-    /// very org again in the seat transaction after the principal answers.
+    /// Only a move that would end an org needs to ask its fragments.
+    /// From the last answer through the seat transaction there is no await.
     async fn accept_offer(&self, b: AcceptOffer) -> CellResult<MySeat> {
         let who = self.person_by(&b.by)?;
         let mut empty = None;
         if !self.accepted(&who.id, &b.offer)? {
             if let Some(mine) = self.member_of(&who.id)? {
                 if mine.org != self.offer_for(&who.id, &b.offer)?.org && org::departing(self.place_of(&mine)?, Departure::Move) == Ok(Change::EndOrg) {
-                    let owner = fragment_core::owner::Owner::Org(mine.org.clone()).name();
-                    let list = crate::principal::ask(&self.env, &owner, &crate::principal::calls::List::default()).await?;
-                    empty = list.fragments.is_empty().then_some(mine.org);
+                    empty = (!self.org_has_apps(&mine.org).await?).then_some(mine.org);
                 }
             }
         }

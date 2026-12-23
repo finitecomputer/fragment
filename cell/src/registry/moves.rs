@@ -47,6 +47,21 @@ impl Call for OfferMove {
     type Answer = Offered;
 }
 
+/// Before an org can acquire an app, register where to check the owner
+/// if the last admin leaves. The fragment holds its move lock throughout.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CheckBeforeLeaving {
+    pub org: String,
+    pub fragment: String,
+    pub life: String,
+    pub accepted_by: String,
+}
+
+impl Call for CheckBeforeLeaving {
+    const PATH: &'static str = "/moves/check-before-leaving";
+    type Answer = ();
+}
+
 /// `POST /moves/answer`: the asker's yes (`yes`) or no to the offer
 /// `id` waiting on them, or on the org whose apps they administer.
 /// A person, in person. 404 when none waits.

@@ -97,7 +97,7 @@ impl FragmentCell {
         };
         let offered = crate::ask_registry(&self.env, &offer).await?;
         if offered.now {
-            self.apply_move(ApplyMove { life: life.clone(), from: from.clone(), to: offered.to.clone(), mover: by.clone() }).await?;
+            self.apply_move(ApplyMove { life: life.clone(), from: from.clone(), to: offered.to.clone(), mover: by.clone(), accepted_by: by.clone() }).await?;
             // an earlier offer of it, to someone else, is spent, and its
             // requests for access wait on its new owner: asked again a
             // little later, twice at most, when the registry does not answer
@@ -146,6 +146,18 @@ impl FragmentCell {
         }
         let name = {
             let _held = self.plane.lock().await;
+            // Register before committing. A concurrent departure either
+            // happened first (the registry refuses), or waits on this
+            // lock to read the resulting owner, even if list delivery fails.
+            if let Some(org) = to.org() {
+                let check = crate::registry::moves::CheckBeforeLeaving {
+                    org: org.to_string(),
+                    fragment: self.name()?,
+                    life: m.life.clone(),
+                    accepted_by: m.accepted_by.clone(),
+                };
+                crate::ask_registry(&self.env, &check).await?;
+            }
             let [npub, owner_now, name] = self.metas([MetaKey::Npub, MetaKey::Owner, MetaKey::Name])?;
             if npub.as_deref() != Some(m.life.as_str()) || self.meta(MetaKey::CreatedAt)?.is_none() {
                 return Err(CellError::new(ErrorCode::NotFound, "it was deleted since it was offered"));

@@ -18,6 +18,13 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::calls::ApplyMove;
 use crate::js;
 
+/// A place to ask about an app, never proof that an org owns it.
+#[derive(Deserialize)]
+struct AppCheck {
+    id: i64,
+    fragment: String,
+}
+
 /// `moves_waiting`, read whole.
 #[derive(Deserialize)]
 struct MoveRow {
@@ -226,7 +233,7 @@ impl RegistryCell {
         // held from here to its end, so its offer stands while it moves
         self.answering.borrow_mut().insert(row.fragment.clone());
         let _held = Answering { held: &self.answering, fragment: row.fragment.clone() };
-        let apply = ApplyMove { life: row.life.clone(), from: row.from_owner.clone(), to: row.to_owner.clone(), mover: row.offered_by.clone() };
+        let apply = ApplyMove { life: row.life.clone(), from: row.from_owner.clone(), to: row.to_owner.clone(), mover: row.offered_by.clone(), accepted_by: who.id };
         match crate::fragment::call(&self.env, &row.fragment, &apply).await {
             Ok(()) => {}
             Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::Conflict) => {
@@ -259,6 +266,16 @@ impl RegistryCell {
     /// for access wait on its new owner, one from whoever speaks for that
     /// owner met; and whoever any of it concerns told.
     async fn moved_here(&self, b: &Moved) -> CellResult<()> {
+        // Retire a check after a handoff. A failed cleanup costs a
+        // fresh read at departure, never a lost check for a later move.
+        if let Some(Owner::Org(org)) = Owner::parse(&b.from) {
+            if let Ok(Some(check)) = self.row::<AppCheck>(
+                "SELECT id, fragment FROM org_app_checks WHERE org = ? AND fragment = ? AND life = ?",
+                vec![org.as_str().into(), b.fragment.as_str().into(), b.life.as_str().into()],
+            ) {
+                let _ = self.still_owns(&b.from, check).await;
+            }
+        }
         let mut told = Vec::new();
         if let Some(row) = self.move_of(&b.fragment)?.filter(|m| m.life == b.life && m.from_owner == b.from) {
             self.exec("DELETE FROM moves_waiting WHERE fragment = ? AND life = ? AND from_owner = ?", vec![b.fragment.as_str().into(), b.life.as_str().into(), b.from.as_str().into()])?;
@@ -283,10 +300,51 @@ impl RegistryCell {
     /// Its end decides it, a yes under way or not (that one's `ApplyMove`
     /// finds it gone).
     pub(super) async fn moves_ended(&self, fragment: &str, life: Option<&str>) -> CellResult<()> {
+        if let Some(life) = life {
+            self.exec("DELETE FROM org_app_checks WHERE fragment = ? AND life = ?", vec![fragment.into(), life.into()])?;
+        }
         let Some(row) = self.move_of(fragment)?.filter(|m| life.is_none_or(|l| l == m.life)) else { return Ok(()) };
         self.exec("DELETE FROM moves_waiting WHERE fragment = ? AND life = ?", vec![fragment.into(), row.life.as_str().into()])?;
         self.tell_move(&row).await;
         Ok(())
+    }
+
+    /// Register the question, never an answer. Give a later move a
+    /// fresh id so a concurrent negative answer cannot erase its check.
+    fn check_before_leaving(&self, b: CheckBeforeLeaving) -> CellResult<()> {
+        let admin = self.apps_admin_of(&b.accepted_by)?;
+        if !permit::administers(&Owner::Org(b.org.clone()), admin.as_deref()) {
+            return Err(CellError::new(ErrorCode::Conflict, "An admin must accept this app."));
+        }
+        self.exec(
+            "INSERT OR REPLACE INTO org_app_checks (org, fragment, life) VALUES (?, ?, ?)",
+            vec![b.org.into(), b.fragment.into(), b.life.into()],
+        )
+    }
+
+    /// Ask the fragment itself. A newer reservation has a different id.
+    async fn still_owns(&self, owner: &str, check: AppCheck) -> CellResult<bool> {
+        let current = crate::fragment::call(&self.env, &check.fragment, &crate::fragment::calls::CurrentOwner {}).await?;
+        if current.as_deref() == Some(owner) {
+            return Ok(true);
+        }
+        self.exec("DELETE FROM org_app_checks WHERE id = ?", vec![SqlStorageValue::Integer(check.id)])?;
+        Ok(false)
+    }
+
+    /// Fail closed on an unreadable owner. A stale check can survive a
+    /// failed handoff or a dropped reply. Bound cleanup per request.
+    pub(super) async fn org_has_apps(&self, org: &str) -> CellResult<bool> {
+        let owner = Owner::Org(org.to_owned()).name();
+        for _ in 0..limits::MOVES_WAITING_MAX {
+            let Some(check) = self.row::<AppCheck>("SELECT id, fragment FROM org_app_checks WHERE org = ? LIMIT 1", vec![org.into()])? else {
+                return Ok(false);
+            };
+            if self.still_owns(&owner, check).await? {
+                return Ok(true);
+            }
+        }
+        Err(CellError::new(ErrorCode::Conflict, "We’re still checking your org’s apps. Try again."))
     }
 
     /// Who owns it, in words, with its move waiting, and the org its
@@ -366,6 +424,7 @@ impl RegistryCell {
     /// The registry's routes for moves, or `None`.
     pub(super) async fn moves_route(&self, path: &str, bytes: &[u8]) -> Option<CellResult<Response>> {
         Some(match path {
+            CheckBeforeLeaving::PATH => reply::<CheckBeforeLeaving>(body(bytes).and_then(|b| self.check_before_leaving(b))),
             OfferMove::PATH => reply::<OfferMove>(async { self.offer_move(body(bytes)?).await }.await),
             AnswerMove::PATH => reply::<AnswerMove>(async { self.answer_move(body(bytes)?).await }.await),
             WithdrawMove::PATH => reply::<WithdrawMove>(async { self.withdraw_move(body(bytes)?).await }.await),

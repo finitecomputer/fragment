@@ -542,6 +542,14 @@ impl FragmentCell {
             // a life's search index, an ended life's too (searchable.rs)
             return self.search_index_lever(body).await;
         }
+        if body["op"] == "hold-index" {
+            let on = body["on"] == true;
+            self.test_hold_index.set(on);
+            if !on {
+                self.flush_index().await;
+            }
+            return Ok(json!({ "on": on }));
+        }
         if body["op"] == "hold-card" {
             // the alarm's pass waits while on where it chooses its card's
             // shot (fragment.rs `on_alarm`); `waiting`, whether one waits now

@@ -983,7 +983,7 @@ pub fn may_offer_app(from: &Owner, to: &Owner, by: &str, member_of: Option<&str>
     speaks_for(from, by, admin_of) && to.org().is_none_or(|org| member_of == Some(org))
 }
 
-/// With no other admin, the app list must be empty before the org can end.
+/// With no other admin, every potential app must confirm it belongs elsewhere.
 pub fn may_leave_org(change: crate::org::Change, org: &str, checked_empty: Option<&str>) -> bool {
     change != crate::org::Change::EndOrg || checked_empty == Some(org)
 }
