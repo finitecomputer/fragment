@@ -1830,24 +1830,8 @@ impl FragmentCell {
         self.tell_ended(Some(&ended.owner)).await;
         self.forget_invites(&name, &ended.life).await;
         self.forget_signins(&name, &life_key).await;
-        self.forget_grants(&ended.owner, &name, &life_key).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
-    }
-
-    /// The ended life's grants in its owner's Vault (FIN-678): any to its
-    /// name from before lives were kept become this life's (vault.rs
-    /// `ended`), so the name made again binds none. An owner who is no
-    /// person has no Vault. Best effort, as the invites' forget: a Vault
-    /// that does not hear it leaves such a grant for the next life of the
-    /// name to bind, as master's release would have given it.
-    async fn forget_grants(&self, owner: &str, name: &str, life: &str) {
-        if !npub::is_identity(owner) {
-            return;
-        }
-        if let Err(e) = crate::vault::ended(&self.env, owner, name, life).await {
-            console_error!("{name}: its ended life's Vault grants were not marked ({:?})", e.code);
-        }
     }
 
     /// The ended life's site sessions, their redemptions and its people's
