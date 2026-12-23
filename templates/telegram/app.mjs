@@ -27,10 +27,12 @@
 //   (`fileOf`) is kept as one of this chat's blobs first, as a file
 //   attached in the chat is, and goes as the message's attachment, its
 //   caption its words; one too big, or of a kind it does not carry, is
-//   answered so there. A line of theirs that starts with `/` and names a
-//   command on their agent's menu (`/usage`, `/model opus`, `/stop`:
-//   applib/command.mjs) is that command, as typed in the chat; any other
-//   line is words. A tap on one of a question's buttons (`tapped`) answers
+//   answered so there. What they send together (an album, a text just
+//   before a photo, a long paste Telegram splits) goes as one message: a
+//   batch, gathered until it has been quiet a moment (`gather`). A line
+//   of theirs that starts with `/` and names a command on their agent's
+//   menu (`/usage`, `/model opus`, `/stop`: applib/command.mjs) is that
+//   command, as typed in the chat; any other line is words. A tap on one of a question's buttons (`tapped`) answers
 //   it, as pressing it in the chat does.
 // - `mirror` (each reply an agent posts here, and what of its turns on
 //   `work` its owner hears: its questions, a turn's start and end, and the
@@ -202,6 +204,96 @@ const AUDIO_TYPES = new Set(["audio/mpeg", "audio/mp3", "audio/mp4", "audio/m4a"
 // A reply's files sent at most: as many as one message carries
 // (limits::FILES_PER_MESSAGE); past them, said so.
 const FILES_OUT_MAX = 8;
+// What its owner sends together is one message, as Hermes' own Telegram
+// connector gathers it (plugins/platforms/telegram/adapter.py, in the
+// pinned Hermes image): a long paste its app splits, an album (Telegram
+// sends each of its photos as a message of its own, the caption on one),
+// a burst of photos, and a text sent just before a file. Each message
+// they send is a part of the chat's open batch, kept in this chat's
+// database (`gather`), and its file is kept as it comes (`kept`). A batch
+// is of one kind (`kindOf`): words, a burst of photos, one album, or
+// another file. Words join words; a file claims the words open just
+// before it (Hermes' #33270), the batch then its kind; an edit of a
+// message still gathering joins that message, and a message whose run
+// was slower than the next one's joins the batch of the message Telegram
+// sent after it, in its place. Quiet, a batch takes no other part, nor
+// does one a lost run left. The batch goes as one
+// message once nothing more has come for its quiet period (`quietOf`, each
+// part starting it again) and every part's file is kept: the part that
+// opened it leads, its run waiting (`job.sleep`, a step that outlives the
+// app's isolate) and taking it (`take`), so a restart loses none of it.
+// A batch carries at most what one message does: BATCH_PARTS_MAX parts
+// (Telegram's album is 10), BATCH_FILES_MAX files (limits::
+// FILES_PER_MESSAGE) and BATCH_TEXT_MAX_BYTES of words (the bridge's 32
+// KiB), so it gathers for BATCH_PARTS_MAX quiet periods at most; a part
+// past any of them, of another kind, or a reply to another message than
+// the batch's, opens the next batch, which goes after it (a batch taken is
+// kept until it went, `went`). Another part's file still coming holds its
+// batch GATHER_READY_MS after the last part at most; one later than that
+// goes as a message of its own. The leader's own file holds it while it
+// comes (the platform's fetch, two minutes a try at most).
+//
+// Hermes' quiet periods (`_text_batch_delay_for`, MEDIA_GROUP_WAIT_SECONDS,
+// HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS): words that come to at most
+// 320 characters wait 0.18 s, at most 1,024 wait 0.24 s, and longer 1.5 s;
+// words whose last part is 4,000 characters or more (where Telegram's app
+// splits a paste) wait 2 s; an album 1.5 s; a burst of photos 0.8 s;
+// another file nothing, once its words before it have come.
+const QUIET_SHORT_CHARS = 320;
+const QUIET_SHORT_MS = 180;
+const QUIET_MEDIUM_CHARS = 1024;
+const QUIET_MEDIUM_MS = 240;
+const QUIET_WORDS_MS = 1500;
+const SPLIT_CHARS = 4000;
+const QUIET_SPLIT_MS = 2000;
+const QUIET_ALBUM_MS = 1500;
+const QUIET_PHOTOS_MS = 800;
+const GATHER_READY_MS = 60_000;
+// A batch waits for the one before it this long after it opened, at most
+// (that one's leader's own file, two fetches, and its minute for others');
+// one older than that, its run lost, holds no one.
+const GATHER_BEFORE_MS = 5 * 60_000;
+// The leader's looks at its batch, at most (two steps each): its waits
+// grow with how long it has waited, to 10 s, so this covers
+// GATHER_BEFORE_MS and GATHER_READY_MS well within a run's JOB_STEPS_MAX.
+const GATHER_ROUNDS_MAX = 64;
+// a wait that grows with how long it has waited (`since`), 1 s to 10 s
+const grown = (since) => Math.min(Math.max(since, 1000), 10_000);
+const BATCH_PARTS_MAX = 10;
+const BATCH_FILES_MAX = 8;
+const BATCH_TEXT_MAX_BYTES = 30 * 1024;
+// A batch whose leader never took it (its run held) is let go this long
+// after it opened, with its parts.
+const BATCH_KEPT_MS = 24 * 60 * 60_000;
+// Parts' words are joined as paragraphs, so a part's quoted lines never
+// run on into the next one's.
+const PART_BREAK = "\n\n";
+
+// A part's kind (above): words (an edit's too: its words alone); a photo,
+// of a burst; an item of album `media_group_id`; another file
+function kindOf(m, file) {
+  if (!file) return "words";
+  if (typeof m.media_group_id === "string" && m.media_group_id) return `album:${m.media_group_id.slice(0, 64)}`;
+  return Array.isArray(m.photo) ? "photos" : "file";
+}
+
+// How long a batch of `kind` waits after its last part, as Hermes waits
+// (above): `chars`, its words' characters, `last` its last part's
+function quietOf(kind, chars, last) {
+  if (kind === "words") return last >= SPLIT_CHARS ? QUIET_SPLIT_MS : chars <= QUIET_SHORT_CHARS ? QUIET_SHORT_MS : chars <= QUIET_MEDIUM_CHARS ? QUIET_MEDIUM_MS : QUIET_WORDS_MS;
+  if (kind === "photos") return QUIET_PHOTOS_MS;
+  if (kind.startsWith("album:")) return QUIET_ALBUM_MS;
+  return 0;
+}
+
+// How much longer batch `id` (of `kind`, its last part at `last`) is quiet
+// for at `now`, as Hermes waits for what it holds (`quietOf`): gathering
+// (`gather`) and going (`take`) decide it alike
+function quietLeft(sql, id, kind, last, now) {
+  const words = sql.exec("SELECT COALESCE(SUM(chars), 0) AS chars FROM parts WHERE batch = ? AND ready >= 0", id).toArray()[0].chars;
+  const final = sql.exec("SELECT chars FROM parts WHERE batch = ? AND ready >= 0 ORDER BY update_id DESC LIMIT 1", id).toArray()[0]?.chars ?? 0;
+  return last + quietOf(kind, words, final) - now;
+}
 // A type a form carries as it is (the platform's `multipart::header_safe`):
 // one with parameters goes as its type alone.
 const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
@@ -530,6 +622,33 @@ async function keep(job, api, f) {
 
 // a message sent: its id in the chat, as Telegram answered it, or null
 const idOf = (sent) => (Number.isInteger(sent.result?.message_id) ? sent.result.message_id : null);
+
+/// What its owner sent together (`parts`, in the order Telegram sent them)
+/// published as one message, theirs to their agent: its parts' words as
+/// paragraphs, their files, the message the first that quotes one quotes;
+/// each Telegram message of it is that record from then on; its turn's
+/// replies answer the last of them (taken with bot `bot`), as Hermes'
+/// merged message answers its latest; and "typing…" shows while the agent
+/// owes its answer.
+async function relay(job, chat, parts, bot, batch = null) {
+  const text = parts.map((p) => p.text).filter(Boolean).join(PART_BREAK);
+  const attachments = parts.flatMap((p) => (p.attachment ? [p.attachment] : []));
+  const replyTo = parts.find((p) => Number.isInteger(p.reply_to))?.reply_to;
+  // owed before it is published, so an answer however quick ends it
+  const { id } = await job.call("owe", { chat });
+  const { seq } = await job.publish("chat", { text, to: [job.door.to], relayed: job.door.relayed, ...(attachments.length ? { attachments } : {}), ...(replyTo ? { reply_to: replyTo } : {}) }, "message");
+  // each message's words as it relayed them, so an edit that changes
+  // none of them says nothing new
+  const messages = parts.filter((p) => Number.isInteger(p.message)).map((p) => ({ id: p.message, ...(typeof p.words === "string" ? { words: p.words } : {}) }));
+  if (messages.length && Number.isInteger(seq)) await job.call("said", { chat, messages, seq });
+  // the message its turn's replies answer, known as soon as its record is
+  const answered = messages.at(-1)?.id;
+  const turn = await turnOf(job.door.relayed.agent, job.fragment, seq);
+  if (Number.isInteger(answered) && Number.isInteger(bot)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat, message: answered, bot });
+  if (batch !== null) await job.call("went", { batch });
+  const typing = await job.call("typing", { chat, id });
+  return { relayed: true, file: attachments.length > 0, typing: typing.run, ...(parts.length > 1 ? { parts: parts.length } : {}) };
+}
 
 async function send(job, api, chat, text, extra = {}) {
   const sent = await telegram(job, api, "sendMessage", { body: { chat_id: chat, text, ...extra } });
@@ -934,6 +1053,16 @@ export class App extends DurableObject {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, words TEXT, PRIMARY KEY (chat, message))");
+    // what its owner sends together, until it goes as one message
+    // (`gather`); a batch's id is never another's after it went
+    // `taken`: its parts taken, the batch kept until it went (`went`);
+    // `kind`: `kindOf`'s, its words' until a file claims them
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, lead INTEGER NOT NULL, opened INTEGER NOT NULL, last INTEGER NOT NULL, joinable INTEGER NOT NULL, taken INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'words')");
+    // `ready`: 0 its file still coming, 1 ready to go, -1 its file lost,
+    // 2 taken (kept until its batch went);
+    // `message`, `reply_to`: its part's Telegram message, and the record it quotes;
+    // `chars`: its words' characters (`quietOf`)
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS parts (update_id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, ready INTEGER NOT NULL, bytes INTEGER NOT NULL, files INTEGER NOT NULL, message INTEGER, reply_to INTEGER, part TEXT NOT NULL, chars INTEGER NOT NULL DEFAULT 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS turns (turn TEXT PRIMARY KEY, chat INTEGER NOT NULL, message INTEGER NOT NULL, at INTEGER NOT NULL)");
     // the questions sent with buttons: what each button answers, where it
     // was sent, and whether it was tapped or closed since
@@ -1154,6 +1283,113 @@ export class App extends DurableObject {
   quoted({ chat, message }) {
     const row = this.ctx.storage.sql.exec("SELECT seq, words FROM said WHERE chat = ? AND message = ?", chat, message).toArray()[0];
     return { seq: row ? row.seq : null, words: row?.words ?? null };
+  }
+
+  // A message of its owner's, update `update` of chat `chat`, as a part of
+  // the chat's open batch (above): its `part` ({text, message, words,
+  // reply_to?}), its `kind` (`kindOf`), its words' `chars`, and how much of
+  // a message it takes (`bytes` of words, `files`). The part that opens a
+  // batch leads it. Taken once: the same update again answers as it did.
+  // An `edit` whose words are its message's latest (a batch's, gone or
+  // not, else the record's) is nothing new (`unchanged`), decided here, at
+  // once with its gathering.
+  gather({ update, chat, part, bytes, files, kind = "words", chars = 0, edit = false }) {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const led = (batch) => ({ batch, lead: sql.exec("SELECT lead FROM batches WHERE id = ?", batch).toArray()[0]?.lead === update });
+    const had = sql.exec("SELECT batch FROM parts WHERE update_id = ?", update).toArray()[0];
+    if (had) return led(had.batch);
+    const old = sql.exec("SELECT id FROM batches WHERE opened < ?", now - BATCH_KEPT_MS).toArray();
+    for (const { id } of old) {
+      sql.exec("DELETE FROM parts WHERE batch = ?", id);
+      sql.exec("DELETE FROM batches WHERE id = ?", id);
+    }
+    if (edit) {
+      const latest = sql.exec("SELECT p.part FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.message = ? ORDER BY p.update_id DESC LIMIT 1", chat, part.message).toArray()[0];
+      const words = latest ? JSON.parse(latest.part).words : sql.exec("SELECT words FROM said WHERE chat = ? AND message = ?", chat, part.message).toArray()[0]?.words;
+      if (typeof words === "string" && words === part.words) return { unchanged: true };
+    }
+    // whether the part fits batch `id`: at most what one message carries,
+    // and one quoted record (a reply to another is the next's)
+    const fits = (id) => {
+      const held = sql.exec("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(files), 0) AS files FROM parts WHERE batch = ? AND ready >= 0", id).toArray()[0];
+      const quotes = Number.isInteger(part.reply_to) && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND ready >= 0 AND reply_to IS NOT NULL AND reply_to != ? LIMIT 1", id, part.reply_to).toArray().length > 0;
+      return !quotes && held.n < BATCH_PARTS_MAX && held.files + files <= BATCH_FILES_MAX && held.bytes + bytes + PART_BREAK.length * held.n <= BATCH_TEXT_MAX_BYTES;
+    };
+    // a batch a lost run left (older than GATHER_BEFORE_MS) takes no one.
+    // A part Telegram sent before one already gathered (its run slower to
+    // reach here) takes its place: it joins the batch of the part Telegram
+    // sent next after it, unless that batch was taken
+    const next = sql.exec("SELECT b.id, b.taken, b.opened FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.update_id > ? ORDER BY p.update_id LIMIT 1", chat, update).toArray()[0];
+    let open = next && next.taken === 0 && now - next.opened < GATHER_BEFORE_MS && fits(next.id) ? next : null;
+    if (!open) {
+      // else the open batch: an edit joins its own message's batch;
+      // another part joins while the batch is still quiet (`quietLeft`):
+      // words join words, a burst its photos, an album its items, and a
+      // file claims the words just before it
+      open = sql.exec("SELECT id, kind, opened, last FROM batches WHERE chat = ? AND joinable = 1 ORDER BY id DESC LIMIT 1", chat).toArray()[0];
+      if (open) {
+        const mine = edit && sql.exec("SELECT 1 FROM parts WHERE batch = ? AND message = ? AND ready >= 0 LIMIT 1", open.id, part.message).toArray().length > 0;
+        const quiet = quietLeft(sql, open.id, open.kind, open.last, now) > 0 && ((open.kind === kind && kind !== "file") || (open.kind === "words" && kind !== "words"));
+        if (!(now - open.opened < GATHER_BEFORE_MS && (mine || quiet) && fits(open.id))) {
+          sql.exec("UPDATE batches SET joinable = 0 WHERE id = ?", open.id);
+          open = null;
+        }
+      }
+    }
+    const batch = open ? open.id : sql.exec("INSERT INTO batches (chat, lead, opened, last, joinable, kind) VALUES (?, ?, ?, ?, 1, ?) RETURNING id", chat, update, now, now, kind).toArray()[0].id;
+    // words a file claimed are that file's batch
+    if (open) sql.exec("UPDATE batches SET last = ?, kind = CASE WHEN kind = 'words' THEN ? ELSE kind END WHERE id = ?", now, kind, batch);
+    const of = (n) => (Number.isInteger(n) ? n : null);
+    sql.exec("INSERT INTO parts (update_id, batch, ready, bytes, files, message, reply_to, part, chars) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", update, batch, files > 0 ? 0 : 1, bytes, files, of(part.message), of(part.reply_to), JSON.stringify(part), Number.isInteger(chars) && chars > 0 ? chars : 0);
+    return led(batch);
+  }
+
+  // part `update`'s file kept (`attachment`), or lost (none): ready to go,
+  // or left out. `left`: its batch went without it, so it goes alone.
+  kept({ update, attachment }) {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec("SELECT part FROM parts WHERE update_id = ?", update).toArray()[0];
+    if (!row) return { left: true };
+    if (attachment) sql.exec("UPDATE parts SET ready = 1, part = ? WHERE update_id = ?", JSON.stringify({ ...JSON.parse(row.part), attachment }), update);
+    else sql.exec("UPDATE parts SET ready = -1 WHERE update_id = ?", update);
+    return { left: false };
+  }
+
+  // batch `batch`'s parts ready to go, in the order Telegram sent them,
+  // once it may go (above), the batch kept until it went (`went`); else
+  // how long to `wait`. `last`: its leader's last look, which takes what
+  // is ready.
+  take({ batch, last = false }) {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    const b = sql.exec("SELECT chat, opened, last, joinable, taken, kind FROM batches WHERE id = ?", batch).toArray()[0];
+    if (!b || b.taken === 1) return { parts: [] };
+    if (!last) {
+      // the batch before it goes first, until it went: one a run lost
+      // (older than GATHER_BEFORE_MS) holds no one
+      const before = sql.exec("SELECT 1 FROM batches WHERE chat = ? AND id < ? AND opened > ? LIMIT 1", b.chat, batch, now - GATHER_BEFORE_MS).toArray().length > 0;
+      if (before && now - b.opened < GATHER_BEFORE_MS) return { wait: grown(now - b.opened) };
+      const quiet = quietLeft(sql, batch, b.kind, b.last, now);
+      if (b.joinable === 1 && quiet > 0) return { wait: quiet };
+      const coming = sql.exec("SELECT COUNT(*) AS n FROM parts WHERE batch = ? AND ready = 0", batch).toArray()[0].n;
+      if (coming > 0 && now - b.last < GATHER_READY_MS) return { wait: grown(now - b.last) };
+    }
+    const parts = sql.exec("SELECT part FROM parts WHERE batch = ? AND ready = 1 ORDER BY update_id", batch).toArray().map((r) => JSON.parse(r.part));
+    // those taken are kept until it went (an edit is weighed against
+    // them); a file still coming goes on its own (`kept`: `left`)
+    sql.exec("DELETE FROM parts WHERE batch = ? AND ready != 1", batch);
+    sql.exec("UPDATE parts SET ready = 2 WHERE batch = ?", batch);
+    sql.exec("UPDATE batches SET joinable = 0, taken = 1 WHERE id = ?", batch);
+    return { parts };
+  }
+
+  // batch `batch` went (or had nothing to go), its parts with it: the next
+  // may go
+  went({ batch }) {
+    this.ctx.storage.sql.exec("DELETE FROM parts WHERE batch = ?", batch);
+    this.ctx.storage.sql.exec("DELETE FROM batches WHERE id = ?", batch);
+    return { ok: true };
   }
 
   // a relayed message the agent owes an answer, from chat `chat`: `typing`
@@ -1384,8 +1620,9 @@ export class App extends DurableObject {
     // a command of its agent's menu, typed as its owner's own words: that
     // command, as in the chat (docs/chat-records.md, "A command"); off the
     // menu, a menu another agent posted, or one whose bridge takes no
-    // command through a door, words
-    const command = own === null ? null : typed(own, takes(menu, job.door, "command") ? menu.commands : [], bot?.username);
+    // command through a door, words; so is a paste Telegram's app split
+    // after it (as Hermes reads one), gathered with the rest of the paste
+    const command = own === null || [...own].length >= SPLIT_CHARS ? null : typed(own, takes(menu, job.door, "command") ? menu.commands : [], bot?.username);
     if (command) {
       await job.publish("chat", { kind: "command", command: command.command, ...(command.args ? { args: command.args } : {}), to: [job.door.to], relayed: job.door.relayed }, "command");
       if (resubscribe) await subscribe(job, api);
@@ -1402,33 +1639,45 @@ export class App extends DurableObject {
     // one it replies to, or the one an edit corrects (none it never saw);
     // an edit that left its words as they were relayed says nothing new
     const quotes = edit ? m.message_id : m.reply_to_message?.message_id;
-    const q = Number.isInteger(quotes) ? await job.call("quoted", { chat: m.chat.id, message: quotes }) : null;
-    const replyTo = q?.seq ?? null;
-    const digest = await digestOf(mine);
-    if (edit && q?.words === digest) return { ignored: "an edit that changed none of its words" };
-    // its file, kept here before it is published: one too big for
-    // Telegram to hand over is asked for not at all; one that does not
-    // come is said so, and nothing of its message goes
-    let attachment = null;
+    const replyTo = Number.isInteger(quotes) ? (await job.call("quoted", { chat: m.chat.id, message: quotes })).seq : null;
+    // a part of the chat's open batch, or the first of a new one, which it
+    // leads (`gather`); an edit that left its words as they were relayed,
+    // or will be, says nothing new
+    const part = { text: relayed, message: m.message_id, words: await digestOf(mine), ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) };
+    const { batch, lead, unchanged } = await job.call("gather", { update: update.update_id, chat: m.chat.id, part, bytes: utf8.encode(relayed).length, files: file ? 1 : 0, kind: kindOf(m, file), chars: [...words].length, ...(edit ? { edit } : {}) });
+    if (unchanged) return { ignored: "an edit that changed none of its words" };
+    // its file, kept here before its batch goes: one too big for Telegram
+    // to hand over is asked for not at all; one that does not come is said
+    // so, and nothing of its message goes
+    let lost = null;
     if (file) {
       const kept = file.size !== null && file.size > FILE_MAX ? { why: "big" } : await keep(job, api, file);
+      const { left } = await job.call("kept", { update: update.update_id, ...(kept.attachment ? { attachment: kept.attachment } : {}) });
       if (!kept.attachment) {
         await tell(job, api, m.chat.id, kept.why === "big" ? TOO_BIG(file.size) : NOT_TAKEN);
-        return { ignored: kept.why === "big" ? "too big" : "file not taken" };
+        lost = kept.why === "big" ? "too big" : "file not taken";
+        if (!lead) return { ignored: lost };
+      } else if (left) {
+        // its batch went while its file came: it goes on its own
+        return relay(job, m.chat.id, [{ ...part, attachment: kept.attachment }], taken.bot);
       }
-      attachment = kept.attachment;
     }
-    // owed before it is published, so an answer however quick ends it
-    const { id } = await job.call("owe", { chat: m.chat.id });
-    const { seq } = await job.publish("chat", { text: relayed, to: [job.door.to], relayed: job.door.relayed, ...(attachment ? { attachments: [attachment] } : {}), ...(Number.isInteger(replyTo) ? { reply_to: replyTo } : {}) }, "message");
-    if (Number.isInteger(m.message_id) && Number.isInteger(seq)) await job.call("said", { chat: m.chat.id, messages: [{ id: m.message_id, words: digest }], seq });
-    // the message its turn's replies answer, known as soon as its record is
-    const turn = await turnOf(job.door.relayed.agent, job.fragment, seq);
-    if (Number.isInteger(m.message_id) && Number.isInteger(taken.bot)) for (const t of [turn, ...(await continuations(turn))]) await job.call("took", { turn: t, chat: m.chat.id, message: m.message_id, bot: taken.bot });
-    const typing = await job.call("typing", { chat: m.chat.id, id });
+    if (!lead) return { gathered: batch };
+    // its leader's: once the batch may go, it goes as one message
+    let got = await job.call("take", { batch });
+    for (let round = 1; got.wait; round += 1) {
+      await job.sleep(got.wait);
+      got = await job.call("take", { batch, last: round >= GATHER_ROUNDS_MAX });
+    }
+    // its own file lost, and nothing else came with it
+    if (got.parts.length === 0) {
+      await job.call("went", { batch });
+      return { ignored: lost ?? "nothing came" };
+    }
+    const out = await relay(job, m.chat.id, got.parts, taken.bot, batch);
     // its webhook set again, once its words went (`routed`)
     if (resubscribe) await subscribe(job, api);
-    return { relayed: true, file: attachment !== null, typing: typing.run };
+    return out;
   }
 
   // "typing…" in chat `chat` while the agent works on message `id`, still

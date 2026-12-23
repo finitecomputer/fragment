@@ -132,6 +132,32 @@ where that frame can't sign in, in a tab.
   changed), says nothing. A sticker (its emoji), a location or a
   place (with a map's link), a contact (name and number) and a roll of
   the dice reach the agent as a line of words.
+- **What they send together is one message** (FIN-1294), as Hermes'
+  own Telegram connector gathers it: a long paste Telegram's app splits,
+  an album (Telegram sends each photo as a message of its own, the
+  caption on one), a burst of photos, a text sent just before a file.
+  Each message is a part of the chat's open batch, kept in its database
+  (`gather`), its file kept as it comes (`kept`). A batch is of one kind:
+  words join words, a burst its photos, an album its items, and a file
+  claims the words sent just before it; a message whose run was slower
+  than the next one's joins the batch of the message sent after it, in
+  its place. Once quiet, a batch takes nothing more. The batch goes once nothing more has come for
+  Hermes' quiet period and every file has come, as one message with
+  every part's words (paragraphs, in Telegram's order) and files. Each part starts the quiet period again: words to 320
+  characters wait 0.18 s, to 1,024 0.24 s, longer 1.5 s, and 2 s after a
+  part of 4,000 or more (where Telegram splits a paste); an album 1.5 s;
+  a burst of photos 0.8 s; a voice message or other file none of its
+  own. The run of the part that opened it waits (`job.sleep`, a step
+  that outlives a restart) and takes it (`take`). A batch carries at
+  most what one message does (10 parts, 8 files, 30 KiB of words, one
+  quoted message); a part past that, or of another kind, opens the next
+  batch, which goes only once the one before it went (`went`; one a lost
+  run left holds no one after 5 minutes). Another part's file still
+  coming holds its batch a minute at most, and one later goes on its
+  own; the leader's own file holds it while it comes (the platform's
+  fetch, two minutes a try). A command goes at once, unless it starts a
+  paste Telegram split. An edit is compared with the words its message
+  will go with, if it has not gone yet.
 - **Files in:** a photo, voice message, or document, video or audio file,
   they send the bot reaches their agent as a file attached in the chat
   does: the connector asks Telegram for it (`getFile`, then its file
@@ -239,7 +265,6 @@ where that frame can't sign in, in a tab.
   where SimpleX's (tagged "Secure" in Settings) are end to end.
 - **What it is not:** end-to-end encrypted (Telegram's servers, and the
   platform, carry its words and files), a group bot, or a carrier of
-  video messages. An album of photos arrives as that many
-  messages, each its own turn. Telegram
+  video messages. Telegram
   topics, several chats per connector, come later: each connector chat is
   its own door.
