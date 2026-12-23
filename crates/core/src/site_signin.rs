@@ -84,7 +84,8 @@ mod tests {
     }
 
     /// A person's site session, frame session, unspent redemption and yes
-    /// on `name`, for the life `life` (none: made before lives were kept).
+    /// on `name`, for the life `life` (none: as a row made before lives were
+    /// kept).
     fn signed_in(db: &Connection, name: &str, life: Option<&str>, tag: &str) {
         for (kind, embedder) in [("site", None), ("frame", Some("https://platform.example"))] {
             db.execute(

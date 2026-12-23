@@ -977,8 +977,8 @@ pub(crate) struct LiveSession {
     pub embedder: Option<String>,
     /// A fragment's session: the life it was signed in to (its npub,
     /// `fragment_core::site_signin`), which the fragment holds it to
-    /// (`routed::Signed::life`); none for the platform's, or one from before
-    /// lives were kept, until the registry binds it.
+    /// (`routed::Signed::life`); none for the platform's (a fragment's
+    /// live session always names one: `live_session`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub life: Option<String>,
 }
@@ -1103,8 +1103,7 @@ pub(crate) struct Minted {
     pub invite: Option<serde_json::Value>,
     /// The life its redemption is for (its npub): the one the mint named,
     /// or a remembered yes's, which the router holds to the life the
-    /// fragment answers beside it. None with no redemption, or for a yes
-    /// from before lives were kept, until the registry binds it.
+    /// fragment answers beside it. None with no redemption.
     #[serde(default)]
     pub life: Option<String>,
 }
