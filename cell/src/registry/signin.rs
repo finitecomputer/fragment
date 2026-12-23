@@ -34,10 +34,8 @@
 //! them, a yes the life it was given to (`mint`), and a redemption carries
 //! its life to the session it makes (`redeem`). A row acts only for its
 //! own life, so no one is signed in to, or said yes to, a name's new life
-//! by an earlier one. A create forgets the rows of the name's earlier
-//! lives, and a delete its own life's (`forget_site`). Rows from before
-//! lives were kept are bound to the life holding their name once, on the
-//! alarm (`bind_lives`).
+//! by an earlier one. A delete forgets its own life's rows
+//! (`forget_site`).
 //!
 //! A person's approved key (an iPhone's) has no browser, so no platform
 //! session: it signs `POST /api/f/{name}/session` for a top-level

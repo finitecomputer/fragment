@@ -668,10 +668,6 @@ pub(crate) enum SigninsHook {
     /// Every connect import whose outcome was unknown is let go, as its
     /// while running out (`connection_accounts::Deciding`).
     ForgetUncertainImports,
-    /// This fragment's site sessions, redemptions and yeses name no life,
-    /// as rows from before lives were kept do (docs/technical-debt-ledger.md,
-    /// "Sign-in rows from before lives were kept").
-    AsBeforeLives(String),
 }
 
 #[cfg(feature = "registry")]
@@ -683,8 +679,6 @@ pub(crate) struct SigninCounts {
     /// CLI codes waiting to be typed, and the people with wrong ones counted.
     pub cli_codes: u64,
     pub cli_misses: u64,
-    /// Site sessions, redemptions and yeses that name no life yet.
-    pub unbound: u64,
 }
 
 impl Call for TestHook {
@@ -1011,16 +1005,14 @@ impl Call for EndSession {
     type Answer = ();
 }
 
-/// `POST /session/forget`: a fragment's name begins a life (its create,
-/// before the life is written: `ended` none) or ended one (its delete,
-/// naming the life it ended, its npub). The registry forgets the site and
-/// frame sessions, unspent redemptions and remembered yeses of the name's
-/// earlier lives (a create's), or of the life that ended (a delete's), so
-/// a life made since keeps its own (`fragment_core::site_signin`).
+/// `POST /session/forget`: a fragment's life ended (its delete, naming
+/// the life it ended, its npub). The registry forgets that life's site and
+/// frame sessions, unspent redemptions and remembered yeses, so a life
+/// made since keeps its own (`fragment_core::site_signin`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ForgetSite {
     pub fragment: String,
-    pub ended: Option<String>,
+    pub ended: String,
 }
 
 impl Call for ForgetSite {
