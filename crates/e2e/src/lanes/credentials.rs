@@ -1098,8 +1098,10 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let other = format!("vault-other-{}", &fragment_nip98::Keys::generate().pubkey_hex()[..24]);
     let nostr = fragment_nip98::Keys::generate();
     let (host, other_host) = ("api.vault.test", "api.vault-other.test");
+    // `fragment vault list --json`'s data, as the agent's turn said it
+    let list_of = |said: &str| -> Value { said.strip_prefix("vault-listed ").and_then(|j| serde_json::from_str(j).ok()).unwrap_or(Value::Null) };
     let empty = say(s, 622, "vault-list", &mut said)?;
-    s.ok(VAULT_CHECKS[16], empty == "vault-listed none", &empty);
+    s.ok(VAULT_CHECKS[16], list_of(&empty) == json!({ "secrets": [], "partial": false }), &empty);
     vault_put(api, w, "e2e-vault", json!({ "value": value, "hosts": [host], "agents": [w.agent] }))?;
     vault_put(api, w, "e2e-vault-query", json!({ "value": value, "hosts": [host], "place": { "query": "key" }, "agents": [w.agent] }))?;
     vault_put(api, w, "e2e-vault-other", json!({ "value": other, "hosts": [other_host], "agents": ["someone--k3x9"] }))?;
@@ -1125,12 +1127,18 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     );
     // what it may use, by name (FIN-1299): what the view lends it, and no more
     let usable = ["e2e-vault", "e2e-vault-query", "e2e-nostr", "e2e-vault-basic", "e2e-vault-spaced", "e2e-vault-spaced-basic"];
-    let listed = say(s, 623, "vault-list", &mut said)?;
-    let keys: Vec<&str> = listed.strip_prefix("vault-listed ").map(|l| l.split("; ").collect()).unwrap_or_default();
+    let said_list = say(s, 623, "vault-list", &mut said)?;
+    let data = list_of(&said_list);
+    let keys = data["secrets"].as_array().cloned().unwrap_or_default();
     s.ok(
         VAULT_CHECKS[17],
-        keys.len() == usable.len() && usable.iter().all(|n| keys.contains(&format!("{n} {host} person").as_str())) && !listed.contains("fck_") && !listed.contains(&value),
-        &listed,
+        data.as_object().is_some_and(|o| o.len() == 2)
+            && data["partial"] == false
+            && keys.len() == usable.len()
+            && usable.iter().all(|n| keys.contains(&json!({ "name": n, "hosts": [host], "org": null })))
+            && !said_list.contains("fck_")
+            && !said_list.contains(&value),
+        &said_list,
     );
     let before_ask = api.signed(w.owner, "GET", "/api/vault", None)?;
     let asked = say(s, 624, &format!("vault-ask e2e-vault-query {host} Search with it"), &mut said)?;
@@ -1141,7 +1149,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
         VAULT_CHECKS[18],
         asked == format!("vault-asked held {}", ph("e2e-vault-query"))
             && cards.status == 200
-            && !cards.body["notices"].as_array().is_some_and(|l| l.iter().any(|n| n["kind"] == "vault_ask" && n["title"].as_str().is_some_and(|t| t.ends_with(" e2e-vault-query"))))
+            && cards.body["notices"].as_array().is_some_and(|l| !l.iter().any(|n| n["kind"] == "vault_ask" && n["title"].as_str().is_some_and(|t| t.ends_with(" e2e-vault-query"))))
             && !row(&before_ask).is_null()
             && row(&after_ask) == row(&before_ask),
         json!({ "asked": asked, "notices": cards.body, "before": row(&before_ask), "after": row(&after_ask) }),
@@ -1274,12 +1282,12 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let before = s.upstream.seen().len();
     let r = say(s, 609, &format!("fetch https://{host}/v1/me with {}", ph("e2e-vault")), &mut said)?;
     s.ok(VAULT_CHECKS[7], gone.body["removed"] == true && r.starts_with("fetched 403") && s.upstream.seen().len() == before, json!({ "removed": gone.body, "said": r }));
-    let listed = say(s, 625, "vault-list", &mut said)?;
-    let keys: Vec<&str> = listed.strip_prefix("vault-listed ").map(|l| l.split("; ").collect()).unwrap_or_default();
+    let said_list = say(s, 625, "vault-list", &mut said)?;
+    let names: Vec<String> = list_of(&said_list)["secrets"].as_array().into_iter().flatten().filter_map(|k| k["name"].as_str().map(str::to_string)).collect();
     s.ok(
         VAULT_CHECKS[19],
-        !keys.iter().any(|k| k.starts_with("e2e-vault ")) && keys.contains(&format!("e2e-vault-query {host} person").as_str()) && keys.iter().any(|k| k.starts_with("e2e-nostr-handed ")),
-        &listed,
+        !names.iter().any(|n| n == "e2e-vault") && names.iter().any(|n| n == "e2e-vault-query") && names.iter().any(|n| n == "e2e-nostr-handed"),
+        &said_list,
     );
 
     let mut logs = String::new();

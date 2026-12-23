@@ -1558,8 +1558,10 @@ fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no
         return Err(usage("an agent on a computer asks its person for a secret: your own you set with `fragment vault set`"));
     };
     // one it holds already, toward every host it names, is no ask: its
-    // person's card would change nothing. A view not read asks, as before
-    if let Some(held) = GuestView::read(c).ok().and_then(|v| v.holds(&me, &ask)) {
+    // person's card would change nothing. One asked to be replaced is
+    // theirs to answer, and a view not read asks, as before
+    let view = if ask.replace { None } else { GuestView::read(c).ok() };
+    if let Some(held) = view.and_then(|v| v.holds(&me, &ask)) {
         json_exit(j, &json!({ "held": true, "placeholder": held.placeholder, "hosts": held.hosts }));
         println!("you hold {} already: send {} in its place, toward {}. You never see the secret itself", held.provider, held.placeholder, held.hosts.join(", "));
         return Ok(());
@@ -1669,9 +1671,11 @@ impl GuestView {
 
     /// The Vault secret `ask` names, when `me` holds it toward every host
     /// it names: what a card would only give again. None for one asked to
-    /// be replaced, which is its person's to answer.
+    /// be replaced, which is its person's to answer, and from a view made
+    /// while a Vault did not answer, which may lend another of that name
+    /// than the one its egress fills (an org's, which their own shadows).
     fn holds(self, me: &str, ask: &fragment_proto::vault::AskSecret) -> Option<GuestCredential> {
-        if ask.replace {
+        if ask.replace || self.partial {
             return None;
         }
         self.vault_keys(me).into_iter().find(|k| k.provider == ask.name && ask.hosts.iter().all(|h| k.hosts.contains(h)))
@@ -4764,11 +4768,15 @@ mod tests {
         assert!(!parses(&["fragment", "inbox", "x--k3x9", "--token", "t0ken", "--payload", "{}"]), "no inbox token on argv");
     }
 
+    /// One credential of `guest_view`'s: `(agent, provider, kind, env,
+    /// hosts, org)`.
+    type Lent<'a> = (&'a str, &'a str, fragment_proto::computer::ProviderKind, &'a [&'a str], &'a [&'a str], Option<&'a str>);
+
     /// A computer's view as its guest reads it, its credentials written
-    /// as the cell writes them (through `AgentCredential`), each `(agent,
-    /// provider, kind, env, hosts, org)`; `org` added as FIN-1299's org
-    /// Vault (#1953) names one.
-    fn guest_view(creds: &[(&str, &str, fragment_proto::computer::ProviderKind, &[&str], &[&str], Option<&str>)]) -> GuestView {
+    /// as the cell writes them (through `AgentCredential`); `org` added as
+    /// FIN-1299's org Vault (#1953) names one. `partial`: made while a
+    /// Vault did not answer.
+    fn guest_view(creds: &[Lent], partial: bool) -> GuestView {
         use fragment_proto::computer::{AgentCredential, ProviderKind};
         let mut agents: Vec<Value> = vec![];
         for (agent, provider, kind, env, hosts, org) in creds {
@@ -4783,7 +4791,7 @@ mod tests {
                 None => agents.push(json!({ "fragment": agent, "identity": "npub1x", "name": "x", "owner": "id:p", "credentials": [c] })),
             }
         }
-        serde_json::from_value(json!({ "computer": "computer:0123456789abcdef01234567", "agents": agents })).expect("a guest view")
+        serde_json::from_value(json!({ "computer": "computer:0123456789abcdef01234567", "agents": agents, "partial": partial })).expect("a guest view")
     }
 
     /// Goal (FIN-1299): an agent can tell which keys it may use, by the
@@ -4804,7 +4812,7 @@ mod tests {
             (ME, "google", Connection, &["GOOGLE_OAUTH_ACCESS_TOKEN"][..], &["www.googleapis.com"][..], None),
             ("bea--k3x9", "github", Own, &[][..], &["api.github.com"][..], None),
         ];
-        let keys = usable_keys(guest_view(&held), ME);
+        let keys = usable_keys(guest_view(&held, false), ME);
         assert_eq!(
             keys,
             [
@@ -4821,7 +4829,7 @@ mod tests {
         assert!(!said.contains("fck_") && !json.contains("fck_"), "no stand-in: {said} {json}");
 
         // empty: none bound to it (another agent's is not its own)
-        let none = usable_keys(guest_view(&held[2..]), ME);
+        let none = usable_keys(guest_view(&held[2..], false), ME);
         assert!(none.is_empty(), "{none:?}");
         assert_eq!(usable_said(&none, false), "no keys yet: your person has given you none to use. Ask them for one with fragment vault ask <name> --why \"…\" --to <host>");
         // a view made while its person's Vault did not answer may be short:
@@ -4829,10 +4837,10 @@ mod tests {
         assert_eq!(usable_said(&none, true), "none listed, and some may be missing: your person's Vault did not answer just now. Run it again in a minute");
         assert!(usable_said(&keys, true).ends_with("\nsome may be missing: your person's Vault did not answer just now. Run it again in a minute"));
         // an agent the view does not hold has none
-        assert!(usable_keys(guest_view(&held), "rowan--k3x9").is_empty());
+        assert!(usable_keys(guest_view(&held, false), "rowan--k3x9").is_empty());
 
         // revoked: its person removed linear, and the next read lists it no more
-        let after = usable_keys(guest_view(&held[1..]), ME);
+        let after = usable_keys(guest_view(&held[1..], false), ME);
         assert_eq!(after.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["mailchimp"]);
     }
 
@@ -4853,7 +4861,7 @@ mod tests {
             ("bea--k3x9", "github", Own, &[][..], &["api.github.com"][..], None),
         ];
         let ask = |name: &str, hosts: &[&str], replace: bool| AskSecret { name: name.into(), why: "Post the update".into(), hosts: hosts.iter().map(|h| h.to_string()).collect(), replace };
-        let holds = |who: &str, a: AskSecret| guest_view(&held).holds(who, &a).map(|k| (k.placeholder, k.hosts));
+        let holds = |who: &str, a: AskSecret| guest_view(&held, false).holds(who, &a).map(|k| (k.placeholder, k.hosts));
         let linear = Some(("fck_linear_0a1b2c".to_string(), vec!["api.linear.app".to_string(), "uploads.linear.app".to_string()]));
         assert_eq!(holds(ME, ask("linear", &["api.linear.app"], false)), linear);
         assert_eq!(holds(ME, ask("linear", &["uploads.linear.app", "api.linear.app"], false)), linear);
@@ -4863,6 +4871,9 @@ mod tests {
         assert_eq!(holds(ME, ask("linear", &["api.linear.app"], true)), None, "asked to be replaced");
         assert_eq!(holds(ME, ask("github", &["api.github.com"], false)), None, "another agent's");
         assert_eq!(holds(ME, ask("openrouter", &["openrouter.ai"], false)), None, "a catalog's own key");
+        // a view made while a Vault did not answer may lend an org's key
+        // their own shadows (FIN-1299): it is no proof, and the ask goes on
+        assert!(guest_view(&held, true).holds(ME, &ask("linear", &["api.linear.app"], false)).is_none(), "a partial view");
     }
 
     /// Goal: a connected service is called through the `connection` noun

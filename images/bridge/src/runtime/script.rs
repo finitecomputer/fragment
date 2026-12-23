@@ -120,9 +120,8 @@
 //!   `, its share link shown` when the answer holds it), or `door
 //!   refused: <why>`;
 //! - `vault-list`: the keys it may use, with the fragment CLI, `fragment
-//!   vault list`, as the agent: the reply is `vault-listed <name> <hosts,
-//!   comma-joined> <person|org:<its name>>; …`, `vault-listed none`, or
-//!   `vault-list refused: <why>`;
+//!   vault list --json`, as the agent: the reply is `vault-listed <its
+//!   answer's data, as JSON>`, or `vault-list refused: <why>`;
 //! - `vault-ask [--replace] <name> <host|-> <why>`: its person asked for a
 //!   secret with the fragment CLI, `fragment vault ask <name> --to <host>
 //!   --why <why> [--replace]` (`-`: no host), as the agent,
@@ -821,30 +820,12 @@ async fn vault_ask(agent: &crate::runtime::Agent, rest: &str, no_wait: bool) -> 
     }
 }
 
-/// `vault-list`: `fragment vault list`, as the agent: each key it may use,
-/// its hosts and whose, as the CLI's JSON names them.
+/// `vault-list`: `fragment vault list`, as the agent: its answer's data
+/// whole, so a lane sees every field it holds, and nothing it drops.
 async fn vault_list(agent: &crate::runtime::Agent) -> String {
     match vault_cli(agent, &["--json", "vault", "list"], "vault-list").await {
         Err(refused) => refused,
-        Ok(d) => vault_listed(&d),
-    }
-}
-
-/// The reply to `vault-list`, from the CLI's JSON answer.
-fn vault_listed(d: &serde_json::Value) -> String {
-    let keys: Vec<String> = d["secrets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|k| {
-            let hosts: Vec<&str> = k["hosts"].as_array().into_iter().flatten().filter_map(|h| h.as_str()).collect();
-            let whose = k["org"].as_str().map_or_else(|| "person".to_string(), |org| format!("org:{org}"));
-            format!("{} {} {whose}", k["name"].as_str().unwrap_or("?"), hosts.join(","))
-        })
-        .collect();
-    match keys.is_empty() {
-        true => "vault-listed none".into(),
-        false => format!("vault-listed {}", keys.join("; ")),
+        Ok(d) => format!("vault-listed {d}"),
     }
 }
 
@@ -1515,17 +1496,10 @@ mod tests {
         }
     }
 
-    /// `vault-list`'s reply names each key the CLI lists, its hosts and
-    /// whose (its person's, or an org's: FIN-1299), and none when none;
-    /// `vault-ask`'s names a key the agent holds `held`, with no card.
+    /// `vault-ask`'s reply names a key the agent holds `held`, which the
+    /// CLI answered with no card (FIN-1299), and an ask's end by its state.
     #[test]
     fn vault_replies_name_what_the_cli_said() {
-        let listed = serde_json::json!({ "secrets": [
-            { "name": "linear", "hosts": ["api.linear.app"], "org": null },
-            { "name": "mailchimp", "hosts": ["us1.api.mailchimp.com", "login.mailchimp.com"], "org": "Acme" },
-        ] });
-        assert_eq!(vault_listed(&listed), "vault-listed linear api.linear.app person; mailchimp us1.api.mailchimp.com,login.mailchimp.com org:Acme");
-        assert_eq!(vault_listed(&serde_json::json!({ "secrets": [] })), "vault-listed none");
         assert_eq!(vault_asked(&serde_json::json!({ "held": true, "placeholder": "fck_linear_00", "hosts": ["api.linear.app"] })), "vault-asked held fck_linear_00");
         assert_eq!(vault_asked(&serde_json::json!({ "ask": { "state": "saved" }, "placeholder": "fck_linear_00" })), "vault-asked saved fck_linear_00");
         assert_eq!(vault_asked(&serde_json::json!({ "ask": { "state": "declined" }, "placeholder": null })), "vault-asked declined none");
