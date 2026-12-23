@@ -143,7 +143,7 @@ impl FragmentCell {
             // a money refusal (402) said plainly; any other (a guest's, a
             // fault) as the ledger said it
             if e.code != ErrorCode::BudgetUsedUp {
-                return Err(e);
+                return Err(CellError::new(e.code, e.message));
             }
             let why = match to.org() {
                 Some(_) => "Your org can't pay for this app yet: an org pays from credit of its own, which Finite adds. Nothing moved.",
