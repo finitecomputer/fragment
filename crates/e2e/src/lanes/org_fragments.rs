@@ -597,6 +597,43 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
             && solo_row["drawn"] == true && solo_row["ownership"] == false,
         json!({ "solo seat": solo_seat.body, "admin's alone": admin_seat.body["alone"], "owner": solo_view, "row": solo_row }),
     );
+    // ---- an org others are in, with no credit of its own (as a card's
+    // org has: only an operator credits an org, docs/billing.md): its
+    // admin's app offers no move into it, and says why before anything is
+    // pressed, the move's own decider asked first
+    let lead = api.person()?;
+    let led = comp(api, json!({ "email": Api::email_of(&lead), "kind": "seat" }))?;
+    let lead_org = led.body["org"]["id"].as_str().context("the lead's org")?.to_string();
+    let mate = api.person()?;
+    let mated = comp(api, json!({ "email": Api::email_of(&mate), "kind": "seat", "org": lead_org }))?;
+    let unpaid = api.create_with(&lead, json!({ "label": s.name("orgunpaid"), "template": "calories" }))?;
+    let unpaid = unpaid.body["name"].as_str().context("the lead's app")?.to_string();
+    let lead_seat = api.signed(&lead, "GET", "/api/seat", None)?;
+    let lead_view = owner(api, &lead, &unpaid);
+    let mut lead_chrome = s.browser()?;
+    let lead_dialog = match &mut lead_chrome {
+        Some(b) => {
+            b.set_cookie(&format!("{}/", api.base), "fragment_session", &api.sign_in(&Api::email_of(&lead))?)?;
+            let page = b.open(&format!("{}/apps", api.base))?;
+            let drawn = b.until(&page, &format!("!!document.querySelector(\"[data-ownership='{unpaid}']\")"), WAIT);
+            b.eval(&page, &format!("document.querySelector(\"[data-ownership='{unpaid}']\").click()"))?;
+            let opened = b.until(&page, "!!document.querySelector('dialog[open] p:not(.form-error)')", WAIT);
+            let said = b.eval(&page, "(() => { const d = document.querySelector('dialog[open]'); return [d?.querySelector('h2')?.textContent ?? null, d?.querySelector('p:not(.form-error)')?.textContent ?? null, [...(d?.querySelectorAll('button') ?? [])].map((b) => b.textContent)]; })()")?;
+            b.close(page)?;
+            json!({ "drawn": drawn, "opened": opened, "said": said })
+        }
+        None => json!({ "drawn": true, "opened": true, "said": [null, lead_view["cantMove"], ["Close"]] }),
+    };
+    drop(lead_chrome);
+    let why = lead_view["cantMove"].as_str().unwrap_or_default();
+    s.ok(
+        "an org others are in but with no credit of its own offers no move into it: its admin's app says why instead (Ownership shows it, with no Move to press)",
+        led.status == 200 && mated.status == 200 && lead_seat.body["alone"] == false
+            && lead_view.get("yourOrg").is_none() && why.contains("can't pay for apps yet")
+            && lead_dialog["drawn"] == true && lead_dialog["opened"] == true
+            && lead_dialog["said"][1] == why && lead_dialog["said"][2] == json!(["Close"]),
+        json!({ "seat": lead_seat.body, "owner": lead_view, "dialog": lead_dialog }),
+    );
     let poor = api.signed(&solo, "POST", &format!("/api/f/{theirs}/owner"), Some(&json!({ "kind": "org", "id": solo_org })))?;
     let sessions = api.create_with(&admin, json!({ "label": s.name("orgsessions"), "template": "sessions" }))?;
     let sessions = sessions.body["name"].as_str().context("the admin's session archive")?.to_string();
@@ -604,7 +641,7 @@ pub fn org_fragments(s: &mut Suite, api: &Api) -> Result<()> {
     let archive_view = owner(api, &admin, &sessions);
     s.ok(
         "an org with no credit of its own takes no app (refused, saying plainly it can't pay yet), which stays its person's; a session archive stays its person's own (400), and is offered no org",
-        poor.status >= 400 && poor.message().contains("Your org can't pay for this app yet") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
+        poor.status >= 400 && poor.message().contains("Your org can't pay for apps yet") && poor.message().contains("Nothing moved") && owner(api, &solo, &theirs)["owner"]["kind"] == "person"
             && archive.status == 400 && archive.message().contains("stays its person's own") && archive_view.get("yourOrg").is_none(),
         json!({ "poor": [poor.status, poor.body], "archive": [archive.status, archive.body], "archive's owner": archive_view }),
     );

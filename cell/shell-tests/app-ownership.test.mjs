@@ -80,3 +80,24 @@ test("a fault, a gateway's page or a dropped connection says Try again", async (
   assert.equal((await moveRefused(gateway)).said, again);
   assert.equal((await moveRefused(new TypeError("Failed to fetch"))).said, again);
 });
+
+test("an org that can't pay yet: its reason in place of Move, before anything is pressed", async () => {
+  const body = new Node("body");
+  globalThis.document = { body };
+  const why = "Your org can't pay for apps yet: it pays from credit of its own, which Finite adds.";
+  let posted = false;
+  const api = async (method) => {
+    if (method === "GET") return { owner: { kind: "person", id: "npub1me" }, cantMove: why };
+    posted = true;
+    throw new Error("nothing is sent");
+  };
+  const open = ownership({ el: (tag, cls, text) => new Node(tag, cls, text), api }, { name: "trip", title: "Trip planner" }, () => {});
+  await open.onclick();
+  await settle();
+  const form = body.children[0].children[0];
+  assert.equal(walk(form).find((n) => n.tag === "h2").textContent, "“Trip planner” can’t move to your org yet");
+  assert.ok(walk(form).some((n) => n.tag === "p" && n.textContent === why), "its reason shown");
+  // no Move to press: Close alone
+  assert.deepEqual(walk(form).filter((n) => n.tag === "button").map((b) => b.textContent), ["Close"]);
+  assert.equal(posted, false);
+});

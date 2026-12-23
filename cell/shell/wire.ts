@@ -50,6 +50,12 @@ export type AnswerAsk = {
  * the org they could move it into.
  */
 export type AppOwner = {
+  /**
+   * In place of `your_org`, when their org could not take it now (its
+   * ledger takes nothing new: an org pays from credit of its own):
+   * why, in words, said before anyone presses Move.
+   */
+  cantMove?: string | null;
   moving?: Moving | null;
   owner: OwnerRef;
   /**

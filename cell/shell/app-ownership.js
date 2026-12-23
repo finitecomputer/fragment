@@ -24,7 +24,7 @@ export function ownership({ el, api }, app, refresh) {
     document.body.append(dialog);
     dialog.showModal();
 
-    function show({ owner, yourOrg, moving }) {
+    function show({ owner, yourOrg, moving, cantMove }) {
       if (!dialog.open) return;
       const give = owner.kind === "org";
       const email = el("input");
@@ -49,7 +49,10 @@ export function ownership({ el, api }, app, refresh) {
       } else if (yourOrg) {
         heading.textContent = `Move “${title}” to ${yourOrg.name}?`;
       } else {
-        heading.textContent = "This app can’t be moved.";
+        // their org can't take it yet (no credit of its own): why, in
+        // place of a Move that would be refused
+        heading.textContent = cantMove ? `“${title}” can’t move to your org yet` : "This app can’t be moved.";
+        if (cantMove) form.insertBefore(el("p", null, cantMove), error);
         submit.remove();
         cancel.textContent = "Close";
         return;

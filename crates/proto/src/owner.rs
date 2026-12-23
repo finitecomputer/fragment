@@ -82,6 +82,12 @@ pub struct AppOwner {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub your_org: Option<OrgRef>,
+    /// In place of `your_org`, when their org could not take it now (its
+    /// ledger takes nothing new: an org pays from credit of its own):
+    /// why, in words, said before anyone presses Move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub cant_move: Option<String>,
 }
 
 /// `POST /api/f/{name}/owner` (its owner, in person): offers it to a new

@@ -69,6 +69,14 @@
       "AppOwner": {
         "description": "`GET /api/f/{name}/owner` (its members): who owns it; to its owner\n(the person, or an admin of its org), the move waiting, if any, and\nthe org they could move it into.",
         "properties": {
+          "cantMove": {
+            "default": null,
+            "description": "In place of `your_org`, when their org could not take it now (its\nledger takes nothing new: an org pays from credit of its own):\nwhy, in words, said before anyone presses Move.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "moving": {
             "anyOf": [
               {

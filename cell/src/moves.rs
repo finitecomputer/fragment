@@ -62,7 +62,7 @@ impl FragmentCell {
         }
         let mut view = self.owner_view(caller.principal()).await?;
         if role != Role::Owner {
-            (view.moving, view.your_org) = (None, None);
+            (view.moving, view.your_org, view.cant_move) = (None, None, None);
         }
         json_response(&view)
     }
@@ -76,7 +76,43 @@ impl FragmentCell {
             kind: self.private_kind()?,
             connector: self.connector()?,
         };
-        crate::ask_registry(&self.env, &ask).await
+        let mut view: fragment_proto::owner::AppOwner = crate::ask_registry(&self.env, &ask).await?;
+        // its org is offered only if a move there would be taken: asked as
+        // the move asks it (`new_owner_takes`), so Move is never offered to
+        // be refused. Most orgs have no credit of their own (an operator
+        // adds it; docs/billing.md, An org's own credit): theirs says why
+        // instead, before anything is pressed. A fault leaves the offer,
+        // and the move asks again.
+        if let Some(org) = &view.your_org {
+            if let Err(e) = self.new_owner_takes(&Owner::Org(org.id.clone())).await {
+                if e.code == ErrorCode::BudgetUsedUp {
+                    (view.your_org, view.cant_move) = (None, Some(e.message));
+                }
+            }
+        }
+        Ok(view)
+    }
+
+    /// Whether `to` takes this app on now: its ledger asked as a create by
+    /// its owner, and only its yes counts (unlike a spend's gate,
+    /// `ledger::may`, decision 62, no cached or missing answer lets it
+    /// through). The one decider for a move and for offering one: a money
+    /// refusal (402) in plain words, any other (a guest's, a fault) as the
+    /// ledger said it.
+    async fn new_owner_takes(&self, to: &Owner) -> CellResult<()> {
+        let pays = serde_json::to_string(&MaySpend { spend: Spend::Create, fragment: None, by_owner: true }).expect("a gate's question serializes");
+        let Err(e) = ledger::asked(&self.env, &to.name(), <MaySpend as ledger::Route>::PATH, pays).await else { return Ok(()) };
+        // the ledger's own words are ours, in the log; a person reads why,
+        // which waiting will not change
+        console_log!("{}", json!({ "event": "owner.move-unpaid", "to": to.name(), "code": e.code, "ledger": e.message }));
+        if e.code != ErrorCode::BudgetUsedUp {
+            return Err(CellError::new(e.code, e.message));
+        }
+        let why = match to.org() {
+            Some(_) => "Your org can't pay for apps yet: it pays from credit of its own, which Finite adds.",
+            None => "They can't pay for this app right now.",
+        };
+        Err(CellError::new(e.code, why))
     }
 
     /// `POST /api/owner` (its owner, in person): offers it to `to`, moved
@@ -132,24 +168,10 @@ impl FragmentCell {
         }
         // the new owner pays for it from now: one whose ledger takes
         // nothing new (an org with no credit of its own, a person past
-        // their overdraft) refuses it, and the offer waits. Asked now, and
-        // only its yes moves it: unlike a spend's gate (`ledger::may`,
-        // decision 62), no cached or missing answer lets a move through.
-        let pays = serde_json::to_string(&MaySpend { spend: Spend::Create, fragment: None, by_owner: true }).expect("a gate's question serializes");
-        if let Err(e) = ledger::asked(&self.env, &m.to, <MaySpend as ledger::Route>::PATH, pays).await {
-            // the ledger's own words are ours, in the log; a person reads
-            // why, which waiting will not change
-            console_log!("{}", json!({ "event": "owner.move-unpaid", "to": m.to, "code": e.code, "ledger": e.message }));
-            // a money refusal (402) said plainly; any other (a guest's, a
-            // fault) as the ledger said it
-            if e.code != ErrorCode::BudgetUsedUp {
-                return Err(CellError::new(e.code, e.message));
-            }
-            let why = match to.org() {
-                Some(_) => "Your org can't pay for this app yet: an org pays from credit of its own, which Finite adds. Nothing moved.",
-                None => "They can't pay for this app right now. Nothing moved.",
-            };
-            return Err(CellError::new(e.code, why));
+        // their overdraft) refuses it, and the offer waits
+        if let Err(e) = self.new_owner_takes(&to).await {
+            let message = if e.code == ErrorCode::BudgetUsedUp { format!("{} Nothing moved.", e.message) } else { e.message };
+            return Err(CellError::new(e.code, message));
         }
         // the open minute's requests, read before the cut counts them
         if let Some(life) = self.meta(MetaKey::CreatedAt)? {

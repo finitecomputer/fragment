@@ -368,7 +368,7 @@ impl RegistryCell {
             },
             _ => None,
         };
-        Ok(AppOwner { owner, moving, your_org })
+        Ok(AppOwner { owner, moving, your_org, cant_move: None })
     }
 
     /// The moves waiting on `person`, or on the org whose apps they
