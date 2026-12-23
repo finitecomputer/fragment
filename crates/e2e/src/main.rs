@@ -1253,9 +1253,9 @@ impl Suite {
             ),
             allowed_emails: (self.shape == Shape::Allowlist).then(|| "team@e2e.test".into()),
             // the move, its cutoff far off: the move lane moves its object's
-            // clock past it. Off on celld, as on any self-hosted deployment
-            // (needs.rs `Need::Move`)
-            migrations: (!self.on_celld()).then(|| (fragment_core::npub::encode(self.mover.pubkey_hex()), MIGRATIONS_CUTOFF_MS.to_string())),
+            // clock past it. On celld, binding people by the email they
+            // sign in with, as a box does (crates/box `migrations`)
+            migrations: Some(devstack::Migrations { mover: fragment_core::npub::encode(self.mover.pubkey_hex()), cutoff_ms: Some(MIGRATIONS_CUTOFF_MS), by_email: self.on_celld() }),
             signins_pending_max: Some(SIGNINS_PENDING_MAX),
             cli_begins_per_ip_minute: Some(CLI_BEGINS_PER_IP_MINUTE),
             // the levers, as a preview has them: each request carries the secret

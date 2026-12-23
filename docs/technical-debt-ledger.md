@@ -1393,15 +1393,20 @@ we have not scheduled, and a move still under way carry no date.
   purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
   finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
-  subcommands.
+  subcommands. For self-hosted boxes: the box config's `migrations`,
+  binding by email (`FRAGMENT_MIGRATIONS_BINDS_BY`, `email_key`), the
+  move's celld e2e rung, docs/self-host/move-agents.md, and finite-mono's
+  box mover (`finite-mover box`).
 - **Risk:** Wasm while it lives; one more global object asked by
   `GET /api/notices` (with F4); the mover's key can upload a stage for
   an old agent it was told to stage, into a consenting person's new
   agent. It holds no bucket credential and reads no stage.
 - **Delete when:** every roster agent is `moved`, `withdrawn` or
-  `expired`, phase 2's 90 days have passed, and no move is `held`. Then,
-  in order:
-  1. Turn the mover off; remove `migrations` from the config.
+  `expired`, phase 2's 90 days have passed, and no move is `held`, on
+  finite.chat and on every self-hosted box that moved agents (every
+  box's moves ended). Then, in order:
+  1. Turn the mover off; remove `migrations` from the config, and from
+     each box's config (the box config then refuses it again).
   2. Delete the class with a `deleted_classes` tag (xtask learns to
      retire a class's steps from `schema.lock`).
   3. Retire its wire facts in `wire.retired`.
@@ -1415,8 +1420,8 @@ we have not scheduled, and a move still under way carry no date.
      Vault's `receipts` table (a step that drops it) with `vault/handoff`.
   8. Delete the `STAGE` bucket (Paul).
   9. Remove the SPECIAL-CASE-INVENTORY row and this entry.
-  10. In finite-mono: the mover, the host reader, the database role and
-      the ssh account.
+  10. In finite-mono: the mover and the box mover, the host reader, the
+      database role and the ssh account.
 
   What stays: `fragment home`, the `import-agent-home` skill and its
   `hermes` layout, must-answer notices, the comp's `until`, the vault,

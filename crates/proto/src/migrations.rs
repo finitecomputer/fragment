@@ -273,17 +273,22 @@ pub struct Roster {
     pub snapshot: String,
     /// When the mover read the old platform, ms since the epoch.
     pub observed_ms: i64,
-    /// At most `ROSTER_PEOPLE_MAX`, each WorkOS id once.
+    /// At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id,
+    /// or their email where the deployment binds by email).
     pub people: Vec<RosterPerson>,
 }
 
 /// A person on the roster: their WorkOS user (the one both platforms sign
-/// them in as) and their live old agents.
+/// them in as), or on a deployment that binds by email (a self-hosted
+/// box), the email they sign in with there; and their live old agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RosterPerson {
+    /// Their WorkOS user's id; empty, and not read, where the deployment
+    /// binds by email.
     pub workos_id: String,
-    /// Their email on the old platform: where phase 2's mail goes.
+    /// Their email: where phase 2's mail goes, and on a deployment that
+    /// binds by email, who they are (the email they sign in with there).
     pub email: String,
     /// At most `ROSTER_AGENTS_MAX`, each old id once in the roster.
     pub agents: Vec<RosterAgent>,

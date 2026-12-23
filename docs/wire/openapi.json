@@ -3453,7 +3453,7 @@
             "type": "integer"
           },
           "people": {
-            "description": "At most `ROSTER_PEOPLE_MAX`, each WorkOS id once.",
+            "description": "At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id,\nor their email where the deployment binds by email).",
             "items": {
               "$ref": "#/components/schemas/RosterPerson"
             },
@@ -3531,7 +3531,7 @@
         "x-fragment-direction": "in"
       },
       "RosterPerson": {
-        "description": "A person on the roster: their WorkOS user (the one both platforms sign\nthem in as) and their live old agents.",
+        "description": "A person on the roster: their WorkOS user (the one both platforms sign\nthem in as), or on a deployment that binds by email (a self-hosted\nbox), the email they sign in with there; and their live old agents.",
         "properties": {
           "agents": {
             "description": "At most `ROSTER_AGENTS_MAX`, each old id once in the roster.",
@@ -3541,10 +3541,11 @@
             "type": "array"
           },
           "email": {
-            "description": "Their email on the old platform: where phase 2's mail goes.",
+            "description": "Their email: where phase 2's mail goes, and on a deployment that\nbinds by email, who they are (the email they sign in with there).",
             "type": "string"
           },
           "workos_id": {
+            "description": "Their WorkOS user's id; empty, and not read, where the deployment\nbinds by email.",
             "type": "string"
           }
         },

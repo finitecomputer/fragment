@@ -1459,7 +1459,10 @@ export type Role = "public" | "viewer" | "editor" | "owner";
 export type Roster = {
   /** When the mover read the old platform, ms since the epoch. */
   observed_ms: number;
-  /** At most `ROSTER_PEOPLE_MAX`, each WorkOS id once. */
+  /**
+   * At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id,
+   * or their email where the deployment binds by email).
+   */
   people: RosterPerson[];
   /** The mover's id for this snapshot (`TEXT_MAX_BYTES`). */
   snapshot: string;
@@ -1483,13 +1486,21 @@ export type RosterAgent = {
 
 /**
  * A person on the roster: their WorkOS user (the one both platforms sign
- * them in as) and their live old agents.
+ * them in as), or on a deployment that binds by email (a self-hosted
+ * box), the email they sign in with there; and their live old agents.
  */
 export type RosterPerson = {
   /** At most `ROSTER_AGENTS_MAX`, each old id once in the roster. */
   agents: RosterAgent[];
-  /** Their email on the old platform: where phase 2's mail goes. */
+  /**
+   * Their email: where phase 2's mail goes, and on a deployment that
+   * binds by email, who they are (the email they sign in with there).
+   */
   email: string;
+  /**
+   * Their WorkOS user's id; empty, and not read, where the deployment
+   * binds by email.
+   */
   workos_id: string;
 };
 

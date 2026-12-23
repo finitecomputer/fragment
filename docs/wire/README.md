@@ -1555,7 +1555,7 @@ in. `PUT /api/migrations/mover/roster`: every live old agent and its owner, whol
 | field | type | | |
 | --- | --- | --- | --- |
 | `observed_ms` | `integer` | required | When the mover read the old platform, ms since the epoch. |
-| `people` | `array` of [`RosterPerson`](#rosterperson) | required | At most `ROSTER_PEOPLE_MAX`, each WorkOS id once. |
+| `people` | `array` of [`RosterPerson`](#rosterperson) | required | At most `ROSTER_PEOPLE_MAX`, each person once (by their WorkOS id, or their email where the deployment binds by email). |
 | `snapshot` | `string` | required | The mover's id for this snapshot (`TEXT_MAX_BYTES`). |
 
 ### `RosterAgent`
@@ -1575,13 +1575,13 @@ in. An old agent as the roster lists it: what the person is asked about.
 
 ### `RosterPerson`
 
-in. A person on the roster: their WorkOS user (the one both platforms sign them in as) and their live old agents.
+in. A person on the roster: their WorkOS user (the one both platforms sign them in as), or on a deployment that binds by email (a self-hosted box), the email they sign in with there; and their live old agents.
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `agents` | `array` of [`RosterAgent`](#rosteragent) | required | At most `ROSTER_AGENTS_MAX`, each old id once in the roster. |
-| `email` | `string` | required | Their email on the old platform: where phase 2's mail goes. |
-| `workos_id` | `string` | required |  |
+| `email` | `string` | required | Their email: where phase 2's mail goes, and on a deployment that binds by email, who they are (the email they sign in with there). |
+| `workos_id` | `string` | required | Their WorkOS user's id; empty, and not read, where the deployment binds by email. |
 
 ### `RosterTaken`
 
