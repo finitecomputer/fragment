@@ -1283,10 +1283,12 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let r = say(s, 609, &format!("fetch https://{host}/v1/me with {}", ph("e2e-vault")), &mut said)?;
     s.ok(VAULT_CHECKS[7], gone.body["removed"] == true && r.starts_with("fetched 403") && s.upstream.seen().len() == before, json!({ "removed": gone.body, "said": r }));
     let said_list = say(s, 625, "vault-list", &mut said)?;
-    let names: Vec<String> = list_of(&said_list)["secrets"].as_array().into_iter().flatten().filter_map(|k| k["name"].as_str().map(str::to_string)).collect();
+    let keys = list_of(&said_list)["secrets"].as_array().cloned().unwrap_or_default();
     s.ok(
         VAULT_CHECKS[19],
-        !names.iter().any(|n| n == "e2e-vault") && names.iter().any(|n| n == "e2e-vault-query") && names.iter().any(|n| n == "e2e-nostr-handed"),
+        !keys.iter().any(|k| k["name"] == "e2e-vault")
+            && keys.contains(&json!({ "name": "e2e-vault-query", "hosts": [host], "org": null }))
+            && keys.contains(&json!({ "name": "e2e-nostr-handed", "hosts": [host], "org": null })),
         &said_list,
     );
 
