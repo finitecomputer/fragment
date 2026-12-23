@@ -163,35 +163,6 @@ we have not scheduled, and a move still under way carry no date.
 - **Delete when:** the app sends the life its first ask answered (the
   route's answer carries it), and the route refuses a yes naming none.
 
-## Sign-in rows from before lives were kept
-
-- **Shortcut:** a fragment's site sessions, redemptions and remembered
-  yeses name the life they are its (its npub, Registry step 20;
-  `fragment_core::site_signin`). Rows made before that name none. The
-  registry binds each to the life holding its name, once, a batch of
-  names on each run of its alarm (registry/signin.rs `bind_lives`, by the
-  `*_unbound` indexes), and until it does such a row is taken for the
-  life asking (`site_signin::its_life` with none). Three things keep that
-  window safe, and go with it: a create still forgets every row of its
-  name (`site_signin::FORGETS`, the create's call to the registry), so an
-  unbound row is always its name's life's; a delete also forgets its
-  name's unbound rows (`FORGETS_LIFE`); and the router passes an unbound
-  frame session on unresolved (cell/src/lib.rs `site`), so the fragment
-  asks for it within its own life (fragment.rs `identified`).
-- **Why:** nobody is signed out, and no yes is forgotten, at the deploy
-  that began naming lives.
-- **Risk:** none known: the rules above leave an unbound row no other
-  life to act for. The window only costs the code above.
-- **Delete when:** production has run this release and its log says the
-  binding left nothing: `signin-lives` lines (one each run while a name is
-  left, `waiting` counting names whose fragment did not answer) stop while
-  people still sign in, by 2026-12-22. Then a Registry step forgets any
-  unbound row left and drops the `*_unbound` indexes and `site_lives`;
-  `its_life` takes a row's life only, the create asks the registry
-  nothing, `UNBOUND`, `BINDS`, `FORGETS_UNBOUND` and `bind_lives` go, and
-  the router passes every frame session resolved.
-- **Retire by:** 2026-12-22.
-
 ## Seats held before their history began have no entry
 
 - **Shortcut:** an org's seat history (docs/billing.md, "Seat history")

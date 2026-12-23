@@ -1047,13 +1047,10 @@ impl FragmentCell {
     ///
     /// A session of another life of the name (one made again while the
     /// registry answered among them) is nobody's here (`signed_here`), and
-    /// signs in again; one from before lives were kept names none, so a
-    /// life made while the registry answered drops it too.
+    /// signs in again.
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
-        let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
-        let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
         let signed = self.signed_here(signed)?;
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
@@ -1664,7 +1661,8 @@ impl FragmentCell {
             };
             // no sign-in of an earlier life of the name's carries into this
             // one (`fragment_core::site_signin`): the registry forgot them
-            // above; a registry that could not answer makes nothing
+            // above, those a wipe or an unheard delete left too; a registry
+            // that could not answer makes nothing
             forgotten?;
             Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face))
         };
