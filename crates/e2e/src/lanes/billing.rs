@@ -2433,7 +2433,7 @@ fn by_invoice_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::P
     let buys = b.eval(&page, BUYS)?;
     s.ok(
         "an admin of an org paid by invoice is told so, and how many of its prepaid seats are taken; nothing of a price, a card, Pay again or the portal",
-        shown && said.contains("Paid by invoice") && said.contains("2 of 3 taken") && said.contains("Your org pays Finite by invoice.") && unpriced(&said, &buys),
+        shown && said.contains("Paid by invoice") && said.contains("2 of 3 taken") && said.contains("Finite bills your org directly by invoice.") && unpriced(&said, &buys),
         json!({ "said": said, "buys": buys }),
     );
     let add = |email: &str| format!("(() => {{ const f = [...document.querySelectorAll('#settings-page form')].find(f => f.textContent.includes('Add a seat')); if (!f) return false; f.querySelector('input[type=email]').value = {email:?}; f.requestSubmit(); return true; }})()");
