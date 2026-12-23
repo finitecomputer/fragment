@@ -636,7 +636,9 @@ fn passed_email(s: &mut Suite, api: &Api, mover: &Mover, run: &str) -> Result<()
     let p1 = format!("{run}-p1");
     let roster = Roster { snapshot: format!("{run}-s10"), observed_ms: 1_800_000_000_000, people: vec![person(&named(s, &was), &[&p1])] };
     anyhow::ensure!(mover.push(&roster)?.status == 200, "fay's roster");
-    let offered = |who: &fragment_nip98::Keys| -> Result<(Vec<String>, Vec<(String, String)>)> {
+    // the notices' ids, and each offer's old id and state
+    type Offered = (Vec<String>, Vec<(String, String)>);
+    let offered = |who: &fragment_nip98::Keys| -> Result<Offered> {
         let n = api.signed(who, "GET", "/api/notices", None)?;
         let o = api.signed(who, "GET", "/api/migrations/offers", None)?;
         anyhow::ensure!(n.status == 200 && o.status == 200, "notices and offers: {n} {o}");
