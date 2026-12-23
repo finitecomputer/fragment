@@ -514,7 +514,10 @@ pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     // carol is on the old platform alone: she signs up only after the cutoff
     let carol = crate::Keys::generate();
     let carol_n = named(s, &Api::email_of(&carol));
-    mover.push(&roster("s6", vec![person(&alice_n, &[&a1, &a2, &w1]), person(&dave_n, &[&d1, &d2]), person(&carol_n, &[&c1])]))?;
+    // ivy's email changes after her agent is archived
+    let (ivy, i1) = (api.person()?, old("i1"));
+    let ivy_was = Api::email_of(&ivy);
+    mover.push(&roster("s6", vec![person(&alice_n, &[&a1, &a2, &w1]), person(&dave_n, &[&d1, &d2]), person(&carol_n, &[&c1]), person(&named(s, &ivy_was), &[&i1])]))?;
     // dave is wiped before the cutoff, his move still bound to him (a wipe
     // is an operator key's that no person holds)
     let wiped = match s.runs("move", &[Need::Operator]) {
@@ -547,6 +550,18 @@ pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let retire = mover.commands()?.into_iter().find(|c| c.old == c1).map(|c| serde_json::to_value(&c).unwrap_or_default());
     mover.run_once()?;
     s.ok("staged, then retired as archived: archived", retire.as_ref().is_some_and(|c| c["kind"] == "retire" && c["as"] == "archived" && c.get("stage").is_none()) && state(&c1) == "archived" && state(&a2) == "archived", format!("{retire:?}"));
+    // bound to her archive, ivy's email changes, and she signs in again
+    let bound = visit(&ivy_was)?;
+    let ivy_now = format!("{run}-ivy.renamed@e2e.test");
+    s.workos.set_email(&s.workos.user(&ivy_was).id, &ivy_now);
+    api.sign_in(&ivy_now)?;
+    let hers = api.signed(&ivy, "GET", "/api/migrations/offers", None)?;
+    let olds_of = |r: &crate::api::Reply| r.body["offers"].as_array().cloned().unwrap_or_default().iter().map(|o| o["old"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    s.ok(
+        "an archive under an email its person holds no more is not offered to them on a box (a Yes to it is that email's holder's); elsewhere it is still their WorkOS user's",
+        bound.status == 200 && state(&i1) == "archived" && hers.status == 200 && olds_of(&hers) == if s.on_celld() { vec![] } else { vec![i1.clone()] },
+        json!([s.on_celld(), bound.body, state(&i1), hers.body]),
+    );
     // archived agents are marked moved on the old platform, so the roster
     // names them no more; carol signs up late, and opens the move
     let before = moved(&c1)?["person"].clone();
@@ -621,16 +636,18 @@ fn passed_email(s: &mut Suite, api: &Api, mover: &Mover, run: &str) -> Result<()
     let p1 = format!("{run}-p1");
     let roster = Roster { snapshot: format!("{run}-s10"), observed_ms: 1_800_000_000_000, people: vec![person(&named(s, &was), &[&p1])] };
     anyhow::ensure!(mover.push(&roster)?.status == 200, "fay's roster");
-    let offered = |who: &fragment_nip98::Keys| -> Result<(Vec<String>, Vec<String>)> {
+    let offered = |who: &fragment_nip98::Keys| -> Result<(Vec<String>, Vec<(String, String)>)> {
         let n = api.signed(who, "GET", "/api/notices", None)?;
         let o = api.signed(who, "GET", "/api/migrations/offers", None)?;
         anyhow::ensure!(n.status == 200 && o.status == 200, "notices and offers: {n} {o}");
         let notices = n.body["notices"].as_array().cloned().unwrap_or_default().iter().filter(|n| n["kind"] == "move_offer").map(|n| n["id"].as_str().unwrap_or("").to_string()).collect();
-        let offers = o.body["offers"].as_array().cloned().unwrap_or_default().iter().map(|o| o["old"].as_str().unwrap_or("").to_string()).collect();
+        let offers = o.body["offers"].as_array().cloned().unwrap_or_default().iter().map(|o| (o["old"].as_str().unwrap_or("").to_string(), o["state"].as_str().unwrap_or("").to_string())).collect();
         Ok((notices, offers))
     };
     let bound = offered(&fay)?;
     anyhow::ensure!(bound.0 == [format!("move:{p1}")], "fay is offered hers: {bound:?}");
+    let never = api.signed(&fay, "POST", &format!("/api/migrations/offers/{p1}/never"), None)?;
+    anyhow::ensure!(never.status == 200 && never.body["state"] == "never", "fay says never: {never}");
     // her email changes at the provider, and she signs in again; her old
     // address is another person's now
     let renamed = format!("{run}-fay.renamed@e2e.test");
@@ -639,15 +656,54 @@ fn passed_email(s: &mut Suite, api: &Api, mover: &Mover, run: &str) -> Result<()
     let gus = fragment_nip98::Keys::generate();
     let session = api.sign_in(&was)?;
     anyhow::ensure!(api.approve(&session, &gus)?.status == 200, "gus signs in with fay's old address");
-    let (row, other) = if s.on_celld() { (&gus, &fay) } else { (&fay, &gus) };
+    // on a box, gus is asked afresh: fay's Never was hers
+    let (row, other, expected) = if s.on_celld() { (&gus, &fay, (vec![format!("move:{p1}")], vec![(p1.clone(), "open".to_string())])) } else { (&fay, &gus, (vec![], vec![(p1.clone(), "never".to_string())])) };
     let (theirs, not_theirs) = (offered(row)?, offered(other)?);
     let (again, again_not) = (offered(row)?, offered(other)?);
-    let at = format!("/api/migrations/offers/{p1}/later");
+    let at = format!("/api/migrations/offers/{p1}/never");
     let (refused, answered) = (api.signed(other, "POST", &at, None)?, api.signed(row, "POST", &at, None)?);
     s.ok(
-        "an email that passes to another person: on a box the row is whoever holds its email now (elsewhere its WorkOS user's, whatever their email), offered and answered by them alone; the other, bound by it before or holding it now, is offered nothing and answers none (404); reading again changes nothing",
-        theirs == (vec![format!("move:{p1}")], vec![p1.clone()]) && not_theirs == (vec![], vec![]) && again == theirs && again_not == not_theirs && refused.status == 404 && answered.status == 200 && answered.body["state"] == "later",
+        "an email that passes to another person: on a box the row is whoever holds its email now, asked afresh (its last holder's Never was theirs; elsewhere its WorkOS user's, whatever their email, their Never kept), offered and answered by them alone; the other, bound by it before or holding it now, is offered nothing and answers none (404); reading again changes nothing",
+        theirs == expected && not_theirs == (vec![], vec![]) && again == theirs && again_not == not_theirs && refused.status == 404 && answered.status == 200 && answered.body["state"] == "never",
         json!([s.on_celld(), theirs, not_theirs, again, again_not, refused.status, answered.body]),
+    );
+    renamed_after_yes(s, api, mover, run)
+}
+
+/// Someone who said Yes, then their email changes: on a box their move is
+/// still theirs to follow, under the email they held, but its picture is
+/// that email's holder's to read, so it is not offered (elsewhere it is,
+/// and reads). Replay: reading again, the same.
+fn renamed_after_yes(s: &mut Suite, api: &Api, mover: &Mover, run: &str) -> Result<()> {
+    let hal = api.person()?;
+    let was = Api::email_of(&hal);
+    let h1 = format!("{run}-h1");
+    let mut pictured = agent(&h1);
+    pictured.picture_url = Some(format!("{}/__shell/agent.png", api.base));
+    let roster = Roster { snapshot: format!("{run}-s11"), observed_ms: 1_800_000_000_000, people: vec![RosterPerson { agents: vec![pictured], ..person(&named(s, &was), &[]) }] };
+    anyhow::ensure!(mover.push(&roster)?.status == 200, "hal's roster");
+    anyhow::ensure!(api.signed(&hal, "GET", "/api/notices", None)?.status == 200, "hal is bound");
+    let (_, agent_id) = api.own_agent(&hal)?;
+    let yes = api.signed(&hal, "POST", &format!("/api/migrations/offers/{h1}/yes"), Some(&json!({ "agent": agent_id })))?;
+    anyhow::ensure!(yes.status == 200 && yes.body["state"] == "asked", "hal says yes: {yes}");
+    let renamed = format!("{run}-hal.renamed@e2e.test");
+    s.workos.set_email(&s.workos.user(&was).id, &renamed);
+    api.sign_in(&renamed)?;
+    let read = || -> Result<(Value, u16)> {
+        let o = api.signed(&hal, "GET", "/api/migrations/offers", None)?;
+        let offer = o.body["offers"].as_array().and_then(|a| a.iter().find(|x| x["old"] == h1.as_str())).cloned().unwrap_or_default();
+        let picture = match offer["image"].as_str() {
+            Some(at) => api.signed(&hal, "GET", at, None)?.status,
+            None => 0,
+        };
+        Ok((offer, picture))
+    };
+    let ((offer, picture), again) = (read()?, read()?);
+    let pictured = if s.on_celld() { offer.get("image").is_none() && picture == 0 } else { offer["image"] == format!("/api/migrations/offers/{h1}/picture") && picture == 200 };
+    s.ok(
+        "a Yes, then a changed email: the move is still theirs to follow, as asked; on a box its picture is not offered (it is the email's holder's to read), elsewhere it is, and reads",
+        offer["state"] == "asked" && offer["agent"] == agent_id.as_str() && pictured && again == (offer.clone(), picture),
+        json!([s.on_celld(), offer, picture]),
     );
     Ok(())
 }

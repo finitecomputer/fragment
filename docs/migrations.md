@@ -85,9 +85,11 @@ An email can pass to another person, as when IT give a leaver's address
 to someone new. So on a box every read and answer is asked with the
 email the person holds now. A person sees and answers only the rows of
 that email, and under an email they held before only moves they already
-said Yes to. When the email's new holder signs in, its rows become
-theirs, unless a move under it has begun. A begun move stays with the
-person who said Yes; staff sort that case out.
+said Yes to, without their pictures. When the email's new holder signs
+in, its rows become theirs, asked afresh (the last holder's Not now or
+Never was theirs, `passed`), unless a move under it has begun. A begun
+move stays with the person who said Yes, and an archive under an email
+no one holds now waits for staff; staff sort those cases out.
 
 **Whose it is.** Until its person says Yes, an old agent is whoever the
 latest roster names. A row named under another person moves to them
@@ -499,6 +501,7 @@ waits for it and fewer than 8 archive.
 |---|---|---|---|
 | listed → open | the bind: the person's first notices read, or their visit to `/move`, signed in as the WorkOS user the roster names, or on a box with its email (or a roster names a new row of a person bound already) | none | none |
 | listed, open, later, never → listed or open | a roster naming it under another person (`reowned`): theirs, open if they are bound | none | none |
+| later, never → open | on a box, the email's new holder signing in (`passed`): asked afresh | none | none |
 | withdrawn (by staff, not begun) → withdrawn | a roster naming it under another person (`reowned`, or `relisted` once a roster dropped it): theirs, still withdrawn | none | none |
 | open → later, never, asked | the person's routes (F4: `/api/migrations/offers/{old}/…`; Yes from F6's page) | none | none |
 | later → open | the alarm | 24 hours | offered again |

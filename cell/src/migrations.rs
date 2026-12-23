@@ -1136,18 +1136,30 @@ impl MigrationsCell {
     /// began (a Yes: its person's, refused, for staff).
     fn bind(&self, workos_id: &str, person: &str) -> CellResult<u32> {
         let parts = self.parts();
-        if let Some(other) = parts.person_of(workos_id)?.filter(|p| p != person) {
-            let by_email = self.cfg.migrations.as_ref().is_some_and(|m| m.by_email);
-            if !by_email || parts.moves("SELECT * FROM moves WHERE workos_id = ?", vec![text_value(workos_id)])?.iter().any(Move::begun) {
-                return Err(CellError::new(ErrorCode::Conflict, "this WorkOS user, or email, is another person's here"));
+        let passed = match parts.person_of(workos_id)?.filter(|p| p != person) {
+            None => false,
+            Some(other) => {
+                let by_email = self.cfg.migrations.as_ref().is_some_and(|m| m.by_email);
+                if !by_email || parts.moves("SELECT * FROM moves WHERE workos_id = ?", vec![text_value(workos_id)])?.iter().any(Move::begun) {
+                    return Err(CellError::new(ErrorCode::Conflict, "this WorkOS user, or email, is another person's here"));
+                }
+                console_log!("migrations.rebound: {workos_id} from {other} to {person}");
+                true
             }
-            console_log!("migrations.rebound: {workos_id} from {other} to {person}");
-        }
+        };
         let (now, person) = (self.now()?, person.to_string());
         let workos_id = workos_id.to_string();
         js::transaction_sync(&self.raw, move || {
             // before its roster, too: the roster's rows come in bound
             parts.exec("INSERT INTO people (workos_id, email, person) VALUES (?, '', ?) ON CONFLICT (workos_id) DO UPDATE SET person = excluded.person", vec![text_value(&workos_id), text_value(&person)])?;
+            // an email passed on: its last holder's answers are not the new one's
+            if passed {
+                for m in parts.moves("SELECT * FROM moves WHERE workos_id = ? AND state IN ('later', 'never')", vec![text_value(&workos_id)])? {
+                    if let Some(s) = machine::passed(&m, now) {
+                        parts.apply(&s, now)?;
+                    }
+                }
+            }
             let mut bound = 0;
             for m in parts.moves("SELECT * FROM moves WHERE workos_id = ? AND state = 'listed'", vec![text_value(&workos_id)])? {
                 if let Some(s) = machine::bind(&m, now) {
@@ -1212,15 +1224,17 @@ impl MigrationsCell {
             "SELECT m.*, c.value AS named_chat FROM moves m JOIN people p ON p.workos_id = m.workos_id LEFT JOIN meta c ON c.key = 'chat:' || m.old WHERE p.person = ? AND m.state <> 'withdrawn' ORDER BY m.since_ms, m.old",
             vec![text_value(person)],
         )?;
-        // on a box, one under another email of theirs is theirs only once begun
+        // on a box, one under another email of theirs is theirs only once
+        // they said Yes to it, and its picture is that email's holder's
         let moves = rows.iter().map(|r| Ok((Move::read(r).map_err(CellError::host)?, r))).collect::<CellResult<Vec<_>>>()?;
         let offers = moves
             .into_iter()
-            .filter(|(m, _)| key.is_empty() || m.workos_id == key || m.begun())
+            .filter(|(m, _)| key.is_empty() || m.workos_id == key || m.agent.is_some())
             .map(|(m, r)| {
                 let o: OfferIn = crate::json_body(r["offer"].as_str().unwrap_or_default().as_bytes())?;
                 let chat = r["named_chat"].as_str().map(str::to_string);
-                Ok(Offer { said: machine::said(&m, &o.name), image: o.picture_url.is_some().then(|| format!("/api/migrations/offers/{}/picture", m.old)), state: m.state, agent: m.agent, chat, name: o.name, old: m.old })
+                let image = (o.picture_url.is_some() && (key.is_empty() || m.workos_id == key)).then(|| format!("/api/migrations/offers/{}/picture", m.old));
+                Ok(Offer { said: machine::said(&m, &o.name), image, state: m.state, agent: m.agent, chat, name: o.name, old: m.old })
             })
             .collect::<CellResult<Vec<_>>>()?;
         crate::json_answer(&Offers { offers })

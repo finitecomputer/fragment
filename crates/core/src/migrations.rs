@@ -652,6 +652,13 @@ pub fn reowned(m: &Move, workos_id: &str, bound: bool, now: i64) -> Option<Step>
     Some(Step { to: Move { workos_id: workos_id.to_string(), ..to }, effects: vec![] })
 }
 
+/// An email's row, its holder changed (a box: IT gave the address to
+/// someone new): its last holder's Not now or Never is theirs, not the
+/// new holder's, who is asked afresh, open. Any other state stays.
+pub fn passed(m: &Move, now: i64) -> Option<Step> {
+    matches!(m.state, MoveState::Later | MoveState::Never).then(|| Step { to: m.moved(MoveState::Open, now), effects: vec![] })
+}
+
 /// The key a deployment that binds people by email (its config's
 /// `migrations.binds_by`, `email`: a box, whose sign-in door's WorkOS ids
 /// no one outside it can know) keeps a roster's person under, and finds a
@@ -1814,6 +1821,23 @@ mod tests {
         let back = relisted(&w, "user_new", true, T0 + 2).expect("listed again").to;
         assert_eq!((back.state, back.workos_id.as_str()), (MoveState::Open, "user_new"));
         assert_eq!(reowned(&w, "user_new", true, T0 + 2), None, "withdrawn: relisted's");
+    }
+
+    /// Goal: an email's new holder is asked afresh: its last holder's Not
+    /// now or Never opens, nothing else moves. Replay: open, nothing.
+    #[test]
+    fn an_emails_new_holder_is_asked_afresh() {
+        let open = open_move();
+        for answered in [to(later(&open, T0)), to(never(&open, T0))] {
+            let theirs = passed(&answered, T0 + 1).expect("asked afresh").to;
+            assert_eq!((theirs.state, theirs.since_ms, theirs.deadline(), theirs.workos_id.as_str()), (MoveState::Open, T0 + 1, None, open.workos_id.as_str()));
+            assert_eq!(passed(&theirs, T0 + 2), None, "replay");
+        }
+        let asked = to(yes(&open, AGENT, T0));
+        let w = to(withdraw(&open, WHY, T0));
+        for stays in [Move::listed("prj_1", "user_1", false, T0), asked, w] {
+            assert_eq!(passed(&stays, T0 + 1), None, "{:?}", stays.state);
+        }
     }
 
     /// Goal: a box's people are found by their email, as the registry keeps
