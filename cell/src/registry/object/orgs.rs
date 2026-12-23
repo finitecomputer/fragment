@@ -108,12 +108,15 @@ impl RegistryCell {
     }
 
     /// Whether `m` is alone in its org: no one else holds a seat, admins
-    /// it, or is offered a place. The one answer to "is this person alone
-    /// in their org", so a solo person meets no org-only choice: the
-    /// shell reads it as `MySeat.alone`, and `owner_of` offers no move
-    /// into an org of one.
+    /// it, or is offered a place, and no app waits to move into it. The one
+    /// answer to "is this person alone in their org", so a solo person
+    /// meets no org-only choice: the shell reads it as `MySeat.alone`, and
+    /// `owner_of` offers no move into an org of one. A move still waiting
+    /// (offered before the others left) keeps its way back: its Withdraw.
     pub(super) fn alone_in_org(&self, m: &MemberRow) -> CellResult<bool> {
-        Ok(self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND id != ?", vec![m.org.as_str().into(), m.id.as_str().into()])? == 0)
+        let others = self.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND id != ?", vec![m.org.as_str().into(), m.id.as_str().into()])?;
+        let waiting = || self.count("SELECT COUNT(*) AS n FROM moves_waiting WHERE to_owner = ?", vec![fragment_core::owner::Owner::Org(m.org.clone()).name().into()]);
+        Ok(others == 0 && waiting()? == 0)
     }
 
     /// The org whose apps `person` administers (FIN-222): its admins, one

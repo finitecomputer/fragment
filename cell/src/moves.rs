@@ -139,10 +139,15 @@ impl FragmentCell {
         if let Err(e) = ledger::asked(&self.env, &m.to, <MaySpend as ledger::Route>::PATH, pays).await {
             // the ledger's own words are ours, in the log; a person reads
             // why, which waiting will not change
-            console_log!("{}", json!({ "event": "owner.move-unpaid", "to": m.to, "ledger": e.message }));
+            console_log!("{}", json!({ "event": "owner.move-unpaid", "to": m.to, "code": e.code, "ledger": e.message }));
+            // a money refusal (402) said plainly; any other (a guest's, a
+            // fault) as the ledger said it
+            if e.code != ErrorCode::BudgetUsedUp {
+                return Err(e);
+            }
             let why = match to.org() {
-                Some(_) => "Your org can't pay for this app yet: it needs credit of its own, which Finite adds. Nothing moved.",
-                None => "They can't pay for this app right now: their credit is used up. Nothing moved.",
+                Some(_) => "Your org can't pay for this app yet: an org pays from credit of its own, which Finite adds. Nothing moved.",
+                None => "They can't pay for this app right now. Nothing moved.",
             };
             return Err(CellError::new(e.code, why));
         }

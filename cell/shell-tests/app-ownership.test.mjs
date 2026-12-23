@@ -66,7 +66,7 @@ async function moveRefused(fails) {
 }
 
 test("a refusal says why in the platform's words, and the dialog stays open", async () => {
-  const why = "Your org can't pay for this app yet: it needs credit of its own, which Finite adds. Nothing moved.";
+  const why = "Your org can't pay for this app yet: an org pays from credit of its own, which Finite adds. Nothing moved.";
   const refused = Object.assign(new Error(why), { status: 402, code: "budget_used_up", reason: null });
   assert.deepEqual(await moveRefused(refused), { shown: true, said: why, open: true });
 });

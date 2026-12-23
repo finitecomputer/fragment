@@ -381,8 +381,9 @@ export async function billingSections(helpers, ledger, mine, back) {
         orgAppsSection(),
       ])
     : [null, []];
-  // no one else in their org (`MySeat.alone`: the registry's one answer)
-  const alone = !!mine.alone;
+  // an admin with no one else in their org (`MySeat.alone`: the
+  // registry's one answer); one who is no admin keeps their Leave
+  const alone = mine.admin && !!mine.alone;
   const seat = mine.seat;
   const priced = seat && !mine.invoiced && !seat.comped && seat.kind === offer?.kind;
   if (seat) {

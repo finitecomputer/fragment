@@ -111,9 +111,9 @@ pub struct MySeat {
     /// they open its billing (Stripe's portal).
     #[serde(default)]
     pub pays: bool,
-    /// No one else is in their org: no other seat, admin or offer. A
-    /// page hides what only an org of several needs (its keys, moving an
-    /// app into it).
+    /// No one else is in their org (no other seat, admin or offer), and
+    /// no app waits to move into it. A page hides what only an org of
+    /// several needs (its keys, moving an app into it).
     #[serde(default)]
     pub alone: bool,
     pub offered: Vec<OfferedSeat>,
