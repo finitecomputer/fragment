@@ -370,6 +370,11 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
         chrome.click(&shell, &row)?;
     }
     let ready = "document.getElementById('say')?.dataset.ready === '1'";
+    // a frame made again: the shell sets its policy as it sends it, and the
+    // page it showed answers until the new one comes in its place, so that
+    // page is marked first, and ready again is the new one's
+    let mark_old = "(document.documentElement.dataset.old = '1', true)";
+    let ready_new = format!("{ready} && document.documentElement.dataset.old !== '1'");
     let framed = listed && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, ready).ok() == Some(Value::Bool(true)));
     let frame_of = js(&format!("iframe[data-fragment=\"{chat}\"]"));
     let allow_now = format!("document.querySelector({frame_of})?.allow ?? null");
@@ -417,8 +422,17 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
         json!({ "shell": shell_side, "frame": frame_side })
     };
     let recording = "document.getElementById('record').classList.contains('on')";
-    // a press on its mic, as a hand makes it, in the frame
+    // a press on its mic, as a hand makes it, in the frame, once a hand
+    // could see it there: the chat's page drawn in the frame, then the
+    // shell drawn around it. The frame is another site's, a process of its
+    // own, and Chrome sends a press inside it only once the shell's drawing
+    // says where it is; a press that came as the page said it was ready,
+    // before it was drawn, went to the shell's <iframe> instead and asked
+    // nothing (master's CI, 2026-12-21 and twice on 12-22)
+    let drawn = "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))";
     let press_mic = |chrome: &mut Browser| -> Result<()> {
+        chrome.eval_in_frame(&shell, chat, drawn)?;
+        chrome.eval(&shell, drawn)?;
         let f = chrome.eval(&shell, &format!("(() => {{ const r = document.querySelector({frame_of}).getBoundingClientRect(); return [r.x, r.y]; }})()"))?;
         let b = chrome.eval_in_frame(&shell, chat, "(() => { const r = document.getElementById('record').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")?;
         let at = |i: usize| f[i].as_f64().unwrap_or(0.0) + b[i].as_f64().unwrap_or(0.0);
@@ -449,10 +463,11 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
     let again = chrome.until(&shell, &asking, wait);
     let armed = chrome.until(&shell, "!document.getElementById('ask-go').disabled", wait);
     shell_shots(chrome, &shell, shots, "mic-ask-chats", (1280, 860))?;
+    chrome.eval_in_frame(&shell, chat, mark_old)?;
     chrome.click(&shell, "#ask-go")?;
     let relent = chrome.until(&shell, &format!("document.querySelector({frame_of})?.allow === {origin_allow}"), wait);
     let both = s.eventually(wait, || lent(chat) == Some(true) && lent(&other) == Some(true));
-    let ready_again = relent && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, ready).ok() == Some(Value::Bool(true)));
+    let ready_again = relent && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, &ready_new).ok() == Some(Value::Bool(true)));
     let told = chrome.eval_in_frame(&shell, chat, "navigator.permissions.query({ name: 'microphone' }).then((p) => p.state)")?;
     chrome.eval_in_frame(&shell, chat, "(document.getElementById('record').click(), true)")?;
     let started = s.eventually(wait, || chrome.eval_in_frame(&shell, chat, &format!("{recording} && !document.getElementById('recording').hidden && document.getElementById('mic-card').hidden")).ok() == Some(Value::Bool(true)));
@@ -474,10 +489,11 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
     // closes a menu on resize or blur, and the shots' viewport change
     // delivers its resize late, so a press in a later turn could find the
     // menu gone and do nothing (#1580's CI, twice)
+    chrome.eval_in_frame(&shell, chat, mark_old)?;
     let pressed = chrome.eval(&shell, &format!("(() => {{ let i = {item}; if (!i || i.closest('[inert]')) {{ {more}?.click(); i = {item}; }} i?.click(); return !!i; }})()"))? == json!(true);
     let neither = s.eventually(wait, || lent(chat) == Some(false) && lent(&other) == Some(false));
     let unlent = chrome.until(&shell, &format!("document.querySelector({frame_of})?.allow === {}", unlent_allow), wait);
-    let ready_again = unlent && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, ready).ok() == Some(Value::Bool(true)));
+    let ready_again = unlent && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, &ready_new).ok() == Some(Value::Bool(true)));
     press_mic(chrome)?;
     let asks_again = chrome.until(&shell, &asking, wait);
     chrome.click(&shell, "#ask-cancel")?;
